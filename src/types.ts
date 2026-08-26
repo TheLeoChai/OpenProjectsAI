@@ -1,0 +1,67 @@
+export type AgentState =
+  | "starting"
+  | "idle"
+  | "running"
+  | "awaiting_permission"
+  | "completed"
+  | "failed"
+  | "stopped";
+
+export interface TranscriptEvent {
+  seq: number;
+  ts: string;
+  turn: number;
+  /** ACP sessionUpdate discriminator, or a hub-generated kind. */
+  kind: string;
+  /** Human-readable one-line rendering. */
+  text?: string;
+  /** Raw ACP payload, kept for `include_raw` consumers. */
+  raw?: unknown;
+}
+
+export interface Turn {
+  index: number;
+  prompt: string;
+  startedAt: string;
+  endedAt?: string;
+  stopReason?: string;
+  /** Concatenated agent_message_chunk text for this turn. */
+  text: string;
+  /** Concatenated agent_thought_chunk text for this turn. */
+  thought: string;
+  toolCalls: { id: string; title: string; kind?: string; status?: string }[];
+  usage?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface PendingPermission {
+  requestId: string;
+  toolCall: unknown;
+  options: { optionId: string; name: string; kind: string }[];
+  resolve: (optionId: string | null) => void;
+}
+
+export type PermissionMode = "auto" | "deny" | "ask";
+
+export interface ProviderConfig {
+  /** Executable to spawn. */
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+  /** Human label shown in listings. */
+  label?: string;
+}
+
+export interface HubConfig {
+  providers: Record<string, ProviderConfig>;
+  defaultProvider: string;
+  permissionMode: PermissionMode;
+  /** Shell command run when a turn ends. Receives AGENT_HUB_* env vars. */
+  onTurnEnd?: string;
+  /** URL POSTed with the turn summary when a turn ends. */
+  webhookUrl?: string;
+  /** Where run state + turn markers are written. */
+  stateDir: string;
+  /** Max transcript events retained in memory per agent. */
+  maxEvents: number;
+}

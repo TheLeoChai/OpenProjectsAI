@@ -1,0 +1,74 @@
+import { createRequire } from "node:module";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import type { HubConfig, ProviderConfig } from "./types.js";
+
+const require_ = createRequire(import.meta.url);
+
+/**
+ * Resolve the bundled codex ACP adapter from our own dependency tree so the
+ * common case needs no global install and no `npx` round-trip.
+ */
+function bundledCodexAdapter(): ProviderConfig | null {
+  try {
+    const entry = require_.resolve("@agentclientprotocol/codex-acp/dist/index.js");
+    return { command: process.execPath, args: [entry], label: "OpenAI Codex (ChatGPT sub or API key)" };
+  } catch {
+    return null;
+  }
+}
+
+const NPX = process.platform === "win32" ? "npx.cmd" : "npx";
+
+function builtinProviders(): Record<string, ProviderConfig> {
+  const providers: Record<string, ProviderConfig> = {
+    claude: {
+      command: NPX,
+      args: ["-y", "@zed-industries/claude-code-acp"],
+      label: "Anthropic Claude Code (via Claude Agent SDK)",
+    },
+    gemini: {
+      command: NPX,
+      args: ["-y", "@google/gemini-cli", "--experimental-acp"],
+      label: "Google Gemini CLI",
+    },
+  };
+  const codex = bundledCodexAdapter();
+  if (codex) providers.codex = codex;
+  else providers.codex = { command: NPX, args: ["-y", "@agentclientprotocol/codex-acp"], label: "OpenAI Codex" };
+  return providers;
+}
+
+export const CONFIG_PATH =
+  process.env.AGENT_HUB_CONFIG ?? path.join(os.homedir(), ".agent-hub", "config.json");
+
+export function loadConfig(): HubConfig {
+  const stateDir =
+    process.env.AGENT_HUB_STATE_DIR ?? path.join(os.homedir(), ".agent-hub", "runs");
+
+  const base: HubConfig = {
+    providers: builtinProviders(),
+    defaultProvider: process.env.AGENT_HUB_DEFAULT_PROVIDER ?? "codex",
+    permissionMode: (process.env.AGENT_HUB_PERMISSION_MODE as HubConfig["permissionMode"]) ?? "auto",
+    onTurnEnd: process.env.AGENT_HUB_ON_TURN_END,
+    webhookUrl: process.env.AGENT_HUB_WEBHOOK_URL,
+    stateDir,
+    maxEvents: Number(process.env.AGENT_HUB_MAX_EVENTS ?? 5000),
+  };
+
+  if (fs.existsSync(CONFIG_PATH)) {
+    // Fail loud: a malformed config is a user error worth surfacing, not swallowing.
+    const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8")) as Partial<HubConfig>;
+    if (raw.providers) base.providers = { ...base.providers, ...raw.providers };
+    if (raw.defaultProvider) base.defaultProvider = raw.defaultProvider;
+    if (raw.permissionMode) base.permissionMode = raw.permissionMode;
+    if (raw.onTurnEnd !== undefined) base.onTurnEnd = raw.onTurnEnd;
+    if (raw.webhookUrl !== undefined) base.webhookUrl = raw.webhookUrl;
+    if (raw.stateDir) base.stateDir = raw.stateDir;
+    if (raw.maxEvents) base.maxEvents = raw.maxEvents;
+  }
+
+  fs.mkdirSync(base.stateDir, { recursive: true });
+  return base;
+}

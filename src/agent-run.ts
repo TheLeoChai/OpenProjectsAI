@@ -1,0 +1,524 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { Readable, Writable } from "node:stream";
+import { randomUUID } from "node:crypto";
+import {
+  AGENT_METHODS,
+  CLIENT_METHODS,
+  client,
+  ndJsonStream,
+  type ClientContext,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type SessionNotification,
+} from "@agentclientprotocol/sdk";
+import type {
+  AgentState,
+  PendingPermission,
+  PermissionMode,
+  ProviderConfig,
+  TranscriptEvent,
+  Turn,
+} from "./types.js";
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+export interface StartOptions {
+  provider: string;
+  providerConfig: ProviderConfig;
+  cwd: string;
+  model?: string;
+  mcpServers?: unknown[];
+  permissionMode: PermissionMode;
+  maxEvents: number;
+  name?: string;
+}
+
+export interface TurnEndPayload {
+  agentId: string;
+  turn: Turn;
+  state: AgentState;
+}
+
+/**
+ * One live conversation with one external agent, backed by a spawned ACP
+ * adapter process. Owns the transcript, the turn state machine, and the
+ * waiters that let an orchestrator block until the agent replies.
+ */
+export class AgentRun {
+  readonly id = randomUUID();
+  readonly createdAt = new Date().toISOString();
+  readonly provider: string;
+  readonly cwd: string;
+  readonly name?: string;
+
+  sessionId = "";
+  model?: string;
+  agentInfo: Record<string, unknown> = {};
+  availableModels: { modelId: string; name: string; description?: string }[] = [];
+  authMethods: { id: string; name: string; description?: string }[] = [];
+  agentCapabilities: Record<string, unknown> = {};
+  agentMeta: Record<string, unknown> = {};
+
+  state: AgentState = "starting";
+  error?: string;
+  lastActivityAt = this.createdAt;
+
+  events: TranscriptEvent[] = [];
+  turns: Turn[] = [];
+  pendingPermissions = new Map<string, PendingPermission>();
+  permissionMode: PermissionMode;
+
+  /** Fired every time a turn reaches a terminal state. */
+  onTurnEnd?: (payload: TurnEndPayload) => void;
+
+  private proc: ChildProcess | null = null;
+  private ctx: ClientContext | null = null;
+  private closeConnection: (() => void) | null = null;
+  private seq = 0;
+  private droppedEvents = 0;
+  private readonly maxEvents: number;
+  private waiters: ((r: TurnEndPayload | null) => void)[] = [];
+  private activeTurn: Turn | null = null;
+
+  constructor(opts: StartOptions) {
+    this.provider = opts.provider;
+    this.cwd = opts.cwd;
+    this.model = opts.model;
+    this.permissionMode = opts.permissionMode;
+    this.maxEvents = opts.maxEvents;
+    this.name = opts.name;
+  }
+
+  // ---------------------------------------------------------------- lifecycle
+
+  async start(opts: StartOptions): Promise<void> {
+    const proc = spawn(opts.providerConfig.command, opts.providerConfig.args, {
+      cwd: opts.cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, ...(opts.providerConfig.env ?? {}) },
+      windowsHide: true,
+    });
+    this.proc = proc;
+
+    let stderrTail = "";
+    proc.stderr?.on("data", (d: Buffer) => {
+      stderrTail = (stderrTail + d.toString()).slice(-4000);
+    });
+    proc.on("error", (e) => this.fail(`adapter process error: ${e.message}`));
+    proc.on("exit", (code, signal) => {
+      if (this.state !== "stopped") {
+        this.fail(
+          `adapter process exited (code=${code} signal=${signal}). stderr tail: ${stderrTail.slice(-800)}`,
+        );
+      }
+    });
+
+    const stream = ndJsonStream(
+      Writable.toWeb(proc.stdin!) as WritableStream<Uint8Array>,
+      Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>,
+    );
+
+    const app = client({ name: "mcp-agent-hub" })
+      .onNotification(CLIENT_METHODS.session_update, (c: { params: SessionNotification }) => {
+        this.handleSessionUpdate(c.params);
+      })
+      .onRequest(
+        CLIENT_METHODS.session_request_permission,
+        (c: { params: RequestPermissionRequest }) => this.handlePermission(c.params),
+      );
+
+    const ready = deferred<void>();
+    const hold = deferred<void>();
+    this.closeConnection = () => hold.resolve();
+
+    void app
+      .connectWith(stream, async (ctx) => {
+        this.ctx = ctx;
+        try {
+          const init = (await ctx.request(AGENT_METHODS.initialize, {
+            protocolVersion: 1,
+            clientCapabilities: {
+              fs: { readTextFile: false, writeTextFile: false },
+              terminal: false,
+            },
+          } as never)) as Record<string, any>;
+
+          this.agentInfo = init.agentInfo ?? {};
+          this.agentCapabilities = init.agentCapabilities ?? {};
+          this.agentMeta = init._meta ?? {};
+          this.authMethods = (init.authMethods ?? []).map((m: any) => ({
+            id: m.id,
+            name: m.name,
+            description: m.description,
+          }));
+
+          const session = (await ctx.request(AGENT_METHODS.session_new, {
+            cwd: opts.cwd,
+            mcpServers: (opts.mcpServers ?? []) as never,
+          } as never)) as Record<string, any>;
+
+          this.sessionId = session.sessionId;
+          this.availableModels = session.models?.availableModels ?? [];
+          if (session.models?.currentModelId) this.model = session.models.currentModelId;
+
+          if (opts.model) await this.setModel(opts.model);
+
+          this.state = "idle";
+          this.push("session_started", `session ${this.sessionId} on ${this.provider}`, {
+            agentInfo: this.agentInfo,
+          });
+          ready.resolve();
+        } catch (e) {
+          ready.reject(e);
+          return;
+        }
+        await hold.promise;
+      })
+      .catch((e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.fail(`connection closed: ${msg}`);
+        ready.reject(e);
+      });
+
+    await ready.promise;
+  }
+
+  async stop(): Promise<void> {
+    this.state = "stopped";
+    try {
+      if (this.ctx && this.sessionId) {
+        await this.ctx
+          .request<unknown, unknown>(AGENT_METHODS.session_close, { sessionId: this.sessionId })
+          .catch(() => undefined);
+      }
+    } finally {
+      this.closeConnection?.();
+      this.proc?.kill();
+      this.flushWaiters(null);
+    }
+  }
+
+  private fail(message: string) {
+    if (this.state === "stopped" || this.state === "failed") return;
+    this.state = "failed";
+    this.error = message;
+    this.push("error", message);
+    const t = this.activeTurn;
+    if (t) {
+      t.error = message;
+      t.endedAt = new Date().toISOString();
+      t.stopReason = "failed";
+      this.activeTurn = null;
+      this.emitTurnEnd(t);
+    } else {
+      this.flushWaiters(null);
+    }
+  }
+
+  // ------------------------------------------------------------------- turns
+
+  /**
+   * Send a prompt and run the turn in the background. Returns as soon as the
+   * turn is accepted; use `wait()` (or the turn-end hook) for the reply.
+   */
+  startTurn(text: string): Turn {
+    if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
+    if (this.state === "running") {
+      throw new Error(`agent ${this.id} is mid-turn; use mode "steer" or "interrupt"`);
+    }
+    if (this.state === "failed" || this.state === "stopped") {
+      throw new Error(`agent ${this.id} is ${this.state}: ${this.error ?? "no detail"}`);
+    }
+
+    const turn: Turn = {
+      index: this.turns.length,
+      prompt: text,
+      startedAt: new Date().toISOString(),
+      text: "",
+      thought: "",
+      toolCalls: [],
+    };
+    this.turns.push(turn);
+    this.activeTurn = turn;
+    this.state = "running";
+    this.push("user_message", text);
+
+    void this.ctx
+      .request(AGENT_METHODS.session_prompt, {
+        sessionId: this.sessionId,
+        prompt: [{ type: "text", text }],
+      } as never)
+      .then((res: any) => {
+        turn.stopReason = res?.stopReason ?? "end_turn";
+        turn.usage = res?.usage;
+      })
+      .catch((e: unknown) => {
+        turn.error = e instanceof Error ? e.message : String(e);
+        turn.stopReason = "failed";
+      })
+      .finally(() => {
+        turn.endedAt = new Date().toISOString();
+        if (this.state === "running" || this.state === "awaiting_permission") {
+          this.state = turn.error ? "failed" : "idle";
+          if (turn.error) this.error = turn.error;
+        }
+        this.activeTurn = null;
+        this.emitTurnEnd(turn);
+      });
+
+    return turn;
+  }
+
+  /**
+   * Inject an instruction into the in-flight turn. Falls back to a new turn if
+   * the agent has already finished or does not support steering.
+   */
+  async steer(text: string): Promise<{ outcome: string; turn: Turn }> {
+    if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
+
+    if (this.state !== "running") {
+      return { outcome: "startedNewTurn", turn: this.startTurn(text) };
+    }
+
+    this.push("user_steer", text);
+    try {
+      const res = (await this.ctx.request<any, any>("_session/steering", {
+        sessionId: this.sessionId,
+        prompt: [{ type: "text", text }],
+      })) as { outcome?: string };
+      const outcome = res?.outcome ?? "injected";
+      if (outcome === "startedNewTurn") {
+        // The agent opened a fresh turn on its own; mirror that locally.
+        const turn: Turn = {
+          index: this.turns.length,
+          prompt: text,
+          startedAt: new Date().toISOString(),
+          text: "",
+          thought: "",
+          toolCalls: [],
+        };
+        this.turns.push(turn);
+        this.activeTurn = turn;
+        this.state = "running";
+        return { outcome, turn };
+      }
+      if (this.activeTurn) this.activeTurn.prompt += `\n[steer] ${text}`;
+      return { outcome, turn: this.activeTurn ?? this.turns[this.turns.length - 1] };
+    } catch {
+      // Adapter does not implement steering — cancel and re-prompt instead.
+      await this.cancel();
+      return { outcome: "startedNewTurn", turn: this.startTurn(text) };
+    }
+  }
+
+  async cancel(): Promise<void> {
+    if (!this.ctx) return;
+    for (const p of this.pendingPermissions.values()) p.resolve(null);
+    this.pendingPermissions.clear();
+    await this.ctx
+      .notify(AGENT_METHODS.session_cancel, { sessionId: this.sessionId } as never)
+      .catch(() => undefined);
+    this.push("cancelled", "cancel requested by orchestrator");
+    // Wait for the in-flight prompt request to settle so the next turn is clean.
+    const start = Date.now();
+    while (this.state === "running" && Date.now() - start < 15_000) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  async setModel(modelId: string): Promise<void> {
+    if (!this.ctx) throw new Error("no live connection");
+    await this.ctx.request<unknown, unknown>("session/set_model", {
+      sessionId: this.sessionId,
+      modelId,
+    });
+    this.model = modelId;
+    this.push("model_changed", modelId);
+  }
+
+  async authenticate(methodId: string): Promise<void> {
+    if (!this.ctx) throw new Error("no live connection");
+    await this.ctx.request(AGENT_METHODS.authenticate, { methodId } as never);
+    this.push("authenticated", methodId);
+  }
+
+  /**
+   * Block until the current turn ends. This is the orchestrator's "pause" —
+   * an MCP tool call that returns exactly when the agent has replied.
+   */
+  wait(timeoutMs: number): Promise<TurnEndPayload | null> {
+    if (this.state !== "running" && this.state !== "awaiting_permission" && this.state !== "starting") {
+      const last = this.turns[this.turns.length - 1];
+      return Promise.resolve(last ? { agentId: this.id, turn: last, state: this.state } : null);
+    }
+    return new Promise((resolve) => {
+      const waiter = (r: TurnEndPayload | null) => {
+        clearTimeout(timer);
+        resolve(r);
+      };
+      const timer = setTimeout(() => {
+        this.waiters = this.waiters.filter((w) => w !== waiter);
+        resolve(null);
+      }, timeoutMs);
+      this.waiters.push(waiter);
+    });
+  }
+
+  resolvePermission(requestId: string, optionId: string | null): boolean {
+    const p = this.pendingPermissions.get(requestId);
+    if (!p) return false;
+    this.pendingPermissions.delete(requestId);
+    p.resolve(optionId);
+    if (this.pendingPermissions.size === 0 && this.state === "awaiting_permission") {
+      this.state = "running";
+    }
+    return true;
+  }
+
+  get dropped(): number {
+    return this.droppedEvents;
+  }
+
+  // --------------------------------------------------------------- internals
+
+  private emitTurnEnd(turn: Turn) {
+    const payload: TurnEndPayload = { agentId: this.id, turn, state: this.state };
+    this.push("turn_end", `stopReason=${turn.stopReason ?? "unknown"}`, { usage: turn.usage });
+    this.flushWaiters(payload);
+    this.onTurnEnd?.(payload);
+  }
+
+  private flushWaiters(payload: TurnEndPayload | null) {
+    const waiters = this.waiters;
+    this.waiters = [];
+    for (const w of waiters) w(payload);
+  }
+
+  private push(kind: string, text?: string, raw?: unknown) {
+    this.lastActivityAt = new Date().toISOString();
+    this.events.push({
+      seq: this.seq++,
+      ts: this.lastActivityAt,
+      turn: this.activeTurn?.index ?? this.turns.length - 1,
+      kind,
+      text,
+      raw,
+    });
+    if (this.events.length > this.maxEvents) {
+      const drop = this.events.length - this.maxEvents;
+      this.events.splice(0, drop);
+      this.droppedEvents += drop;
+    }
+  }
+
+  private handleSessionUpdate(params: SessionNotification) {
+    const u = params.update as any;
+    const kind: string = u?.sessionUpdate ?? "unknown";
+    const turn = this.activeTurn;
+
+    switch (kind) {
+      case "agent_message_chunk": {
+        const text = contentText(u.content);
+        if (turn) turn.text += text;
+        this.push(kind, text);
+        break;
+      }
+      case "agent_thought_chunk": {
+        const text = contentText(u.content);
+        if (turn) turn.thought += text;
+        this.push(kind, text);
+        break;
+      }
+      case "tool_call": {
+        const tc = { id: u.toolCallId, title: u.title, kind: u.kind, status: u.status ?? "pending" };
+        if (turn) turn.toolCalls.push(tc);
+        this.push(kind, `${u.kind ?? "tool"}: ${u.title}`, u);
+        break;
+      }
+      case "tool_call_update": {
+        const tc = turn?.toolCalls.find((t) => t.id === u.toolCallId);
+        if (tc && u.status) tc.status = u.status;
+        this.push(kind, `${u.toolCallId} -> ${u.status ?? "?"}`, u);
+        break;
+      }
+      case "usage_update": {
+        if (turn) turn.usage = { used: u.used, size: u.size, cost: u.cost };
+        this.push(kind, `used=${u.used}/${u.size}`, u);
+        break;
+      }
+      case "plan": {
+        this.push(kind, JSON.stringify(u.entries ?? u), u);
+        break;
+      }
+      default:
+        this.push(kind, undefined, u);
+    }
+  }
+
+  private handlePermission(
+    params: RequestPermissionRequest,
+  ): Promise<RequestPermissionResponse> {
+    const options = ((params as any).options ?? []) as {
+      optionId: string;
+      name: string;
+      kind: string;
+    }[];
+    const toolCall = (params as any).toolCall;
+    const title = toolCall?.title ?? "tool call";
+
+    if (this.permissionMode === "deny") {
+      this.push("permission_denied", title, params);
+      return Promise.resolve({
+        outcome: { outcome: "cancelled" },
+      } as RequestPermissionResponse);
+    }
+
+    if (this.permissionMode === "auto") {
+      const pick =
+        options.find((o) => o.kind === "allow_always") ??
+        options.find((o) => o.kind === "allow_once") ??
+        options[0];
+      this.push("permission_auto_allow", `${title} -> ${pick?.optionId ?? "none"}`, params);
+      return Promise.resolve(
+        (pick
+          ? { outcome: { outcome: "selected", optionId: pick.optionId } }
+          : { outcome: { outcome: "cancelled" } }) as RequestPermissionResponse,
+      );
+    }
+
+    // "ask": park the request and surface it through agent_status.
+    const requestId = randomUUID();
+    this.state = "awaiting_permission";
+    this.push("permission_requested", `${title} [request_id=${requestId}]`, params);
+    return new Promise<RequestPermissionResponse>((resolve) => {
+      this.pendingPermissions.set(requestId, {
+        requestId,
+        toolCall,
+        options,
+        resolve: (optionId) =>
+          resolve(
+            (optionId
+              ? { outcome: { outcome: "selected", optionId } }
+              : { outcome: { outcome: "cancelled" } }) as RequestPermissionResponse,
+          ),
+      });
+    });
+  }
+}
+
+function contentText(content: unknown): string {
+  if (!content) return "";
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map(contentText).join("");
+  const c = content as any;
+  if (c.type === "text" && typeof c.text === "string") return c.text;
+  return "";
+}
