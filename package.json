@@ -1,6 +1,6 @@
 {
   "name": "mcp-agent-hub",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server that lets Claude Code dispatch, converse with, steer and monitor external AI coding agents (Codex/ChatGPT, Claude, Gemini) over the Agent Client Protocol.",
   "type": "module",
   "bin": {

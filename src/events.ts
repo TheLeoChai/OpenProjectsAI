@@ -55,8 +55,9 @@ export class EventBus {
   async start(): Promise<void> {
     const server = http.createServer((req, res) => this.handle(req, res));
     this.server = server;
-    this.wss = new WebSocketServer({ server, path: "/events" });
-    this.wss.on("connection", (ws) => {
+    const wss = new WebSocketServer({ server, path: "/events" });
+    this.wss = wss;
+    wss.on("connection", (ws) => {
       this.sockets.add(ws);
       ws.on("close", () => this.sockets.delete(ws));
       ws.on("error", () => this.sockets.delete(ws));
@@ -64,9 +65,25 @@ export class EventBus {
     });
 
     await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
+      const onError = (e: Error) => {
+        // WebSocketServer re-emits the http server's listen errors. Without a
+        // handler here an EADDRINUSE becomes an unhandled 'error' event and
+        // kills the process before the caller can try the next port.
+        cleanup();
+        server.close();
+        reject(e);
+      };
+      const cleanup = () => {
+        server.removeListener("error", onError);
+        wss.removeListener("error", onError);
+      };
+      server.once("error", onError);
+      wss.once("error", onError);
       server.listen(this.port, this.host, () => {
-        server.removeListener("error", reject);
+        cleanup();
+        // Past startup, a socket-level error must not take the server down.
+        server.on("error", (e) => console.error("[agent-hub] event bus error:", e));
+        wss.on("error", (e) => console.error("[agent-hub] event bus ws error:", e));
         resolve();
       });
     });
