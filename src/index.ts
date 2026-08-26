@@ -3,14 +3,16 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { loadConfig } from "./config.js";
-import { AgentRegistry } from "./registry.js";
+import { AgentRegistry, CHAT_CONFIG_OPTIONS } from "./registry.js";
+import { EventBus } from "./events.js";
 import type { AgentRun } from "./agent-run.js";
 import type { TranscriptEvent } from "./types.js";
 
 const config = loadConfig();
+let bus: EventBus | null = null;
 const registry = new AgentRegistry(config);
 
-const server = new McpServer({ name: "mcp-agent-hub", version: "0.1.0" });
+const server = new McpServer({ name: "mcp-agent-hub", version: "0.2.0" });
 
 /** MCP tool results are text; hand the orchestrator parseable JSON. */
 function json(value: unknown) {
@@ -58,7 +60,10 @@ function summary(run: AgentRun) {
  * they receive a progress notification for the call.
  */
 function heartbeat(
-  extra: { sendNotification?: (n: unknown) => Promise<void>; _meta?: { progressToken?: string | number } },
+  extra: {
+    sendNotification?: (n: unknown) => Promise<void>;
+    _meta?: { progressToken?: string | number };
+  },
   message: () => string,
 ) {
   const token = extra?._meta?.progressToken;
@@ -87,6 +92,12 @@ function renderTranscript(events: TranscriptEvent[], includeRaw: boolean) {
   }));
 }
 
+/** ACP carries no system-prompt field, so a persona rides in front of turn 1. */
+function withPersona(prompt: string, persona?: string) {
+  if (!persona) return prompt;
+  return `Your role in this conversation: ${persona}\n\nStay in that role for the rest of the conversation.\n\n---\n\n${prompt}`;
+}
+
 // ---------------------------------------------------------------------------
 // 1. dispatch
 // ---------------------------------------------------------------------------
@@ -97,18 +108,37 @@ server.registerTool(
     description:
       "Start a new external AI agent session with an initial prompt and return its agent_id. " +
       "Optionally pick provider (codex | claude | gemini | any configured), model, and reasoning " +
-      "variant (e.g. 'gpt-5.6-sol[high]'). By default the call returns immediately and the agent " +
-      "runs in the background — poll agent_status, block on agent_wait, or consume the turn-end " +
-      "hook. Set wait=true to block until the first reply arrives.",
+      "variant (e.g. 'gpt-5.6-sol[high]'). Give it a `name` to address it by that name afterwards. " +
+      "Set chat_mode=true for discussion/debate (no tool use, plan posture). By default the call " +
+      "returns immediately and the agent runs in the background — block on agent_wait, poll " +
+      "agent_status, or subscribe to the event bus (see agent_events). Set wait=true to block for " +
+      "the first reply. For a conversation, prefer agent_ask.",
     inputSchema: {
       prompt: z.string().min(1).describe("Initial instruction for the agent."),
-      provider: z.string().optional().describe("Provider key. Defaults to the configured default (codex)."),
+      provider: z
+        .string()
+        .optional()
+        .describe("Provider key. Defaults to the configured default (codex)."),
       model: z
         .string()
         .optional()
         .describe("Model id including variant, e.g. 'gpt-5.6-sol[high]'. Use agent_models to list."),
-      cwd: z.string().optional().describe("Working directory the agent operates in. Defaults to the server cwd."),
-      name: z.string().optional().describe("Friendly label, useful when running a debate with several agents."),
+      cwd: z
+        .string()
+        .optional()
+        .describe("Working directory the agent operates in. Defaults to the server cwd."),
+      name: z
+        .string()
+        .optional()
+        .describe("Friendly handle. Every other tool accepts it in place of agent_id."),
+      persona: z
+        .string()
+        .optional()
+        .describe("Role to hold for the whole conversation, e.g. 'a skeptical staff engineer who argues against the proposal'."),
+      chat_mode: z
+        .boolean()
+        .optional()
+        .describe("Discussion mode: refuse tool calls and use the provider's plan posture. Use for debates."),
       permission_mode: z
         .enum(["auto", "deny", "ask"])
         .optional()
@@ -125,20 +155,20 @@ server.registerTool(
     let run: AgentRun;
     try {
       run = await registry.spawn({
-        prompt: args.prompt,
         provider: args.provider,
         model: args.model,
         cwd: args.cwd,
         name: args.name,
-        permissionMode: args.permission_mode,
+        permissionMode: args.permission_mode ?? (args.chat_mode ? "deny" : undefined),
         mcpServers: args.mcp_servers,
+        configOptions: args.chat_mode ? CHAT_CONFIG_OPTIONS : undefined,
       });
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
 
     try {
-      run.startTurn(args.prompt);
+      run.startTurn(withPersona(args.prompt, args.persona));
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -151,7 +181,7 @@ server.registerTool(
       });
     }
 
-    const stop = heartbeat(extra as never, () => `agent ${run.id.slice(0, 8)} is ${run.state}`);
+    const stop = heartbeat(extra as never, () => `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}`);
     try {
       const result = await run.wait((args.timeout_s ?? 300) * 1000);
       return json({
@@ -166,7 +196,98 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
-// 2. transcript
+// 2. ask — the conversation primitive
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "agent_ask",
+  {
+    title: "Ask an agent and wait for the reply",
+    description:
+      "One call = one exchange. Sends a message to a named agent, blocks until it answers, and " +
+      "returns just the reply text. If no agent with that name exists yet it is created first, so " +
+      "a whole debate is a sequence of agent_ask calls with the same `agent` name — no ids to " +
+      "thread, no separate dispatch/wait pair. This is the tool to use when you want to think " +
+      "something through with another model: state your position, read the reply, form your own " +
+      "response, ask again. Defaults to discussion mode (the agent argues instead of editing " +
+      "files); pass allow_tools=true if you want it to actually inspect the repo.",
+    inputSchema: {
+      agent: z
+        .string()
+        .describe("Handle for this conversation partner, e.g. 'gpt' or 'critic'. Reused across calls."),
+      message: z.string().min(1).describe("What to say to the agent this round."),
+      persona: z
+        .string()
+        .optional()
+        .describe("Only used when the agent is first created. e.g. 'a skeptical staff engineer'."),
+      provider: z.string().optional().describe("Only used on creation. Defaults to codex."),
+      model: z
+        .string()
+        .optional()
+        .describe("Only used on creation, e.g. 'gpt-5.6-sol[high]' for a harder-thinking opponent."),
+      cwd: z.string().optional().describe("Only used on creation."),
+      allow_tools: z
+        .boolean()
+        .optional()
+        .describe("Let the agent read/edit files instead of only discussing. Creation-time only."),
+      timeout_s: z.number().min(1).max(3600).optional().describe("Default 300."),
+      include_reasoning: z.boolean().optional(),
+    },
+  },
+  async (args, extra) => {
+    let run = registry.find(args.agent);
+    let created = false;
+
+    if (!run) {
+      try {
+        run = await registry.spawn({
+          provider: args.provider,
+          model: args.model,
+          cwd: args.cwd,
+          name: args.agent,
+          permissionMode: args.allow_tools ? "auto" : "deny",
+          configOptions: args.allow_tools ? undefined : CHAT_CONFIG_OPTIONS,
+        });
+        created = true;
+      } catch (e) {
+        return fail(e instanceof Error ? e.message : String(e));
+      }
+    }
+
+    const text = created ? withPersona(args.message, args.persona) : args.message;
+
+    try {
+      if (run.state === "running") {
+        await run.steer(text);
+      } else {
+        run.startTurn(text);
+      }
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+
+    const stop = heartbeat(extra as never, () => `${args.agent} is ${run!.state}`);
+    try {
+      const result = await run.wait((args.timeout_s ?? 300) * 1000);
+      const last = result?.turn ?? run.turns[run.turns.length - 1];
+      return json({
+        agent: args.agent,
+        agent_id: run.id,
+        created,
+        model: run.model,
+        round: (last?.index ?? 0) + 1,
+        timed_out: result === null,
+        reply: last?.text ?? "",
+        ...(args.include_reasoning ? { reasoning: last?.thought ?? "" } : {}),
+        error: last?.error ?? run.error,
+      });
+    } finally {
+      stop();
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 3. transcript
 // ---------------------------------------------------------------------------
 server.registerTool(
   "agent_transcript",
@@ -174,13 +295,15 @@ server.registerTool(
     title: "Read an agent transcript",
     description:
       "Return the conversation of a dispatched agent: the whole transcript, just the latest reply, " +
-      "just the turn list, or everything since a sequence number.",
+      "just the turn list, or everything since a sequence number. mode='turns' is the debate record.",
     inputSchema: {
-      agent_id: z.string().describe("Agent id (full uuid or unambiguous prefix)."),
+      agent_id: z.string().describe("Agent id, id prefix, or the name given at dispatch."),
       mode: z
         .enum(["latest", "full", "turns", "since"])
         .default("latest")
-        .describe("latest = last agent reply; full = every event; turns = per-turn summaries; since = events after since_seq."),
+        .describe(
+          "latest = last agent reply; full = every event; turns = per-turn summaries; since = events after since_seq.",
+        ),
       since_seq: z.number().int().optional().describe("Required when mode='since'."),
       include_raw: z.boolean().optional().describe("Include raw ACP payloads. Verbose."),
       include_thoughts: z.boolean().optional().describe("Include reasoning chunks in 'latest'."),
@@ -199,6 +322,7 @@ server.registerTool(
       if (!last) return json({ agent_id: run.id, state: run.state, reply: null });
       return json({
         agent_id: run.id,
+        name: run.name,
         state: run.state,
         turn_index: last.index,
         complete: Boolean(last.endedAt),
@@ -215,6 +339,7 @@ server.registerTool(
     if (args.mode === "turns") {
       return json({
         agent_id: run.id,
+        name: run.name,
         state: run.state,
         turns: run.turns.map((t) => ({
           index: t.index,
@@ -251,7 +376,7 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
-// 3. send / interrupt / steer
+// 4. send / interrupt / steer
 // ---------------------------------------------------------------------------
 server.registerTool(
   "agent_send",
@@ -261,9 +386,9 @@ server.registerTool(
       "Continue the conversation with a running agent. mode='steer' injects the message into the " +
       "in-flight turn without killing it (the agent picks it up at its next step); mode='interrupt' " +
       "cancels the current turn first and then sends the message; mode='turn' requires the agent to " +
-      "be idle and starts a fresh turn. This is the tool to use for a back-and-forth debate.",
+      "be idle and starts a fresh turn. Use agent_ask instead for a plain back-and-forth.",
     inputSchema: {
-      agent_id: z.string(),
+      agent_id: z.string().describe("Agent id, id prefix, or name."),
       message: z.string().min(1),
       mode: z
         .enum(["steer", "interrupt", "turn"])
@@ -297,7 +422,7 @@ server.registerTool(
 
     if (!args.wait) return json({ ...summary(run), outcome });
 
-    const stop = heartbeat(extra as never, () => `agent ${run.id.slice(0, 8)} is ${run.state}`);
+    const stop = heartbeat(extra as never, () => `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}`);
     try {
       const result = await run.wait((args.timeout_s ?? 300) * 1000);
       return json({
@@ -313,7 +438,7 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
-// 4. status
+// 5. status
 // ---------------------------------------------------------------------------
 server.registerTool(
   "agent_status",
@@ -323,7 +448,7 @@ server.registerTool(
       "Report the state of one agent, or of every live agent when agent_id is omitted. States: " +
       "starting, idle, running, awaiting_permission, completed, failed, stopped.",
     inputSchema: {
-      agent_id: z.string().optional().describe("Omit to list all live agents."),
+      agent_id: z.string().optional().describe("Agent id or name. Omit to list all live agents."),
     },
   },
   async (args) => {
@@ -332,12 +457,12 @@ server.registerTool(
         state_dir: config.stateDir,
         default_provider: config.defaultProvider,
         providers: Object.keys(config.providers),
+        event_bus: bus ? bus.address : null,
         agents: registry.list().map(summary),
       });
     }
     try {
-      const run = registry.get(args.agent_id);
-      return json(summary(run));
+      return json(summary(registry.get(args.agent_id)));
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -345,7 +470,7 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
-// 5. wait — the orchestrator's pause
+// 6. wait — the orchestrator's pause
 // ---------------------------------------------------------------------------
 server.registerTool(
   "agent_wait",
@@ -357,7 +482,7 @@ server.registerTool(
       "responds. Returns immediately with the last reply if the agent is already idle. On timeout " +
       "it returns timed_out=true and the agent keeps running — call again to keep waiting.",
     inputSchema: {
-      agent_id: z.string(),
+      agent_id: z.string().describe("Agent id or name."),
       timeout_s: z.number().min(1).max(3600).default(300).describe("Max seconds to block. Default 300."),
       include_thoughts: z.boolean().optional(),
     },
@@ -369,12 +494,13 @@ server.registerTool(
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
-    const stop = heartbeat(extra as never, () => `agent ${run.id.slice(0, 8)} is ${run.state}`);
+    const stop = heartbeat(extra as never, () => `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}`);
     try {
       const result = await run.wait(args.timeout_s * 1000);
       const last = result?.turn ?? run.turns[run.turns.length - 1];
       return json({
         agent_id: run.id,
+        name: run.name,
         state: run.state,
         timed_out: result === null,
         turn_index: last?.index,
@@ -396,6 +522,62 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
+// 7. events — how to be woken instead of polling
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "agent_events",
+  {
+    title: "Event bus address and wake-up recipes",
+    description:
+      "Return the local event bus endpoints and the exact invocations that make this session wake " +
+      "up when a background agent finishes, instead of polling for it. Call this once before " +
+      "dispatching long-running agents you do not want to block on.",
+    inputSchema: {},
+  },
+  async () => {
+    if (!bus) {
+      return json({
+        enabled: false,
+        reason: "eventsPort is 0 or the port could not be bound; see server stderr.",
+      });
+    }
+    const wsUrl = bus.address.replace("http://", "ws://") + "/events";
+    return json({
+      enabled: true,
+      address: bus.address,
+      endpoints: {
+        websocket: wsUrl,
+        long_poll: `${bus.address}/wait?agent_id=<id>&timeout_s=600`,
+        inbound_webhook: `${bus.address}/notify`,
+        recent: `${bus.address}/recent`,
+      },
+      recipes: {
+        wake_on_every_agent: {
+          how: "Arm once. Every finished turn from any agent becomes a notification that wakes this session.",
+          tool: "Monitor",
+          args: { ws: { url: wsUrl }, description: "agent turn completions", persistent: true },
+        },
+        wake_once_for_one_agent: {
+          how: "Background Bash that exits when that agent replies; its completion notification wakes this session.",
+          tool: "Bash",
+          args: {
+            command: `curl -sS "${bus.address}/wait?agent_id=<AGENT_ID>&timeout_s=1800"`,
+            run_in_background: true,
+          },
+        },
+        wake_from_an_external_system: {
+          how: "POST any JSON here and it is republished to the websocket above.",
+          curl: `curl -X POST ${bus.address}/notify -H 'content-type: application/json' -d '{"type":"external","message":"deploy finished"}'`,
+        },
+      },
+      note:
+        "Claude Code settings.json hooks fire on this session's own lifecycle and cannot be " +
+        "triggered by an inbound webhook. The websocket recipe above is the supported push path.",
+    });
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Lifecycle / auth / model helpers
 // ---------------------------------------------------------------------------
 server.registerTool(
@@ -403,14 +585,14 @@ server.registerTool(
   {
     title: "Stop an agent",
     description: "Cancel any in-flight turn, close the ACP session, and terminate the adapter process.",
-    inputSchema: { agent_id: z.string() },
+    inputSchema: { agent_id: z.string().describe("Agent id or name.") },
   },
   async (args) => {
     try {
       const run = registry.get(args.agent_id);
       await run.cancel().catch(() => undefined);
       await registry.remove(run.id);
-      return json({ agent_id: run.id, state: "stopped" });
+      return json({ agent_id: run.id, name: run.name, state: "stopped" });
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -469,7 +651,7 @@ server.registerTool(
           capabilities: run.agentCapabilities,
         });
       }
-      const run = await registry.spawn({ prompt: "", provider: args.provider, cwd: args.cwd });
+      const run = await registry.spawn({ provider: args.provider, cwd: args.cwd });
       const payload = {
         provider: run.provider,
         agent_info: run.agentInfo,
@@ -505,7 +687,7 @@ server.registerTool(
   async (args) => {
     let run: AgentRun | null = null;
     try {
-      run = await registry.spawn({ prompt: "", provider: args.provider, cwd: args.cwd });
+      run = await registry.spawn({ provider: args.provider, cwd: args.cwd });
       if (!args.method_id) {
         const payload = { provider: run.provider, auth_methods: run.authMethods };
         await registry.remove(run.id);
@@ -524,9 +706,35 @@ server.registerTool(
 
 // ---------------------------------------------------------------------------
 
+/** Bind the event bus, walking a few ports if the preferred one is taken. */
+async function startBus(): Promise<EventBus | null> {
+  if (!config.eventsPort) return null;
+  for (let port = config.eventsPort; port < config.eventsPort + 10; port++) {
+    const candidate = new EventBus(port, "127.0.0.1", config.eventsToken);
+    try {
+      await candidate.start();
+      return candidate;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      if (code !== "EADDRINUSE") {
+        console.error(`[agent-hub] event bus failed on port ${port}:`, e);
+        return null;
+      }
+    }
+  }
+  console.error(
+    `[agent-hub] event bus disabled: ports ${config.eventsPort}-${config.eventsPort + 9} are all in use.`,
+  );
+  return null;
+}
+
 async function main() {
+  bus = await startBus();
+  registry.setBus(bus);
+
   const shutdown = async () => {
     await registry.shutdown().catch(() => undefined);
+    await bus?.stop().catch(() => undefined);
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
@@ -534,7 +742,9 @@ async function main() {
 
   await server.connect(new StdioServerTransport());
   console.error(
-    `[agent-hub] ready. providers=${Object.keys(config.providers).join(",")} default=${config.defaultProvider} state=${config.stateDir}`,
+    `[agent-hub] ready. providers=${Object.keys(config.providers).join(",")} ` +
+      `default=${config.defaultProvider} state=${config.stateDir} ` +
+      `events=${bus ? bus.address : "disabled"}`,
   );
 }
 

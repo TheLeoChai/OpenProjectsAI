@@ -39,6 +39,7 @@ export interface StartOptions {
   permissionMode: PermissionMode;
   maxEvents: number;
   name?: string;
+  configOptions?: Record<string, string | boolean>;
 }
 
 export interface TurnEndPayload {
@@ -170,6 +171,13 @@ export class AgentRun {
           if (session.models?.currentModelId) this.model = session.models.currentModelId;
 
           if (opts.model) await this.setModel(opts.model);
+          for (const [configId, value] of Object.entries(opts.configOptions ?? {})) {
+            // Best effort: a provider that does not expose the option should not
+            // sink the whole session.
+            await this.setConfigOption(configId, value).catch((e) =>
+              this.push("config_failed", `${configId}: ${e instanceof Error ? e.message : String(e)}`),
+            );
+          }
 
           this.state = "idle";
           this.push("session_started", `session ${this.sessionId} on ${this.provider}`, {
@@ -342,6 +350,20 @@ export class AgentRun {
     });
     this.model = modelId;
     this.push("model_changed", modelId);
+  }
+
+  /**
+   * Set a provider-specific session config option. Codex exposes
+   * `collaboration_mode` here, which is how chat/plan mode is turned on.
+   */
+  async setConfigOption(configId: string, value: string | boolean): Promise<void> {
+    if (!this.ctx) throw new Error("no live connection");
+    await this.ctx.request<unknown, unknown>(AGENT_METHODS.session_set_config_option, {
+      sessionId: this.sessionId,
+      configId,
+      value,
+    });
+    this.push("config_changed", `${configId}=${String(value)}`);
   }
 
   async authenticate(methodId: string): Promise<void> {

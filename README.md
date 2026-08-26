@@ -73,6 +73,7 @@ Credentials are stored by the vendor CLI. This server never sees, stores, or pro
 
 | Tool | Purpose |
 |---|---|
+| `agent_ask` | **One call = one exchange.** Send a message to a named agent, block, return just the reply. Creates the agent on first use. This is the debate/conversation primitive. |
 | `agent_dispatch` | Start an agent with an initial prompt. Optional `provider`, `model` (incl. reasoning variant), `cwd`, `permission_mode`, `mcp_servers`. Returns an `agent_id`. Non-blocking unless `wait=true`. |
 | `agent_transcript` | Read the conversation: `mode=latest` (last reply), `full` (every event), `turns` (per-turn summaries), `since` (incremental, with `since_seq`). |
 | `agent_send` | Continue the conversation. `mode=steer` injects into the **in-flight** turn; `mode=interrupt` cancels then sends; `mode=turn` starts a fresh turn. |
@@ -82,41 +83,91 @@ Credentials are stored by the vendor CLI. This server never sees, stores, or pro
 | `agent_permission` | Answer a parked tool-call permission request (`permission_mode="ask"`). |
 | `agent_models` | List a provider's models, reasoning variants, auth methods and capabilities. |
 | `agent_auth` | Run a provider's authenticate flow. |
+| `agent_events` | Event-bus address plus the exact `Monitor` / background-`Bash` invocations that wake this session when an agent finishes. |
 
-## How completion notification works (read this)
+## Waking the orchestrator (read this)
 
-**An MCP server cannot spontaneously wake its client.** MCP has no push channel that causes Claude
-Code to start thinking. Anything claiming otherwise is polling. So completion is published four
-ways and you pick the one that fits:
+**An MCP server cannot spontaneously wake its client**, and **Claude Code's `settings.json` hooks
+cannot be triggered by an inbound webhook** — they fire on the session's own lifecycle
+(SessionStart, PreToolUse, Stop…), not on external events.
 
-1. **`agent_wait` (primary).** The orchestrator blocks *inside the tool call* and the call returns
-   the instant the agent replies. Functionally this is "pause, then wake on response" — it just
-   happens to be in-band. Long waits stay alive because the server emits MCP progress
-   notifications every 10s, which resets the client's request timeout.
-2. **Turn marker files.** Every completed turn writes
-   `~/.agent-hub/runs/<agent_id>/turn-<n>.json` and `latest.json`. Pollable from a
-   `/loop`, a cron, or a Claude Code hook.
-3. **`onTurnEnd` shell command.** Runs on turn completion with `AGENT_HUB_AGENT_ID`,
-   `AGENT_HUB_STOP_REASON`, `AGENT_HUB_STATE`, `AGENT_HUB_TURN_INDEX`, `AGENT_HUB_MARKER_FILE` in
-   the environment. The closest thing to a real callback.
-4. **`webhookUrl`.** The same payload POSTed as JSON.
+What *does* work is a transport Claude Code can listen on. The server runs a small local event bus
+on `127.0.0.1:8787` for exactly this; `agent_events` returns the addresses and the invocations.
 
-For a debate, use #1. For fire-and-forget background work, use #2 or #3.
-
-## Debate recipe
+**Push, every agent, arm once** — the `Monitor` tool turns each websocket frame into a
+notification that wakes the session:
 
 ```
-a = agent_dispatch(prompt="Argue FOR X. One paragraph.", provider="codex",
-                   model="gpt-5.6-sol[high]", name="pro", wait=true)
-
-# Claude reads a.reply, forms its own counter-argument, then:
-r = agent_send(agent_id=a.agent_id, message="<Claude's rebuttal>", mode="turn", wait=true)
-
-# ...repeat. agent_transcript(mode="turns") gives the full debate record.
+Monitor({ws: {url: "ws://127.0.0.1:8787/events"}, persistent: true,
+         description: "agent turn completions"})
 ```
 
-Run several `agent_dispatch` calls to hold a panel: each returns its own `agent_id` and they run
-concurrently.
+**Single wake, one agent** — a background Bash long-poll that exits when that agent replies; its
+completion notification wakes the session:
+
+```
+Bash({command: "curl -sS 'http://127.0.0.1:8787/wait?agent_id=<ID>&timeout_s=1800'",
+      run_in_background: true})
+```
+
+**External systems** POST to `http://127.0.0.1:8787/notify` and the body is republished to every
+listener above — so a CI job or a deploy can wake the session through the same path.
+
+Bus endpoints: `GET /health`, `GET /wait?agent_id=&timeout_s=&after_seq=` (long-poll; `after_seq`
+replays so a reconnect cannot miss an event), `GET /events` (websocket, or SSE over plain GET),
+`GET /recent` (last 200 events), `POST /notify`. Bound to loopback; set `eventsToken` to require a
+bearer token, `eventsPort: 0` to disable.
+
+Three lower-tech channels also fire on every completed turn:
+
+- **`agent_wait`** — blocks *inside the tool call* and returns the instant the agent replies.
+  In-band, needs no bus. Survives long waits via MCP progress notifications every 10s.
+- **Turn marker files** — `~/.agent-hub/runs/<agent_id>/turn-<n>.json` and `latest.json`.
+- **`onTurnEnd` shell command / `webhookUrl`** — run or POSTed on completion, with
+  `AGENT_HUB_AGENT_ID`, `AGENT_HUB_STOP_REASON`, `AGENT_HUB_STATE`, `AGENT_HUB_TURN_INDEX`,
+  `AGENT_HUB_MARKER_FILE` in the environment.
+
+For a debate use `agent_ask` (it blocks and returns the reply). For background work use the
+websocket.
+
+## Debating a plan with GPT
+
+The point is **frequent short exchanges**, not a one-shot review. `agent_ask` is the whole
+interface — the same `agent` name continues the conversation, so there are no ids to thread:
+
+```
+agent_ask(agent: "gpt",
+          persona: "a skeptical staff engineer. Disagree when you disagree. Be blunt.",
+          model: "gpt-5.6-sol[high]",
+          message: "I'm going to put Redis in front of Postgres reads. Where is this wrong?
+                    At most 3 sentences.")
+
+# ...Claude thinks, checks the repo, then:
+agent_ask(agent: "gpt",
+          message: "Our read:write ratio is 50:1 and the hot set is small. Does that change it?")
+```
+
+Round 1 pays session startup (~5s). Rounds 2+ land in **~2s**, which is what makes a real
+back-and-forth possible.
+
+By default `agent_ask` runs the partner in **discussion mode** — tool calls denied, provider
+switched to its plan posture — so it argues instead of wandering off to read your repo. Pass
+`allow_tools: true` when you want it to actually inspect code.
+
+A **`/debate` skill** ships in `skills/debate/` (installed to `~/.claude/skills/debate/`) with the
+full method: open with a position rather than a question, cap reply length, do your own work
+between rounds, converge deliberately, and report the disagreement rather than only the
+conclusion.
+
+For a **panel**, use two names with opposed personas and put each one's argument to the other:
+
+```
+agent_ask(agent: "pro", persona: "argue FOR the proposal",     message: ...)
+agent_ask(agent: "con", persona: "argue AGAINST the proposal", message: ...)
+agent_ask(agent: "con", message: "Pro's strongest point was: <quote>. Answer it.")
+```
+
+`agent_transcript(agent_id: "pro", mode: "turns")` is the debate record.
 
 ## Configuration
 
@@ -129,6 +180,8 @@ concurrently.
   "onTurnEnd": "powershell -c \"New-BurntToastNotification -Text 'agent done'\"",
   "webhookUrl": "http://127.0.0.1:9999/agent-done",
   "maxEvents": 5000,
+  "eventsPort": 8787,
+  "eventsToken": null,
   "providers": {
     "codex-fast": {
       "command": "node",
@@ -140,7 +193,8 @@ concurrently.
 ```
 
 Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_DEFAULT_PROVIDER`,
-`AGENT_HUB_PERMISSION_MODE`, `AGENT_HUB_ON_TURN_END`, `AGENT_HUB_WEBHOOK_URL`, `AGENT_HUB_MAX_EVENTS`.
+`AGENT_HUB_PERMISSION_MODE`, `AGENT_HUB_ON_TURN_END`, `AGENT_HUB_WEBHOOK_URL`, `AGENT_HUB_MAX_EVENTS`,
+`AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`.
 
 `permissionMode` governs what happens when a spawned agent asks to run a tool:
 
@@ -154,8 +208,9 @@ Both tests hit the real Codex adapter and cost tokens.
 
 ```bash
 npm run build
-node test/smoke.mjs   # dispatch → wait → status → follow-up turn → transcript → stop
-node test/steer.mjs   # mid-turn injection (asserts outcome === "injected") + marker file
+node test/smoke.mjs    # dispatch → wait → status → follow-up turn → transcript → stop
+node test/steer.mjs    # mid-turn injection (asserts outcome === "injected") + marker file
+node test/debate.mjs   # 3-round agent_ask debate + websocket push + long-poll + inbound webhook
 ```
 
 ## Adding a provider

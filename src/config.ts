@@ -55,6 +55,8 @@ export function loadConfig(): HubConfig {
     webhookUrl: process.env.AGENT_HUB_WEBHOOK_URL,
     stateDir,
     maxEvents: Number(process.env.AGENT_HUB_MAX_EVENTS ?? 5000),
+    eventsPort: Number(process.env.AGENT_HUB_EVENTS_PORT ?? 8787),
+    eventsToken: process.env.AGENT_HUB_EVENTS_TOKEN,
   };
 
   if (fs.existsSync(CONFIG_PATH)) {
@@ -67,6 +69,8 @@ export function loadConfig(): HubConfig {
     if (raw.webhookUrl !== undefined) base.webhookUrl = raw.webhookUrl;
     if (raw.stateDir) base.stateDir = raw.stateDir;
     if (raw.maxEvents) base.maxEvents = raw.maxEvents;
+    if (raw.eventsPort !== undefined) base.eventsPort = raw.eventsPort;
+    if (raw.eventsToken !== undefined) base.eventsToken = raw.eventsToken;
   }
 
   fs.mkdirSync(base.stateDir, { recursive: true });

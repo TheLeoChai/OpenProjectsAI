@@ -64,4 +64,8 @@ export interface HubConfig {
   stateDir: string;
   /** Max transcript events retained in memory per agent. */
   maxEvents: number;
+  /** Port for the local wake-up event bus. 0 disables it. */
+  eventsPort: number;
+  /** Optional bearer token for the event bus. */
+  eventsToken?: string;
 }
