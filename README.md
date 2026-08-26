@@ -20,6 +20,7 @@ server implements none of it:
 | Wrapping OpenAI Codex as an ACP agent | [`@agentclientprotocol/codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) | spawn it |
 | Wrapping Claude Code as an ACP agent | [`@zed-industries/claude-code-acp`](https://www.npmjs.com/package/@zed-industries/claude-code-acp) | spawn it |
 | Wrapping Gemini as an ACP agent | Gemini CLI `--experimental-acp` | spawn it |
+| Wrapping Cursor (Grok, Composer) as an ACP agent | Cursor CLI speaks ACP natively (`cursor-agent acp`) | spawn it |
 | MCP server plumbing | [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) | depend on it |
 
 What's left — and all this repo actually is — is the **orchestration layer**: an agent registry, a
@@ -54,27 +55,79 @@ claude mcp add agent-hub --scope user -- node example/mcp-agent-hub/dist/index.j
 
 ## Authentication
 
-To drive a **ChatGPT subscription** rather than a metered API key:
+**This server has no credential store, no OAuth client, and no token handling.** Every provider
+authenticates itself, exactly as it does when you use its CLI directly. That is the whole reason
+adding a provider is a config entry rather than a code change.
+
+Two ways in, for any provider:
 
 ```bash
-codex logout && codex login      # browser OAuth, credentials land in ~/.codex/auth.json
+# 1. Log in with the vendor CLI once. Credentials live wherever that CLI puts them.
+codex login          # ~/.codex/auth.json
+cursor-agent login   # ~/.cursor/sdk/auth.json
 ```
 
-Or from inside Claude Code:
+```
+# 2. Or drive the same flow through ACP, from inside Claude Code:
+agent_auth(provider="codex")                        # list what this provider offers
+agent_auth(provider="codex", method_id="chat-gpt")  # run that method
+```
+
+`agent_auth` with no `method_id` returns the provider's own `authMethods` — you never have to
+guess the method id.
+
+### OpenAI Codex
+
+```bash
+codex login status               # what am I using right now?
+codex logout && codex login      # browser OAuth against your ChatGPT account
+printenv OPENAI_API_KEY | codex login --with-api-key   # or a metered API key
+```
+
+`codex login` with no flags is the ChatGPT-subscription flow: it opens a browser, and
+`~/.codex/auth.json` ends up holding OAuth `tokens`. The API-key path stores `OPENAI_API_KEY` in
+the same file instead. The two are mutually exclusive — `logout` first when switching.
+
+Which one you are on matters for billing, not for this server: subscription auth draws on your
+ChatGPT plan's rate limits, API-key auth is metered per token.
+
+Advertised methods: `chat-gpt`, `api-key`.
+
+### Cursor (Grok, Composer, …)
+
+Cursor CLI speaks ACP natively, so a Cursor subscription needs no adapter — the `cursor` provider
+ships preconfigured as `cursor-agent acp`. Install the CLI, then:
+
+```bash
+cursor-agent login               # browser login, or:
+export CURSOR_API_KEY=...
+```
+
+Advertised method: `cursor_login`, so `agent_auth(provider="cursor", method_id="cursor_login")`
+works too.
+
+Then pick the model the same way as any other provider:
 
 ```
-agent_auth(provider="codex")                      # list available methods
-agent_auth(provider="codex", method_id="chat-gpt")  # start the OAuth flow
+agent_models(provider: "cursor")                       # what does the subscription expose?
+agent_ask(agent: "grok", provider: "cursor", model: "<id from that list>", message: "...")
 ```
 
-Credentials are stored by the vendor CLI. This server never sees, stores, or proxies them.
+Grok is one of the models in the Cursor pool, so it arrives through the subscription you already
+pay for rather than an xAI API key. Nothing in this repo changes to support it.
+
+### Adding any other provider
+
+If it speaks ACP, add it to `providers` in the config and it inherits everything — auth,
+transcripts, steering, the event bus, `agent_ask`. If it doesn't, someone has usually written an
+adapter; point the config at that instead.
 
 ## Tools
 
 | Tool | Purpose |
 |---|---|
 | `agent_ask` | **One call = one exchange.** Send a message to a named agent, block, return just the reply. Creates the agent on first use. This is the debate/conversation primitive. |
-| `agent_dispatch` | Start an agent with an initial prompt. Optional `provider`, `model` (incl. reasoning variant), `cwd`, `permission_mode`, `mcp_servers`. Returns an `agent_id`. Non-blocking unless `wait=true`. |
+| `agent_dispatch` | Start an agent with an initial prompt. Optional `provider` (`codex` \| `claude` \| `gemini` \| `cursor` \| any configured), `model` (incl. reasoning variant), `cwd`, `permission_mode`, `mcp_servers`. Returns an `agent_id`. Non-blocking unless `wait=true`. |
 | `agent_transcript` | Read the conversation: `mode=latest` (last reply), `full` (every event), `turns` (per-turn summaries), `since` (incremental, with `since_seq`). |
 | `agent_send` | Continue the conversation. `mode=steer` injects into the **in-flight** turn; `mode=interrupt` cancels then sends; `mode=turn` starts a fresh turn. |
 | `agent_status` | State of one agent, or all of them. `starting → idle → running → awaiting_permission → completed \| failed \| stopped`. |

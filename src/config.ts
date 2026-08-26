@@ -33,6 +33,15 @@ function builtinProviders(): Record<string, ProviderConfig> {
       args: ["-y", "@google/gemini-cli", "--experimental-acp"],
       label: "Google Gemini CLI",
     },
+    // Cursor CLI speaks ACP natively (`cursor-agent acp`), so a Cursor
+    // subscription reaches Grok/Composer/etc through the same tools. Requires
+    // the cursor-agent binary on PATH; authenticate with `cursor-agent login`
+    // or agent_auth(provider="cursor", method_id="cursor_login").
+    cursor: {
+      command: process.platform === "win32" ? "cursor-agent.cmd" : "cursor-agent",
+      args: ["acp"],
+      label: "Cursor CLI (Grok, Composer, and the rest of the Cursor pool)",
+    },
   };
   const codex = bundledCodexAdapter();
   if (codex) providers.codex = codex;
