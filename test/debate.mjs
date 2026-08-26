@@ -15,6 +15,10 @@ const transport = new StdioClientTransport({
   args: [path.join(root, "dist", "index.js")],
   cwd: root,
   stderr: "inherit",
+  // The SDK otherwise passes only a small allowlist of environment variables, which
+  // starves the spawned adapters of their credentials. Claude Code hands its MCP
+  // servers the full user environment, so mirror that here.
+  env: process.env,
 });
 const client = new Client({ name: "debate-test", version: "0" });
 await client.connect(transport);

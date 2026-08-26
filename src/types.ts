@@ -48,6 +48,11 @@ export interface ProviderConfig {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  /**
+   * Inherited environment variables to remove before spawning. Needed for adapters
+   * that refuse to run inside another agent's session by sniffing for its markers.
+   */
+  unsetEnv?: string[];
   /** Human label shown in listings. */
   label?: string;
 }

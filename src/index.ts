@@ -255,12 +255,19 @@ server.registerTool(
 
     const text = created ? withPersona(args.message, args.persona) : args.message;
 
+    // agent_ask is one exchange = one turn; routing a busy target through steer would
+    // splice this message into whatever turn is already in flight. Make the caller choose
+    // deliberately instead (agent_send steer/interrupt, or agent_wait to just wait it out).
+    if (run.state === "running") {
+      return fail(
+        `agent "${args.agent}" is mid-turn (busy). agent_ask will not inject into a running turn. ` +
+          `Use agent_send(agent_id: "${run.id}", mode: "steer") or mode: "interrupt" to send a message ` +
+          `into the in-flight turn deliberately, or agent_wait(agent_id: "${run.id}") to block until it's free.`,
+      );
+    }
+
     try {
-      if (run.state === "running") {
-        await run.steer(text);
-      } else {
-        run.startTurn(text);
-      }
+      run.startTurn(text);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }

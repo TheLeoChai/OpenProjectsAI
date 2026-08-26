@@ -21,11 +21,36 @@ function bundledCodexAdapter(): ProviderConfig | null {
 
 const NPX = process.platform === "win32" ? "npx.cmd" : "npx";
 
+/**
+ * Cursor renamed its CLI binary from `cursor-agent` to `agent`, and both are in the
+ * wild. Probe PATH for the specific name first so we never grab an unrelated `agent`
+ * off someone's PATH when the real thing is installed under its old name.
+ */
+function resolveCursorCommand(): string {
+  const exts = process.platform === "win32" ? ["", ".cmd", ".exe", ".bat"] : [""];
+  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const name of ["cursor-agent", "agent"]) {
+    for (const dir of dirs) {
+      for (const ext of exts) {
+        const candidate = path.join(dir, name + ext);
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+  }
+  // Not installed yet: name it so the failure says something useful.
+  return process.platform === "win32" ? "cursor-agent.cmd" : "cursor-agent";
+}
+
 function builtinProviders(): Record<string, ProviderConfig> {
   const providers: Record<string, ProviderConfig> = {
     claude: {
       command: NPX,
       args: ["-y", "@zed-industries/claude-code-acp"],
+      // The adapter refuses to start when it detects Claude Code's own session markers
+      // ("cannot be launched inside another Claude Code session"). Since this server is
+      // normally spawned *by* Claude Code, those markers are always inherited — strip
+      // them so a Claude agent can be one voice in a panel.
+      unsetEnv: ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"],
       label: "Anthropic Claude Code (via Claude Agent SDK)",
     },
     gemini: {
@@ -38,7 +63,7 @@ function builtinProviders(): Record<string, ProviderConfig> {
     // the cursor-agent binary on PATH; authenticate with `cursor-agent login`
     // or agent_auth(provider="cursor", method_id="cursor_login").
     cursor: {
-      command: process.platform === "win32" ? "cursor-agent.cmd" : "cursor-agent",
+      command: resolveCursorCommand(),
       args: ["acp"],
       label: "Cursor CLI (Grok, Composer, and the rest of the Cursor pool)",
     },

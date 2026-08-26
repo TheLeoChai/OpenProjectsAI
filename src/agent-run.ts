@@ -20,6 +20,31 @@ import type {
   Turn,
 } from "./types.js";
 
+/** Windows requires an explicit shell to spawn a .cmd/.bat file at all (EINVAL otherwise). */
+function needsShell(command: string): boolean {
+  return process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
+}
+
+/**
+ * cmd.exe-safe quoting for one argument. Node's `shell: true` + array-args combination
+ * only concatenates (DEP0190) rather than escaping, so build the command line ourselves
+ * instead of handing Node an args array to splice in unescaped.
+ */
+function quoteCmdArg(arg: string): string {
+  if (arg !== "" && !/[\s"^&|<>()%!]/.test(arg)) return arg;
+  return `"${arg.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Assembling `undefined` into an env object stringifies it to "undefined", so an
+ * inherited variable has to be deleted rather than overwritten to be truly absent.
+ */
+function buildEnv(cfg: ProviderConfig): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(cfg.env ?? {}) };
+  for (const key of cfg.unsetEnv ?? []) delete env[key];
+  return env;
+}
+
 function deferred<T>() {
   let resolve!: (v: T) => void;
   let reject!: (e: unknown) => void;
@@ -101,11 +126,22 @@ export class AgentRun {
   // ---------------------------------------------------------------- lifecycle
 
   async start(opts: StartOptions): Promise<void> {
-    const proc = spawn(opts.providerConfig.command, opts.providerConfig.args, {
+    // Node refuses to exec .cmd/.bat directly since the CVE-2024-27980 fix — it wants an
+    // explicit shell opt-in (npx.cmd, cursor-agent.cmd). Quote the argv into one command line
+    // ourselves rather than handing Node `{shell: true}` with an args array, which only
+    // concatenates rather than escaping (DEP0190).
+    const shell = needsShell(opts.providerConfig.command);
+    const command = shell
+      ? [opts.providerConfig.command, ...opts.providerConfig.args].map(quoteCmdArg).join(" ")
+      : opts.providerConfig.command;
+    const args = shell ? [] : opts.providerConfig.args;
+
+    const proc = spawn(command, args, {
       cwd: opts.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...(opts.providerConfig.env ?? {}) },
+      env: buildEnv(opts.providerConfig),
       windowsHide: true,
+      shell,
     });
     this.proc = proc;
 
