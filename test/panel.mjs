@@ -28,13 +28,27 @@ await client.connect(transport);
 const QUESTION =
   "Should a small team's internal tool store its state in SQLite or in plain JSON files on disk?";
 
+// The MCP client gives up on a request after 60s by default, regardless of the
+// server-side timeout_s. The server heartbeats progress every 10s to push that
+// deadline out, but the SDK only sends a progress token when an onprogress handler
+// is supplied — so a blocking tool call has to opt in like this.
+let progressTicks = 0;
+const BLOCKING = {
+  timeout: 600_000,
+  resetTimeoutOnProgress: true,
+  onprogress: () => {
+    progressTicks += 1;
+  },
+};
+
 async function ask(agent, provider, message, persona) {
   const t0 = Date.now();
   const res = data(
-    await client.callTool({
-      name: "agent_ask",
-      arguments: { agent, provider, message, persona, timeout_s: 300 },
-    }),
+    await client.callTool(
+      { name: "agent_ask", arguments: { agent, provider, message, persona, timeout_s: 300 } },
+      undefined,
+      BLOCKING,
+    ),
   );
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
   if (res.timed_out) throw new Error(`${agent} timed out`);
@@ -70,6 +84,11 @@ for (const name of ["gpt", "cl"]) {
     tr.turns.map((t) => t.stop_reason).join(", "));
   if (tr.turns.length !== 2) throw new Error(`${name}: expected 2 turns, got ${tr.turns.length}`);
 }
+
+// Not asserted here: these turns are deliberately short, so the 10s heartbeat may
+// never tick. steer.mjs covers the keep-alive on a genuinely long call.
+console.log(`
+heartbeat progress notifications received: ${progressTicks}`);
 
 for (const name of ["gpt", "cl"]) {
   await client.callTool({ name: "agent_stop", arguments: { agent_id: name } });

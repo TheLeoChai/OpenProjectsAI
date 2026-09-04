@@ -1,0 +1,80 @@
+# AGENTS.md
+
+Instructions for AI coding agents. OpenCode loads this file into context automatically;
+so do Codex, Cursor and several other harnesses. Claude Code reads `CLAUDE.md`, and gets
+the debate method from `~/.claude/skills/debate/SKILL.md` instead.
+
+Two different things can live in this file, and it is worth keeping them apart:
+
+1. **How to work on *this repo*** — the section below marked *Working on this repository*.
+2. **How to use the agent-hub tools in *your own* project** — the section marked
+   *Using agent-hub*. Copy that section into your project's `AGENTS.md` if you have
+   agent-hub connected there. See the README's "What to put in AGENTS.md" for the
+   full list of what is and isn't worth putting here.
+
+---
+
+## Working on this repository
+
+- **Build:** `npm run build` (tsc). **Never** commit `dist/`.
+- **Tests** drive the built server over stdio and hit real vendor adapters, so they cost
+  tokens. Build first, then run each once:
+  `smoke`, `steer`, `busy`, `wake`, `debate`, `panel` (`node test/<name>.mjs`).
+  `panel` additionally needs Anthropic credentials.
+- **Test harnesses must pass `env: process.env`** to `StdioClientTransport`. Its default
+  forwards only a 12-variable allowlist, which starves the spawned adapters of their
+  credentials and surfaces as an opaque `Internal error` at session start.
+- **Comments explain *why*, not *what*,** and only where the reason is non-obvious. Do not
+  narrate the code.
+- **Don't reimplement what a vendor already ships.** This server spawns each vendor's own
+  harness over ACP and owns only the orchestration layer — registry, turn state machine,
+  transcripts, waiters, event bus. Adding a provider should be a config entry, not code.
+
+---
+
+## Using agent-hub
+
+Copy this section into your own project's `AGENTS.md` when agent-hub is connected there.
+
+### Talking to another model
+
+`agent_ask` is one call per exchange. The same `agent` name continues the conversation.
+
+```
+agent_ask(agent: "gpt",
+          persona: "a skeptical staff engineer. Be blunt and brief.",
+          model: "gpt-5.6-sol[high]",
+          message: "I'm going to <decision>, because <reason>. Where is this wrong?
+                    At most 4 sentences.")
+```
+
+- **Set the stance once**, at creation. Do not re-assert it every turn — that produces
+  objections the model doesn't hold.
+- **Cap every reply** ("at most 3 sentences"). Uncapped replies turn a 2-second exchange
+  into a 40-second essay.
+- **Do your own work between calls** — check whether its objection actually holds here.
+- **Agreement is a real outcome.** Don't manufacture disagreement to keep it going. Report
+  what was settled and what wasn't.
+- **Tools are off by default** so the partner argues rather than acts. `allow_tools: true`
+  when you want it reading the repo; it is much slower.
+- It **cannot see your repo** — paste the relevant 20 lines rather than describing them.
+
+### Long jobs
+
+Don't block on real work. `agent_dispatch(..., wait: false)` returns immediately, then:
+
+```
+agent_wake(action: "register", kind: "opencode",
+           url: "http://127.0.0.1:4096", session_id: "<this session>")
+```
+
+Every finished turn is pushed into the session as a new message. `agent_wake(action:
+"list")` shows delivery failures. In Claude Code, use `agent_events` and
+`Monitor({ws: {url}, persistent: true})` instead — it has no inbound channel.
+
+### Don't
+
+- Don't write debate transcripts into `AGENTS.md` or `CLAUDE.md`. These are **inputs**,
+  read at the start of every session; appending argument to them poisons future context.
+  Transcripts live in `agent_transcript` and `~/.agent-hub/runs/`.
+- Don't leave agents running. `agent_stop(agent_id)` when done — each holds a live process.

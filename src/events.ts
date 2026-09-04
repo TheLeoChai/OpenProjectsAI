@@ -1,5 +1,6 @@
 import http from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
+import { deliverWake, type WakeTarget } from "./wake.js";
 
 export interface AgentEvent {
   type: string;
@@ -41,6 +42,9 @@ export class EventBus {
   private sseClients = new Set<http.ServerResponse>();
   private recent: AgentEvent[] = [];
   private seq = 0;
+  private wakeTargets = new Map<string, WakeTarget>();
+  /** Last delivery outcome per target, so agent_wake can report failures. */
+  private lastWake = new Map<string, string>();
 
   constructor(
     private readonly port: number,
@@ -105,6 +109,24 @@ export class EventBus {
     });
   }
 
+  registerWake(id: string, target: WakeTarget): void {
+    this.wakeTargets.set(id, target);
+    this.lastWake.delete(id);
+  }
+
+  unregisterWake(id: string): boolean {
+    this.lastWake.delete(id);
+    return this.wakeTargets.delete(id);
+  }
+
+  listWake(): { id: string; target: WakeTarget; last?: string }[] {
+    return [...this.wakeTargets.entries()].map(([id, target]) => ({
+      id,
+      target,
+      last: this.lastWake.get(id),
+    }));
+  }
+
   /** Fan an event out to every listening transport. */
   publish(event: AgentEvent): void {
     const enriched = { seq: this.seq++, ts: new Date().toISOString(), ...event };
@@ -131,6 +153,17 @@ export class EventBus {
       this.waiters.delete(w);
       clearTimeout(w.timer);
       w.resolve(enriched);
+    }
+
+    // Push into any orchestrator that accepts inbound messages (OpenCode does).
+    for (const [id, target] of this.wakeTargets) {
+      void deliverWake(target, enriched).then((r) => {
+        this.lastWake.set(
+          id,
+          r.ok ? `ok${r.status ? " " + r.status : ""} at ${enriched.ts}` : `FAILED: ${r.detail ?? r.status}`,
+        );
+        if (!r.ok) console.error(`[agent-hub] wake target ${id} failed:`, r.detail ?? r.status);
+      });
     }
   }
 

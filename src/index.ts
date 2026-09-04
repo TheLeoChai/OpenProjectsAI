@@ -5,6 +5,7 @@ import { z } from "zod";
 import { loadConfig } from "./config.js";
 import { AgentRegistry, CHAT_CONFIG_OPTIONS } from "./registry.js";
 import { EventBus } from "./events.js";
+import type { WakeTarget } from "./wake.js";
 import type { AgentRun } from "./agent-run.js";
 import type { TranscriptEvent } from "./types.js";
 
@@ -579,7 +580,105 @@ server.registerTool(
       },
       note:
         "Claude Code settings.json hooks fire on this session's own lifecycle and cannot be " +
-        "triggered by an inbound webhook. The websocket recipe above is the supported push path.",
+        "triggered by an inbound webhook, so the websocket recipe above is the push path there. " +
+        "An orchestrator that DOES accept inbound messages (OpenCode's `opencode serve` exposes " +
+        "POST /session/:id/prompt_async) should use agent_wake instead — it needs no listener.",
+    });
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 8. wake — register an orchestrator that can be pushed into
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "agent_wake",
+  {
+    title: "Register where finished turns should be pushed",
+    description:
+      "Point completed agent turns at an orchestrator that accepts inbound messages, so it is " +
+      "woken instead of polling. Use kind='opencode' with the base URL of `opencode serve` and a " +
+      "session id: every turn end is POSTed to /session/:id/prompt_async and lands in that " +
+      "session as a new message. kind='webhook' POSTs the same payload anywhere else. " +
+      "Claude Code has no inbound channel — it can only listen outward, so there use " +
+      "Monitor({ws:{url}}) from agent_events instead. action='list' shows registrations and the " +
+      "last delivery result, which is where a misconfigured URL shows up.",
+    inputSchema: {
+      action: z.enum(["register", "unregister", "list"]).default("list"),
+      id: z
+        .string()
+        .optional()
+        .describe("Name for this registration. Defaults to 'default'. Required to unregister."),
+      kind: z.enum(["opencode", "webhook"]).optional().describe("Required when registering."),
+      url: z
+        .string()
+        .optional()
+        .describe("opencode: base URL of `opencode serve`, e.g. http://127.0.0.1:4096. webhook: the full URL."),
+      session_id: z.string().optional().describe("OpenCode session id to inject into. Required for kind='opencode'."),
+      agent: z.string().optional().describe("OpenCode agent to attribute the injected message to."),
+      model: z.string().optional().describe("OpenCode model override for the injected message."),
+      only_agent_id: z.string().optional().describe("Only wake for this agent. Omit to wake for all."),
+      token: z.string().optional().describe("Bearer token, if the target requires one."),
+    },
+  },
+  async (args) => {
+    if (!bus) return fail("the event bus is disabled (eventsPort is 0, or no port was free)");
+    const id = args.id ?? "default";
+
+    if (args.action === "list") {
+      return json({
+        bus: bus.address,
+        targets: bus.listWake().map((t) => ({
+          id: t.id,
+          kind: t.target.kind,
+          url: t.target.url,
+          session_id: t.target.sessionId,
+          only_agent_id: t.target.onlyAgentId,
+          registered_at: t.target.registeredAt,
+          last_delivery: t.last ?? "(nothing delivered yet)",
+        })),
+      });
+    }
+
+    if (args.action === "unregister") {
+      return bus.unregisterWake(id)
+        ? json({ unregistered: id })
+        : fail(`no wake target registered as "${id}"`);
+    }
+
+    if (!args.kind) return fail("kind is required when registering ('opencode' or 'webhook')");
+    if (!args.url) return fail("url is required when registering");
+    if (args.kind === "opencode" && !args.session_id) {
+      return fail(
+        "session_id is required for kind='opencode'. Get it from GET /session on your " +
+          "`opencode serve` instance, or from the session you want woken.",
+      );
+    }
+
+    const target: WakeTarget = {
+      kind: args.kind,
+      url: args.url,
+      sessionId: args.session_id,
+      agent: args.agent,
+      model: args.model,
+      onlyAgentId: args.only_agent_id,
+      token: args.token,
+      registeredAt: new Date().toISOString(),
+    };
+    bus.registerWake(id, target);
+    return json({
+      registered: id,
+      target: {
+        kind: target.kind,
+        url: target.url,
+        session_id: target.sessionId,
+        agent: target.agent,
+        model: target.model,
+        only_agent_id: target.onlyAgentId,
+        token: target.token ? "(set)" : undefined,
+      },
+      note:
+        "Every completed turn will now be pushed to this target. Dispatch with wait:false and " +
+        "stop polling. Check action='list' for delivery failures.",
     });
   },
 );
@@ -746,8 +845,15 @@ async function main() {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  // A stdio MCP server outlives nothing: when the client goes away its end of the pipe
+  // closes, and without this the process lingers forever holding its event-bus port.
+  // Orphans accumulated across sessions until the whole port range was exhausted.
+  process.stdin.on("close", shutdown);
+  process.stdin.on("end", shutdown);
 
-  await server.connect(new StdioServerTransport());
+  const transport = new StdioServerTransport();
+  transport.onclose = () => void shutdown();
+  await server.connect(transport);
   console.error(
     `[agent-hub] ready. providers=${Object.keys(config.providers).join(",")} ` +
       `default=${config.defaultProvider} state=${config.stateDir} ` +

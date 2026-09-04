@@ -28,6 +28,7 @@ it makes a real back-and-forth possible instead of a one-shot review.
 - [Requirements](#requirements)
 - [Install](#install)
 - [Connecting it to Claude Code](#connecting-it-to-claude-code)
+- [Connecting it to OpenCode](#connecting-it-to-opencode)
 - [Providers and authentication](#providers-and-authentication)
   - [OpenAI Codex](#openai-codex-chatgpt-subscription-or-api-key)
   - [Anthropic Claude](#anthropic-claude)
@@ -38,7 +39,8 @@ it makes a real back-and-forth possible instead of a one-shot review.
 - [Tool reference](#tool-reference)
 - [Using it: debating a decision](#using-it-debating-a-decision)
 - [Using it: long jobs and being woken](#using-it-long-jobs-and-being-woken)
-- [The /debate skill](#the-debate-skill)
+- [The debate method](#the-debate-method)
+  - [What to put in AGENTS.md](#what-to-put-in-agentsmd)
 - [Configuration](#configuration)
 - [Tests](#tests)
 - [Troubleshooting](#troubleshooting)
@@ -166,7 +168,34 @@ agent_status()
 which lists live agents plus the configured providers and the event-bus address. If the tools do
 not appear, `claude mcp list` shows whether the server is registered and connecting.
 
-Install the optional `/debate` skill too — see [The /debate skill](#the-debate-skill).
+Install the optional `/debate` skill too — see [The debate method](#the-debate-method).
+
+### Connecting it to OpenCode
+
+`opencode.json` in your project (or `~/.config/opencode/opencode.json` for all projects):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "agent-hub": {
+      "type": "local",
+      "command": ["node", "/absolute/path/to/mcp-agent-hub/dist/index.js"],
+      "enabled": true
+    }
+  }
+}
+```
+
+If the spawned adapters report an opaque `Internal error` at session start, OpenCode is
+withholding the credentials they need — pass them through with the `environment` field.
+
+OpenCode has no skills, so put the debate method in your project's `AGENTS.md` instead —
+see [What to put in AGENTS.md](#what-to-put-in-agentsmd).
+
+OpenCode is the better host for background work: unlike Claude Code it accepts inbound
+messages, so finished turns can be pushed straight into a live session. See
+[long jobs and being woken](#using-it-long-jobs-and-being-woken).
 
 ---
 
@@ -310,8 +339,9 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   picks it up at its next step and abandons what it was doing.
 - **Full transcripts** — per-turn summaries, complete event streams, or incremental reads.
 - **Panels** — several agents at once, each with its own name, persona, model and provider.
-- **Wake-ups** — a websocket, an HTTP long-poll, and an inbound webhook, so a background agent can
-  wake the session instead of being polled.
+- **Wake-ups** — pushed directly into an OpenCode session, or delivered over a websocket, HTTP
+  long-poll or inbound webhook, so a background agent wakes the orchestrator instead of being
+  polled.
 - **Permission control** — approve, deny, or park a spawned agent's tool calls for your decision.
 - **Provider-agnostic** — everything above is protocol-level, not vendor-level.
 
@@ -331,7 +361,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
 | `agent_permission` | Answer a parked tool-call permission request. |
 | `agent_models` | A provider's models, reasoning variants, auth methods and capabilities. |
 | `agent_auth` | Run a provider's authenticate flow. |
-| `agent_events` | Event-bus address plus the exact wake-up invocations. |
+| `agent_events` | Event-bus address plus the exact wake-up invocations (Claude Code). |
+| `agent_wake` | Register an orchestrator that accepts inbound messages, so finished turns are pushed to it (OpenCode). |
 
 ### `agent_ask`
 
@@ -445,12 +476,36 @@ agent_dispatch(prompt: "...", provider: "codex", allow_tools: true, wait: false)
 → {agent_id: "..."}
 ```
 
-**An MCP server cannot spontaneously wake its client**, and **Claude Code's `settings.json` hooks
-cannot be triggered by an inbound webhook** — they fire on the session's own lifecycle
-(SessionStart, PreToolUse, Stop…), not on external events.
+An MCP server cannot spontaneously wake its client, so the wake-up has to travel over a channel
+the orchestrator actually has. The two hosts differ, and it decides which mechanism you use:
 
-What works is a transport Claude Code can listen on. The server runs a local event bus on
-`127.0.0.1:8787`; `agent_events` returns the addresses and the exact invocations.
+| | Inbound channel? | Use |
+|---|---|---|
+| **OpenCode** | Yes — `opencode serve` exposes `POST /session/:id/prompt_async` | `agent_wake` — pushes into the session, no listener needed |
+| **Claude Code** | No — its `settings.json` hooks fire on the session's own lifecycle (SessionStart, PreToolUse, Stop…), never on external events | `agent_events` + `Monitor` — the client listens outward |
+
+### OpenCode: push into the session
+
+Start `opencode serve`, find your session id (`GET /session`), and register it once:
+
+```
+agent_wake(action: "register", kind: "opencode",
+           url: "http://127.0.0.1:4096", session_id: "ses_…")
+```
+
+Every completed turn is now POSTed into that session as a new message naming the agent, its stop
+reason, a preview of the reply, and how to read the rest. Dispatch with `wait: false` and stop
+polling.
+
+`agent_wake(action: "list")` shows each registration and its **last delivery result** — a wrong URL
+or a stale session id shows up there rather than failing silently. `action: "unregister"` stops it.
+`only_agent_id` narrows a target to one agent, and `kind: "webhook"` POSTs the same payload
+anywhere else.
+
+### Claude Code: listen outward
+
+The server runs a local event bus on `127.0.0.1:8787`; `agent_events` returns the addresses and the
+exact invocations.
 
 **Push, every agent, arm once** — each websocket frame becomes a notification that wakes the
 session:
@@ -499,10 +554,13 @@ Every completed turn also:
 
 ---
 
-## The /debate skill
+## The debate method
 
-A Claude Code skill that encodes the method above, so debating is a reflex rather than something
-you have to remember to orchestrate.
+The tools don't produce good debates; the method does. Left to itself an orchestrator asks one
+question, gets a survey of options, and reports it as a review — the exact failure mode this exists
+to avoid. So the method has to live somewhere the orchestrator reads.
+
+**Claude Code — a skill:**
 
 ```bash
 mkdir -p ~/.claude/skills/debate
@@ -510,7 +568,38 @@ cp skills/debate/SKILL.md ~/.claude/skills/debate/SKILL.md
 ```
 
 Restart Claude Code. Then `/debate`, or just ask for a second opinion — the skill's description
-triggers on "debate", "argue this out", "get a second opinion", "check this with GPT".
+triggers on "debate", "argue this out", "get a second opinion", "check this with GPT". Skills load
+on demand, so it costs nothing until it's used.
+
+**OpenCode and others — `AGENTS.md`:** no skills, but `AGENTS.md` is loaded into context
+automatically. Copy the *Using agent-hub* section of this repo's [`AGENTS.md`](AGENTS.md) into your
+own project's. It is always in context, so keep it short.
+
+### What to put in AGENTS.md
+
+Worth including — the things an orchestrator gets wrong without being told:
+
+- **Set the stance once**, at agent creation. Re-asserting a persona every turn manufactures
+  objections the model doesn't hold.
+- **Cap every reply.** Uncapped replies turn a 2-second exchange into a 40-second essay.
+- **Do your own work between calls** rather than relaying answers.
+- **Agreement is a valid outcome** — don't keep a debate alive artificially.
+- **Tools are off by default**; the partner can't see your repo, so paste the relevant lines.
+- **The wake-up recipe for your host** (`agent_wake` for OpenCode, `agent_events` + `Monitor` for
+  Claude Code) so long jobs don't get polled.
+- **`agent_stop` when done** — each partner holds a live process.
+
+Leave out — it's already in the tool descriptions the orchestrator can see, and duplicating it just
+burns context that goes stale:
+
+- Parameter lists and tool signatures
+- The provider catalogue and model ids (`agent_models` returns them live)
+- Authentication steps (a one-time human setup, not a per-session instruction)
+
+**Never put debate output in it.** `AGENTS.md` and `CLAUDE.md` are *inputs*, read at the start of
+every session. Appending transcripts or conclusions grows every future session's context with stale
+argument. Debate output belongs in `agent_transcript`, in `~/.agent-hub/runs/`, or — if a decision
+is worth keeping — in a decision doc you write deliberately.
 
 ---
 
@@ -556,6 +645,8 @@ npm run build
 node test/smoke.mjs    # dispatch → wait → status → follow-up turn → transcript → stop
 node test/steer.mjs    # mid-turn injection (asserts outcome === "injected") + marker file
 node test/busy.mjs     # agent_ask refuses a busy target; agent_send(steer) still works
+node test/wake.mjs     # OpenCode push wake-up, against a stand-in server (no OpenCode needed)
+node test/keepalive.mjs # progress heartbeat keeps a 40s blocking call alive
 node test/debate.mjs   # multi-round agent_ask + websocket push + long-poll + inbound webhook
 node test/panel.mjs    # cross-provider: a Codex agent and a Claude agent argue opposite sides
 ```
@@ -592,6 +683,25 @@ installing.
 registered server usually holds 8787, so a second instance lands on 8788 — `agent_events` always
 returns the live address, so read it rather than assuming. Set `eventsPort: 0` to disable.
 
+**A blocking call dies at 60 seconds** with `MCP error -32001: Request timed out`, even though you
+passed `timeout_s: 300`. Those are two different clocks: `timeout_s` bounds how long the *server*
+waits for the agent, while the *client* has its own request deadline (60s in the MCP SDK).
+
+The server emits a progress notification every 10s so the client pushes its deadline out — but the
+SDK only sends a progress token when the caller supplies an `onprogress` handler, so a client that
+doesn't ask for progress never benefits. If you drive the server yourself:
+
+```js
+await client.callTool(
+  { name: "agent_wait", arguments: { agent_id, timeout_s: 300 } },
+  undefined,
+  { timeout: 600_000, resetTimeoutOnProgress: true, onprogress: () => {} },
+);
+```
+
+`test/keepalive.mjs` asserts this end to end: a 40s blocking call receives 4 heartbeats. If your
+orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead of blocking.
+
 **An agent hangs.** `agent_status()` shows its state. `awaiting_permission` with entries under
 `pending_permissions` means it is blocked on your decision — answer with `agent_permission`.
 `agent_stop` kills it.
@@ -612,6 +722,9 @@ returns the live address, so read it rather than assuming. Set `eventsPort: 0` t
   turn. Codex accepts MCP servers over HTTP only, and this server is stdio, so peer-to-peer would
   need an MCP-over-HTTP endpoint. Deliberately unbuilt: peer calls introduce cycles, reentrancy and
   unclear transcript ownership, and the relay cost has not been measured.
+- **`agent_wake` needs a session id you supply.** The server cannot discover which OpenCode
+  session is asking, so a wrong or stale id fails silently at OpenCode's end — check
+  `agent_wake(action: "list")`, which records the last delivery result.
 - **Agents cannot ask the orchestrator questions.** The only inbound channel is tool-permission
   requests, and most agents only raise those for escalated actions. ACP defines `elicitation/create`
   for this, but the adapters do not appear to use it.
@@ -619,6 +732,9 @@ returns the live address, so read it rather than assuming. Set `eventsPort: 0` t
   the server falls back to cancel-then-prompt and reports `outcome: "startedNewTurn"`.
 - **Text prompts only.** ACP also carries images and embedded context.
 - **Reasoning can leak into replies** on a turn where a denied tool call gets narrated.
+- **Long blocking calls depend on the client honouring progress notifications.** See the 60-second
+  entry under [Troubleshooting](#troubleshooting). Background dispatch plus a wake-up avoids the
+  question entirely.
 - **Agents do not survive a restart of the server**, and there is no persistence of the registry
   itself — only of the per-turn transcripts under `~/.agent-hub/runs/`.
 
