@@ -753,6 +753,25 @@ installing.
 registered server usually holds 8787, so a second instance lands on 8788 — `agent_events` always
 returns the live address, so read it rather than assuming. Set `eventsPort: 0` to disable.
 
+If it reports *all ten* ports in use, you have orphaned servers. Builds before the stdin-close fix
+never exited when their MCP client disconnected, so one instance accumulated per session until the
+range was exhausted. Current builds shut down with their client; to clear strays left by an older
+one:
+
+```powershell
+# Windows — list first, then kill
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like '*mcp-agent-hub*index.js*' } |
+  Select-Object ProcessId, CommandLine
+```
+```bash
+# macOS / Linux
+pkill -f 'mcp-agent-hub.*index.js'
+```
+
+Killing them is safe: agents do not survive a server restart anyway, and your editor respawns the
+one it needs.
+
 **A blocking call dies at 60 seconds** with `MCP error -32001: Request timed out`, even though you
 passed `timeout_s: 300`. Those are two different clocks: `timeout_s` bounds how long the *server*
 waits for the agent, while the *client* has its own request deadline (60s in the MCP SDK).
