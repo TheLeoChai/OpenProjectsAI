@@ -36,6 +36,7 @@ it makes a real back-and-forth possible instead of a one-shot review.
   - [Google Gemini](#google-gemini)
   - [Any other ACP agent](#any-other-acp-agent)
 - [Features](#features)
+- [Models and reasoning level](#models-and-reasoning-level)
 - [Tool reference](#tool-reference)
 - [Using it: debating a decision](#using-it-debating-a-decision)
 - [Using it: long jobs and being woken](#using-it-long-jobs-and-being-woken)
@@ -69,7 +70,7 @@ server implements none of them:
 | A standard wire protocol for agent sessions | [**Agent Client Protocol** (ACP)](https://agentclientprotocol.com) — JSON-RPC 2.0 over stdio | speak it as a client |
 | Protocol client, schema, types | [`@agentclientprotocol/sdk`](https://www.npmjs.com/package/@agentclientprotocol/sdk) | depend on it |
 | Wrapping OpenAI Codex as an ACP agent | [`@agentclientprotocol/codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) | spawn it |
-| Wrapping Claude Code as an ACP agent | [`@zed-industries/claude-code-acp`](https://www.npmjs.com/package/@zed-industries/claude-code-acp) | spawn it |
+| Wrapping Claude as an ACP agent | [`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) | spawn it |
 | Wrapping Cursor (Grok, Composer) | Cursor CLI speaks ACP natively | spawn it |
 | Wrapping Gemini | Gemini CLI `--experimental-acp` | spawn it |
 | MCP server plumbing | [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) | depend on it |
@@ -334,7 +335,9 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   switched into its plan posture. `allow_tools: true` when you want it reading the repo.
 - **Personas** — pin a role for the life of a conversation, so you get objections instead of
   agreement.
-- **Model and reasoning-variant selection** — `gpt-5.6-sol[low]` through `[max]`.
+- **Model and reasoning-level selection** — Codex carries the level in the model id
+  (`gpt-6-astra[low]` … `[ultra]`); Claude exposes it as a separate `effort` setting
+  (`low` … `max`). `agent_models` reports both.
 - **Mid-turn steering** — inject an instruction into a running turn without killing it. The agent
   picks it up at its next step and abandons what it was doing.
 - **Full transcripts** — per-turn summaries, complete event streams, or incremental reads.
@@ -346,6 +349,43 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
 - **Provider-agnostic** — everything above is protocol-level, not vendor-level.
 
 ---
+
+## Models and reasoning level
+
+`agent_models(provider: "…")` is the source of truth — it asks the live adapter, so it never goes
+stale in this README.
+
+Providers express reasoning level two different ways:
+
+```
+# Codex: the level is part of the model id
+agent_ask(agent: "gpt", model: "gpt-6-astra[high]", message: "…")
+
+# Claude: the level is a separate `effort` setting
+agent_ask(agent: "cl", provider: "claude",
+          model: "claude-fable-5-1[1m]", effort: "max", message: "…")
+```
+
+`effort` is ignored by providers that don't offer it (it's dropped at session start with a
+`config_skipped` note rather than failing). An unknown **model** id is rejected outright, so a typo
+can't silently downgrade you to the default.
+
+### If a new model is missing
+
+The catalogue comes from the adapter's own vendor SDK, so **a stale adapter hides new models.** This
+is the one thing in this project that rots on its own. Fix:
+
+```bash
+npm update @agentclientprotocol/codex-acp @agentclientprotocol/claude-agent-acp
+npm run build && node test/models.mjs
+```
+
+`test/models.mjs` fails if the newest families aren't advertised, which turns "the list looks old"
+into a test failure rather than something you notice weeks later.
+
+Watch the package names — both adapters moved from `@zed-industries/*` to `@agentclientprotocol/*`,
+and the old ones still publish. `@zed-industries/claude-code-acp` in particular has not moved since
+March and pins an Agent SDK several minor versions back, so it advertises a stale model list.
 
 ## Tool reference
 
@@ -372,6 +412,7 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
 | `message` | What to say this round |
 | `persona` | Creation-time only. Role held for the whole conversation |
 | `provider` / `model` / `cwd` | Creation-time only |
+| `effort` | Creation-time only. Reasoning level where the provider exposes one separately (Claude). Ignored by Codex, which puts it in the model id |
 | `allow_tools` | Creation-time only. Lets it read/edit files. Much slower |
 | `timeout_s` | Default 300 |
 | `include_reasoning` | Also return the reasoning chunks |
@@ -647,6 +688,7 @@ node test/steer.mjs    # mid-turn injection (asserts outcome === "injected") + m
 node test/busy.mjs     # agent_ask refuses a busy target; agent_send(steer) still works
 node test/wake.mjs     # OpenCode push wake-up, against a stand-in server (no OpenCode needed)
 node test/keepalive.mjs # progress heartbeat keeps a 40s blocking call alive
+node test/models.mjs   # newest model families are visible and actually bind
 node test/debate.mjs   # multi-round agent_ask + websocket push + long-poll + inbound webhook
 node test/panel.mjs    # cross-provider: a Codex agent and a Claude agent argue opposite sides
 ```
@@ -709,6 +751,9 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
 **Replies are slow or long.** Cap them in the prompt, and drop to a lower reasoning variant.
 `allow_tools: true` is much slower than discussion mode.
 
+**A model released this week isn't listed.** The adapter is stale — see
+[If a new model is missing](#if-a-new-model-is-missing).
+
 **Which credential am I actually using?** `codex login status`, or read
 `~/.codex/auth.json` — `auth_mode: apikey` versus OAuth `tokens`.
 
@@ -732,6 +777,8 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   the server falls back to cancel-then-prompt and reports `outcome: "startedNewTurn"`.
 - **Text prompts only.** ACP also carries images and embedded context.
 - **Reasoning can leak into replies** on a turn where a denied tool call gets narrated.
+- **The model catalogue is only as fresh as the installed adapter.** Nothing here auto-updates;
+  `test/models.mjs` is the tripwire.
 - **Long blocking calls depend on the client honouring progress notifications.** See the 60-second
   entry under [Troubleshooting](#troubleshooting). Background dispatch plus a wake-up avoids the
   question entirely.

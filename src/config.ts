@@ -7,13 +7,17 @@ import type { HubConfig, ProviderConfig } from "./types.js";
 const require_ = createRequire(import.meta.url);
 
 /**
- * Resolve the bundled codex ACP adapter from our own dependency tree so the
- * common case needs no global install and no `npx` round-trip.
+ * Resolve an ACP adapter from our own dependency tree so the common case needs no
+ * global install, no `npx` round-trip, and no shell (Windows cannot spawn a .cmd
+ * directly). Returns null when the package isn't present, so callers can fall back.
+ *
+ * Keeping adapters as real dependencies also pins the model catalogue: the list an
+ * agent advertises comes from the adapter's own vendor SDK, so a stale adapter shows
+ * a stale set of models. Bump these when a new model doesn't appear in agent_models.
  */
-function bundledCodexAdapter(): ProviderConfig | null {
+function bundledAdapter(specifier: string, label: string): ProviderConfig | null {
   try {
-    const entry = require_.resolve("@agentclientprotocol/codex-acp/dist/index.js");
-    return { command: process.execPath, args: [entry], label: "OpenAI Codex (ChatGPT sub or API key)" };
+    return { command: process.execPath, args: [require_.resolve(specifier)], label };
   } catch {
     return null;
   }
@@ -41,18 +45,21 @@ function resolveCursorCommand(): string {
   return process.platform === "win32" ? "cursor-agent.cmd" : "cursor-agent";
 }
 
+/**
+ * The adapter refuses to start when it detects Claude Code's own session markers
+ * ("cannot be launched inside another Claude Code session"). Since this server is
+ * normally spawned *by* Claude Code, those markers are always inherited — strip them
+ * so a Claude agent can be one voice in a panel.
+ */
+const CLAUDE_SESSION_MARKERS = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_SESSION_ID",
+];
+
 function builtinProviders(): Record<string, ProviderConfig> {
   const providers: Record<string, ProviderConfig> = {
-    claude: {
-      command: NPX,
-      args: ["-y", "@zed-industries/claude-code-acp"],
-      // The adapter refuses to start when it detects Claude Code's own session markers
-      // ("cannot be launched inside another Claude Code session"). Since this server is
-      // normally spawned *by* Claude Code, those markers are always inherited — strip
-      // them so a Claude agent can be one voice in a panel.
-      unsetEnv: ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"],
-      label: "Anthropic Claude Code (via Claude Agent SDK)",
-    },
     gemini: {
       command: NPX,
       args: ["-y", "@google/gemini-cli", "--experimental-acp"],
@@ -68,9 +75,20 @@ function builtinProviders(): Record<string, ProviderConfig> {
       label: "Cursor CLI (Grok, Composer, and the rest of the Cursor pool)",
     },
   };
-  const codex = bundledCodexAdapter();
-  if (codex) providers.codex = codex;
-  else providers.codex = { command: NPX, args: ["-y", "@agentclientprotocol/codex-acp"], label: "OpenAI Codex" };
+
+  providers.codex =
+    bundledAdapter("@agentclientprotocol/codex-acp/dist/index.js", "OpenAI Codex (ChatGPT sub or API key)") ??
+    { command: NPX, args: ["-y", "@agentclientprotocol/codex-acp"], label: "OpenAI Codex" };
+
+  // Note the package name: `@zed-industries/claude-code-acp` still exists but has not
+  // moved since March and pins an old Agent SDK, so it advertises a stale model list.
+  const claudeLabel = "Anthropic Claude (via Claude Agent SDK)";
+  providers.claude = bundledAdapter(
+    "@agentclientprotocol/claude-agent-acp/dist/index.js",
+    claudeLabel,
+  ) ?? { command: NPX, args: ["-y", "@agentclientprotocol/claude-agent-acp"], label: claudeLabel };
+  providers.claude.unsetEnv = CLAUDE_SESSION_MARKERS;
+
   return providers;
 }
 

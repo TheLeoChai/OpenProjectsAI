@@ -67,6 +67,16 @@ export interface StartOptions {
   configOptions?: Record<string, string | boolean>;
 }
 
+export interface SessionConfigOptionInfo {
+  id: string;
+  name?: string;
+  description?: string | null;
+  category?: string | null;
+  type?: string;
+  currentValue?: unknown;
+  options?: { value: string; name: string; description?: string | null }[];
+}
+
 export interface TurnEndPayload {
   agentId: string;
   turn: Turn;
@@ -92,6 +102,8 @@ export class AgentRun {
   authMethods: { id: string; name: string; description?: string }[] = [];
   agentCapabilities: Record<string, unknown> = {};
   agentMeta: Record<string, unknown> = {};
+  /** Provider-specific session settings (model, effort/thinking level, mode, ...). */
+  configOptions: SessionConfigOptionInfo[] = [];
 
   state: AgentState = "starting";
   error?: string;
@@ -203,14 +215,35 @@ export class AgentRun {
           } as never)) as Record<string, any>;
 
           this.sessionId = session.sessionId;
-          this.availableModels = session.models?.availableModels ?? [];
-          if (session.models?.currentModelId) this.model = session.models.currentModelId;
+          this.configOptions = (session.configOptions ?? []) as SessionConfigOptionInfo[];
+
+          // Two shapes in the wild: Codex advertises a `models` block, while the Claude
+          // adapter publishes the same choice as a `model` entry in `configOptions`.
+          // Reading only the first left newer Claude models invisible.
+          const modelOption = this.findConfigOption("model");
+          if (session.models?.availableModels?.length) {
+            this.availableModels = session.models.availableModels;
+            if (session.models.currentModelId) this.model = session.models.currentModelId;
+          } else if (modelOption) {
+            this.availableModels = (modelOption.options ?? []).map((o) => ({
+              modelId: o.value,
+              name: o.name,
+              description: o.description ?? undefined,
+            }));
+            if (modelOption.currentValue) this.model = String(modelOption.currentValue);
+          }
 
           if (opts.model) await this.setModel(opts.model);
           for (const [configId, value] of Object.entries(opts.configOptions ?? {})) {
-            // Best effort: a provider that does not expose the option should not
-            // sink the whole session.
-            await this.setConfigOption(configId, value).catch((e) =>
+            // Providers expose different settings, so skip rather than fail on one the
+            // adapter has never heard of — Codex has no `effort` option, for instance,
+            // because its reasoning level rides in the model id instead.
+            const option = this.findConfigOption(configId);
+            if (!option) {
+              this.push("config_skipped", `${configId}: not offered by ${this.provider}`);
+              continue;
+            }
+            await this.setConfigOption(option.id, value).catch((e) =>
               this.push("config_failed", `${configId}: ${e instanceof Error ? e.message : String(e)}`),
             );
           }
@@ -233,6 +266,14 @@ export class AgentRun {
       });
 
     await ready.promise;
+  }
+
+  /** Match a config option by id, or failing that by category (adapters differ). */
+  findConfigOption(idOrCategory: string): SessionConfigOptionInfo | undefined {
+    return (
+      this.configOptions.find((o) => o.id === idOrCategory) ??
+      this.configOptions.find((o) => o.category === idOrCategory)
+    );
   }
 
   async stop(): Promise<void> {
@@ -380,10 +421,25 @@ export class AgentRun {
 
   async setModel(modelId: string): Promise<void> {
     if (!this.ctx) throw new Error("no live connection");
-    await this.ctx.request<unknown, unknown>("session/set_model", {
-      sessionId: this.sessionId,
-      modelId,
-    });
+    const known = this.availableModels.map((m) => m.modelId);
+    if (known.length && !known.includes(modelId)) {
+      throw new Error(
+        `unknown model "${modelId}" for provider "${this.provider}". Available: ${known.join(", ")}`,
+      );
+    }
+
+    // Codex takes session/set_model; the Claude adapter exposes the same choice as a
+    // config option instead. Try the dedicated method, then fall back.
+    try {
+      await this.ctx.request<unknown, unknown>("session/set_model", {
+        sessionId: this.sessionId,
+        modelId,
+      });
+    } catch (e) {
+      const option = this.findConfigOption("model");
+      if (!option) throw e;
+      await this.setConfigOption(option.id, modelId);
+    }
     this.model = modelId;
     this.push("model_changed", modelId);
   }

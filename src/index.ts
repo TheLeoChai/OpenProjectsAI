@@ -82,6 +82,17 @@ function heartbeat(
   return () => clearInterval(timer);
 }
 
+/** Per-provider session settings — reasoning level, permission mode, and the like. */
+function describeConfigOptions(run: AgentRun) {
+  return run.configOptions.map((o) => ({
+    id: o.id,
+    name: o.name,
+    category: o.category,
+    current: o.currentValue,
+    values: o.options?.map((v) => v.value),
+  }));
+}
+
 function renderTranscript(events: TranscriptEvent[], includeRaw: boolean) {
   return events.map((e) => ({
     seq: e.seq,
@@ -91,6 +102,25 @@ function renderTranscript(events: TranscriptEvent[], includeRaw: boolean) {
     text: e.text,
     ...(includeRaw ? { raw: e.raw } : {}),
   }));
+}
+
+const EFFORT_DESCRIPTION =
+  'Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max). Codex instead carries it inside the model id, e.g. "gpt-6-astra[high]" — passing effort there is ignored. agent_models lists what a provider offers.';
+
+/**
+ * Merge the discussion-mode preset with an explicit reasoning level. Options the
+ * provider does not offer are dropped when the session starts, not here, since only
+ * the live adapter knows what it supports.
+ */
+function buildConfigOptions(
+  chat: boolean | undefined,
+  effort: string | undefined,
+): Record<string, string | boolean> | undefined {
+  const options: Record<string, string | boolean> = {
+    ...(chat ? CHAT_CONFIG_OPTIONS : {}),
+    ...(effort ? { effort } : {}),
+  };
+  return Object.keys(options).length ? options : undefined;
 }
 
 /** ACP carries no system-prompt field, so a persona rides in front of turn 1. */
@@ -136,6 +166,7 @@ server.registerTool(
         .string()
         .optional()
         .describe("Role to hold for the whole conversation, e.g. 'a skeptical staff engineer who argues against the proposal'."),
+      effort: z.string().optional().describe(EFFORT_DESCRIPTION),
       chat_mode: z
         .boolean()
         .optional()
@@ -162,7 +193,7 @@ server.registerTool(
         name: args.name,
         permissionMode: args.permission_mode ?? (args.chat_mode ? "deny" : undefined),
         mcpServers: args.mcp_servers,
-        configOptions: args.chat_mode ? CHAT_CONFIG_OPTIONS : undefined,
+        configOptions: buildConfigOptions(args.chat_mode, args.effort),
       });
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
@@ -226,6 +257,7 @@ server.registerTool(
         .optional()
         .describe("Only used on creation, e.g. 'gpt-5.6-sol[high]' for a harder-thinking opponent."),
       cwd: z.string().optional().describe("Only used on creation."),
+      effort: z.string().optional().describe(`Creation-time only. ${EFFORT_DESCRIPTION}`),
       allow_tools: z
         .boolean()
         .optional()
@@ -246,7 +278,7 @@ server.registerTool(
           cwd: args.cwd,
           name: args.agent,
           permissionMode: args.allow_tools ? "auto" : "deny",
-          configOptions: args.allow_tools ? undefined : CHAT_CONFIG_OPTIONS,
+          configOptions: buildConfigOptions(!args.allow_tools, args.effort),
         });
         created = true;
       } catch (e) {
@@ -753,6 +785,7 @@ server.registerTool(
           agent_info: run.agentInfo,
           current_model: run.model,
           models: run.availableModels,
+          config_options: describeConfigOptions(run),
           auth_methods: run.authMethods,
           capabilities: run.agentCapabilities,
         });
@@ -763,6 +796,7 @@ server.registerTool(
         agent_info: run.agentInfo,
         current_model: run.model,
         models: run.availableModels,
+        config_options: describeConfigOptions(run),
         auth_methods: run.authMethods,
         capabilities: run.agentCapabilities,
         meta: run.agentMeta,
