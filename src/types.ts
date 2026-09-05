@@ -73,4 +73,8 @@ export interface HubConfig {
   eventsPort: number;
   /** Optional bearer token for the event bus. */
   eventsToken?: string;
+  /** Check npm for newer provider adapters at startup. Off means never phone home. */
+  updateCheck: boolean;
+  /** Install newer adapters automatically at startup. Off by default. */
+  autoUpdate: boolean;
 }

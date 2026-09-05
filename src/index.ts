@@ -6,11 +6,14 @@ import { loadConfig } from "./config.js";
 import { AgentRegistry, CHAT_CONFIG_OPTIONS } from "./registry.js";
 import { EventBus } from "./events.js";
 import type { WakeTarget } from "./wake.js";
+import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } from "./updates.js";
 import type { AgentRun } from "./agent-run.js";
 import type { TranscriptEvent } from "./types.js";
 
 const config = loadConfig();
 let bus: EventBus | null = null;
+/** Filled in by a background check at startup; surfaced through agent_status. */
+let updateReport: UpdateReport | null = null;
 const registry = new AgentRegistry(config);
 
 const server = new McpServer({ name: "mcp-agent-hub", version: "0.2.0" });
@@ -80,6 +83,35 @@ function heartbeat(
       .catch(() => undefined);
   }, 10_000);
   return () => clearInterval(timer);
+}
+
+/**
+ * Adapter freshness, in the shape an orchestrator should act on. Absent versions mean
+ * the registry was unreachable, which is reported as unknown rather than up to date.
+ */
+function describeUpdates() {
+  if (!updateReport) return { checked: false, note: "update check disabled or still running" };
+  if (!updateReport.anyKnown) {
+    return { checked: false, note: "npm registry unreachable — adapter freshness unknown" };
+  }
+  return {
+    checked: true,
+    checked_at: updateReport.checkedAt,
+    outdated: updateReport.outdated,
+    packages: updateReport.packages.map((p) => ({
+      name: p.name,
+      installed: p.installed,
+      latest: p.latest,
+      outdated: p.outdated,
+    })),
+    ...(updateReport.outdated.length
+      ? {
+          action:
+            "A newer adapter is available, which usually means newer models exist that this " +
+            "server cannot see. Run agent_update(action: \"apply\").",
+        }
+      : {}),
+  };
 }
 
 /** Per-provider session settings — reasoning level, permission mode, and the like. */
@@ -498,6 +530,7 @@ server.registerTool(
         default_provider: config.defaultProvider,
         providers: Object.keys(config.providers),
         event_bus: bus ? bus.address : null,
+        adapter_updates: describeUpdates(),
         agents: registry.list().map(summary),
       });
     }
@@ -716,6 +749,50 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
+// 9. update — keep the model catalogues current
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "agent_update",
+  {
+    title: "Check for or install newer provider adapters",
+    description:
+      "The list of models a provider offers comes from the adapter package this server " +
+      "spawns, so an out-of-date adapter hides models that already exist — that is the only " +
+      "thing here that goes stale, since the catalogue itself is read live on every session. " +
+      "action='check' compares installed against the npm registry; action='apply' installs " +
+      "the newest adapters. No restart is needed: the next agent spawned uses the new one. " +
+      "Run agent_models afterwards to see what appeared.",
+    inputSchema: {
+      action: z.enum(["check", "apply"]).default("check"),
+    },
+  },
+  async (args) => {
+    if (args.action === "check") {
+      updateReport = await checkForUpdates();
+      return json(describeUpdates());
+    }
+
+    const before = updateReport?.packages ?? [];
+    const result = await applyUpdates();
+    updateReport = await checkForUpdates();
+    const changed = result.updated.filter((u) => u.from !== u.to);
+    return json({
+      ok: result.ok,
+      changed: changed.length
+        ? changed.map((u) => `${u.name}: ${u.from ?? "(absent)"} -> ${u.to ?? "(absent)"}`)
+        : [],
+      unchanged: result.updated.filter((u) => u.from === u.to).map((u) => `${u.name}@${u.to}`),
+      now: describeUpdates(),
+      note: changed.length
+        ? "New adapters are live for the next agent spawned — no restart needed. Call " +
+          "agent_models to see the refreshed catalogue."
+        : "Everything was already current." + (before.length ? "" : " (No prior check to compare against.)"),
+      npm_output_tail: result.output.slice(-600),
+    });
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Lifecycle / auth / model helpers
 // ---------------------------------------------------------------------------
 server.registerTool(
@@ -868,6 +945,36 @@ async function startBus(): Promise<EventBus | null> {
   return null;
 }
 
+/**
+ * Runs after the transport is up so a slow or offline registry can never delay or break
+ * startup. A failed check leaves the report unknown rather than claiming freshness.
+ */
+async function checkAdaptersInBackground() {
+  if (!config.updateCheck) return;
+  try {
+    updateReport = await checkForUpdates();
+    if (!updateReport.outdated.length) return;
+
+    console.error(
+      `[agent-hub] newer provider adapters available: ${updateReport.outdated.join(", ")} — ` +
+        `newer models may exist that this server cannot see. ` +
+        (config.autoUpdate ? "installing (autoUpdate)..." : "run agent_update(action: \"apply\")."),
+    );
+    if (!config.autoUpdate) return;
+
+    const result = await applyUpdates(ADAPTER_PACKAGES);
+    updateReport = await checkForUpdates();
+    const changed = result.updated.filter((u) => u.from !== u.to);
+    console.error(
+      changed.length
+        ? `[agent-hub] adapters updated: ${changed.map((u) => `${u.name} ${u.from}->${u.to}`).join(", ")}`
+        : "[agent-hub] auto-update made no changes.",
+    );
+  } catch (e) {
+    console.error("[agent-hub] adapter update check failed:", e);
+  }
+}
+
 async function main() {
   bus = await startBus();
   registry.setBus(bus);
@@ -888,6 +995,8 @@ async function main() {
   const transport = new StdioServerTransport();
   transport.onclose = () => void shutdown();
   await server.connect(transport);
+  void checkAdaptersInBackground();
+
   console.error(
     `[agent-hub] ready. providers=${Object.keys(config.providers).join(",")} ` +
       `default=${config.defaultProvider} state=${config.stateDir} ` +

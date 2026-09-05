@@ -346,6 +346,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   long-poll or inbound webhook, so a background agent wakes the orchestrator instead of being
   polled.
 - **Permission control** — approve, deny, or park a spawned agent's tool calls for your decision.
+- **Self-updating catalogue** — checks npm at startup and tells you when an adapter is hiding
+  newer models; `agent_update` installs them without a restart.
 - **Provider-agnostic** — everything above is protocol-level, not vendor-level.
 
 ---
@@ -370,18 +372,39 @@ agent_ask(agent: "cl", provider: "claude",
 `config_skipped` note rather than failing). An unknown **model** id is rejected outright, so a typo
 can't silently downgrade you to the default.
 
-### If a new model is missing
+### Staying current
 
-The catalogue comes from the adapter's own vendor SDK, so **a stale adapter hides new models.** This
-is the one thing in this project that rots on its own. Fix:
+**The catalogue is already live** — it is read from the adapter on every `session/new`, so there is
+no cache to clear and nothing to refresh. What goes stale is the *adapter package*: it embeds a
+vendor SDK, and an old SDK does not know a new model exists.
 
-```bash
-npm update @agentclientprotocol/codex-acp @agentclientprotocol/claude-agent-acp
-npm run build && node test/models.mjs
+So that is the only thing automated. At startup the server checks npm in the background and, if an
+adapter is behind, says so on stderr and in `agent_status`:
+
+```
+[agent-hub] newer provider adapters available: @agentclientprotocol/codex-acp —
+newer models may exist that this server cannot see. run agent_update(action: "apply").
 ```
 
-`test/models.mjs` fails if the newest families aren't advertised, which turns "the list looks old"
-into a test failure rather than something you notice weeks later.
+```
+agent_update(action: "check")   # compare installed against the registry
+agent_update(action: "apply")   # install the newest adapters
+```
+
+**No restart is needed.** Only runtime dependencies change and the resolved entry path is stable, so
+the next agent spawned uses the new adapter. Call `agent_models` afterwards to see what appeared.
+
+The check runs *after* the transport is up, so a slow or offline registry can never delay startup,
+and a failed check reports "unknown" rather than claiming you are current.
+
+To have it install without asking, set `"autoUpdate": true` in the config. It is off by default:
+updating on boot means the version you run is whatever npm published most recently, which is
+convenient right up until an adapter regresses. The startup warning plus a one-call fix is the safer
+default. `"updateCheck": false` disables the network call entirely.
+
+`test/update.mjs` proves the whole loop by deliberately downgrading an adapter to a version that
+predates GPT-6, confirming the models vanish, letting the server repair itself, and checking they
+come back — then restoring what was there.
 
 Watch the package names — both adapters moved from `@zed-industries/*` to `@agentclientprotocol/*`,
 and the old ones still publish. `@zed-industries/claude-code-acp` in particular has not moved since
@@ -403,6 +426,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `agent_auth` | Run a provider's authenticate flow. |
 | `agent_events` | Event-bus address plus the exact wake-up invocations (Claude Code). |
 | `agent_wake` | Register an orchestrator that accepts inbound messages, so finished turns are pushed to it (OpenCode). |
+| `agent_update` | Check for, or install, newer provider adapters — which is what makes new models visible. |
 
 ### `agent_ask`
 
@@ -654,6 +678,8 @@ is worth keeping — in a decision doc you write deliberately.
   "permissionMode": "auto",
   "eventsPort": 8787,
   "eventsToken": null,
+  "updateCheck": true,
+  "autoUpdate": false,
   "maxEvents": 5000,
   "onTurnEnd": "powershell -c \"New-BurntToastNotification -Text 'agent done'\"",
   "webhookUrl": "http://127.0.0.1:9999/agent-done",
@@ -672,7 +698,8 @@ rest.
 
 Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_DEFAULT_PROVIDER`,
 `AGENT_HUB_PERMISSION_MODE`, `AGENT_HUB_ON_TURN_END`, `AGENT_HUB_WEBHOOK_URL`,
-`AGENT_HUB_MAX_EVENTS`, `AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`.
+`AGENT_HUB_MAX_EVENTS`, `AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`, `AGENT_HUB_UPDATE_CHECK` (`0` disables),
+`AGENT_HUB_AUTO_UPDATE` (`1` enables).
 
 ---
 
@@ -689,6 +716,7 @@ node test/busy.mjs     # agent_ask refuses a busy target; agent_send(steer) stil
 node test/wake.mjs     # OpenCode push wake-up, against a stand-in server (no OpenCode needed)
 node test/keepalive.mjs # progress heartbeat keeps a 40s blocking call alive
 node test/models.mjs   # newest model families are visible and actually bind
+node test/update.mjs   # downgrades an adapter, proves the hub notices and repairs itself
 node test/debate.mjs   # multi-round agent_ask + websocket push + long-poll + inbound webhook
 node test/panel.mjs    # cross-provider: a Codex agent and a Claude agent argue opposite sides
 ```
@@ -752,7 +780,7 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
 `allow_tools: true` is much slower than discussion mode.
 
 **A model released this week isn't listed.** The adapter is stale — see
-[If a new model is missing](#if-a-new-model-is-missing).
+[Staying current](#staying-current).
 
 **Which credential am I actually using?** `codex login status`, or read
 `~/.codex/auth.json` — `auth_mode: apikey` versus OAuth `tokens`.
@@ -777,8 +805,10 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   the server falls back to cancel-then-prompt and reports `outcome: "startedNewTurn"`.
 - **Text prompts only.** ACP also carries images and embedded context.
 - **Reasoning can leak into replies** on a turn where a denied tool call gets narrated.
-- **The model catalogue is only as fresh as the installed adapter.** Nothing here auto-updates;
-  `test/models.mjs` is the tripwire.
+- **The model catalogue is only as fresh as the installed adapter.** The server tells you when one
+  is behind and `agent_update` fixes it, but nothing installs automatically unless you set
+  `autoUpdate`. `agent_update(action: "apply")` needs npm on PATH and write access to the checkout,
+  so it won't work from a read-only or globally-installed copy.
 - **Long blocking calls depend on the client honouring progress notifications.** See the 60-second
   entry under [Troubleshooting](#troubleshooting). Background dispatch plus a wake-up avoids the
   question entirely.

@@ -109,6 +109,8 @@ export function loadConfig(): HubConfig {
     maxEvents: Number(process.env.AGENT_HUB_MAX_EVENTS ?? 5000),
     eventsPort: Number(process.env.AGENT_HUB_EVENTS_PORT ?? 8787),
     eventsToken: process.env.AGENT_HUB_EVENTS_TOKEN,
+    updateCheck: process.env.AGENT_HUB_UPDATE_CHECK !== "0",
+    autoUpdate: process.env.AGENT_HUB_AUTO_UPDATE === "1",
   };
 
   if (fs.existsSync(CONFIG_PATH)) {
@@ -123,6 +125,8 @@ export function loadConfig(): HubConfig {
     if (raw.maxEvents) base.maxEvents = raw.maxEvents;
     if (raw.eventsPort !== undefined) base.eventsPort = raw.eventsPort;
     if (raw.eventsToken !== undefined) base.eventsToken = raw.eventsToken;
+    if (raw.updateCheck !== undefined) base.updateCheck = raw.updateCheck;
+    if (raw.autoUpdate !== undefined) base.autoUpdate = raw.autoUpdate;
   }
 
   fs.mkdirSync(base.stateDir, { recursive: true });
