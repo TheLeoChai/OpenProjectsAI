@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
-import { deliverWake, type WakeTarget } from "./wake.js";
+import { deliverWakeWithRetry, type RetryOptions, type WakeTarget } from "./wake.js";
 
 export interface AgentEvent {
   type: string;
@@ -50,7 +52,35 @@ export class EventBus {
     private readonly port: number,
     private readonly host = "127.0.0.1",
     private readonly token?: string,
-  ) {}
+    /**
+     * Where wake registrations are kept. They describe the orchestrator, not this
+     * process, so they have to outlive a hub restart like the agents do.
+     */
+    private readonly wakeFile?: string,
+    private readonly retry: RetryOptions = {},
+  ) {
+    if (!wakeFile) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(wakeFile, "utf8")) as Record<string, WakeTarget>;
+      for (const [id, target] of Object.entries(raw)) this.wakeTargets.set(id, target);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        console.error(`[agent-hub] ignoring unreadable wake targets ${wakeFile}:`, e);
+      }
+    }
+  }
+
+  private saveWake(): void {
+    if (!this.wakeFile) return;
+    try {
+      fs.mkdirSync(path.dirname(this.wakeFile), { recursive: true });
+      const tmp = `${this.wakeFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.wakeTargets), null, 2));
+      fs.renameSync(tmp, this.wakeFile);
+    } catch (e) {
+      console.error(`[agent-hub] could not persist wake targets ${this.wakeFile}:`, e);
+    }
+  }
 
   get address(): string {
     return `http://${this.host}:${this.port}`;
@@ -112,11 +142,14 @@ export class EventBus {
   registerWake(id: string, target: WakeTarget): void {
     this.wakeTargets.set(id, target);
     this.lastWake.delete(id);
+    this.saveWake();
   }
 
   unregisterWake(id: string): boolean {
     this.lastWake.delete(id);
-    return this.wakeTargets.delete(id);
+    const removed = this.wakeTargets.delete(id);
+    if (removed) this.saveWake();
+    return removed;
   }
 
   listWake(): { id: string; target: WakeTarget; last?: string }[] {
@@ -157,14 +190,29 @@ export class EventBus {
 
     // Push into any orchestrator that accepts inbound messages (OpenCode does).
     for (const [id, target] of this.wakeTargets) {
-      void deliverWake(target, enriched).then((r) => {
-        this.lastWake.set(
-          id,
-          r.ok ? `ok${r.status ? " " + r.status : ""} at ${enriched.ts}` : `FAILED: ${r.detail ?? r.status}`,
-        );
-        if (!r.ok) console.error(`[agent-hub] wake target ${id} failed:`, r.detail ?? r.status);
-      });
+      void this.deliver(id, target, enriched);
     }
+  }
+
+  /** Delivered in the background, so a retrying target never holds up the others. */
+  async deliver(id: string, target: WakeTarget, event: AgentEvent): Promise<void> {
+    const r = await deliverWakeWithRetry(target, event, {
+      ...this.retry,
+      onProgress: (msg) => {
+        this.lastWake.set(id, `${msg} (turn event seq ${event.seq})`);
+        console.error(`[agent-hub] wake target ${id}: ${msg}`);
+      },
+      onRediscovered: () => this.saveWake(),
+    });
+    const tries = r.attempts > 1 ? ` after ${r.attempts} attempts` : "";
+    const moved = r.rediscovered ? `, url rediscovered -> ${r.rediscovered}` : "";
+    this.lastWake.set(
+      id,
+      r.ok
+        ? `ok${r.status ? " " + r.status : ""} at ${event.ts}${tries}${moved}`
+        : `FAILED${tries}: ${r.detail ?? r.status}${moved}`,
+    );
+    if (!r.ok) console.error(`[agent-hub] wake target ${id} failed${tries}:`, r.detail ?? r.status);
   }
 
   private waitFor(agentId: string | undefined, timeoutMs: number): Promise<AgentEvent | null> {

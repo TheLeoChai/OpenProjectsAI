@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import path from "node:path";
 import { z } from "zod";
 import { loadConfig } from "./config.js";
 import { AgentRegistry, CHAT_CONFIG_OPTIONS } from "./registry.js";
@@ -37,7 +38,7 @@ function summary(run: AgentRun) {
     state: run.state,
     cwd: run.cwd,
     permission_mode: run.permissionMode,
-    turns: run.turns.length,
+    turns: run.totalTurns,
     created_at: run.createdAt,
     last_activity_at: run.lastActivityAt,
     error: run.error,
@@ -299,8 +300,16 @@ server.registerTool(
     },
   },
   async (args, extra) => {
-    let run = registry.find(args.agent);
+    let run: AgentRun | null = null;
     let created = false;
+    let resumeError: string | undefined;
+    try {
+      run = await registry.findOrResume(args.agent);
+    } catch (e) {
+      // The provider no longer has the session. Starting over beats failing the call,
+      // but the caller must be told the partner has lost its context.
+      resumeError = e instanceof Error ? e.message : String(e);
+    }
 
     if (!run) {
       try {
@@ -345,6 +354,7 @@ server.registerTool(
         agent: args.agent,
         agent_id: run.id,
         created,
+        ...(resumeError ? { resume_failed: resumeError } : {}),
         model: run.model,
         round: (last?.index ?? 0) + 1,
         timed_out: result === null,
@@ -384,7 +394,7 @@ server.registerTool(
   async (args) => {
     let run: AgentRun;
     try {
-      run = registry.get(args.agent_id);
+      run = await registry.resolve(args.agent_id);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -473,7 +483,7 @@ server.registerTool(
   async (args, extra) => {
     let run: AgentRun;
     try {
-      run = registry.get(args.agent_id);
+      run = await registry.resolve(args.agent_id);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -518,7 +528,8 @@ server.registerTool(
     title: "Check agent status",
     description:
       "Report the state of one agent, or of every live agent when agent_id is omitted. States: " +
-      "starting, idle, running, awaiting_permission, completed, failed, stopped.",
+      "starting, idle, running, awaiting_permission, completed, failed, stopped. The list also " +
+      "shows `resumable` agents: known from a previous hub process, reattachable with agent_resume.",
     inputSchema: {
       agent_id: z.string().optional().describe("Agent id or name. Omit to list all live agents."),
     },
@@ -532,10 +543,19 @@ server.registerTool(
         event_bus: bus ? bus.address : null,
         adapter_updates: describeUpdates(),
         agents: registry.list().map(summary),
+        resumable: registry.resumable().map((r) => ({
+          agent_id: r.agent_id,
+          name: r.name,
+          provider: r.provider,
+          session_id: r.session_id,
+          turns: r.turns,
+          updated_at: r.updated_at,
+          stopped: Boolean(r.stopped_at),
+        })),
       });
     }
     try {
-      return json(summary(registry.get(args.agent_id)));
+      return json(summary(await registry.resolve(args.agent_id)));
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -563,7 +583,7 @@ server.registerTool(
   async (args, extra) => {
     let run: AgentRun;
     try {
-      run = registry.get(args.agent_id);
+      run = await registry.resolve(args.agent_id);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -666,7 +686,9 @@ server.registerTool(
       "session as a new message. kind='webhook' POSTs the same payload anywhere else. " +
       "Claude Code has no inbound channel — it can only listen outward, so there use " +
       "Monitor({ws:{url}}) from agent_events instead. action='list' shows registrations and the " +
-      "last delivery result, which is where a misconfigured URL shows up.",
+      "last delivery result, which is where a misconfigured URL shows up. Registrations persist " +
+      "across hub restarts; failed deliveries are retried with backoff (visible in `last_delivery`), " +
+      "and an OpenCode server that restarted on a new port is found again automatically.",
     inputSchema: {
       action: z.enum(["register", "unregister", "list"]).default("list"),
       id: z
@@ -793,6 +815,61 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
+// 10. resume — reattach to a provider session after a hub restart
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "agent_resume",
+  {
+    title: "Resume an agent from its provider session",
+    description:
+      "Reattach to an agent's conversation after the hub restarted or the agent was stopped. " +
+      "Agents are recorded on disk (<state_dir>/agents.json), so any tool given a lost agent's " +
+      "name or id resumes it automatically; this tool is the explicit path, and the only one " +
+      "that brings back an agent removed with agent_stop. Pass `agent` to resume a recorded " +
+      "agent, or `session_id` + `provider` (+ `cwd`) to adopt any provider session id, e.g. " +
+      "one listed under agent_status's `resumable` or in <state_dir>/<agent_id>/latest.json.",
+    inputSchema: {
+      agent: z.string().optional().describe("Name or agent_id of a recorded agent."),
+      session_id: z.string().optional().describe("Provider session id to reattach to directly."),
+      provider: z.string().optional().describe("Provider owning session_id. Defaults to the recorded one, then the default provider."),
+      cwd: z.string().optional().describe("Working directory the session was created in."),
+      name: z.string().optional().describe("Handle for the resumed agent when adopting a raw session_id."),
+    },
+  },
+  async (args) => {
+    try {
+      const live = args.agent ? registry.find(args.agent) : null;
+      if (live) return json({ ...summary(live), note: "Already live; nothing to resume." });
+
+      const record = args.agent ? registry.store.find(args.agent, { includeStopped: true }) : undefined;
+      let run: AgentRun;
+      if (record) {
+        run = await registry.resume(record, {
+          ...(args.cwd ? { cwd: args.cwd } : {}),
+          ...(args.provider ? { provider: args.provider } : {}),
+        });
+      } else if (args.session_id) {
+        run = await registry.spawn({
+          provider: args.provider,
+          cwd: args.cwd,
+          name: args.name ?? args.agent,
+          resumeSessionId: args.session_id,
+        });
+      } else {
+        return fail(
+          args.agent
+            ? `no recorded agent "${args.agent}". Pass session_id + provider to adopt a session directly.`
+            : "pass `agent` (a recorded name or id) or `session_id` (+ provider)",
+        );
+      }
+      return json({ ...summary(run), note: "Resumed. Continue with agent_ask/agent_send as before." });
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Lifecycle / auth / model helpers
 // ---------------------------------------------------------------------------
 server.registerTool(
@@ -804,10 +881,17 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const run = registry.get(args.agent_id);
-      await run.cancel().catch(() => undefined);
-      await registry.remove(run.id);
-      return json({ agent_id: run.id, name: run.name, state: "stopped" });
+      const live = registry.find(args.agent_id);
+      if (live) {
+        await live.cancel().catch(() => undefined);
+        await registry.remove(live.id);
+        return json({ agent_id: live.id, name: live.name, state: "stopped" });
+      }
+      // Lost in a restart: retiring the record is what keeps it from being auto-resumed.
+      const record = registry.store.find(args.agent_id);
+      if (!record) return fail(`unknown agent "${args.agent_id}"`);
+      registry.store.markStopped(record.agent_id);
+      return json({ agent_id: record.agent_id, name: record.name, state: "stopped" });
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -829,7 +913,7 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const run = registry.get(args.agent_id);
+      const run = await registry.resolve(args.agent_id);
       const ok = run.resolvePermission(args.request_id, args.option_id ?? null);
       if (!ok) return fail(`no pending permission request "${args.request_id}" on agent ${run.id}`);
       return json(summary(run));
@@ -856,7 +940,7 @@ server.registerTool(
   async (args) => {
     try {
       if (args.agent_id) {
-        const run = registry.get(args.agent_id);
+        const run = await registry.resolve(args.agent_id);
         return json({
           provider: run.provider,
           agent_info: run.agentInfo,
@@ -867,7 +951,7 @@ server.registerTool(
           capabilities: run.agentCapabilities,
         });
       }
-      const run = await registry.spawn({ provider: args.provider, cwd: args.cwd });
+      const run = await registry.spawn({ provider: args.provider, cwd: args.cwd, ephemeral: true });
       const payload = {
         provider: run.provider,
         agent_info: run.agentInfo,
@@ -904,7 +988,7 @@ server.registerTool(
   async (args) => {
     let run: AgentRun | null = null;
     try {
-      run = await registry.spawn({ provider: args.provider, cwd: args.cwd });
+      run = await registry.spawn({ provider: args.provider, cwd: args.cwd, ephemeral: true });
       if (!args.method_id) {
         const payload = { provider: run.provider, auth_methods: run.authMethods };
         await registry.remove(run.id);
@@ -927,7 +1011,12 @@ server.registerTool(
 async function startBus(): Promise<EventBus | null> {
   if (!config.eventsPort) return null;
   for (let port = config.eventsPort; port < config.eventsPort + 10; port++) {
-    const candidate = new EventBus(port, "127.0.0.1", config.eventsToken);
+    const candidate = new EventBus(
+      port,
+      "127.0.0.1",
+      config.eventsToken,
+      path.join(config.stateDir, "wake-targets.json"),
+    );
     try {
       await candidate.start();
       return candidate;

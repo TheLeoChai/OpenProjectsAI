@@ -65,6 +65,12 @@ export interface StartOptions {
   maxEvents: number;
   name?: string;
   configOptions?: Record<string, string | boolean>;
+  /** Keep a known agent_id, so a resumed agent answers to the id it had before. */
+  id?: string;
+  /** Reattach to this provider session instead of opening a new one. */
+  resumeSessionId?: string;
+  /** Turns already taken in a resumed session, so turn numbering (and turn files) continue. */
+  priorTurns?: number;
 }
 
 export interface SessionConfigOptionInfo {
@@ -89,7 +95,7 @@ export interface TurnEndPayload {
  * waiters that let an orchestrator block until the agent replies.
  */
 export class AgentRun {
-  readonly id = randomUUID();
+  readonly id: string;
   readonly createdAt = new Date().toISOString();
   readonly provider: string;
   readonly cwd: string;
@@ -125,8 +131,11 @@ export class AgentRun {
   private readonly maxEvents: number;
   private waiters: ((r: TurnEndPayload | null) => void)[] = [];
   private activeTurn: Turn | null = null;
+  private readonly priorTurns: number;
 
   constructor(opts: StartOptions) {
+    this.id = opts.id ?? randomUUID();
+    this.priorTurns = opts.priorTurns ?? 0;
     this.provider = opts.provider;
     this.cwd = opts.cwd;
     this.model = opts.model;
@@ -209,12 +218,14 @@ export class AgentRun {
             description: m.description,
           }));
 
-          const session = (await ctx.request(AGENT_METHODS.session_new, {
-            cwd: opts.cwd,
-            mcpServers: (opts.mcpServers ?? []) as never,
-          } as never)) as Record<string, any>;
+          const session = opts.resumeSessionId
+            ? await this.reattach(ctx, opts)
+            : ((await ctx.request(AGENT_METHODS.session_new, {
+                cwd: opts.cwd,
+                mcpServers: (opts.mcpServers ?? []) as never,
+              } as never)) as Record<string, any>);
 
-          this.sessionId = session.sessionId;
+          this.sessionId = opts.resumeSessionId ?? session.sessionId;
           this.configOptions = (session.configOptions ?? []) as SessionConfigOptionInfo[];
 
           // Two shapes in the wild: Codex advertises a `models` block, while the Claude
@@ -233,7 +244,17 @@ export class AgentRun {
             if (modelOption.currentValue) this.model = String(modelOption.currentValue);
           }
 
-          if (opts.model) await this.setModel(opts.model);
+          if (opts.model) {
+            // A resumed session already carries its model; a catalogue that has since moved
+            // on must not make the whole conversation unrecoverable.
+            if (opts.resumeSessionId) {
+              await this.setModel(opts.model).catch((e) =>
+                this.push("config_failed", `model: ${e instanceof Error ? e.message : String(e)}`),
+              );
+            } else {
+              await this.setModel(opts.model);
+            }
+          }
           for (const [configId, value] of Object.entries(opts.configOptions ?? {})) {
             // Providers expose different settings, so skip rather than fail on one the
             // adapter has never heard of — Codex has no `effort` option, for instance,
@@ -249,9 +270,13 @@ export class AgentRun {
           }
 
           this.state = "idle";
-          this.push("session_started", `session ${this.sessionId} on ${this.provider}`, {
-            agentInfo: this.agentInfo,
-          });
+          this.push(
+            opts.resumeSessionId ? "session_resumed" : "session_started",
+            `session ${this.sessionId} on ${this.provider}`,
+            {
+              agentInfo: this.agentInfo,
+            },
+          );
           ready.resolve();
         } catch (e) {
           ready.reject(e);
@@ -266,6 +291,29 @@ export class AgentRun {
       });
 
     await ready.promise;
+  }
+
+  /**
+   * `session/resume` reattaches without replaying history; `session/load` replays it as
+   * session updates. Prefer the quiet one, and use whichever the adapter advertises.
+   */
+  private async reattach(ctx: ClientContext, opts: StartOptions): Promise<Record<string, any>> {
+    const caps = this.agentCapabilities as {
+      loadSession?: boolean;
+      sessionCapabilities?: { resume?: unknown };
+    };
+    const params = {
+      sessionId: opts.resumeSessionId,
+      cwd: opts.cwd,
+      mcpServers: (opts.mcpServers ?? []) as never,
+    };
+    if (caps.sessionCapabilities?.resume) {
+      return ((await ctx.request(AGENT_METHODS.session_resume, params as never)) ?? {}) as Record<string, any>;
+    }
+    if (caps.loadSession) {
+      return ((await ctx.request(AGENT_METHODS.session_load, params as never)) ?? {}) as Record<string, any>;
+    }
+    throw new Error(`provider "${this.provider}" supports neither session/resume nor session/load`);
   }
 
   /** Match a config option by id, or failing that by category (adapters differ). */
@@ -324,7 +372,7 @@ export class AgentRun {
     }
 
     const turn: Turn = {
-      index: this.turns.length,
+      index: this.priorTurns + this.turns.length,
       prompt: text,
       startedAt: new Date().toISOString(),
       text: "",
@@ -383,7 +431,7 @@ export class AgentRun {
       if (outcome === "startedNewTurn") {
         // The agent opened a fresh turn on its own; mirror that locally.
         const turn: Turn = {
-          index: this.turns.length,
+          index: this.priorTurns + this.turns.length,
           prompt: text,
           startedAt: new Date().toISOString(),
           text: "",
@@ -497,6 +545,11 @@ export class AgentRun {
     return true;
   }
 
+  /** Turns across the whole provider session, including those before a resume. */
+  get totalTurns(): number {
+    return this.priorTurns + this.turns.length;
+  }
+
   get dropped(): number {
     return this.droppedEvents;
   }
@@ -521,7 +574,7 @@ export class AgentRun {
     this.events.push({
       seq: this.seq++,
       ts: this.lastActivityAt,
-      turn: this.activeTurn?.index ?? this.turns.length - 1,
+      turn: this.activeTurn?.index ?? this.priorTurns + this.turns.length - 1,
       kind,
       text,
       raw,

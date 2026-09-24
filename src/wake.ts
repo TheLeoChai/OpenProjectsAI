@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { AgentEvent } from "./events.js";
 
 /**
@@ -66,7 +65,7 @@ export async function deliverWake(target: WakeTarget, event: AgentEvent): Promis
     if (!target.sessionId) return { ok: false, detail: "opencode target has no session_id" };
     url = `${target.url.replace(/\/$/, "")}/session/${encodeURIComponent(target.sessionId)}/prompt_async`;
     body = {
-      messageID: randomUUID(),
+      // OpenCode generates its own prefixed message ID when this optional field is omitted.
       ...(target.agent ? { agent: target.agent } : {}),
       ...(target.model ? { model: target.model } : {}),
       parts: [{ type: "text", text: renderPrompt(event) }],
@@ -86,4 +85,146 @@ export async function deliverWake(target: WakeTarget, event: AgentEvent): Promis
   } catch (e) {
     return { ok: false, detail: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/**
+ * Listening TCP ports owned by `opencode` processes on this machine. `opencode serve`
+ * picks a new port on every restart, and a wake target pinned to the old one fails
+ * with "fetch failed" forever. Linux-only: reads /proc, and answers [] elsewhere.
+ */
+export async function discoverOpenCodePorts(): Promise<number[]> {
+  const fs = await import("node:fs/promises");
+  let pids: string[];
+  try {
+    pids = (await fs.readdir("/proc")).filter((d) => /^\d+$/.test(d));
+  } catch {
+    return [];
+  }
+
+  const inodes = new Set<string>();
+  for (const pid of pids) {
+    try {
+      const argv = (await fs.readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0");
+      if (!argv.some((a) => /(^|[\/\\])opencode(\.exe|\.js)?$/.test(a) || a === "opencode")) continue;
+      for (const fd of await fs.readdir(`/proc/${pid}/fd`)) {
+        const link = await fs.readlink(`/proc/${pid}/fd/${fd}`).catch(() => "");
+        const m = /^socket:\[(\d+)\]$/.exec(link);
+        if (m) inodes.add(m[1]);
+      }
+    } catch {
+      // Process exited mid-scan, or belongs to another user.
+    }
+  }
+  if (!inodes.size) return [];
+
+  const ports = new Set<number>();
+  for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    const text = await fs.readFile(table, "utf8").catch(() => "");
+    for (const line of text.split("\n").slice(1)) {
+      const cols = line.trim().split(/\s+/);
+      // st 0A = LISTEN; inode is column 10.
+      if (cols.length < 10 || cols[3] !== "0A" || !inodes.has(cols[9])) continue;
+      ports.add(parseInt(cols[1].split(":").pop()!, 16));
+    }
+  }
+  return [...ports].sort((a, b) => a - b);
+}
+
+/** Candidate base URLs for a moved OpenCode server: same host, each port OpenCode listens on. */
+export async function discoverOpenCodeUrls(target: WakeTarget): Promise<string[]> {
+  const base = new URL(target.url);
+  return (await discoverOpenCodePorts()).map((p) => `${base.protocol}//${base.hostname}:${p}`);
+}
+
+/**
+ * Only an OpenCode instance that actually holds the session counts as the moved
+ * server — a second, unrelated `opencode serve` must not start receiving wake-ups.
+ */
+async function holdsSession(base: string, target: WakeTarget): Promise<boolean> {
+  const headers: Record<string, string> = {};
+  if (target.token) headers.authorization = `Bearer ${target.token}`;
+  try {
+    const res = await fetch(`${base}/session/${encodeURIComponent(target.sessionId ?? "")}`, {
+      headers,
+      signal: AbortSignal.timeout(3000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export interface RetryOptions {
+  /** Total delivery attempts, first included. */
+  attempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  /** Finds where a vanished OpenCode server went. Defaults to scanning local processes. */
+  discover?: (target: WakeTarget) => Promise<string[]>;
+  /** Progress lines — each retry and re-discovery — so a failing target is visible while it retries. */
+  onProgress?: (message: string) => void;
+  /** Called when the target's URL was rewritten, so the change can be persisted. */
+  onRediscovered?: (from: string, to: string) => void;
+}
+
+export interface RetryResult extends WakeResult {
+  attempts: number;
+  rediscovered?: string;
+}
+
+/** Connection failures and server-side trouble can clear up; a 4xx means the request itself is wrong. */
+function retryable(r: WakeResult): boolean {
+  return r.status === undefined || r.status === 408 || r.status === 429 || r.status >= 500;
+}
+
+/**
+ * `deliverWake` with exponential backoff, and — for OpenCode targets whose server has
+ * stopped answering — a re-discovery of the port it restarted on. The target is
+ * updated in place, so later deliveries go straight to the new address.
+ */
+export async function deliverWakeWithRetry(
+  target: WakeTarget,
+  event: AgentEvent,
+  opts: RetryOptions = {},
+): Promise<RetryResult> {
+  const attempts = Math.max(1, opts.attempts ?? 5);
+  const base = opts.baseDelayMs ?? 1000;
+  const cap = opts.maxDelayMs ?? 30_000;
+  const discover = opts.discover ?? discoverOpenCodeUrls;
+  let rediscovered: string | undefined;
+  let triedDiscovery = false;
+
+  let result: WakeResult = { ok: false };
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    result = await deliverWake(target, event);
+    if (result.ok) return { ...result, attempts: attempt, rediscovered };
+    if (!retryable(result)) return { ...result, attempts: attempt, rediscovered };
+
+    // A refused connection is the signature of a restarted server, not a busy one.
+    if (target.kind === "opencode" && result.status === undefined && target.sessionId && !triedDiscovery) {
+      triedDiscovery = true;
+      const current = target.url.replace(/\/$/, "");
+      for (const candidate of await discover(target).catch(() => [])) {
+        if (candidate.replace(/\/$/, "") === current) continue;
+        if (!(await holdsSession(candidate, target))) continue;
+        opts.onProgress?.(`rediscovered OpenCode server: ${current} -> ${candidate}`);
+        target.url = candidate;
+        rediscovered = candidate;
+        opts.onRediscovered?.(current, candidate);
+        break;
+      }
+      if (rediscovered) {
+        result = await deliverWake(target, event);
+        if (result.ok || !retryable(result)) return { ...result, attempts: attempt + 1, rediscovered };
+      }
+    }
+
+    if (attempt === attempts) break;
+    const delay = Math.min(cap, base * 2 ** (attempt - 1));
+    opts.onProgress?.(
+      `RETRYING (attempt ${attempt + 1}/${attempts} in ${delay}ms): ${result.detail ?? result.status}`,
+    );
+    await new Promise((r) => setTimeout(r, delay));
+  }
+  return { ...result, attempts, rediscovered };
 }

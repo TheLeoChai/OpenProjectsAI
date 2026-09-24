@@ -420,7 +420,8 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
 | `agent_status` | State of one agent, or all of them. |
-| `agent_stop` | Cancel, close the session, kill the adapter process. |
+| `agent_stop` | Cancel, close the session, kill the adapter process. The agent is retired: it is not auto-resumed later. |
+| `agent_resume` | Reattach to an agent's provider session after a hub restart or `agent_stop` — by `agent` name/id, or by raw `session_id` + `provider`. |
 | `agent_permission` | Answer a parked tool-call permission request. |
 | `agent_models` | A provider's models, reasoning variants, auth methods and capabilities. |
 | `agent_auth` | Run a provider's authenticate flow. |
@@ -564,6 +565,13 @@ polling.
 
 `agent_wake(action: "list")` shows each registration and its **last delivery result** — a wrong URL
 or a stale session id shows up there rather than failing silently. `action: "unregister"` stops it.
+
+Registrations are saved to `<stateDir>/wake-targets.json` and survive a hub restart. A failed
+delivery is retried with exponential backoff (1s, 2s, 4s, 8s; the current `RETRYING (attempt n/5 …)`
+line is what `last_delivery` shows meanwhile). A 4xx is not retried — the request itself is wrong.
+When the OpenCode server stops answering, the hub looks for the port it restarted on (Linux: the
+listening sockets of local `opencode` processes), adopts the one that holds the registered session,
+and rewrites the saved URL.
 `only_agent_id` narrows a target to one agent, and `kind: "webhook"` POSTs the same payload
 anywhere else.
 
@@ -721,6 +729,10 @@ node test/debate.mjs   # multi-round agent_ask + websocket push + long-poll + in
 node test/panel.mjs    # cross-provider: a Codex agent and a Claude agent argue opposite sides
 ```
 
+`npm test` runs the token-free unit suites (`test/*.test.mjs`) against `dist/`: registry
+persistence and resume across a restart (using a fake ACP adapter in `test/fixtures/`), wake retry,
+backoff, OpenCode port re-discovery and persisted wake targets.
+
 Each prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
 spawns the `claude` provider as well as `codex`.
 
@@ -808,15 +820,19 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
 
 ## Limits and known gaps
 
-- **Agents live in the server process.** Restarting Claude Code drops them. Transcripts survive in
-  `~/.agent-hub/runs/`, and ACP exposes `session/resume`, but reattaching is not wired up.
+- **Agents' adapter processes live in the server process**, so a restart kills them. The registry
+  itself is saved in `<stateDir>/agents.json` (agent id, name, provider, provider session id, cwd,
+  settings), and the next reference to a lost agent reattaches via ACP `session/resume` (or
+  `session/load`) under the same `agent_id`. The provider keeps the conversation, but the hub's
+  in-memory transcript starts fresh — earlier turns are in `~/.agent-hub/runs/<agent_id>/`.
 - **Agents cannot talk to each other.** The topology is a star and the orchestrator relays every
   turn. Codex accepts MCP servers over HTTP only, and this server is stdio, so peer-to-peer would
   need an MCP-over-HTTP endpoint. Deliberately unbuilt: peer calls introduce cycles, reentrancy and
   unclear transcript ownership, and the relay cost has not been measured.
 - **`agent_wake` needs a session id you supply.** The server cannot discover which OpenCode
   session is asking, so a wrong or stale id fails silently at OpenCode's end — check
-  `agent_wake(action: "list")`, which records the last delivery result.
+  `agent_wake(action: "list")`, which records the last delivery result. Port re-discovery after an
+  OpenCode restart is Linux-only; elsewhere re-register with the new URL.
 - **Agents cannot ask the orchestrator questions.** The only inbound channel is tool-permission
   requests, and most agents only raise those for escalated actions. ACP defines `elicitation/create`
   for this, but the adapters do not appear to use it.
@@ -831,8 +847,6 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
 - **Long blocking calls depend on the client honouring progress notifications.** See the 60-second
   entry under [Troubleshooting](#troubleshooting). Background dispatch plus a wake-up avoids the
   question entirely.
-- **Agents do not survive a restart of the server**, and there is no persistence of the registry
-  itself — only of the per-turn transcripts under `~/.agent-hub/runs/`.
 
 ---
 

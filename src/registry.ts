@@ -1,6 +1,8 @@
+import path from "node:path";
 import { AgentRun, type StartOptions } from "./agent-run.js";
 import { publishTurnEnd } from "./hooks.js";
 import type { EventBus } from "./events.js";
+import { AgentStore, type AgentRecord } from "./store.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 
 export interface DispatchOptions {
@@ -11,6 +13,12 @@ export interface DispatchOptions {
   permissionMode?: PermissionMode;
   mcpServers?: unknown[];
   configOptions?: Record<string, string | boolean>;
+  /** Reattach to an existing provider session rather than opening a new one. */
+  resumeSessionId?: string;
+  id?: string;
+  priorTurns?: number;
+  /** Throwaway sessions (model listing, auth) that nothing will ever want to resume. */
+  ephemeral?: boolean;
 }
 
 /**
@@ -23,14 +31,22 @@ export const CHAT_CONFIG_OPTIONS: Record<string, string | boolean> = {
   collaboration_mode: "plan",
 };
 
-/** Process-wide table of live agent conversations, keyed by agent_id. */
+/**
+ * Process-wide table of agent conversations, keyed by agent_id. Live runs are held in
+ * memory; every run is also recorded in an on-disk store so that after a hub restart a
+ * reference to it resumes the provider session instead of failing as "unknown agent".
+ */
 export class AgentRegistry {
   private agents = new Map<string, AgentRun>();
+  private resuming = new Map<string, Promise<AgentRun>>();
+  readonly store: AgentStore;
 
   constructor(
     private config: HubConfig,
     private bus: EventBus | null = null,
-  ) {}
+  ) {
+    this.store = new AgentStore(path.join(config.stateDir, "agents.json"));
+  }
 
   setBus(bus: EventBus | null): void {
     this.bus = bus;
@@ -38,6 +54,11 @@ export class AgentRegistry {
 
   list(): AgentRun[] {
     return [...this.agents.values()];
+  }
+
+  /** Stored agents with no live run in this process — what a restart left behind. */
+  resumable(): AgentRecord[] {
+    return this.store.list().filter((r) => !this.agents.has(r.agent_id));
   }
 
   /**
@@ -60,7 +81,14 @@ export class AgentRegistry {
     }
 
     const known = this.list().map((a) => (a.name ? `${a.name} (${a.id})` : a.id));
-    throw new Error(`unknown agent "${ref}". Live agents: ${known.join(", ") || "(none)"}`);
+    const label = (r: AgentRecord) => (r.name ? `${r.name} (${r.agent_id})` : r.agent_id);
+    const stopped = this.store.find(ref, { includeStopped: true });
+    const stored = this.resumable().filter((r) => !r.stopped_at).map(label);
+    throw new Error(
+      `unknown agent "${ref}". Live agents: ${known.join(", ") || "(none)"}` +
+        (stopped?.stopped_at ? `. ${label(stopped)} was stopped; agent_resume brings it back` : "") +
+        (stored.length ? `. Resumable with agent_resume: ${stored.join(", ")}` : ""),
+    );
   }
 
   find(ref: string): AgentRun | null {
@@ -68,6 +96,63 @@ export class AgentRegistry {
       return this.get(ref);
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * `get`, but an agent that only exists in the store — because the hub restarted
+   * under it — is resumed transparently. Agents removed with agent_stop are not.
+   */
+  async resolve(ref: string): Promise<AgentRun> {
+    const live = this.find(ref);
+    if (live) return live;
+    const record = this.store.find(ref);
+    if (!record) return this.get(ref);
+    return this.resume(record);
+  }
+
+  /** Live-or-resumed lookup that answers null when there is nothing to find. */
+  async findOrResume(ref: string): Promise<AgentRun | null> {
+    const live = this.find(ref);
+    if (live) return live;
+    const record = this.store.find(ref);
+    return record ? this.resume(record) : null;
+  }
+
+  /** Reattach to a stored agent's provider session under its original agent_id. */
+  async resume(record: AgentRecord, overrides: Partial<DispatchOptions> = {}): Promise<AgentRun> {
+    const live = this.agents.get(record.agent_id);
+    if (live && live.state !== "stopped" && live.state !== "failed") return live;
+
+    // Two tool calls arriving together for the same lost agent must share one adapter.
+    const pending = this.resuming.get(record.agent_id);
+    if (pending) return pending;
+
+    const attempt = (async () => {
+      if (live) await this.remove(live.id).catch(() => undefined);
+      return this.spawn({
+        provider: record.provider,
+        model: record.model,
+        cwd: record.cwd,
+        name: record.name,
+        permissionMode: record.permission_mode,
+        configOptions: record.config_options,
+        ...overrides,
+        id: record.agent_id,
+        resumeSessionId: record.session_id,
+        priorTurns: overrides.priorTurns ?? record.turns,
+      });
+    })();
+    this.resuming.set(record.agent_id, attempt);
+    try {
+      return await attempt;
+    } catch (e) {
+      throw new Error(
+        `could not resume agent ${record.name ?? record.agent_id} (session ${record.session_id}): ` +
+          (e instanceof Error ? e.message : String(e)),
+      );
+    } finally {
+      this.resuming.delete(record.agent_id);
     }
   }
 
@@ -94,10 +179,32 @@ export class AgentRegistry {
       maxEvents: this.config.maxEvents,
       name: opts.name,
       configOptions: opts.configOptions,
+      id: opts.id,
+      resumeSessionId: opts.resumeSessionId,
+      priorTurns: opts.priorTurns,
     };
 
     const run = new AgentRun(start);
+    const createdAt = this.store.find(run.id, { includeStopped: true })?.created_at ?? run.createdAt;
+    const persist = () => {
+      if (opts.ephemeral) return;
+      this.store.upsert({
+        agent_id: run.id,
+        name: run.name,
+        provider: run.provider,
+        model: run.model,
+        session_id: run.sessionId,
+        cwd: run.cwd,
+        permission_mode: run.permissionMode,
+        config_options: opts.configOptions,
+        created_at: createdAt,
+        updated_at: new Date().toISOString(),
+        turns: run.totalTurns,
+      });
+    };
+
     run.onTurnEnd = (payload) => {
+      persist();
       const meta = {
         provider: run.provider,
         model: run.model,
@@ -127,15 +234,22 @@ export class AgentRegistry {
     }
 
     this.agents.set(run.id, run);
+    persist();
     return run;
   }
 
+  /** Deliberate removal: the agent is also retired from the store, so it stays gone. */
   async remove(ref: string): Promise<void> {
     const run = this.get(ref);
     await run.stop();
     this.agents.delete(run.id);
+    this.store.markStopped(run.id);
   }
 
+  /**
+   * Process exit. Deliberately leaves the store untouched — these agents were not
+   * stopped by anyone, and the next hub process should be able to pick them up.
+   */
   async shutdown(): Promise<void> {
     await Promise.allSettled(this.list().map((a) => a.stop()));
     this.agents.clear();
