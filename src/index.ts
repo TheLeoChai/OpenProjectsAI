@@ -687,8 +687,10 @@ server.registerTool(
       "Claude Code has no inbound channel — it can only listen outward, so there use " +
       "Monitor({ws:{url}}) from agent_events instead. action='list' shows registrations and the " +
       "last delivery result, which is where a misconfigured URL shows up. Registrations persist " +
-      "across hub restarts; failed deliveries are retried with backoff (visible in `last_delivery`), " +
-      "and an OpenCode server that restarted on a new port is found again automatically.",
+      "across hub restarts and are shared by every hub using the same state directory. A failed " +
+      "delivery is retried with backoff, then queued on disk and retried until it lands (see " +
+      "`last_delivery` and `queued`), and an OpenCode server that restarted on a new port is found " +
+      "again automatically — on the next turn end and at hub startup.",
     inputSchema: {
       action: z.enum(["register", "unregister", "list"]).default("list"),
       id: z
@@ -722,6 +724,7 @@ server.registerTool(
           only_agent_id: t.target.onlyAgentId,
           registered_at: t.target.registeredAt,
           last_delivery: t.last ?? "(nothing delivered yet)",
+          queued: t.queued,
         })),
       });
     }

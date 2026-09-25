@@ -154,6 +154,33 @@ async function holdsSession(base: string, target: WakeTarget): Promise<boolean> 
   }
 }
 
+/**
+ * Point a target at the OpenCode server that currently holds its session, when the one
+ * it was registered against has gone. Returns the new base URL, or undefined if the
+ * target is already reachable (or nothing on this machine holds the session).
+ *
+ * Called both when a delivery failed and at hub startup, so a registration that was
+ * persisted against a now-dead port is repaired before the next turn ends rather than
+ * after it has already failed once.
+ */
+export async function reattachTarget(
+  target: WakeTarget,
+  opts: { discover?: (t: WakeTarget) => Promise<string[]>; verifyCurrent?: boolean } = {},
+): Promise<string | undefined> {
+  if (target.kind !== "opencode" || !target.sessionId) return undefined;
+  const current = target.url.replace(/\/$/, "");
+  if (opts.verifyCurrent && (await holdsSession(current, target))) return undefined;
+
+  const discover = opts.discover ?? discoverOpenCodeUrls;
+  for (const candidate of await discover(target).catch(() => [])) {
+    if (candidate.replace(/\/$/, "") === current) continue;
+    if (!(await holdsSession(candidate, target))) continue;
+    target.url = candidate;
+    return candidate;
+  }
+  return undefined;
+}
+
 export interface RetryOptions {
   /** Total delivery attempts, first included. */
   attempts?: number;
@@ -204,14 +231,11 @@ export async function deliverWakeWithRetry(
     if (target.kind === "opencode" && result.status === undefined && target.sessionId && !triedDiscovery) {
       triedDiscovery = true;
       const current = target.url.replace(/\/$/, "");
-      for (const candidate of await discover(target).catch(() => [])) {
-        if (candidate.replace(/\/$/, "") === current) continue;
-        if (!(await holdsSession(candidate, target))) continue;
-        opts.onProgress?.(`rediscovered OpenCode server: ${current} -> ${candidate}`);
-        target.url = candidate;
-        rediscovered = candidate;
-        opts.onRediscovered?.(current, candidate);
-        break;
+      const moved = await reattachTarget(target, { discover });
+      if (moved) {
+        opts.onProgress?.(`rediscovered OpenCode server: ${current} -> ${moved}`);
+        rediscovered = moved;
+        opts.onRediscovered?.(current, moved);
       }
       if (rediscovered) {
         result = await deliverWake(target, event);

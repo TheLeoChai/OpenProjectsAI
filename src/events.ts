@@ -2,7 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
-import { deliverWakeWithRetry, type RetryOptions, type WakeTarget } from "./wake.js";
+import { deliverWakeWithRetry, reattachTarget, type RetryOptions, type WakeTarget } from "./wake.js";
 
 export interface AgentEvent {
   type: string;
@@ -14,6 +14,39 @@ interface Waiter {
   agentId?: string;
   resolve: (e: AgentEvent | null) => void;
   timer: NodeJS.Timeout;
+}
+
+/**
+ * A turn-end waiting for another try. `owner` is the hub that queued it: while that
+ * process is alive it owns the retry, so hubs sharing a state directory cannot each
+ * deliver the same wake. When the owner is gone, whoever finds the queue adopts it —
+ * that is what makes a wake queued by a hub that then died still arrive.
+ */
+interface QueuedWake {
+  event: AgentEvent;
+  owner: number;
+  queuedAt: string;
+}
+
+/** A registration plus everything about it worth surviving a restart. */
+interface WakeEntry {
+  target: WakeTarget;
+  /** Last delivery outcome, so agent_wake can report failures. */
+  last?: string;
+  /** Turn-ends that could not be delivered yet. Retried until they land. */
+  pending: QueuedWake[];
+}
+
+export interface WakeOptions extends RetryOptions {
+  /** How often queued deliveries are retried. */
+  queueIntervalMs?: number;
+  /** Cap on queued events per target; the oldest are dropped past it. */
+  maxQueued?: number;
+}
+
+interface WakeFile {
+  version?: number;
+  targets?: Record<string, WakeEntry>;
 }
 
 /**
@@ -44,9 +77,9 @@ export class EventBus {
   private sseClients = new Set<http.ServerResponse>();
   private recent: AgentEvent[] = [];
   private seq = 0;
-  private wakeTargets = new Map<string, WakeTarget>();
-  /** Last delivery outcome per target, so agent_wake can report failures. */
-  private lastWake = new Map<string, string>();
+  private wakeEntries = new Map<string, WakeEntry>();
+  private queueTimer: NodeJS.Timeout | null = null;
+  private flushing: Promise<void> | null = null;
 
   constructor(
     private readonly port: number,
@@ -55,27 +88,66 @@ export class EventBus {
     /**
      * Where wake registrations are kept. They describe the orchestrator, not this
      * process, so they have to outlive a hub restart like the agents do.
+     *
+     * Several hubs can share one state directory (one per MCP client), so the file —
+     * not this process's memory — is the source of truth: every read re-reads it and
+     * every write merges into what is already there. A whole-map overwrite used to let
+     * one hub's registration silently erase another's.
      */
     private readonly wakeFile?: string,
-    private readonly retry: RetryOptions = {},
+    private readonly wakeOptions: WakeOptions = {},
   ) {
-    if (!wakeFile) return;
-    try {
-      const raw = JSON.parse(fs.readFileSync(wakeFile, "utf8")) as Record<string, WakeTarget>;
-      for (const [id, target] of Object.entries(raw)) this.wakeTargets.set(id, target);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        console.error(`[agent-hub] ignoring unreadable wake targets ${wakeFile}:`, e);
-      }
-    }
+    this.reloadWake();
   }
 
-  private saveWake(): void {
+  /** Re-read the shared file, so targets another hub registered are honoured here too. */
+  private reloadWake(): void {
+    if (!this.wakeFile) return;
+    this.wakeEntries = this.readWake();
+  }
+
+  private readWake(): Map<string, WakeEntry> {
+    const entries = new Map<string, WakeEntry>();
+    if (!this.wakeFile) return entries;
+    let raw: WakeFile | Record<string, WakeTarget>;
+    try {
+      raw = JSON.parse(fs.readFileSync(this.wakeFile, "utf8")) as WakeFile;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        // Keep the damaged file instead of overwriting it on the next save: losing a
+        // registration without a trace is the failure this whole file exists to avoid.
+        const kept = `${this.wakeFile}.corrupt`;
+        fs.rename(this.wakeFile, kept, () => undefined);
+        console.error(`[agent-hub] unreadable wake targets, moved to ${kept}:`, e);
+      }
+      return entries;
+    }
+    const targets = (raw as WakeFile).version
+      ? ((raw as WakeFile).targets ?? {})
+      : // v1 wrote a bare id -> target map.
+        Object.fromEntries(
+          Object.entries(raw as Record<string, WakeTarget>).map(([id, t]) => [id, { target: t, pending: [] }]),
+        );
+    for (const [id, entry] of Object.entries(targets)) {
+      if (entry?.target?.url) entries.set(id, { ...entry, pending: entry.pending ?? [] });
+    }
+    return entries;
+  }
+
+  /**
+   * Apply a change to the shared file under a read-modify-write, so concurrent hubs
+   * keep each other's registrations. `mutate` sees the on-disk state and returns it.
+   */
+  private editWake(mutate: (entries: Map<string, WakeEntry>) => void): void {
+    const entries = this.wakeFile ? this.readWake() : this.wakeEntries;
+    mutate(entries);
+    this.wakeEntries = entries;
     if (!this.wakeFile) return;
     try {
       fs.mkdirSync(path.dirname(this.wakeFile), { recursive: true });
+      const body: WakeFile = { version: 2, targets: Object.fromEntries(entries) };
       const tmp = `${this.wakeFile}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.wakeTargets), null, 2));
+      fs.writeFileSync(tmp, JSON.stringify(body, null, 2));
       fs.renameSync(tmp, this.wakeFile);
     } catch (e) {
       console.error(`[agent-hub] could not persist wake targets ${this.wakeFile}:`, e);
@@ -121,9 +193,20 @@ export class EventBus {
         resolve();
       });
     });
+
+    // Repair and drain persisted registrations in the background: startup must not
+    // wait on an OpenCode server that may be gone.
+    void this.recoverWake().catch((e) => console.error("[agent-hub] wake recovery failed:", e));
+    const every = this.wakeOptions.queueIntervalMs ?? 60_000;
+    this.queueTimer = setInterval(() => {
+      void this.flushQueued().catch(() => undefined);
+    }, every);
+    this.queueTimer.unref();
   }
 
   async stop(): Promise<void> {
+    if (this.queueTimer) clearInterval(this.queueTimer);
+    this.queueTimer = null;
     for (const w of this.waiters) {
       clearTimeout(w.timer);
       w.resolve(null);
@@ -140,24 +223,77 @@ export class EventBus {
   }
 
   registerWake(id: string, target: WakeTarget): void {
-    this.wakeTargets.set(id, target);
-    this.lastWake.delete(id);
-    this.saveWake();
+    this.editWake((entries) => entries.set(id, { target, pending: [] }));
   }
 
   unregisterWake(id: string): boolean {
-    this.lastWake.delete(id);
-    const removed = this.wakeTargets.delete(id);
-    if (removed) this.saveWake();
+    let removed = false;
+    this.editWake((entries) => {
+      removed = entries.delete(id);
+    });
     return removed;
   }
 
-  listWake(): { id: string; target: WakeTarget; last?: string }[] {
-    return [...this.wakeTargets.entries()].map(([id, target]) => ({
+  listWake(): { id: string; target: WakeTarget; last?: string; queued: number }[] {
+    this.reloadWake();
+    return [...this.wakeEntries.entries()].map(([id, e]) => ({
       id,
-      target,
-      last: this.lastWake.get(id),
+      target: e.target,
+      last: e.last,
+      queued: e.pending.length,
     }));
+  }
+
+  /**
+   * Bring persisted registrations back in line with reality after a restart: an OpenCode
+   * server that came back on a different port is found again, and anything that was still
+   * queued when the hub died is delivered now. Called on start; safe to call again.
+   */
+  async recoverWake(): Promise<void> {
+    this.reloadWake();
+    for (const [id, entry] of this.wakeEntries) {
+      const from = entry.target.url;
+      const moved = await reattachTarget(entry.target, {
+        discover: this.wakeOptions.discover,
+        verifyCurrent: true,
+      }).catch(() => undefined);
+      if (!moved) continue;
+      console.error(`[agent-hub] wake target ${id}: OpenCode moved ${from} -> ${moved}`);
+      this.editWake((entries) => {
+        const live = entries.get(id);
+        if (live) live.target = { ...live.target, url: moved };
+      });
+    }
+    await this.flushQueued();
+  }
+
+  /** Retry everything that failed to land, oldest first. One flush at a time, so a wake is sent once. */
+  async flushQueued(): Promise<void> {
+    if (this.flushing) return this.flushing;
+    this.flushing = (async () => {
+      this.reloadWake();
+      for (const [id, entry] of [...this.wakeEntries]) {
+        const mine = entry.pending.filter((q) => q.owner === process.pid || EventBus.orphaned(q.owner));
+        if (mine.length !== entry.pending.length || mine.some((q) => q.owner !== process.pid)) {
+          // Adopt the dead hub's queue so no other live hub picks it up as well.
+          this.editWake((entries) => {
+            const live = entries.get(id);
+            if (live) {
+              for (const q of live.pending) {
+                if (EventBus.orphaned(q.owner)) q.owner = process.pid;
+              }
+            }
+          });
+        }
+        for (const q of mine) {
+          const ok = await this.deliver(id, entry.target, q.event, { queued: true });
+          if (!ok) break; // Still unreachable; keep the rest queued in order.
+        }
+      }
+    })().finally(() => {
+      this.flushing = null;
+    });
+    return this.flushing;
   }
 
   /** Fan an event out to every listening transport. */
@@ -189,30 +325,86 @@ export class EventBus {
     }
 
     // Push into any orchestrator that accepts inbound messages (OpenCode does).
-    for (const [id, target] of this.wakeTargets) {
-      void this.deliver(id, target, enriched);
+    this.reloadWake();
+    for (const [id, entry] of this.wakeEntries) {
+      void this.deliver(id, entry.target, enriched);
     }
   }
 
-  /** Delivered in the background, so a retrying target never holds up the others. */
-  async deliver(id: string, target: WakeTarget, event: AgentEvent): Promise<void> {
+  /** Same event twice — once from the live publish, once off the queue — must not wake twice. */
+  private static same(a: AgentEvent, b: AgentEvent): boolean {
+    if (a.seq !== undefined && b.seq !== undefined) return a.seq === b.seq;
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+
+  /** Has the hub that queued this wake gone away, leaving its queue to us? */
+  private static orphaned(owner: number): boolean {
+    if (owner === process.pid) return false;
+    try {
+      process.kill(owner, 0);
+      return false;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException)?.code !== "EPERM";
+    }
+  }
+
+  /**
+   * Delivered in the background, so a retrying target never holds up the others.
+   * A turn-end that cannot be delivered is queued on disk and retried later rather
+   * than dropped — a missed wake leaves the orchestrator waiting forever.
+   */
+  async deliver(
+    id: string,
+    target: WakeTarget,
+    event: AgentEvent,
+    opts: { queued?: boolean } = {},
+  ): Promise<boolean> {
+    // Queued before the first attempt, not after the last one: a hub that is restarted
+    // while a delivery is still retrying would otherwise take the turn-end down with it.
+    if (!opts.queued) {
+      this.editWake((entries) => {
+        const live = entries.get(id);
+        if (!live) return;
+        live.pending.push({ event, owner: process.pid, queuedAt: new Date().toISOString() });
+        const cap = this.wakeOptions.maxQueued ?? 50;
+        if (live.pending.length > cap) live.pending.splice(0, live.pending.length - cap);
+      });
+    }
+
+    const note = (text: string) =>
+      this.editWake((entries) => {
+        const live = entries.get(id);
+        if (live) live.last = text;
+      });
+
     const r = await deliverWakeWithRetry(target, event, {
-      ...this.retry,
+      ...this.wakeOptions,
       onProgress: (msg) => {
-        this.lastWake.set(id, `${msg} (turn event seq ${event.seq})`);
+        note(`${msg} (turn event seq ${event.seq})`);
         console.error(`[agent-hub] wake target ${id}: ${msg}`);
       },
-      onRediscovered: () => this.saveWake(),
+      onRediscovered: (_from, to) =>
+        this.editWake((entries) => {
+          const live = entries.get(id);
+          if (live) live.target = { ...live.target, url: to };
+        }),
     });
+
     const tries = r.attempts > 1 ? ` after ${r.attempts} attempts` : "";
     const moved = r.rediscovered ? `, url rediscovered -> ${r.rediscovered}` : "";
-    this.lastWake.set(
-      id,
-      r.ok
-        ? `ok${r.status ? " " + r.status : ""} at ${event.ts}${tries}${moved}`
-        : `FAILED${tries}: ${r.detail ?? r.status}${moved}`,
-    );
+    const queueSize = (n: number) => (n ? `, ${n} queued for retry` : "");
+
+    this.editWake((entries) => {
+      const live = entries.get(id);
+      if (!live) return; // Unregistered while this delivery was in flight.
+      if (r.ok) live.pending = live.pending.filter((q) => !EventBus.same(q.event, event));
+      live.last = r.ok
+        ? `ok${r.status ? " " + r.status : ""} at ${event.ts}${tries}${moved}${queueSize(live.pending.length)}`
+        : `FAILED${tries}: ${r.detail ?? r.status}${moved}${queueSize(live.pending.length)}`;
+    });
+
     if (!r.ok) console.error(`[agent-hub] wake target ${id} failed${tries}:`, r.detail ?? r.status);
+    return r.ok;
   }
 
   private waitFor(agentId: string | undefined, timeoutMs: number): Promise<AgentEvent | null> {

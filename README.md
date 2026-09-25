@@ -566,12 +566,21 @@ polling.
 `agent_wake(action: "list")` shows each registration and its **last delivery result** — a wrong URL
 or a stale session id shows up there rather than failing silently. `action: "unregister"` stops it.
 
-Registrations are saved to `<stateDir>/wake-targets.json` and survive a hub restart. A failed
-delivery is retried with exponential backoff (1s, 2s, 4s, 8s; the current `RETRYING (attempt n/5 …)`
-line is what `last_delivery` shows meanwhile). A 4xx is not retried — the request itself is wrong.
+Registrations are saved to `<stateDir>/wake-targets.json` and survive a hub restart. That file is
+shared by every hub started against the same state directory, and each of them re-reads it before
+use, so one hub can no longer overwrite another's registrations.
+
+A failed delivery is retried with exponential backoff (1s, 2s, 4s, 8s; the current
+`RETRYING (attempt n/5 …)` line is what `last_delivery` shows meanwhile). A 4xx is not retried — the
+request itself is wrong. A turn end is written to the target's on-disk queue *before* the first
+attempt and removed only once it lands, so a hub that is killed mid-retry does not take the wake
+with it: the next hub delivers it. `agent_wake(action: "list")` reports the backlog as `queued`.
+
 When the OpenCode server stops answering, the hub looks for the port it restarted on (Linux: the
 listening sockets of local `opencode` processes), adopts the one that holds the registered session,
-and rewrites the saved URL.
+and rewrites the saved URL. That also happens at hub startup, so a registration saved against a
+port OpenCode has since abandoned is repaired before the next turn ends rather than after it has
+already failed.
 `only_agent_id` narrows a target to one agent, and `kind: "webhook"` POSTs the same payload
 anywhere else.
 
