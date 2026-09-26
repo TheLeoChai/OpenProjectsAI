@@ -61,6 +61,8 @@ export interface StartOptions {
   cwd: string;
   model?: string;
   mcpServers?: unknown[];
+  /** This agent was given the hub's own tools and may orchestrate agents of its own. */
+  orchestration?: boolean;
   permissionMode: PermissionMode;
   maxEvents: number;
   name?: string;
@@ -100,6 +102,7 @@ export class AgentRun {
   readonly provider: string;
   readonly cwd: string;
   readonly name?: string;
+  readonly orchestration: boolean;
 
   sessionId = "";
   model?: string;
@@ -142,6 +145,7 @@ export class AgentRun {
     this.permissionMode = opts.permissionMode;
     this.maxEvents = opts.maxEvents;
     this.name = opts.name;
+    this.orchestration = opts.orchestration ?? false;
   }
 
   // ---------------------------------------------------------------- lifecycle

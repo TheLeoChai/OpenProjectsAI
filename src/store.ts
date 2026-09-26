@@ -16,6 +16,8 @@ export interface AgentRecord {
   cwd: string;
   permission_mode: PermissionMode;
   config_options?: Record<string, string | boolean>;
+  /** Agent was dispatched as a sub-orchestrator: re-expose the hub's tools when resuming it. */
+  orchestration?: boolean;
   /** Turns taken so far, so numbering continues after a resume. */
   turns?: number;
   created_at: string;

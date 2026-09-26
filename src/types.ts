@@ -77,4 +77,8 @@ export interface HubConfig {
   updateCheck: boolean;
   /** Install newer adapters automatically at startup. Off by default. */
   autoUpdate: boolean;
+  /** 0 for a hub started by a human's MCP client, 1 for one running inside a dispatched agent. */
+  hubDepth: number;
+  /** How deep dispatched agents may orchestrate agents of their own. 0 forbids it. */
+  maxNestingDepth: number;
 }

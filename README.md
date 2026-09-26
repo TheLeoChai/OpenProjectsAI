@@ -38,6 +38,7 @@ it makes a real back-and-forth possible instead of a one-shot review.
 - [Features](#features)
 - [Models and reasoning level](#models-and-reasoning-level)
 - [Tool reference](#tool-reference)
+  - [Nested orchestration](#nested-orchestration)
 - [Using it: debating a decision](#using-it-debating-a-decision)
 - [Using it: long jobs and being woken](#using-it-long-jobs-and-being-woken)
 - [The debate method](#the-debate-method)
@@ -342,6 +343,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   picks it up at its next step and abandons what it was doing.
 - **Full transcripts** — per-turn summaries, complete event streams, or incremental reads.
 - **Panels** — several agents at once, each with its own name, persona, model and provider.
+- **Sub-orchestrators** — `orchestration: true` hands a dispatched agent this server's own tools,
+  so it can run builders and reviewers of its own. Off by default, one level deep.
 - **Wake-ups** — pushed directly into an OpenCode session, or delivered over a websocket, HTTP
   long-poll or inbound webhook, so a background agent wakes the orchestrator instead of being
   polled.
@@ -415,7 +418,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | Tool | Purpose |
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
-| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. |
+| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator. |
 | `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
@@ -439,6 +442,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `provider` / `model` / `cwd` | Creation-time only |
 | `effort` | Creation-time only. Reasoning level where the provider exposes one separately (Claude). Ignored by Codex, which puts it in the model id |
 | `allow_tools` | Creation-time only. Lets it read/edit files. Much slower |
+| `orchestration` | Creation-time only. Gives it agent-hub's own tools, so it can run agents of its own. Implies `allow_tools` |
 | `timeout_s` | Default 300 |
 | `include_reasoning` | Also return the reasoning chunks |
 
@@ -460,6 +464,33 @@ starting → idle → running → awaiting_permission → completed | failed | s
   its `cwd`.
 - `deny` (default for `agent_ask`) — refuse every tool call. Correct for debate.
 - `ask` — park the request; `agent_status` surfaces it, `agent_permission` answers it.
+
+### Nested orchestration
+
+A dispatched agent gets **no** agent-hub tools by default — it is a worker, and handing every
+worker the power to spawn more workers turns one dispatch into an unbounded process tree. When you
+do want a sub-orchestrator — one agent running its own builders and reviewers — ask for it:
+
+```
+agent_dispatch(provider: "claude", name: "lead", orchestration: true,
+               prompt: "Build X. Dispatch your own workers for the pieces and review their diffs.")
+```
+
+The child session then sees the full tool set (`agent_dispatch`, `agent_ask`, `agent_wait`, …)
+under an MCP server named `agent-hub`, and `agent_dispatch` reports back what it handed over in
+`orchestration_tools`. The limits that make it safe:
+
+| | |
+|---|---|
+| **Opt-in** | Never implicit. Also available on `agent_ask(orchestration: true)`, which implies `allow_tools` |
+| **One level** | A sub-orchestrator cannot create another one. Raise `maxNestingDepth` to allow deeper |
+| **Private agents** | The child hub gets its own state dir (`<stateDir>/nested/<agent_id>`), so it can neither see nor resume, steer or stop your agents, nor they its. They do not appear in your `agent_status`, and they stop when the child stops |
+| **No event bus** | The wake-up channel stays with the top-level hub; the child blocks on `agent_wait` instead |
+| **Needs tool permission** | `permission_mode` must be `auto` or `ask`. Under `deny` — which `chat_mode` implies — the child would see the tools and have every call refused, so the dispatch fails with that reason instead |
+
+`agent_status` (no arguments) reports the policy in force under `orchestration`, including *why*
+nesting is unavailable when it is — a parent that has to dispatch everything itself should be able
+to read the reason rather than infer it from missing tools.
 
 ---
 
@@ -698,6 +729,7 @@ is worth keeping — in a decision doc you write deliberately.
   "updateCheck": true,
   "autoUpdate": false,
   "maxEvents": 5000,
+  "maxNestingDepth": 1,
   "onTurnEnd": "powershell -c \"New-BurntToastNotification -Text 'agent done'\"",
   "webhookUrl": "http://127.0.0.1:9999/agent-done",
   "providers": {
@@ -716,7 +748,12 @@ rest.
 Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_DEFAULT_PROVIDER`,
 `AGENT_HUB_PERMISSION_MODE`, `AGENT_HUB_ON_TURN_END`, `AGENT_HUB_WEBHOOK_URL`,
 `AGENT_HUB_MAX_EVENTS`, `AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`, `AGENT_HUB_UPDATE_CHECK` (`0` disables),
-`AGENT_HUB_AUTO_UPDATE` (`1` enables).
+`AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
+entirely).
+
+`AGENT_HUB_DEPTH` is set by the hub itself when it spawns a copy inside a sub-orchestrator's
+session, and is not something to set by hand: a hub that sees it stays in the state directory its
+parent gave it and leaves the event bus and the update check to the top-level hub.
 
 ---
 
@@ -736,11 +773,13 @@ node test/models.mjs   # newest model families are visible and actually bind
 node test/update.mjs   # downgrades an adapter, proves the hub notices and repairs itself
 node test/debate.mjs   # multi-round agent_ask + websocket push + long-poll + inbound webhook
 node test/panel.mjs    # cross-provider: a Codex agent and a Claude agent argue opposite sides
+node test/nesting.mjs # a dispatched Claude child sees the hub's tools and runs an agent of its own
 ```
 
 `npm test` runs the token-free unit suites (`test/*.test.mjs`) against `dist/`: registry
 persistence and resume across a restart (using a fake ACP adapter in `test/fixtures/`), wake retry,
-backoff, OpenCode port re-discovery and persisted wake targets.
+backoff, OpenCode port re-discovery and persisted wake targets, and which agents a dispatch exposes
+the hub's own tools to.
 
 Each prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
 spawns the `claude` provider as well as `codex`.
@@ -835,9 +874,10 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   `session/load`) under the same `agent_id`. The provider keeps the conversation, but the hub's
   in-memory transcript starts fresh — earlier turns are in `~/.agent-hub/runs/<agent_id>/`.
 - **Agents cannot talk to each other.** The topology is a star and the orchestrator relays every
-  turn. Codex accepts MCP servers over HTTP only, and this server is stdio, so peer-to-peer would
-  need an MCP-over-HTTP endpoint. Deliberately unbuilt: peer calls introduce cycles, reentrancy and
-  unclear transcript ownership, and the relay cost has not been measured.
+  turn. Deliberately unbuilt: peer calls introduce cycles, reentrancy and unclear transcript
+  ownership, and the relay cost has not been measured. An agent *can* be given a hub of its own
+  (`orchestration: true`), which makes it the centre of a second star rather than a peer in this
+  one — its agents are private to it and invisible here.
 - **`agent_wake` needs a session id you supply.** The server cannot discover which OpenCode
   session is asking, so a wrong or stale id fails silently at OpenCode's end — check
   `agent_wake(action: "list")`, which records the last delivery result. Port re-discovery after an

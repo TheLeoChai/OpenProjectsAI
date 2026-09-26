@@ -8,6 +8,7 @@ import { AgentRegistry, CHAT_CONFIG_OPTIONS } from "./registry.js";
 import { EventBus } from "./events.js";
 import type { WakeTarget } from "./wake.js";
 import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } from "./updates.js";
+import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from "./nesting.js";
 import type { AgentRun } from "./agent-run.js";
 import type { TranscriptEvent } from "./types.js";
 
@@ -38,6 +39,7 @@ function summary(run: AgentRun) {
     state: run.state,
     cwd: run.cwd,
     permission_mode: run.permissionMode,
+    orchestration: run.orchestration,
     turns: run.totalTurns,
     created_at: run.createdAt,
     last_activity_at: run.lastActivityAt,
@@ -156,6 +158,36 @@ function buildConfigOptions(
   return Object.keys(options).length ? options : undefined;
 }
 
+/**
+ * Whether agents dispatched from this hub can orchestrate agents of their own, and why
+ * not when they cannot — a parent that has to fall back to dispatching everything itself
+ * should be able to read the reason rather than infer it from missing tools.
+ */
+function describeOrchestrationPolicy() {
+  const refusal = orchestrationRefusal(config, "auto");
+  return {
+    hub_depth: config.hubDepth,
+    max_nesting_depth: config.maxNestingDepth,
+    available: !refusal,
+    how: refusal ?? "agent_dispatch(..., orchestration: true) — off by default, needs permission_mode auto or ask.",
+  };
+}
+
+/** What the parent needs to know about a child that was handed the hub's own tools. */
+function describeOrchestration(run: AgentRun) {
+  if (!run.orchestration) return {};
+  return {
+    orchestration_tools: {
+      server: ORCHESTRATION_SERVER_NAME,
+      depth: config.hubDepth + 1,
+      state_dir: nestedStateDir(config, run.id),
+      note:
+        "This agent can call agent_dispatch/agent_ask itself. The agents it starts are private " +
+        "to it, are not listed here, and stop when it stops. It cannot nest another level.",
+    },
+  };
+}
+
 /** ACP carries no system-prompt field, so a persona rides in front of turn 1. */
 function withPersona(prompt: string, persona?: string) {
   if (!persona) return prompt;
@@ -176,7 +208,8 @@ server.registerTool(
       "Set chat_mode=true for discussion/debate (no tool use, plan posture). By default the call " +
       "returns immediately and the agent runs in the background — block on agent_wait, poll " +
       "agent_status, or subscribe to the event bus (see agent_events). Set wait=true to block for " +
-      "the first reply. For a conversation, prefer agent_ask.",
+      "the first reply. For a conversation, prefer agent_ask. Set orchestration=true to let the " +
+      "agent dispatch agents of its own.",
     inputSchema: {
       prompt: z.string().min(1).describe("Initial instruction for the agent."),
       provider: z
@@ -212,6 +245,15 @@ server.registerTool(
         .array(z.record(z.any()))
         .optional()
         .describe("ACP McpServer entries to expose to the spawned agent."),
+      orchestration: z
+        .boolean()
+        .optional()
+        .describe(
+          "Make this agent a sub-orchestrator: agent-hub's own tools (agent_dispatch, agent_ask, " +
+            "agent_wait, ...) are exposed inside its session, so it can run builders and reviewers " +
+            "of its own. Off by default. Needs permission_mode auto or ask. Its agents are private " +
+            "to it and die with it, and it cannot nest a further level.",
+        ),
       wait: z.boolean().optional().describe("Block until the first turn completes."),
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
@@ -226,6 +268,7 @@ server.registerTool(
         name: args.name,
         permissionMode: args.permission_mode ?? (args.chat_mode ? "deny" : undefined),
         mcpServers: args.mcp_servers,
+        orchestration: args.orchestration,
         configOptions: buildConfigOptions(args.chat_mode, args.effort),
       });
     } catch (e) {
@@ -241,6 +284,7 @@ server.registerTool(
     if (!args.wait) {
       return json({
         ...summary(run),
+        ...describeOrchestration(run),
         available_models: run.availableModels.map((m) => m.modelId),
         note: "Agent is running. Use agent_wait to block for the reply, or agent_status to poll.",
       });
@@ -251,6 +295,7 @@ server.registerTool(
       const result = await run.wait((args.timeout_s ?? 300) * 1000);
       return json({
         ...summary(run),
+        ...describeOrchestration(run),
         timed_out: result === null,
         reply: result?.turn.text ?? run.turns[run.turns.length - 1]?.text ?? "",
       });
@@ -295,6 +340,14 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("Let the agent read/edit files instead of only discussing. Creation-time only."),
+      orchestration: z
+        .boolean()
+        .optional()
+        .describe(
+          "Creation-time only. Expose agent-hub's own tools inside this agent's session so it can " +
+            "dispatch agents of its own. Implies allow_tools, since a tool-denied agent could not " +
+            "call them.",
+        ),
       timeout_s: z.number().min(1).max(3600).optional().describe("Default 300."),
       include_reasoning: z.boolean().optional(),
     },
@@ -313,13 +366,15 @@ server.registerTool(
 
     if (!run) {
       try {
+        const tools = args.allow_tools || args.orchestration;
         run = await registry.spawn({
           provider: args.provider,
           model: args.model,
           cwd: args.cwd,
           name: args.agent,
-          permissionMode: args.allow_tools ? "auto" : "deny",
-          configOptions: buildConfigOptions(!args.allow_tools, args.effort),
+          permissionMode: tools ? "auto" : "deny",
+          orchestration: args.orchestration,
+          configOptions: buildConfigOptions(!tools, args.effort),
         });
         created = true;
       } catch (e) {
@@ -541,6 +596,7 @@ server.registerTool(
         default_provider: config.defaultProvider,
         providers: Object.keys(config.providers),
         event_bus: bus ? bus.address : null,
+        orchestration: describeOrchestrationPolicy(),
         adapter_updates: describeUpdates(),
         agents: registry.list().map(summary),
         resumable: registry.resumable().map((r) => ({

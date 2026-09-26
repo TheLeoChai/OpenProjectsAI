@@ -1,5 +1,7 @@
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { AgentRun, type StartOptions } from "./agent-run.js";
+import { hubMcpServer, orchestrationRefusal } from "./nesting.js";
 import { publishTurnEnd } from "./hooks.js";
 import type { EventBus } from "./events.js";
 import { AgentStore, type AgentRecord } from "./store.js";
@@ -12,6 +14,8 @@ export interface DispatchOptions {
   name?: string;
   permissionMode?: PermissionMode;
   mcpServers?: unknown[];
+  /** Expose this hub's own tools inside the agent, so it can orchestrate agents of its own. */
+  orchestration?: boolean;
   configOptions?: Record<string, string | boolean>;
   /** Reattach to an existing provider session rather than opening a new one. */
   resumeSessionId?: string;
@@ -137,6 +141,7 @@ export class AgentRegistry {
         name: record.name,
         permissionMode: record.permission_mode,
         configOptions: record.config_options,
+        orchestration: record.orchestration,
         ...overrides,
         id: record.agent_id,
         resumeSessionId: record.session_id,
@@ -169,17 +174,30 @@ export class AgentRegistry {
 
   async spawn(opts: DispatchOptions): Promise<AgentRun> {
     const { key, cfg } = this.resolveProvider(opts.provider);
+    const permissionMode = opts.permissionMode ?? this.config.permissionMode;
+    // The child hub's state dir is keyed by agent_id, so the id has to exist before
+    // the mcpServers list is built rather than being minted inside the run.
+    const id = opts.id ?? randomUUID();
+
+    let mcpServers = opts.mcpServers;
+    if (opts.orchestration) {
+      const refusal = orchestrationRefusal(this.config, permissionMode);
+      if (refusal) throw new Error(`orchestration not available: ${refusal}`);
+      mcpServers = [...(opts.mcpServers ?? []), hubMcpServer(this.config, id)];
+    }
+
     const start: StartOptions = {
       provider: key,
       providerConfig: cfg,
       cwd: opts.cwd ?? process.cwd(),
       model: opts.model,
-      mcpServers: opts.mcpServers,
-      permissionMode: opts.permissionMode ?? this.config.permissionMode,
+      mcpServers,
+      orchestration: opts.orchestration,
+      permissionMode,
       maxEvents: this.config.maxEvents,
       name: opts.name,
       configOptions: opts.configOptions,
-      id: opts.id,
+      id,
       resumeSessionId: opts.resumeSessionId,
       priorTurns: opts.priorTurns,
     };
@@ -197,6 +215,7 @@ export class AgentRegistry {
         cwd: run.cwd,
         permission_mode: run.permissionMode,
         config_options: opts.configOptions,
+        orchestration: opts.orchestration ? true : undefined,
         created_at: createdAt,
         updated_at: new Date().toISOString(),
         turns: run.totalTurns,

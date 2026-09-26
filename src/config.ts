@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { DEFAULT_MAX_NESTING_DEPTH, parseDepth } from "./nesting.js";
 import type { HubConfig, ProviderConfig } from "./types.js";
 
 const require_ = createRequire(import.meta.url);
@@ -98,6 +99,8 @@ export const CONFIG_PATH =
 export function loadConfig(): HubConfig {
   const stateDir =
     process.env.AGENT_HUB_STATE_DIR ?? path.join(os.homedir(), ".agent-hub", "runs");
+  // Set by a parent hub when it spawns this one inside a dispatched agent's session.
+  const hubDepth = parseDepth(process.env.AGENT_HUB_DEPTH, 0);
 
   const base: HubConfig = {
     providers: builtinProviders(),
@@ -111,6 +114,11 @@ export function loadConfig(): HubConfig {
     eventsToken: process.env.AGENT_HUB_EVENTS_TOKEN,
     updateCheck: process.env.AGENT_HUB_UPDATE_CHECK !== "0",
     autoUpdate: process.env.AGENT_HUB_AUTO_UPDATE === "1",
+    hubDepth,
+    maxNestingDepth: parseDepth(
+      process.env.AGENT_HUB_MAX_NESTING_DEPTH,
+      DEFAULT_MAX_NESTING_DEPTH,
+    ),
   };
 
   if (fs.existsSync(CONFIG_PATH)) {
@@ -127,6 +135,17 @@ export function loadConfig(): HubConfig {
     if (raw.eventsToken !== undefined) base.eventsToken = raw.eventsToken;
     if (raw.updateCheck !== undefined) base.updateCheck = raw.updateCheck;
     if (raw.autoUpdate !== undefined) base.autoUpdate = raw.autoUpdate;
+    if (raw.maxNestingDepth !== undefined) base.maxNestingDepth = raw.maxNestingDepth;
+  }
+
+  // A nested hub is configured by its parent through the environment, and the user's
+  // config file must not pull it back onto the shared state dir or the bus port that
+  // belongs to the top-level hub. See src/nesting.ts for the policy.
+  if (hubDepth > 0) {
+    if (process.env.AGENT_HUB_STATE_DIR) base.stateDir = process.env.AGENT_HUB_STATE_DIR;
+    base.eventsPort = 0;
+    base.updateCheck = false;
+    base.autoUpdate = false;
   }
 
   fs.mkdirSync(base.stateDir, { recursive: true });

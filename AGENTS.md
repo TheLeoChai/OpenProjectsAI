@@ -59,6 +59,20 @@ agent_ask(agent: "gpt",
   when you want it reading the repo; it is much slower.
 - It **cannot see your repo** — paste the relevant 20 lines rather than describing them.
 
+### Letting an agent run its own agents
+
+A dispatched agent gets no agent-hub tools unless you ask for them. When you want a
+sub-orchestrator rather than a worker:
+
+```
+agent_dispatch(provider: "claude", name: "lead", orchestration: true,
+               prompt: "Build X. Dispatch your own workers and review their diffs.")
+```
+
+It can then call `agent_dispatch`/`agent_ask` itself, one level deep. The agents it starts
+are private to it, never show up in your `agent_status`, and stop when it does — so ask it
+to report what they concluded, and don't expect to steer them yourself.
+
 ### Long jobs
 
 Don't block on real work. `agent_dispatch(..., wait: false)` returns immediately, then:

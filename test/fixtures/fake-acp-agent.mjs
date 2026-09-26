@@ -13,7 +13,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (!line.trim()) return;
   const { id, method, params } = JSON.parse(line);
   const state = load();
-  state.calls.push({ method, sessionId: params?.sessionId });
+  state.calls.push({ method, sessionId: params?.sessionId, mcpServers: params?.mcpServers });
   let result;
   switch (method) {
     case "initialize":
