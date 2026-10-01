@@ -337,6 +337,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   thread, no dispatch/wait pairing.
 - **Discussion mode** — partners default to arguing rather than acting: tool calls denied, provider
   switched into its plan posture. `allow_tools: true` when you want it reading the repo.
+- **Context seeding** — start an agent with a brief, attached files, or another agent's turn
+  history, instead of restating it in the prompt.
 - **Personas** — pin a role for the life of a conversation, so you get objections instead of
   agreement.
 - **Agent definitions** — reusable presets ("reviewer", "builder") in Markdown files, picked by
@@ -428,7 +430,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | Tool | Purpose |
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
-| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset. |
+| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset; `context` seeds it with a brief, files or another agent's history. |
 | `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. `output_schema` asks for structured output from the new turn. |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. `agent_ids` waits on several at once — see below. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
@@ -457,6 +459,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `isolation` | Creation-time only. `"worktree"` runs it in a git worktree of its own — see [Isolation](#isolation) |
 | `tools` | Creation-time only. Tool kinds it may use — see [Tool allowlists](#tool-allowlists). A non-empty list implies `allow_tools` |
 | `agent_type` | Creation-time only. Start from a named preset — see [Agent definitions](#agent-definitions). Explicit parameters override it |
+| `context` | Creation-time only. `{text, files, from_agent}` placed before the first message — see [Seeding context](#seeding-context) |
 | `output_schema` | This turn only. JSON Schema for a structured result — see [Structured output](#structured-output) |
 | `timeout_s` | Default 300 |
 | `include_reasoning` | Also return the reasoning chunks |
@@ -468,6 +471,36 @@ Returns `{agent, agent_id, created, model, round, reply, timed_out, error}`, plu
 A busy agent is an **error**, not a silent steer — that would conflate two conversations into one
 turn record. Use `agent_send(mode: "steer")` for deliberate mid-turn injection, or `agent_wait` to
 wait for the agent to be free.
+
+### Seeding context
+
+A new agent starts empty apart from its persona and prompt. `context` (on `agent_dispatch` or
+`agent_ask`, creation-time only) gives it a head start:
+
+```
+agent_dispatch(name: "fixer", cwd: "/repo",
+               context: {text: "We ship Friday; keep the public API unchanged.",
+                         files: ["src/retry.ts", "docs/retry.md"],
+                         from_agent: "investigator"},
+               prompt: "Fix the bug the investigator found.")
+```
+
+| Field | What the agent gets, before the first prompt |
+|---|---|
+| `text` | A brief, under a `## Context` heading |
+| `files` | Each file's contents. Paths are relative to `cwd`. Sent as ACP embedded resources where the adapter supports them (Codex and Claude do), inlined as fenced text otherwise. Binary files are refused |
+| `from_agent` | Another live agent's turn history: what it was asked and what it replied, turn by turn |
+
+Caps: 64 KiB of `text`, 64 KiB per file and 256 KiB of files in all, and 64 KiB of transcript. The
+transcript drops the *oldest* turns to fit, since the latest state is what a successor needs. The
+result reports what was sent under `context` (`bytes` vs `sent` for each part, and
+`files_attached_as: "resource" | "inline_text"`), with `context_truncated: true` when anything was
+cut. A file that can't be read fails the call before any agent is spawned.
+
+`from_agent` needs the source agent to be live in this hub, because its transcript is held in
+memory. An agent lost to a restart can be brought back with `agent_resume`, but its turns from
+before the restart are not in memory (see [Limits and known gaps](#limits-and-known-gaps)). This isn't a fork of the other agent's session:
+the new agent gets a copy of the conversation as text, and the provider session isn't shared.
 
 ### Structured output
 
@@ -977,7 +1010,8 @@ backoff, OpenCode port re-discovery and persisted wake targets, which agents a d
 the hub's own tools to, worktree isolation against a scratch git repo, and tool-kind allowlists
 (the fake adapter can advertise a `mode` option and raise permission requests), and agent
 definitions — parsing, search order, and `agent_type` driven through the real server over stdio
-(`test/fixtures/hub-client.mjs`).
+(`test/fixtures/hub-client.mjs`); `agent_wait` on several agents, structured output and context
+seeding are driven the same way.
 
 Each prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
 spawns the `claude` provider as well as `codex`.
@@ -1091,7 +1125,8 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
 - **Isolated agents share one object store.** A worktree separates working trees and branches,
   not the repository: an agent can still `git checkout` another branch, and kept worktrees
   accumulate until you remove them. Isolation is local only — no remote or container sandbox.
-- **Text prompts only.** ACP also carries images and embedded context.
+- **Text prompts, plus text files as context.** `context.files` sends text files as embedded
+  resources; images and binary files are not supported.
 - **Structured output is requested, not enforced by the model.** It relies on the agent following
   an instruction, checked afterwards and corrected once — not on a provider's native JSON mode,
   which ACP does not expose.

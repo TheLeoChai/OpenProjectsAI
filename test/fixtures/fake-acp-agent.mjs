@@ -6,6 +6,8 @@
 // and a prompt containing `TOOL:<kind>` asks the client's permission for a tool call of that
 // kind before replying, reporting each outcome in the reply. `SLEEP:<ms>` delays the reply.
 // `REPLIES:["a","b"]` (to the end of its line) scripts this and the following replies.
+// FAKE_ACP_EMBEDDED=1 advertises embedded-context support; resource blocks are echoed back
+// as `[resource <uri> <chars>]`.
 import fs from "node:fs";
 import readline from "node:readline";
 
@@ -64,7 +66,11 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     case "initialize":
       result = {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, close: {} },
+          promptCapabilities: { embeddedContext: process.env.FAKE_ACP_EMBEDDED === "1" },
+        },
         authMethods: [],
       };
       break;
@@ -90,7 +96,9 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     case "session/prompt": {
       save(state); // the permission round-trip below can interleave with other lines
       const s = state.sessions[params.sessionId];
-      const text = params.prompt.map((p) => p.text).join("");
+      const text = params.prompt
+        .map((p) => (p.type === "resource" ? `[resource ${p.resource.uri} ${p.resource.text.length}]` : p.text))
+        .join("");
       const permissions = await askPermissions(params.sessionId, text);
       const sleep = Number(/SLEEP:(\d+)/.exec(text)?.[1] ?? 0);
       if (sleep) await new Promise((r) => setTimeout(r, sleep));

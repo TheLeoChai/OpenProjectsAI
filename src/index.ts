@@ -12,6 +12,7 @@ import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from 
 import type { AgentRun, TurnEndPayload } from "./agent-run.js";
 import type { TranscriptEvent, Turn } from "./types.js";
 import { structuredRequest } from "./structured.js";
+import { CONTEXT_LIMITS, describeContext, loadContext, renderContext, type LoadedContext } from "./context.js";
 import { parseToolKinds, TOOL_KINDS, type ToolKind } from "./tool-kinds.js";
 import { definitionDirs, findDefinition, loadDefinitions, type AgentDefinition } from "./definitions.js";
 
@@ -223,6 +224,34 @@ function replyFields(run: AgentRun, last: Turn | undefined) {
   };
 }
 
+const CONTEXT_SCHEMA = z
+  .object({
+    text: z.string().optional().describe("A brief, placed before the first prompt."),
+    files: z
+      .array(z.string())
+      .optional()
+      .describe(
+        "Text files (relative to cwd) whose contents are attached to the first prompt — as ACP " +
+          "embedded resources where the adapter takes them, inline otherwise.",
+      ),
+    from_agent: z
+      .string()
+      .optional()
+      .describe("Id or name of a live agent whose turn history (prompt and reply per turn) is passed on."),
+  })
+  .optional()
+  .describe(
+    "Creation-time only. Seed the new agent instead of restating context by hand. Capped at " +
+      `${CONTEXT_LIMITS.text / 1024} KiB of text, ${CONTEXT_LIMITS.file / 1024} KiB per file and ` +
+      `${CONTEXT_LIMITS.files / 1024} KiB of files in all, and ${CONTEXT_LIMITS.transcript / 1024} KiB ` +
+      "of transcript (most recent turns kept); the result reports what was cut as context_truncated.",
+  );
+
+/** Read the context before spawning, so a missing file costs no adapter process. */
+function readContext(spec: z.infer<typeof CONTEXT_SCHEMA>, cwd: string | undefined): LoadedContext | undefined {
+  return spec ? loadContext(spec, cwd ?? process.cwd(), (ref) => registry.find(ref)) : undefined;
+}
+
 const EFFORT_DESCRIPTION =
   'Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max). Codex instead carries it inside the model id, e.g. "gpt-6-astra[high]" — passing effort there is ignored. agent_models lists what a provider offers.';
 
@@ -343,6 +372,7 @@ server.registerTool(
       tools: TOOLS_SCHEMA,
       agent_type: AGENT_TYPE_SCHEMA,
       output_schema: OUTPUT_SCHEMA,
+      context: CONTEXT_SCHEMA,
       wait: z.boolean().optional().describe("Block until the first turn completes."),
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
@@ -351,8 +381,10 @@ server.registerTool(
     let run: AgentRun;
     let def: AgentDefinition | undefined;
     let structured: ReturnType<typeof outputRequest>;
+    let seed: LoadedContext | undefined;
     try {
       structured = outputRequest(args.output_schema);
+      seed = readContext(args.context, args.cwd);
       def = definitionFor(args.agent_type, args.cwd);
       const chat = args.chat_mode ?? def?.chat_mode;
       run = await registry.spawn({
@@ -374,16 +406,23 @@ server.registerTool(
       return fail(e instanceof Error ? e.message : String(e));
     }
 
+    const seeded = seed ? renderContext(seed, run.acceptsEmbeddedContext) : undefined;
     try {
-      run.startTurn(withPersona(args.prompt, args.persona ?? def?.persona), structured);
+      run.startTurn(
+        withPersona((seeded?.prefix ?? "") + args.prompt, args.persona ?? def?.persona),
+        structured,
+        seeded?.resources,
+      );
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
+    const seedReport = seed ? describeContext(seed, run.acceptsEmbeddedContext) : {};
 
     if (!args.wait) {
       return json({
         ...summary(run),
         ...describeDefinition(def),
+        ...seedReport,
         ...describeOrchestration(run),
         available_models: run.availableModels.map((m) => m.modelId),
         note: "Agent is running. Use agent_wait to block for the reply, or agent_status to poll.",
@@ -396,6 +435,7 @@ server.registerTool(
       return json({
         ...summary(run),
         ...describeDefinition(def),
+        ...seedReport,
         ...describeOrchestration(run),
         timed_out: result === null,
         ...replyFields(run, result?.turn ?? run.turns[run.turns.length - 1]),
@@ -455,6 +495,7 @@ server.registerTool(
       ),
       agent_type: AGENT_TYPE_SCHEMA,
       output_schema: OUTPUT_SCHEMA,
+      context: CONTEXT_SCHEMA,
       timeout_s: z.number().min(1).max(3600).optional().describe("Default 300."),
       include_reasoning: z.boolean().optional(),
     },
@@ -469,6 +510,7 @@ server.registerTool(
     let run: AgentRun | null = null;
     let created = false;
     let def: AgentDefinition | undefined;
+    let seed: LoadedContext | undefined;
     let resumeError: string | undefined;
     try {
       run = await registry.findOrResume(args.agent);
@@ -480,6 +522,7 @@ server.registerTool(
 
     if (!run) {
       try {
+        seed = readContext(args.context, args.cwd);
         def = definitionFor(args.agent_type, args.cwd);
         const kinds = args.tools !== undefined ? toolKinds(args.tools) : def?.tools;
         const orchestration = args.orchestration ?? def?.orchestration;
@@ -504,7 +547,10 @@ server.registerTool(
       }
     }
 
-    const text = created ? withPersona(args.message, args.persona ?? def?.persona) : args.message;
+    const seeded = seed ? renderContext(seed, run.acceptsEmbeddedContext) : undefined;
+    const text = created
+      ? withPersona((seeded?.prefix ?? "") + args.message, args.persona ?? def?.persona)
+      : args.message;
 
     // agent_ask is one exchange = one turn; routing a busy target through steer would
     // splice this message into whatever turn is already in flight. Make the caller choose
@@ -518,7 +564,7 @@ server.registerTool(
     }
 
     try {
-      run.startTurn(text, structured);
+      run.startTurn(text, structured, seeded?.resources);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -532,6 +578,7 @@ server.registerTool(
         agent_id: run.id,
         created,
         ...describeDefinition(def),
+        ...(seed ? describeContext(seed, run.acceptsEmbeddedContext) : {}),
         ...(resumeError ? { resume_failed: resumeError } : {}),
         model: run.model,
         ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),

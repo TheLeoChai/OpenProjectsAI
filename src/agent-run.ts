@@ -418,7 +418,7 @@ export class AgentRun {
    * Send a prompt and run the turn in the background. Returns as soon as the
    * turn is accepted; use `wait()` (or the turn-end hook) for the reply.
    */
-  startTurn(text: string, structured?: StructuredRequest): Turn {
+  startTurn(text: string, structured?: StructuredRequest, resources?: unknown[]): Turn {
     if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
     if (this.state === "running") {
       throw new Error(`agent ${this.id} is mid-turn; use mode "steer" or "interrupt"`);
@@ -426,10 +426,15 @@ export class AgentRun {
     if (this.state === "failed" || this.state === "stopped") {
       throw new Error(`agent ${this.id} is ${this.state}: ${this.error ?? "no detail"}`);
     }
-    return this.beginTurn(structured ? withOutputInstruction(text, structured) : text, structured);
+    return this.beginTurn(structured ? withOutputInstruction(text, structured) : text, structured, undefined, resources);
   }
 
-  private beginTurn(text: string, structured?: StructuredRequest, correctionOf?: number): Turn {
+  private beginTurn(
+    text: string,
+    structured?: StructuredRequest,
+    correctionOf?: number,
+    resources: unknown[] = [],
+  ): Turn {
     const turn: Turn = {
       index: this.priorTurns + this.turns.length,
       prompt: text,
@@ -443,12 +448,16 @@ export class AgentRun {
     this.turns.push(turn);
     this.activeTurn = turn;
     this.state = "running";
-    this.push(correctionOf !== undefined ? "structured_correction" : "user_message", text);
+    this.push(
+      correctionOf !== undefined ? "structured_correction" : "user_message",
+      text,
+      resources.length ? { resources } : undefined,
+    );
 
     void this.ctx!
       .request(AGENT_METHODS.session_prompt, {
         sessionId: this.sessionId,
-        prompt: [{ type: "text", text }],
+        prompt: [...resources, { type: "text", text }],
       } as never)
       .then((res: any) => {
         turn.stopReason = res?.stopReason ?? "end_turn";
@@ -642,6 +651,12 @@ export class AgentRun {
       this.state = "running";
     }
     return true;
+  }
+
+  /** Whether the adapter takes ACP embedded resources (file contents) in a prompt. */
+  get acceptsEmbeddedContext(): boolean {
+    const caps = this.agentCapabilities as { promptCapabilities?: { embeddedContext?: boolean } };
+    return caps.promptCapabilities?.embeddedContext === true;
   }
 
   /** Turns across the whole provider session, including those before a resume. */

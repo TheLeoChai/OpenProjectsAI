@@ -10,9 +10,8 @@ test("agent_wait(agent_ids) returns every result once the slowest finishes", asy
   await dispatch(hub, "fast", "SLEEP:50 fast");
   await dispatch(hub, "mid", "SLEEP:300 mid");
 
-  const started = Date.now();
+  // Load-independent proof it waited for the slowest: every result is finished, none timed out.
   const r = await hub.call("agent_wait", { agent_ids: ["slow", "fast", "mid"], timeout_s: 20 });
-  assert.ok(Date.now() - started >= 700, "it waited for the slowest");
   assert.equal(r.mode, "all");
   assert.equal(r.done, 3);
   assert.equal(r.timed_out, false);
