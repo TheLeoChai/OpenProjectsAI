@@ -21,6 +21,12 @@ import type {
 } from "./types.js";
 import type { WorktreeInfo } from "./worktree.js";
 import {
+  correctionPrompt,
+  extractStructured,
+  withOutputInstruction,
+  type StructuredRequest,
+} from "./structured.js";
+import {
   ASKING_MODES,
   assessEnforcement,
   needsAskingMode,
@@ -412,7 +418,7 @@ export class AgentRun {
    * Send a prompt and run the turn in the background. Returns as soon as the
    * turn is accepted; use `wait()` (or the turn-end hook) for the reply.
    */
-  startTurn(text: string): Turn {
+  startTurn(text: string, structured?: StructuredRequest): Turn {
     if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
     if (this.state === "running") {
       throw new Error(`agent ${this.id} is mid-turn; use mode "steer" or "interrupt"`);
@@ -420,7 +426,10 @@ export class AgentRun {
     if (this.state === "failed" || this.state === "stopped") {
       throw new Error(`agent ${this.id} is ${this.state}: ${this.error ?? "no detail"}`);
     }
+    return this.beginTurn(structured ? withOutputInstruction(text, structured) : text, structured);
+  }
 
+  private beginTurn(text: string, structured?: StructuredRequest, correctionOf?: number): Turn {
     const turn: Turn = {
       index: this.priorTurns + this.turns.length,
       prompt: text,
@@ -428,13 +437,15 @@ export class AgentRun {
       text: "",
       thought: "",
       toolCalls: [],
+      ...(structured ? { structuredRequested: true } : {}),
+      ...(correctionOf !== undefined ? { correctionOf } : {}),
     };
     this.turns.push(turn);
     this.activeTurn = turn;
     this.state = "running";
-    this.push("user_message", text);
+    this.push(correctionOf !== undefined ? "structured_correction" : "user_message", text);
 
-    void this.ctx
+    void this.ctx!
       .request(AGENT_METHODS.session_prompt, {
         sessionId: this.sessionId,
         prompt: [{ type: "text", text }],
@@ -449,6 +460,9 @@ export class AgentRun {
       })
       .finally(() => {
         turn.endedAt = new Date().toISOString();
+        // A correction turn continues the same exchange: waiters are only woken, and the
+        // turn end only published, once the structured result is settled.
+        if (structured && this.settleStructured(turn, structured, correctionOf ?? turn.index)) return;
         if (this.state === "running" || this.state === "awaiting_permission") {
           this.state = turn.error ? "failed" : "idle";
           if (turn.error) this.error = turn.error;
@@ -458,6 +472,30 @@ export class AgentRun {
       });
 
     return turn;
+  }
+
+  /**
+   * Validate a structured turn's output. Returns true when a correction turn was started
+   * in its place, which then owns the rest of the exchange.
+   */
+  private settleStructured(turn: Turn, req: StructuredRequest, original: number): boolean {
+    if (turn.error || turn.stopReason !== "end_turn") {
+      turn.structuredError = [`the turn ended without a reply to check (stopReason=${turn.stopReason})`];
+      return false;
+    }
+    const outcome = extractStructured(turn.text, req);
+    if (outcome.ok) {
+      turn.structured = outcome.value;
+      return false;
+    }
+    const live = this.ctx && (this.state === "running" || this.state === "awaiting_permission");
+    if (req.retries <= 0 || !live) {
+      turn.structuredError = outcome.errors;
+      return false;
+    }
+    this.push("structured_invalid", outcome.errors.join("; "));
+    this.beginTurn(correctionPrompt(outcome.errors, req), { ...req, retries: req.retries - 1 }, original);
+    return true;
   }
 
   /**

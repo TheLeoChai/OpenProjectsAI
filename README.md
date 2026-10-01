@@ -346,6 +346,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   (`low` … `max`). `agent_models` reports both.
 - **Mid-turn steering** — inject an instruction into a running turn without killing it. The agent
   picks it up at its next step and abandons what it was doing.
+- **Structured output** — `output_schema` on a turn returns the reply's JSON parsed and validated
+  as `structured`, with one automatic correction turn when it does not match.
 - **Full transcripts** — per-turn summaries, complete event streams, or incremental reads.
 - **Panels** — several agents at once, each with its own name, persona, model and provider.
 - **Sub-orchestrators** — `orchestration: true` hands a dispatched agent this server's own tools,
@@ -427,7 +429,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
 | `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset. |
-| `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. |
+| `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. `output_schema` asks for structured output from the new turn. |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. `agent_ids` waits on several at once — see below. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
 | `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent, and `tools` / `tools_enforcement` for one with an allowlist. |
@@ -455,6 +457,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `isolation` | Creation-time only. `"worktree"` runs it in a git worktree of its own — see [Isolation](#isolation) |
 | `tools` | Creation-time only. Tool kinds it may use — see [Tool allowlists](#tool-allowlists). A non-empty list implies `allow_tools` |
 | `agent_type` | Creation-time only. Start from a named preset — see [Agent definitions](#agent-definitions). Explicit parameters override it |
+| `output_schema` | This turn only. JSON Schema for a structured result — see [Structured output](#structured-output) |
 | `timeout_s` | Default 300 |
 | `include_reasoning` | Also return the reasoning chunks |
 
@@ -465,6 +468,39 @@ Returns `{agent, agent_id, created, model, round, reply, timed_out, error}`, plu
 A busy agent is an **error**, not a silent steer — that would conflate two conversations into one
 turn record. Use `agent_send(mode: "steer")` for deliberate mid-turn injection, or `agent_wait` to
 wait for the agent to be free.
+
+### Structured output
+
+`output_schema` (a JSON Schema object) on `agent_ask`, `agent_dispatch` or `agent_send` asks for a
+machine-readable result from that one turn, so an orchestrator running reviewers in a loop does
+not have to parse prose:
+
+```
+agent_ask(agent: "rev", message: "Review the diff.",
+          output_schema: {type: "object", required: ["verdict", "issues"],
+                          properties: {verdict: {enum: ["ship", "block"]},
+                                       issues: {type: "array", items: {type: "string"}}}})
+→ {reply: "Two problems… ```json {…} ```", structured: {verdict: "block", issues: […]},
+   structured_error: null, …}
+```
+
+It works the same with every provider. The prompt gets an instruction to end the reply with one
+JSON object matching the schema in a fenced ```` ```json ```` block. When the turn ends, the last
+such block (or a reply that is nothing but a JSON object) is parsed and validated with ajv, the
+validator the MCP SDK already ships.
+
+- **Valid** — `structured` is the parsed object, `structured_error` is `null`.
+- **Invalid** — the hub sends one correction turn with the validation errors, asking for the
+  corrected object only. That is the same exchange: the call, the waiters and the turn-end
+  notification all wait for it. The result then also carries `correction_reply` and `corrections`.
+  If it still fails, `structured` is `null` and `structured_error` lists the errors. The number of
+  correction turns is `structuredRetries` in the config (default 1; `0` disables them).
+- **`reply` is the full text** of the agent's answer to what you asked, JSON block included.
+- A schema that is not valid JSON Schema fails the call before anything is sent. `agent_send`
+  refuses `output_schema` with `mode: "steer"` into a running turn, since steering adds to a turn
+  that was not asked for JSON; use `"interrupt"` or `"turn"`.
+- With `agent_dispatch(wait: false)`, `agent_wait` and `agent_transcript` report `structured` once
+  the turn ends.
 
 ### `agent_wait` on several agents
 
@@ -887,6 +923,7 @@ is worth keeping — in a decision doc you write deliberately.
   "autoUpdate": false,
   "maxEvents": 5000,
   "maxNestingDepth": 1,
+  "structuredRetries": 1,
   "onTurnEnd": "powershell -c \"New-BurntToastNotification -Text 'agent done'\"",
   "webhookUrl": "http://127.0.0.1:9999/agent-done",
   "providers": {
@@ -906,7 +943,8 @@ Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_DEF
 `AGENT_HUB_PERMISSION_MODE`, `AGENT_HUB_ON_TURN_END`, `AGENT_HUB_WEBHOOK_URL`,
 `AGENT_HUB_MAX_EVENTS`, `AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`, `AGENT_HUB_UPDATE_CHECK` (`0` disables),
 `AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
-entirely).
+entirely), `AGENT_HUB_STRUCTURED_RETRIES` (correction turns for an `output_schema` reply that does
+not match; default `1`).
 
 `AGENT_HUB_DEPTH` is set by the hub itself when it spawns a copy inside a sub-orchestrator's
 session, and is not something to set by hand: a hub that sees it stays in the state directory its
@@ -1054,6 +1092,9 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   not the repository: an agent can still `git checkout` another branch, and kept worktrees
   accumulate until you remove them. Isolation is local only — no remote or container sandbox.
 - **Text prompts only.** ACP also carries images and embedded context.
+- **Structured output is requested, not enforced by the model.** It relies on the agent following
+  an instruction, checked afterwards and corrected once — not on a provider's native JSON mode,
+  which ACP does not expose.
 - **Reasoning can leak into replies** on a turn where a denied tool call gets narrated.
 - **The model catalogue is only as fresh as the installed adapter.** The server tells you when one
   is behind and `agent_update` fixes it, but nothing installs automatically unless you set

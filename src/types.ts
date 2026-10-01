@@ -32,6 +32,14 @@ export interface Turn {
   toolCalls: { id: string; title: string; kind?: string; status?: string }[];
   usage?: Record<string, unknown>;
   error?: string;
+  /** This turn was asked for output matching a JSON Schema (output_schema). */
+  structuredRequested?: boolean;
+  /** The parsed, validated object, once the exchange has settled. */
+  structured?: unknown;
+  /** Why no valid object was obtained, once retries ran out. */
+  structuredError?: string[];
+  /** Set on a hub-sent correction turn: the index of the turn whose output it corrects. */
+  correctionOf?: number;
 }
 
 export interface PendingPermission {
@@ -81,4 +89,6 @@ export interface HubConfig {
   hubDepth: number;
   /** How deep dispatched agents may orchestrate agents of their own. 0 forbids it. */
   maxNestingDepth: number;
+  /** Correction turns sent when a reply does not match its output_schema. Default 1. */
+  structuredRetries?: number;
 }

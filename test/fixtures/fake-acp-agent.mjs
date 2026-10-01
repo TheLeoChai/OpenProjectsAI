@@ -5,6 +5,7 @@
 // FAKE_ACP_MODES="agent,read-only" advertises a `mode` config option (first value current),
 // and a prompt containing `TOOL:<kind>` asks the client's permission for a tool call of that
 // kind before replying, reporting each outcome in the reply. `SLEEP:<ms>` delays the reply.
+// `REPLIES:["a","b"]` (to the end of its line) scripts this and the following replies.
 import fs from "node:fs";
 import readline from "node:readline";
 
@@ -94,13 +95,16 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       const sleep = Number(/SLEEP:(\d+)/.exec(text)?.[1] ?? 0);
       if (sleep) await new Promise((r) => setTimeout(r, sleep));
       s.history.push(text);
+      const scripted = /REPLIES:(.*)$/m.exec(text);
+      if (scripted) s.queue = JSON.parse(scripted[1]);
+      const reply = s.queue?.length ? s.queue.shift() : `heard ${s.history.length}: ${s.history.join(" | ")}${permissions}`;
       send({
         method: "session/update",
         params: {
           sessionId: params.sessionId,
           update: {
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: `heard ${s.history.length}: ${s.history.join(" | ")}${permissions}` },
+            content: { type: "text", text: reply },
           },
         },
       });

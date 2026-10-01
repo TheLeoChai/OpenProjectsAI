@@ -10,7 +10,8 @@ import type { WakeTarget } from "./wake.js";
 import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } from "./updates.js";
 import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from "./nesting.js";
 import type { AgentRun, TurnEndPayload } from "./agent-run.js";
-import type { TranscriptEvent } from "./types.js";
+import type { TranscriptEvent, Turn } from "./types.js";
+import { structuredRequest } from "./structured.js";
 import { parseToolKinds, TOOL_KINDS, type ToolKind } from "./tool-kinds.js";
 import { definitionDirs, findDefinition, loadDefinitions, type AgentDefinition } from "./definitions.js";
 
@@ -190,6 +191,38 @@ function describeDefinition(def: AgentDefinition | undefined) {
   };
 }
 
+const OUTPUT_SCHEMA = z
+  .record(z.any())
+  .optional()
+  .describe(
+    "This turn only. A JSON Schema the reply must end with a matching object for (in a fenced " +
+      "```json block). The object is parsed and validated and returned as `structured`; if it does " +
+      "not match, the agent is sent one correction turn with the errors (structuredRetries in the " +
+      "config), and `structured_error` lists them if it still fails. `reply` keeps the full text.",
+  );
+
+/** Compile an output_schema with the configured correction budget. */
+function outputRequest(schema: Record<string, unknown> | undefined) {
+  return structuredRequest(schema, config.structuredRetries ?? 1);
+}
+
+/**
+ * The reply fields for a finished exchange. A turn with an output_schema may have been
+ * followed by a hub-sent correction turn; `reply` stays the agent's answer to what was
+ * actually asked, and the correction's text is reported beside it.
+ */
+function replyFields(run: AgentRun, last: Turn | undefined) {
+  if (!last?.structuredRequested) return { reply: last?.text ?? "" };
+  const original =
+    last.correctionOf !== undefined ? run.turns.find((t) => t.index === last.correctionOf) : undefined;
+  return {
+    reply: original?.text ?? last.text,
+    ...(original ? { correction_reply: last.text, corrections: last.index - original.index } : {}),
+    structured: last.structured ?? null,
+    structured_error: last.structuredError ?? null,
+  };
+}
+
 const EFFORT_DESCRIPTION =
   'Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max). Codex instead carries it inside the model id, e.g. "gpt-6-astra[high]" — passing effort there is ignored. agent_models lists what a provider offers.';
 
@@ -309,6 +342,7 @@ server.registerTool(
       isolation: z.enum(["worktree"]).optional().describe(ISOLATION_DESCRIPTION),
       tools: TOOLS_SCHEMA,
       agent_type: AGENT_TYPE_SCHEMA,
+      output_schema: OUTPUT_SCHEMA,
       wait: z.boolean().optional().describe("Block until the first turn completes."),
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
@@ -316,7 +350,9 @@ server.registerTool(
   async (args, extra) => {
     let run: AgentRun;
     let def: AgentDefinition | undefined;
+    let structured: ReturnType<typeof outputRequest>;
     try {
+      structured = outputRequest(args.output_schema);
       def = definitionFor(args.agent_type, args.cwd);
       const chat = args.chat_mode ?? def?.chat_mode;
       run = await registry.spawn({
@@ -339,7 +375,7 @@ server.registerTool(
     }
 
     try {
-      run.startTurn(withPersona(args.prompt, args.persona ?? def?.persona));
+      run.startTurn(withPersona(args.prompt, args.persona ?? def?.persona), structured);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -362,7 +398,7 @@ server.registerTool(
         ...describeDefinition(def),
         ...describeOrchestration(run),
         timed_out: result === null,
-        reply: result?.turn.text ?? run.turns[run.turns.length - 1]?.text ?? "",
+        ...replyFields(run, result?.turn ?? run.turns[run.turns.length - 1]),
       });
     } finally {
       stop();
@@ -418,11 +454,18 @@ server.registerTool(
         "Creation-time only. Like agent_dispatch's `tools`; a non-empty list implies allow_tools.",
       ),
       agent_type: AGENT_TYPE_SCHEMA,
+      output_schema: OUTPUT_SCHEMA,
       timeout_s: z.number().min(1).max(3600).optional().describe("Default 300."),
       include_reasoning: z.boolean().optional(),
     },
   },
   async (args, extra) => {
+    let structured: ReturnType<typeof outputRequest>;
+    try {
+      structured = outputRequest(args.output_schema);
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
     let run: AgentRun | null = null;
     let created = false;
     let def: AgentDefinition | undefined;
@@ -475,7 +518,7 @@ server.registerTool(
     }
 
     try {
-      run.startTurn(text);
+      run.startTurn(text, structured);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -495,7 +538,7 @@ server.registerTool(
         ...(created && run.tools ? { tools: run.tools, tools_enforcement: run.toolsEnforcement } : {}),
         round: (last?.index ?? 0) + 1,
         timed_out: result === null,
-        reply: last?.text ?? "",
+        ...replyFields(run, last),
         ...(args.include_reasoning ? { reasoning: last?.thought ?? "" } : {}),
         error: last?.error ?? run.error,
       });
@@ -547,7 +590,7 @@ server.registerTool(
         complete: Boolean(last.endedAt),
         stop_reason: last.stopReason,
         prompt: last.prompt,
-        reply: last.text,
+        ...replyFields(run, last),
         ...(args.include_thoughts ? { reasoning: last.thought } : {}),
         tool_calls: last.toolCalls,
         usage: last.usage,
@@ -613,6 +656,9 @@ server.registerTool(
         .enum(["steer", "interrupt", "turn"])
         .default("steer")
         .describe("steer = inject mid-turn, interrupt = cancel then send, turn = new turn (agent must be idle)."),
+      output_schema: OUTPUT_SCHEMA.describe(
+        "For the new turn this message starts (not with steer into a running turn). " + OUTPUT_SCHEMA.description,
+      ),
       wait: z.boolean().optional().describe("Block until the agent finishes replying."),
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
@@ -627,11 +673,18 @@ server.registerTool(
 
     let outcome = "startedNewTurn";
     try {
+      const structured = outputRequest(args.output_schema);
+      if (structured && args.mode === "steer" && run.state === "running") {
+        return fail(
+          "output_schema applies to a new turn, and steer would splice this message into the one in " +
+            'flight. Use mode: "interrupt" or wait for the agent and use mode: "turn".',
+        );
+      }
       if (args.mode === "interrupt") {
         await run.cancel();
-        run.startTurn(args.message);
-      } else if (args.mode === "turn") {
-        run.startTurn(args.message);
+        run.startTurn(args.message, structured);
+      } else if (args.mode === "turn" || structured) {
+        run.startTurn(args.message, structured);
       } else {
         outcome = (await run.steer(args.message)).outcome;
       }
@@ -648,7 +701,7 @@ server.registerTool(
         ...summary(run),
         outcome,
         timed_out: result === null,
-        reply: result?.turn.text ?? run.turns[run.turns.length - 1]?.text ?? "",
+        ...replyFields(run, result?.turn ?? run.turns[run.turns.length - 1]),
       });
     } finally {
       stop();
@@ -714,7 +767,7 @@ function waitResult(run: AgentRun, result: TurnEndPayload | null, includeThought
     timed_out: result === null,
     turn_index: last?.index,
     stop_reason: last?.stopReason,
-    reply: last?.text ?? "",
+    ...replyFields(run, last),
     ...(includeThoughts ? { reasoning: last?.thought ?? "" } : {}),
     tool_calls: last?.toolCalls ?? [],
     usage: last?.usage,
