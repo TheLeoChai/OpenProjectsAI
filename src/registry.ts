@@ -5,6 +5,13 @@ import { hubMcpServer, orchestrationRefusal } from "./nesting.js";
 import { publishTurnEnd } from "./hooks.js";
 import type { EventBus } from "./events.js";
 import { AgentStore, type AgentRecord } from "./store.js";
+import {
+  createWorktree,
+  ensureWorktree,
+  releaseWorktree,
+  type WorktreeInfo,
+  type WorktreeRelease,
+} from "./worktree.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 
 export interface DispatchOptions {
@@ -16,6 +23,10 @@ export interface DispatchOptions {
   mcpServers?: unknown[];
   /** Expose this hub's own tools inside the agent, so it can orchestrate agents of its own. */
   orchestration?: boolean;
+  /** Give the agent a git worktree of its own, cut from the HEAD of the repo `cwd` is in. */
+  isolation?: "worktree";
+  /** An existing worktree to run in — how a resumed isolated agent gets its tree back. */
+  worktree?: WorktreeInfo;
   configOptions?: Record<string, string | boolean>;
   /** Reattach to an existing provider session rather than opening a new one. */
   resumeSessionId?: string;
@@ -142,6 +153,7 @@ export class AgentRegistry {
         permissionMode: record.permission_mode,
         configOptions: record.config_options,
         orchestration: record.orchestration,
+        worktree: record.worktree,
         ...overrides,
         id: record.agent_id,
         resumeSessionId: record.session_id,
@@ -186,13 +198,24 @@ export class AgentRegistry {
       mcpServers = [...(opts.mcpServers ?? []), hubMcpServer(this.config, id)];
     }
 
+    let cwd = opts.cwd ?? process.cwd();
+    let worktree = opts.worktree;
+    if (worktree) {
+      await ensureWorktree(worktree);
+    } else if (opts.isolation === "worktree") {
+      const made = await createWorktree(cwd, this.config.stateDir, id, opts.name);
+      worktree = made.info;
+      cwd = made.cwd;
+    }
+
     const start: StartOptions = {
       provider: key,
       providerConfig: cfg,
-      cwd: opts.cwd ?? process.cwd(),
+      cwd,
       model: opts.model,
       mcpServers,
       orchestration: opts.orchestration,
+      worktree,
       permissionMode,
       maxEvents: this.config.maxEvents,
       name: opts.name,
@@ -216,6 +239,7 @@ export class AgentRegistry {
         permission_mode: run.permissionMode,
         config_options: opts.configOptions,
         orchestration: opts.orchestration ? true : undefined,
+        worktree,
         created_at: createdAt,
         updated_at: new Date().toISOString(),
         turns: run.totalTurns,
@@ -248,6 +272,8 @@ export class AgentRegistry {
       await run.start(start);
     } catch (e) {
       await run.stop().catch(() => undefined);
+      // A tree made for an agent that never started holds nothing worth keeping.
+      if (worktree && !opts.worktree) await releaseWorktree(worktree).catch(() => undefined);
       const detail = run.error ?? (e instanceof Error ? e.message : String(e));
       throw new Error(`failed to start provider "${key}": ${detail}`);
     }
@@ -257,12 +283,22 @@ export class AgentRegistry {
     return run;
   }
 
-  /** Deliberate removal: the agent is also retired from the store, so it stays gone. */
-  async remove(ref: string): Promise<void> {
+  /**
+   * Deliberate removal: the agent is also retired from the store, so it stays gone. An
+   * isolated agent's worktree goes with it unless the agent left work in it.
+   */
+  async remove(ref: string): Promise<{ worktree?: WorktreeRelease }> {
     const run = this.get(ref);
     await run.stop();
     this.agents.delete(run.id);
     this.store.markStopped(run.id);
+    return run.worktree ? { worktree: await releaseWorktree(run.worktree) } : {};
+  }
+
+  /** Retire an agent that is only on disk — lost in a restart, so there is no process to stop. */
+  async retire(record: AgentRecord): Promise<{ worktree?: WorktreeRelease }> {
+    this.store.markStopped(record.agent_id);
+    return record.worktree ? { worktree: await releaseWorktree(record.worktree) } : {};
   }
 
   /**

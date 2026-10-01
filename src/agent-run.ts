@@ -19,6 +19,7 @@ import type {
   TranscriptEvent,
   Turn,
 } from "./types.js";
+import type { WorktreeInfo } from "./worktree.js";
 
 /** Windows requires an explicit shell to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsShell(command: string): boolean {
@@ -63,6 +64,8 @@ export interface StartOptions {
   mcpServers?: unknown[];
   /** This agent was given the hub's own tools and may orchestrate agents of its own. */
   orchestration?: boolean;
+  /** The git worktree `cwd` lives in, when the agent was dispatched with isolation. */
+  worktree?: WorktreeInfo;
   permissionMode: PermissionMode;
   maxEvents: number;
   name?: string;
@@ -103,6 +106,7 @@ export class AgentRun {
   readonly cwd: string;
   readonly name?: string;
   readonly orchestration: boolean;
+  readonly worktree?: WorktreeInfo;
 
   sessionId = "";
   model?: string;
@@ -146,6 +150,7 @@ export class AgentRun {
     this.maxEvents = opts.maxEvents;
     this.name = opts.name;
     this.orchestration = opts.orchestration ?? false;
+    this.worktree = opts.worktree;
   }
 
   // ---------------------------------------------------------------- lifecycle

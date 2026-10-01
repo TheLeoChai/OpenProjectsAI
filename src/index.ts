@@ -40,6 +40,7 @@ function summary(run: AgentRun) {
     cwd: run.cwd,
     permission_mode: run.permissionMode,
     orchestration: run.orchestration,
+    ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
     turns: run.totalTurns,
     created_at: run.createdAt,
     last_activity_at: run.lastActivityAt,
@@ -139,6 +140,12 @@ function renderTranscript(events: TranscriptEvent[], includeRaw: boolean) {
   }));
 }
 
+const ISOLATION_DESCRIPTION =
+  'Creation-time only. "worktree" runs the agent in a git worktree of its own, on a new branch ' +
+  "cut from the current HEAD of the repo `cwd` is in, so parallel builders cannot overwrite each " +
+  "other. agent_stop removes the worktree and branch if the agent changed nothing, and otherwise " +
+  "keeps both and reports where they are. Fails if cwd is not inside a git repository.";
+
 const EFFORT_DESCRIPTION =
   'Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max). Codex instead carries it inside the model id, e.g. "gpt-6-astra[high]" — passing effort there is ignored. agent_models lists what a provider offers.';
 
@@ -209,7 +216,8 @@ server.registerTool(
       "returns immediately and the agent runs in the background — block on agent_wait, poll " +
       "agent_status, or subscribe to the event bus (see agent_events). Set wait=true to block for " +
       "the first reply. For a conversation, prefer agent_ask. Set orchestration=true to let the " +
-      "agent dispatch agents of its own.",
+      "agent dispatch agents of its own, and isolation=\"worktree\" to give it a git worktree of " +
+      "its own so parallel builders do not edit the same tree.",
     inputSchema: {
       prompt: z.string().min(1).describe("Initial instruction for the agent."),
       provider: z
@@ -254,6 +262,7 @@ server.registerTool(
             "of its own. Off by default. Needs permission_mode auto or ask. Its agents are private " +
             "to it and die with it, and it cannot nest a further level.",
         ),
+      isolation: z.enum(["worktree"]).optional().describe(ISOLATION_DESCRIPTION),
       wait: z.boolean().optional().describe("Block until the first turn completes."),
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
@@ -269,6 +278,7 @@ server.registerTool(
         permissionMode: args.permission_mode ?? (args.chat_mode ? "deny" : undefined),
         mcpServers: args.mcp_servers,
         orchestration: args.orchestration,
+        isolation: args.isolation,
         configOptions: buildConfigOptions(args.chat_mode, args.effort),
       });
     } catch (e) {
@@ -348,6 +358,7 @@ server.registerTool(
             "dispatch agents of its own. Implies allow_tools, since a tool-denied agent could not " +
             "call them.",
         ),
+      isolation: z.enum(["worktree"]).optional().describe(ISOLATION_DESCRIPTION),
       timeout_s: z.number().min(1).max(3600).optional().describe("Default 300."),
       include_reasoning: z.boolean().optional(),
     },
@@ -374,6 +385,7 @@ server.registerTool(
           name: args.agent,
           permissionMode: tools ? "auto" : "deny",
           orchestration: args.orchestration,
+          isolation: args.isolation,
           configOptions: buildConfigOptions(!tools, args.effort),
         });
         created = true;
@@ -411,6 +423,7 @@ server.registerTool(
         created,
         ...(resumeError ? { resume_failed: resumeError } : {}),
         model: run.model,
+        ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
         round: (last?.index ?? 0) + 1,
         timed_out: result === null,
         reply: last?.text ?? "",
@@ -604,6 +617,7 @@ server.registerTool(
           name: r.name,
           provider: r.provider,
           session_id: r.session_id,
+          ...(r.worktree ? { worktree: { path: r.worktree.path, branch: r.worktree.branch } } : {}),
           turns: r.turns,
           updated_at: r.updated_at,
           stopped: Boolean(r.stopped_at),
@@ -935,7 +949,10 @@ server.registerTool(
   "agent_stop",
   {
     title: "Stop an agent",
-    description: "Cancel any in-flight turn, close the ACP session, and terminate the adapter process.",
+    description:
+      "Cancel any in-flight turn, close the ACP session, and terminate the adapter process. For an " +
+      "agent dispatched with isolation: \"worktree\", the worktree and its branch are removed if the " +
+      "agent changed nothing; otherwise they are kept and reported under `worktree`.",
     inputSchema: { agent_id: z.string().describe("Agent id or name.") },
   },
   async (args) => {
@@ -943,14 +960,14 @@ server.registerTool(
       const live = registry.find(args.agent_id);
       if (live) {
         await live.cancel().catch(() => undefined);
-        await registry.remove(live.id);
-        return json({ agent_id: live.id, name: live.name, state: "stopped" });
+        const released = await registry.remove(live.id);
+        return json({ agent_id: live.id, name: live.name, state: "stopped", ...released });
       }
       // Lost in a restart: retiring the record is what keeps it from being auto-resumed.
       const record = registry.store.find(args.agent_id);
       if (!record) return fail(`unknown agent "${args.agent_id}"`);
-      registry.store.markStopped(record.agent_id);
-      return json({ agent_id: record.agent_id, name: record.name, state: "stopped" });
+      const released = await registry.retire(record);
+      return json({ agent_id: record.agent_id, name: record.name, state: "stopped", ...released });
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }

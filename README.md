@@ -39,6 +39,7 @@ it makes a real back-and-forth possible instead of a one-shot review.
 - [Models and reasoning level](#models-and-reasoning-level)
 - [Tool reference](#tool-reference)
   - [Nested orchestration](#nested-orchestration)
+  - [Isolation](#isolation)
 - [Using it: debating a decision](#using-it-debating-a-decision)
 - [Using it: long jobs and being woken](#using-it-long-jobs-and-being-woken)
 - [The debate method](#the-debate-method)
@@ -345,6 +346,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
 - **Panels** — several agents at once, each with its own name, persona, model and provider.
 - **Sub-orchestrators** — `orchestration: true` hands a dispatched agent this server's own tools,
   so it can run builders and reviewers of its own. Off by default, one level deep.
+- **Worktree isolation** — `isolation: "worktree"` gives a dispatched agent a git worktree and
+  branch of its own, so parallel builders cannot overwrite each other's edits.
 - **Wake-ups** — pushed directly into an OpenCode session, or delivered over a websocket, HTTP
   long-poll or inbound webhook, so a background agent wakes the orchestrator instead of being
   polled.
@@ -418,12 +421,12 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | Tool | Purpose |
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
-| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator. |
+| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree. |
 | `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
-| `agent_status` | State of one agent, or all of them. |
-| `agent_stop` | Cancel, close the session, kill the adapter process. The agent is retired: it is not auto-resumed later. |
+| `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent. |
+| `agent_stop` | Cancel, close the session, kill the adapter process. The agent is retired: it is not auto-resumed later. An isolated agent's worktree is removed if it is untouched, otherwise kept and reported. |
 | `agent_resume` | Reattach to an agent's provider session after a hub restart or `agent_stop` — by `agent` name/id, or by raw `session_id` + `provider`. |
 | `agent_permission` | Answer a parked tool-call permission request. |
 | `agent_models` | A provider's models, reasoning variants, auth methods and capabilities. |
@@ -443,10 +446,12 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `effort` | Creation-time only. Reasoning level where the provider exposes one separately (Claude). Ignored by Codex, which puts it in the model id |
 | `allow_tools` | Creation-time only. Lets it read/edit files. Much slower |
 | `orchestration` | Creation-time only. Gives it agent-hub's own tools, so it can run agents of its own. Implies `allow_tools` |
+| `isolation` | Creation-time only. `"worktree"` runs it in a git worktree of its own — see [Isolation](#isolation) |
 | `timeout_s` | Default 300 |
 | `include_reasoning` | Also return the reasoning chunks |
 
-Returns `{agent, agent_id, created, model, round, reply, timed_out, error}`.
+Returns `{agent, agent_id, created, model, round, reply, timed_out, error}`, plus
+`worktree: {path, branch}` for an isolated agent.
 
 A busy agent is an **error**, not a silent steer — that would conflate two conversations into one
 turn record. Use `agent_send(mode: "steer")` for deliberate mid-turn injection, or `agent_wait` to
@@ -491,6 +496,32 @@ under an MCP server named `agent-hub`, and `agent_dispatch` reports back what it
 `agent_status` (no arguments) reports the policy in force under `orchestration`, including *why*
 nesting is unavailable when it is — a parent that has to dispatch everything itself should be able
 to read the reason rather than infer it from missing tools.
+
+### Isolation
+
+Several builders dispatched against one checkout edit the same files and overwrite each other.
+`isolation: "worktree"` (on `agent_dispatch` or `agent_ask`, creation-time only) gives each agent a
+tree of its own:
+
+```
+agent_dispatch(name: "api", cwd: "/repo", isolation: "worktree", prompt: "Add the endpoint.")
+agent_dispatch(name: "ui",  cwd: "/repo", isolation: "worktree", prompt: "Add the form.")
+```
+
+- **Where.** `git worktree add <stateDir>/worktrees/<short id> -b agent-hub/<name>-<short id>`, cut
+  from the current `HEAD` of the repo `cwd` is in. The agent runs in the same subdirectory inside
+  the worktree that `cwd` named in the checkout. A `cwd` outside a git repo is an error.
+- **Reported.** `worktree: {path, branch}` appears in the `agent_dispatch` / `agent_ask` result and
+  in `agent_status`.
+- **Cleanup on `agent_stop`.** No commits beyond the base and no uncommitted changes (untracked
+  files count): the worktree and its branch are deleted. Otherwise both are kept, and `agent_stop`
+  reports `{path, branch, removed: false, commits, uncommitted_changes}` so you can review or merge
+  the branch. Removing a kept one afterwards is yours to do (`git worktree remove`, `git branch -D`).
+- **Restarts.** A hub restart or an adapter crash leaves the worktree alone, and the path and branch
+  are saved in `agents.json`, so `agent_resume` reattaches the agent in the same tree. If the
+  directory was deleted but the branch survives, it is checked out again.
+- **Sub-orchestrators** can pass `isolation` for their own workers; their worktrees live under the
+  child hub's state dir.
 
 ---
 
@@ -778,8 +809,8 @@ node test/nesting.mjs # a dispatched Claude child sees the hub's tools and runs 
 
 `npm test` runs the token-free unit suites (`test/*.test.mjs`) against `dist/`: registry
 persistence and resume across a restart (using a fake ACP adapter in `test/fixtures/`), wake retry,
-backoff, OpenCode port re-discovery and persisted wake targets, and which agents a dispatch exposes
-the hub's own tools to.
+backoff, OpenCode port re-discovery and persisted wake targets, which agents a dispatch exposes
+the hub's own tools to, and worktree isolation against a scratch git repo.
 
 Each prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
 spawns the `claude` provider as well as `codex`.
@@ -887,6 +918,9 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   for this, but the adapters do not appear to use it.
 - **`mode: "steer"`** needs an adapter advertising `_meta.steering.supported`. Codex does. Elsewhere
   the server falls back to cancel-then-prompt and reports `outcome: "startedNewTurn"`.
+- **Isolated agents share one object store.** A worktree separates working trees and branches,
+  not the repository: an agent can still `git checkout` another branch, and kept worktrees
+  accumulate until you remove them. Isolation is local only — no remote or container sandbox.
 - **Text prompts only.** ACP also carries images and embedded context.
 - **Reasoning can leak into replies** on a turn where a denied tool call gets narrated.
 - **The model catalogue is only as fresh as the installed adapter.** The server tells you when one
