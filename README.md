@@ -1114,6 +1114,11 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   session is asking, so a wrong or stale id fails silently at OpenCode's end — check
   `agent_wake(action: "list")`, which records the last delivery result. Port re-discovery after an
   OpenCode restart is Linux-only; elsewhere re-register with the new URL.
+- **No notion of a multi-agent "run".** After an orchestrator crash each agent can be resumed, but
+  the hub can't say which agents belonged to one plan, and a resumable agent's last reply is only
+  on disk (`<stateDir>/<agent_id>/latest.json`). See
+  [docs/design/resuming-multi-agent-runs.md](docs/design/resuming-multi-agent-runs.md) for the
+  options and the planned `run_id` tag.
 - **Agents cannot ask the orchestrator questions.** The only inbound channel is tool-permission
   requests, and most agents only raise those for escalated actions. ACP defines `elicitation/create`
   for this, but the adapters do not appear to use it.
