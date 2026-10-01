@@ -14,10 +14,11 @@ const entry = path.join(here, "..", "..", "dist", "index.js");
 /**
  * Start a hub whose providers are fake adapters. `providers` maps a provider key to extra
  * env for that fake (e.g. FAKE_ACP_MODES). Returns `call(tool, args)`, which resolves to
- * the parsed JSON result, or `{ error }` for a tool error.
+ * the parsed JSON result, or `{ error }` for a tool error. Passing the `dir` of an earlier
+ * hub (after its `close()`) starts a restarted hub on the same state and provider sessions.
  */
-export async function startHub(t, { providers = { fake: {} }, cwd } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-client-"));
+export async function startHub(t, { providers = { fake: {} }, cwd, dir: reuse } = {}) {
+  const dir = reuse ?? fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-client-"));
   const config = path.join(dir, "config.json");
   fs.writeFileSync(
     config,
@@ -43,9 +44,10 @@ export async function startHub(t, { providers = { fake: {} }, cwd } = {}) {
   });
   const client = new Client({ name: "test", version: "0" });
   await client.connect(transport);
+  const close = () => client.close().catch(() => undefined);
   t.after(async () => {
-    await client.close().catch(() => undefined);
-    fs.rmSync(dir, { recursive: true, force: true });
+    await close();
+    if (!reuse) fs.rmSync(dir, { recursive: true, force: true });
   });
   const call = async (name, args = {}) => {
     const r = await client.callTool({ name, arguments: args });
@@ -55,5 +57,5 @@ export async function startHub(t, { providers = { fake: {} }, cwd } = {}) {
   /** Calls the fake provider `key` has received so far. */
   const providerCalls = (key = Object.keys(providers)[0]) =>
     JSON.parse(fs.readFileSync(path.join(dir, `${key}.json`), "utf8")).calls;
-  return { call, dir, home: dir, providerCalls };
+  return { call, close, dir, home: dir, providerCalls };
 }

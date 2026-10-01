@@ -42,6 +42,7 @@ it makes a real back-and-forth possible instead of a one-shot review.
   - [Isolation](#isolation)
   - [Tool allowlists](#tool-allowlists)
   - [Agent definitions](#agent-definitions)
+  - [Resuming a run](#resuming-a-run)
 - [Using it: debating a decision](#using-it-debating-a-decision)
 - [Using it: long jobs and being woken](#using-it-long-jobs-and-being-woken)
 - [The debate method](#the-debate-method)
@@ -351,6 +352,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
 - **Structured output** — `output_schema` on a turn returns the reply's JSON parsed and validated
   as `structured`, with one automatic correction turn when it does not match.
 - **Full transcripts** — per-turn summaries, complete event streams, or incremental reads.
+- **Runs** — tag agents with a `run_id`; after a crash, `agent_status(run_id)` lists them with
+  their last results without resuming any of them.
 - **Panels** — several agents at once, each with its own name, persona, model and provider.
 - **Sub-orchestrators** — `orchestration: true` hands a dispatched agent this server's own tools,
   so it can run builders and reviewers of its own. Off by default, one level deep.
@@ -430,11 +433,11 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | Tool | Purpose |
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
-| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset; `context` seeds it with a brief, files or another agent's history. |
+| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset; `context` seeds it with a brief, files or another agent's history; `run_id` tags it as part of one run. |
 | `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. `output_schema` asks for structured output from the new turn. |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. `agent_ids` waits on several at once — see below. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
-| `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent, and `tools` / `tools_enforcement` for one with an allowlist. |
+| `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent, and `tools` / `tools_enforcement` for one with an allowlist. `run_id` lists one run's agents with their last results instead — see [Resuming a run](#resuming-a-run). |
 | `agent_stop` | Cancel, close the session, kill the adapter process. The agent is retired: it is not auto-resumed later. An isolated agent's worktree is removed if it is untouched, otherwise kept and reported. |
 | `agent_resume` | Reattach to an agent's provider session after a hub restart or `agent_stop` — by `agent` name/id, or by raw `session_id` + `provider`. |
 | `agent_permission` | Answer a parked tool-call permission request. |
@@ -460,6 +463,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `tools` | Creation-time only. Tool kinds it may use — see [Tool allowlists](#tool-allowlists). A non-empty list implies `allow_tools` |
 | `agent_type` | Creation-time only. Start from a named preset — see [Agent definitions](#agent-definitions). Explicit parameters override it |
 | `context` | Creation-time only. `{text, files, from_agent}` placed before the first message — see [Seeding context](#seeding-context) |
+| `run_id` | Creation-time only. Tags the agent as part of one run, and scopes the `agent` name to that run — see [Resuming a run](#resuming-a-run) |
 | `output_schema` | This turn only. JSON Schema for a structured result — see [Structured output](#structured-output) |
 | `timeout_s` | Default 300 |
 | `include_reasoning` | Also return the reasoning chunks |
@@ -555,6 +559,52 @@ before.
   agent that was already idle counts as finished at once. Call it again with the `still_running`
   ids to take the next one.
 - An unknown id fails the call, naming it. Progress notifications read `2/3 done`.
+
+### Resuming a run
+
+An orchestrator that crashes halfway through a plan leaves its agents behind: live ones keep going,
+and the rest are still on disk with their last results. To find them again, give every agent the
+plan starts the same `run_id`, an id you choose and record in your own plan:
+
+```
+agent_dispatch(name: "reviewer-1", run_id: "rel-42", prompt: "Review the auth changes.")
+agent_ask(agent: "critic", run_id: "rel-42", message: "...")
+```
+
+After the crash, a new session asks the hub what belonged to the run:
+
+```
+agent_status(run_id: "rel-42")
+→ {run_id: "rel-42", agents: [
+     {name: "reviewer-1", state: "resumable", live: false, turns: 1,
+      last_turn: {turn_index: 0, stop_reason: "end_turn", reply: "…", error: null}},
+     {name: "critic", state: "running", live: true, last_turn: null}, …]}
+```
+
+Every agent tagged with the id is listed, in dispatch order: live, `resumable` (lost in a restart)
+and `stopped`. `last_turn` is the last *finished* turn, read from
+`<stateDir>/<agent_id>/latest.json`, with `structured` / `structured_error` when that turn had an
+`output_schema`. Nothing is resumed to answer, so no adapter process is spawned. A turn the
+previous hub was running when it exited shows up as `stop_reason: "failed"`, or as no turn at all
+if the process was killed outright.
+
+Then, per agent:
+
+- **Still running** (`live: true`): `agent_wait(agent_ids: [...])` on them.
+- **Finished and good enough**: use `last_turn.reply` as it is.
+- **Should continue**: `agent_resume`, or just address it again; the run's history is in the
+  provider session.
+- **Never started**: dispatch it, with the same `run_id`.
+
+Deciding which steps to re-run stays with you: the hub doesn't cache steps, since it can't tell
+whether a step's inputs (the repository, say) have changed.
+
+`run_id` is creation-time only and is kept across resumes. With `agent_ask`, it also scopes the
+`agent` name: only that run's agents are matched, so `agent_ask(agent: "critic", run_id: "rel-43")`
+starts a fresh critic instead of continuing the one from `rel-42`. Without `run_id`, names resolve
+as before. Agent definitions don't carry a `run_id`, since a run id belongs to one run, not to a
+role. A sub-orchestrator's agents live in its own state dir, so they are listed by its
+`agent_status`, not yours.
 
 ### Agent states
 
@@ -886,7 +936,8 @@ Bound to loopback. Set `eventsToken` to require a bearer token, `eventsPort: 0` 
 
 Every completed turn also:
 
-- writes `~/.agent-hub/runs/<agent_id>/turn-<n>.json` and `latest.json`
+- writes `~/.agent-hub/runs/<agent_id>/turn-<n>.json` and `latest.json` (prompt, reply text, stop
+  reason, error, usage, plus `run_id` and `structured` / `structured_error` when they apply)
 - runs the `onTurnEnd` shell command with `AGENT_HUB_AGENT_ID`, `AGENT_HUB_STOP_REASON`,
   `AGENT_HUB_STATE`, `AGENT_HUB_TURN_INDEX`, `AGENT_HUB_MARKER_FILE` in the environment
 - POSTs the same payload to `webhookUrl`
@@ -1114,11 +1165,9 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   session is asking, so a wrong or stale id fails silently at OpenCode's end — check
   `agent_wake(action: "list")`, which records the last delivery result. Port re-discovery after an
   OpenCode restart is Linux-only; elsewhere re-register with the new URL.
-- **No notion of a multi-agent "run".** After an orchestrator crash each agent can be resumed, but
-  the hub can't say which agents belonged to one plan, and a resumable agent's last reply is only
-  on disk (`<stateDir>/<agent_id>/latest.json`). See
-  [docs/design/resuming-multi-agent-runs.md](docs/design/resuming-multi-agent-runs.md) for the
-  options and the planned `run_id` tag.
+- **Runs are tags, not replays.** `run_id` groups agents and reports their last results (see
+  [Resuming a run](#resuming-a-run)), but the hub doesn't cache or re-run steps; see
+  [docs/design/resuming-multi-agent-runs.md](docs/design/resuming-multi-agent-runs.md) for why.
 - **Agents cannot ask the orchestrator questions.** The only inbound channel is tool-permission
   requests, and most agents only raise those for escalated actions. ACP defines `elicitation/create`
   for this, but the adapters do not appear to use it.

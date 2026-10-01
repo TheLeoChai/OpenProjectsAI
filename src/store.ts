@@ -26,29 +26,51 @@ export interface AgentRecord {
   tools?: ToolKind[];
   /** Turns taken so far, so numbering continues after a resume. */
   turns?: number;
+  /** Caller-chosen id of the run (plan) this agent was dispatched for. */
+  run_id?: string;
   created_at: string;
   updated_at: string;
   /** Set by agent_stop. A stopped agent is only brought back by an explicit agent_resume. */
   stopped_at?: string;
 }
 
-/** Durable agent table in `<stateDir>/agents.json`, so a hub restart does not orphan sessions. */
+/**
+ * Durable agent table in `<stateDir>/agents.json`, so a hub restart does not orphan sessions.
+ * Several hubs can share one state dir, so every write re-reads the file and changes only
+ * its own record; rewriting a stale in-memory copy would erase a sibling hub's agents.
+ */
 export class AgentStore {
-  private records = new Map<string, AgentRecord>();
+  private records: Map<string, AgentRecord>;
 
   constructor(private readonly file: string) {
+    this.records = this.read() ?? new Map();
+  }
+
+  /** The table on disk; null when it exists but cannot be parsed, so callers keep what they have. */
+  private read(): Map<string, AgentRecord> | null {
+    const records = new Map<string, AgentRecord>();
     try {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { agents?: AgentRecord[] };
-      for (const r of raw.agents ?? []) if (r.agent_id && r.session_id) this.records.set(r.agent_id, r);
+      const raw = JSON.parse(fs.readFileSync(this.file, "utf8")) as { agents?: AgentRecord[] };
+      for (const r of raw.agents ?? []) if (r.agent_id && r.session_id) records.set(r.agent_id, r);
     } catch (e) {
       if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        console.error(`[agent-hub] ignoring unreadable agent store ${file}:`, e);
+        console.error(`[agent-hub] ignoring unreadable agent store ${this.file}:`, e);
+        return null;
       }
     }
+    return records;
   }
 
   list(): AgentRecord[] {
     return [...this.records.values()];
+  }
+
+  /** Every agent tagged with `runId`, read from disk so agents another hub recorded are included. */
+  byRun(runId: string): AgentRecord[] {
+    this.records = this.read() ?? this.records;
+    return this.list()
+      .filter((r) => r.run_id === runId)
+      .sort((a, b) => a.created_at.localeCompare(b.created_at));
   }
 
   /** Same lookup rules as the live registry: exact id, then name, then id prefix. */
@@ -67,18 +89,20 @@ export class AgentStore {
   }
 
   upsert(record: AgentRecord): void {
-    this.records.set(record.agent_id, record);
-    this.save();
+    this.edit((records) => records.set(record.agent_id, record));
   }
 
   markStopped(agentId: string): void {
-    const r = this.records.get(agentId);
-    if (!r) return;
-    r.stopped_at = new Date().toISOString();
-    this.save();
+    this.edit((records) => {
+      const r = records.get(agentId) ?? this.records.get(agentId);
+      if (r) records.set(agentId, { ...r, stopped_at: new Date().toISOString() });
+    });
   }
 
-  private save(): void {
+  private edit(mutate: (records: Map<string, AgentRecord>) => void): void {
+    const records = this.read() ?? new Map(this.records);
+    mutate(records);
+    this.records = records;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       // Write-then-rename so a crash mid-write never leaves a truncated table behind.

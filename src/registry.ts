@@ -20,6 +20,8 @@ export interface DispatchOptions {
   model?: string;
   cwd?: string;
   name?: string;
+  /** Tag the agent as part of one run (plan), so agent_status(run_id) can list it later. */
+  runId?: string;
   permissionMode?: PermissionMode;
   mcpServers?: unknown[];
   /** Expose this hub's own tools inside the agent, so it can orchestrate agents of its own. */
@@ -129,8 +131,19 @@ export class AgentRegistry {
     return this.resume(record);
   }
 
-  /** Live-or-resumed lookup that answers null when there is nothing to find. */
-  async findOrResume(ref: string): Promise<AgentRun | null> {
+  /**
+   * Live-or-resumed lookup that answers null when there is nothing to find. With a `runId`
+   * only that run's agents are candidates, so a name reused from an earlier run starts a
+   * fresh agent instead of continuing the old one.
+   */
+  async findOrResume(ref: string, runId?: string): Promise<AgentRun | null> {
+    if (runId !== undefined) {
+      const matches = (id: string, name?: string) => id === ref || name === ref;
+      const live = this.list().find((a) => a.runId === runId && a.state !== "stopped" && matches(a.id, a.name));
+      if (live) return live;
+      const record = this.store.byRun(runId).find((r) => !r.stopped_at && matches(r.agent_id, r.name));
+      return record ? this.resume(record) : null;
+    }
     const live = this.find(ref);
     if (live) return live;
     const record = this.store.find(ref);
@@ -153,6 +166,7 @@ export class AgentRegistry {
         model: record.model,
         cwd: record.cwd,
         name: record.name,
+        runId: record.run_id,
         permissionMode: record.permission_mode,
         configOptions: record.config_options,
         orchestration: record.orchestration,
@@ -224,6 +238,7 @@ export class AgentRegistry {
       permissionMode,
       maxEvents: this.config.maxEvents,
       name: opts.name,
+      runId: opts.runId,
       configOptions: opts.configOptions,
       id,
       resumeSessionId: opts.resumeSessionId,
@@ -249,16 +264,22 @@ export class AgentRegistry {
         created_at: createdAt,
         updated_at: new Date().toISOString(),
         turns: run.totalTurns,
+        run_id: opts.runId,
       });
     };
 
     run.onTurnEnd = (payload) => {
       persist();
+      // A correction turn's own text is the corrected object; keep the answer to what was asked.
+      const { correctionOf } = payload.turn;
+      const original = correctionOf !== undefined ? run.turns.find((t) => t.index === correctionOf) : undefined;
       const meta = {
         provider: run.provider,
         model: run.model,
         session_id: run.sessionId,
         name: run.name,
+        ...(run.runId ? { run_id: run.runId } : {}),
+        ...(original ? { correction_of: original.index, original_text: original.text } : {}),
       };
       publishTurnEnd(this.config, payload, meta);
       this.bus?.publish({

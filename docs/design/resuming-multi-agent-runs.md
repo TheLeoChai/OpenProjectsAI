@@ -1,6 +1,6 @@
 # Resuming a multi-agent run
 
-Design note for example-200. Status: **recommendation (b)**. Follow-up build issue: example-201.
+Design note for example-200. Status: **(b) built** in example-201 — see the README's "Resuming a run".
 
 ## The problem
 

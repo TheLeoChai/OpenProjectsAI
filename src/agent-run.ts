@@ -84,6 +84,8 @@ export interface StartOptions {
   permissionMode: PermissionMode;
   maxEvents: number;
   name?: string;
+  /** Caller-chosen id of the run (plan) this agent belongs to. */
+  runId?: string;
   configOptions?: Record<string, string | boolean>;
   /** Keep a known agent_id, so a resumed agent answers to the id it had before. */
   id?: string;
@@ -120,6 +122,7 @@ export class AgentRun {
   readonly provider: string;
   readonly cwd: string;
   readonly name?: string;
+  readonly runId?: string;
   readonly orchestration: boolean;
   readonly worktree?: WorktreeInfo;
   readonly tools?: ToolKind[];
@@ -167,6 +170,7 @@ export class AgentRun {
     this.permissionMode = opts.permissionMode;
     this.maxEvents = opts.maxEvents;
     this.name = opts.name;
+    this.runId = opts.runId;
     this.orchestration = opts.orchestration ?? false;
     this.worktree = opts.worktree;
     this.tools = opts.tools;

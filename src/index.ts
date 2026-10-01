@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { loadConfig } from "./config.js";
@@ -37,6 +38,7 @@ function summary(run: AgentRun) {
   return {
     agent_id: run.id,
     name: run.name,
+    ...(run.runId ? { run_id: run.runId } : {}),
     provider: run.provider,
     model: run.model,
     session_id: run.sessionId,
@@ -247,6 +249,65 @@ const CONTEXT_SCHEMA = z
       "of transcript (most recent turns kept); the result reports what was cut as context_truncated.",
   );
 
+const RUN_ID_SCHEMA = z
+  .string()
+  .min(1)
+  .optional()
+  .describe(
+    "Creation-time only. Any id you choose for one run of your plan. agent_status(run_id) later " +
+      "lists every agent tagged with it — live, resumable or stopped, including after a hub " +
+      "restart — with each one's last finished reply.",
+  );
+
+/**
+ * The last finished turn as the turn-end marker recorded it, so a run can be reported on
+ * without resuming its agents. Shaped like replyFields for a live agent.
+ */
+function lastTurnOnDisk(agentId: string) {
+  let t: Record<string, any>;
+  try {
+    t = JSON.parse(fs.readFileSync(path.join(config.stateDir, agentId, "latest.json"), "utf8"));
+  } catch {
+    return null;
+  }
+  const corrected = typeof t.original_text === "string";
+  return {
+    turn_index: t.turn_index,
+    stop_reason: t.stop_reason,
+    ended_at: t.ended_at,
+    reply: corrected ? t.original_text : (t.text ?? ""),
+    ...(corrected ? { correction_reply: t.text, corrections: t.turn_index - t.correction_of } : {}),
+    ...("structured" in t ? { structured: t.structured, structured_error: t.structured_error } : {}),
+    error: t.error ?? null,
+  };
+}
+
+/** Every agent tagged with `runId`, read from the store and the turn files; nothing is resumed. */
+function describeRun(runId: string) {
+  const agents = registry.store.byRun(runId).map((r) => {
+    const live = registry.list().find((a) => a.id === r.agent_id);
+    return {
+      agent_id: r.agent_id,
+      name: r.name,
+      provider: r.provider,
+      model: live?.model ?? r.model,
+      state: live?.state ?? (r.stopped_at ? "stopped" : "resumable"),
+      live: Boolean(live),
+      ...(r.worktree ? { worktree: { path: r.worktree.path, branch: r.worktree.branch } } : {}),
+      turns: live?.totalTurns ?? r.turns ?? 0,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+      ...(r.stopped_at ? { stopped_at: r.stopped_at } : {}),
+      last_turn: lastTurnOnDisk(r.agent_id),
+    };
+  });
+  return {
+    run_id: runId,
+    agents,
+    ...(agents.length ? {} : { note: `no agents are tagged with run_id "${runId}" in ${config.stateDir}` }),
+  };
+}
+
 /** Read the context before spawning, so a missing file costs no adapter process. */
 function readContext(spec: z.infer<typeof CONTEXT_SCHEMA>, cwd: string | undefined): LoadedContext | undefined {
   return spec ? loadContext(spec, cwd ?? process.cwd(), (ref) => registry.find(ref)) : undefined;
@@ -342,6 +403,7 @@ server.registerTool(
         .string()
         .optional()
         .describe("Friendly handle. Every other tool accepts it in place of agent_id."),
+      run_id: RUN_ID_SCHEMA,
       persona: z
         .string()
         .optional()
@@ -392,6 +454,7 @@ server.registerTool(
         model: args.model ?? def?.model,
         cwd: args.cwd,
         name: args.name,
+        runId: args.run_id,
         permissionMode:
           args.permission_mode ??
           def?.permission_mode ??
@@ -465,6 +528,10 @@ server.registerTool(
       agent: z
         .string()
         .describe("Handle for this conversation partner, e.g. 'gpt' or 'critic'. Reused across calls."),
+      run_id: RUN_ID_SCHEMA.describe(
+        `${RUN_ID_SCHEMA.description} With run_id, \`agent\` is only matched against that run's ` +
+          "agents, so a name reused from an earlier run starts a fresh agent instead of continuing it.",
+      ),
       message: z.string().min(1).describe("What to say to the agent this round."),
       persona: z
         .string()
@@ -513,7 +580,7 @@ server.registerTool(
     let seed: LoadedContext | undefined;
     let resumeError: string | undefined;
     try {
-      run = await registry.findOrResume(args.agent);
+      run = await registry.findOrResume(args.agent, args.run_id);
     } catch (e) {
       // The provider no longer has the session. Starting over beats failing the call,
       // but the caller must be told the partner has lost its context.
@@ -535,6 +602,7 @@ server.registerTool(
           model: args.model ?? def?.model,
           cwd: args.cwd,
           name: args.agent,
+          runId: args.run_id,
           permissionMode: tools ? (def?.permission_mode === "ask" ? "ask" : "auto") : "deny",
           orchestration,
           isolation: args.isolation ?? def?.isolation,
@@ -766,12 +834,23 @@ server.registerTool(
     description:
       "Report the state of one agent, or of every live agent when agent_id is omitted. States: " +
       "starting, idle, running, awaiting_permission, completed, failed, stopped. The list also " +
-      "shows `resumable` agents: known from a previous hub process, reattachable with agent_resume.",
+      "shows `resumable` agents: known from a previous hub process, reattachable with agent_resume. " +
+      "With run_id, lists every agent dispatched with that run_id (live, resumable or stopped) and " +
+      "each one's last finished turn, read from disk — nothing is resumed to answer.",
     inputSchema: {
       agent_id: z.string().optional().describe("Agent id or name. Omit to list all live agents."),
+      run_id: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("List the agents tagged with this run_id by agent_dispatch/agent_ask, with their last results."),
     },
   },
   async (args) => {
+    if (args.run_id !== undefined) {
+      if (args.agent_id) return fail("pass agent_id or run_id, not both");
+      return json(describeRun(args.run_id));
+    }
     if (!args.agent_id) {
       return json({
         state_dir: config.stateDir,
@@ -784,6 +863,7 @@ server.registerTool(
         resumable: registry.resumable().map((r) => ({
           agent_id: r.agent_id,
           name: r.name,
+          ...(r.run_id ? { run_id: r.run_id } : {}),
           provider: r.provider,
           session_id: r.session_id,
           ...(r.worktree ? { worktree: { path: r.worktree.path, branch: r.worktree.branch } } : {}),

@@ -28,6 +28,9 @@ export function publishTurnEnd(config: HubConfig, payload: TurnEndPayload, meta:
     error: payload.turn.error,
     usage: payload.turn.usage,
     ended_at: payload.turn.endedAt,
+    ...(payload.turn.structuredRequested
+      ? { structured: payload.turn.structured ?? null, structured_error: payload.turn.structuredError ?? null }
+      : {}),
     ...meta,
   };
 
