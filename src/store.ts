@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { PermissionMode } from "./types.js";
 import type { WorktreeInfo } from "./worktree.js";
+import type { ToolKind } from "./tool-kinds.js";
 
 /**
  * What it takes to reattach to an agent's conversation after this process is gone.
@@ -21,6 +22,8 @@ export interface AgentRecord {
   orchestration?: boolean;
   /** The agent runs in its own git worktree (isolation: "worktree"); `cwd` is inside it. */
   worktree?: WorktreeInfo;
+  /** Tool-kind allowlist, re-applied when the agent is resumed. */
+  tools?: ToolKind[];
   /** Turns taken so far, so numbering continues after a resume. */
   turns?: number;
   created_at: string;

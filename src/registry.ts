@@ -13,6 +13,7 @@ import {
   type WorktreeRelease,
 } from "./worktree.js";
 import type { HubConfig, PermissionMode } from "./types.js";
+import type { ToolKind } from "./tool-kinds.js";
 
 export interface DispatchOptions {
   provider?: string;
@@ -27,6 +28,8 @@ export interface DispatchOptions {
   isolation?: "worktree";
   /** An existing worktree to run in — how a resumed isolated agent gets its tree back. */
   worktree?: WorktreeInfo;
+  /** Tool-call kinds the agent may use; anything else it asks permission for is denied. */
+  tools?: ToolKind[];
   configOptions?: Record<string, string | boolean>;
   /** Reattach to an existing provider session rather than opening a new one. */
   resumeSessionId?: string;
@@ -154,6 +157,7 @@ export class AgentRegistry {
         configOptions: record.config_options,
         orchestration: record.orchestration,
         worktree: record.worktree,
+        tools: record.tools,
         ...overrides,
         id: record.agent_id,
         resumeSessionId: record.session_id,
@@ -216,6 +220,7 @@ export class AgentRegistry {
       mcpServers,
       orchestration: opts.orchestration,
       worktree,
+      tools: opts.tools,
       permissionMode,
       maxEvents: this.config.maxEvents,
       name: opts.name,
@@ -240,6 +245,7 @@ export class AgentRegistry {
         config_options: opts.configOptions,
         orchestration: opts.orchestration ? true : undefined,
         worktree,
+        tools: opts.tools,
         created_at: createdAt,
         updated_at: new Date().toISOString(),
         turns: run.totalTurns,

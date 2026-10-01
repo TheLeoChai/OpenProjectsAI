@@ -1,6 +1,10 @@
 // Minimal ACP agent over stdio for tests that must not spend tokens. Sessions are kept
 // in a JSON file named by FAKE_ACP_STATE, so a "restarted" adapter can still resume them —
 // the same thing a real provider does with its on-disk session store.
+//
+// FAKE_ACP_MODES="agent,read-only" advertises a `mode` config option (first value current),
+// and a prompt containing `TOOL:<kind>` asks the client's permission for a tool call of that
+// kind before replying, reporting each outcome in the reply.
 import fs from "node:fs";
 import readline from "node:readline";
 
@@ -8,10 +12,50 @@ const stateFile = process.env.FAKE_ACP_STATE;
 const load = () => (fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, "utf8")) : { sessions: {}, calls: [] });
 const save = (s) => fs.writeFileSync(stateFile, JSON.stringify(s));
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+const modes = process.env.FAKE_ACP_MODES?.split(",");
+const modeOption = (current) => ({
+  id: "mode",
+  name: "Mode",
+  category: "mode",
+  type: "select",
+  currentValue: current,
+  options: modes.map((value) => ({ value, name: value })),
+});
 
-readline.createInterface({ input: process.stdin }).on("line", (line) => {
+let nextRequestId = 1000;
+const pending = new Map();
+/** Ask the client something and wait for its answer, as an adapter's permission check does. */
+const request = (method, params) =>
+  new Promise((resolve) => {
+    const id = nextRequestId++;
+    pending.set(id, resolve);
+    send({ id, method, params });
+  });
+
+async function askPermissions(sessionId, text) {
+  const outcomes = [];
+  for (const [, kind] of text.matchAll(/TOOL:(\w+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_${kind}`, title: `fake ${kind}`, kind },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "reject", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    outcomes.push(`${kind}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
+  return outcomes.length ? ` [${outcomes.join(" ")}]` : "";
+}
+
+readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   if (!line.trim()) return;
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, result: answer } = JSON.parse(line);
+  if (!method && pending.has(id)) {
+    pending.get(id)(answer ?? {});
+    pending.delete(id);
+    return;
+  }
   const state = load();
   state.calls.push({ method, sessionId: params?.sessionId, cwd: params?.cwd, mcpServers: params?.mcpServers });
   let result;
@@ -26,7 +70,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     case "session/new": {
       const sessionId = `fake_${Math.random().toString(36).slice(2, 10)}`;
       state.sessions[sessionId] = { history: [] };
-      result = { sessionId };
+      result = { sessionId, ...(modes ? { configOptions: [modeOption(modes[0])] } : {}) };
       break;
     }
     case "session/resume":
@@ -35,11 +79,18 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         save(state);
         return send({ id, error: { code: -32002, message: `session not found: ${params.sessionId}` } });
       }
-      result = {};
+      result = modes ? { configOptions: [modeOption(state.sessions[params.sessionId].mode ?? modes[0])] } : {};
+      break;
+    case "session/set_config_option":
+      state.calls.at(-1).config = { [params.configId]: params.value };
+      if (params.configId === "mode") state.sessions[params.sessionId].mode = params.value;
+      result = { configOptions: modes ? [modeOption(params.value)] : [] };
       break;
     case "session/prompt": {
+      save(state); // the permission round-trip below can interleave with other lines
       const s = state.sessions[params.sessionId];
       const text = params.prompt.map((p) => p.text).join("");
+      const permissions = await askPermissions(params.sessionId, text);
       s.history.push(text);
       send({
         method: "session/update",
@@ -47,7 +98,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
           sessionId: params.sessionId,
           update: {
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: `heard ${s.history.length}: ${s.history.join(" | ")}` },
+            content: { type: "text", text: `heard ${s.history.length}: ${s.history.join(" | ")}${permissions}` },
           },
         },
       });

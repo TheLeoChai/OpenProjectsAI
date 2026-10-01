@@ -20,6 +20,13 @@ import type {
   Turn,
 } from "./types.js";
 import type { WorktreeInfo } from "./worktree.js";
+import {
+  ASKING_MODES,
+  assessEnforcement,
+  needsAskingMode,
+  type ToolKind,
+  type ToolsEnforcement,
+} from "./tool-kinds.js";
 
 /** Windows requires an explicit shell to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsShell(command: string): boolean {
@@ -66,6 +73,8 @@ export interface StartOptions {
   orchestration?: boolean;
   /** The git worktree `cwd` lives in, when the agent was dispatched with isolation. */
   worktree?: WorktreeInfo;
+  /** Tool-call kinds this agent may use. Unset means no allowlist. */
+  tools?: ToolKind[];
   permissionMode: PermissionMode;
   maxEvents: number;
   name?: string;
@@ -107,6 +116,9 @@ export class AgentRun {
   readonly name?: string;
   readonly orchestration: boolean;
   readonly worktree?: WorktreeInfo;
+  readonly tools?: ToolKind[];
+  /** How far `tools` is guaranteed, decided once the session's modes are known. */
+  toolsEnforcement?: ToolsEnforcement;
 
   sessionId = "";
   model?: string;
@@ -151,6 +163,7 @@ export class AgentRun {
     this.name = opts.name;
     this.orchestration = opts.orchestration ?? false;
     this.worktree = opts.worktree;
+    this.tools = opts.tools;
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -278,6 +291,8 @@ export class AgentRun {
             );
           }
 
+          if (this.tools) await this.gateTools(this.tools);
+
           this.state = "idle";
           this.push(
             opts.resumeSessionId ? "session_resumed" : "session_started",
@@ -323,6 +338,32 @@ export class AgentRun {
       return ((await ctx.request(AGENT_METHODS.session_load, params as never)) ?? {}) as Record<string, any>;
     }
     throw new Error(`provider "${this.provider}" supports neither session/resume nor session/load`);
+  }
+
+  /**
+   * Put the session into a mode where the adapter asks before edits, so excluded kinds
+   * reach the permission handler at all, then record what the list can guarantee.
+   */
+  private async gateTools(tools: ToolKind[]): Promise<void> {
+    let askingMode = false;
+    if (needsAskingMode(tools)) {
+      const option = this.findConfigOption("mode");
+      const value = ASKING_MODES.find((v) => option?.options?.some((o) => o.value === v));
+      if (option && value) {
+        try {
+          if (option.currentValue !== value) await this.setConfigOption(option.id, value);
+          askingMode = true;
+        } catch (e) {
+          this.push("config_failed", `${option.id}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+    }
+    this.toolsEnforcement = assessEnforcement(tools, this.provider, askingMode);
+    this.push(
+      "tools_allowlist",
+      `${tools.join(",") || "(none)"} — ${this.toolsEnforcement.level}` +
+        (this.toolsEnforcement.reasons ? `: ${this.toolsEnforcement.reasons.join("; ")}` : ""),
+    );
   }
 
   /** Match a config option by id, or failing that by category (adapters differ). */
@@ -649,6 +690,12 @@ export class AgentRun {
     }[];
     const toolCall = (params as any).toolCall;
     const title = toolCall?.title ?? "tool call";
+
+    const kind: string = toolCall?.kind ?? "other";
+    if (this.tools && !this.tools.includes(kind as ToolKind)) {
+      this.push("permission_denied", `${title} (kind=${kind} not in allowlist)`, params);
+      return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
+    }
 
     if (this.permissionMode === "deny") {
       this.push("permission_denied", title, params);

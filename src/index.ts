@@ -11,6 +11,7 @@ import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } fr
 import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from "./nesting.js";
 import type { AgentRun } from "./agent-run.js";
 import type { TranscriptEvent } from "./types.js";
+import { parseToolKinds, TOOL_KINDS, type ToolKind } from "./tool-kinds.js";
 
 const config = loadConfig();
 let bus: EventBus | null = null;
@@ -41,6 +42,7 @@ function summary(run: AgentRun) {
     permission_mode: run.permissionMode,
     orchestration: run.orchestration,
     ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
+    ...(run.tools ? { tools: run.tools, tools_enforcement: run.toolsEnforcement } : {}),
     turns: run.totalTurns,
     created_at: run.createdAt,
     last_activity_at: run.lastActivityAt,
@@ -145,6 +147,21 @@ const ISOLATION_DESCRIPTION =
   "cut from the current HEAD of the repo `cwd` is in, so parallel builders cannot overwrite each " +
   "other. agent_stop removes the worktree and branch if the agent changed nothing, and otherwise " +
   "keeps both and reports where they are. Fails if cwd is not inside a git repository.";
+
+const TOOLS_SCHEMA = z
+  .union([z.string(), z.array(z.string())])
+  .optional()
+  .describe(
+    `Creation-time only. Tool-call kinds the agent may use: ${TOOL_KINDS.join(", ")}, or the ` +
+      'shorthands "read-only" (read, search, think, fetch) and "all". Permission requests for any ' +
+      "other kind are denied and logged. Adapters run some tools without asking, so the result " +
+      "reports tools_enforcement: full or partial, with the reasons.",
+  );
+
+/** Validate a `tools` argument; undefined when absent, so callers that omit it are unaffected. */
+function toolKinds(tools: string | string[] | undefined): ToolKind[] | undefined {
+  return tools === undefined ? undefined : parseToolKinds(tools);
+}
 
 const EFFORT_DESCRIPTION =
   'Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max). Codex instead carries it inside the model id, e.g. "gpt-6-astra[high]" — passing effort there is ignored. agent_models lists what a provider offers.';
@@ -263,6 +280,7 @@ server.registerTool(
             "to it and die with it, and it cannot nest a further level.",
         ),
       isolation: z.enum(["worktree"]).optional().describe(ISOLATION_DESCRIPTION),
+      tools: TOOLS_SCHEMA,
       wait: z.boolean().optional().describe("Block until the first turn completes."),
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
@@ -279,6 +297,7 @@ server.registerTool(
         mcpServers: args.mcp_servers,
         orchestration: args.orchestration,
         isolation: args.isolation,
+        tools: toolKinds(args.tools),
         configOptions: buildConfigOptions(args.chat_mode, args.effort),
       });
     } catch (e) {
@@ -359,6 +378,9 @@ server.registerTool(
             "call them.",
         ),
       isolation: z.enum(["worktree"]).optional().describe(ISOLATION_DESCRIPTION),
+      tools: TOOLS_SCHEMA.describe(
+        "Creation-time only. Like agent_dispatch's `tools`; a non-empty list implies allow_tools.",
+      ),
       timeout_s: z.number().min(1).max(3600).optional().describe("Default 300."),
       include_reasoning: z.boolean().optional(),
     },
@@ -377,7 +399,8 @@ server.registerTool(
 
     if (!run) {
       try {
-        const tools = args.allow_tools || args.orchestration;
+        const kinds = toolKinds(args.tools);
+        const tools = args.allow_tools || args.orchestration || Boolean(kinds?.length);
         run = await registry.spawn({
           provider: args.provider,
           model: args.model,
@@ -386,6 +409,7 @@ server.registerTool(
           permissionMode: tools ? "auto" : "deny",
           orchestration: args.orchestration,
           isolation: args.isolation,
+          tools: kinds,
           configOptions: buildConfigOptions(!tools, args.effort),
         });
         created = true;
@@ -424,6 +448,7 @@ server.registerTool(
         ...(resumeError ? { resume_failed: resumeError } : {}),
         model: run.model,
         ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
+        ...(created && run.tools ? { tools: run.tools, tools_enforcement: run.toolsEnforcement } : {}),
         round: (last?.index ?? 0) + 1,
         timed_out: result === null,
         reply: last?.text ?? "",

@@ -40,6 +40,7 @@ it makes a real back-and-forth possible instead of a one-shot review.
 - [Tool reference](#tool-reference)
   - [Nested orchestration](#nested-orchestration)
   - [Isolation](#isolation)
+  - [Tool allowlists](#tool-allowlists)
 - [Using it: debating a decision](#using-it-debating-a-decision)
 - [Using it: long jobs and being woken](#using-it-long-jobs-and-being-woken)
 - [The debate method](#the-debate-method)
@@ -351,7 +352,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
 - **Wake-ups** — pushed directly into an OpenCode session, or delivered over a websocket, HTTP
   long-poll or inbound webhook, so a background agent wakes the orchestrator instead of being
   polled.
-- **Permission control** — approve, deny, or park a spawned agent's tool calls for your decision.
+- **Permission control** — approve, deny, or park a spawned agent's tool calls for your decision,
+  or allow only some tool kinds (`tools: "read-only"` for a reviewer that cannot edit).
 - **Self-updating catalogue** — checks npm at startup and tells you when an adapter is hiding
   newer models; `agent_update` installs them without a restart.
 - **Provider-agnostic** — everything above is protocol-level, not vendor-level.
@@ -421,11 +423,11 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | Tool | Purpose |
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
-| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree. |
+| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds. |
 | `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
-| `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent. |
+| `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent, and `tools` / `tools_enforcement` for one with an allowlist. |
 | `agent_stop` | Cancel, close the session, kill the adapter process. The agent is retired: it is not auto-resumed later. An isolated agent's worktree is removed if it is untouched, otherwise kept and reported. |
 | `agent_resume` | Reattach to an agent's provider session after a hub restart or `agent_stop` — by `agent` name/id, or by raw `session_id` + `provider`. |
 | `agent_permission` | Answer a parked tool-call permission request. |
@@ -447,11 +449,12 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `allow_tools` | Creation-time only. Lets it read/edit files. Much slower |
 | `orchestration` | Creation-time only. Gives it agent-hub's own tools, so it can run agents of its own. Implies `allow_tools` |
 | `isolation` | Creation-time only. `"worktree"` runs it in a git worktree of its own — see [Isolation](#isolation) |
+| `tools` | Creation-time only. Tool kinds it may use — see [Tool allowlists](#tool-allowlists). A non-empty list implies `allow_tools` |
 | `timeout_s` | Default 300 |
 | `include_reasoning` | Also return the reasoning chunks |
 
 Returns `{agent, agent_id, created, model, round, reply, timed_out, error}`, plus
-`worktree: {path, branch}` for an isolated agent.
+`worktree: {path, branch}` for an isolated agent and, on creation, `tools` / `tools_enforcement`.
 
 A busy agent is an **error**, not a silent steer — that would conflate two conversations into one
 turn record. Use `agent_send(mode: "steer")` for deliberate mid-turn injection, or `agent_wait` to
@@ -522,6 +525,42 @@ agent_dispatch(name: "ui",  cwd: "/repo", isolation: "worktree", prompt: "Add th
   directory was deleted but the branch survives, it is checked out again.
 - **Sub-orchestrators** can pass `isolation` for their own workers; their worktrees live under the
   child hub's state dir.
+
+### Tool allowlists
+
+`tools` (on `agent_dispatch` or `agent_ask`, creation-time only) limits an agent to some ACP
+tool-call kinds: `read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch`, `other`,
+or the shorthands `"read-only"` (read, search, think, fetch) and `"all"`.
+
+```
+agent_dispatch(name: "reviewer", tools: "read-only", prompt: "Review the diff on this branch.")
+```
+
+A permission request for a kind outside the list is denied, and logged in the transcript as
+`permission_denied … (kind=edit not in allowlist)`. Kinds in the list follow `permission_mode` as
+before (`auto` approves, `ask` parks). The list is saved with the agent and re-applied on resume,
+and `agent_status` shows it with `tools_enforcement: {level: "full" | "partial", reasons}`.
+
+**Why "partial" exists.** The hub only sees tool calls the adapter *asks* about, and adapters run a
+lot without asking. So when the list leaves out anything beyond reads, the hub first switches the
+session into the adapter's "ask before changes" mode (the `mode` config option set to `read-only`
+or `default`, whichever is offered). What that buys, per adapter:
+
+| | Asks the hub before | Runs without asking |
+|---|---|---|
+| **Codex** (`codex-acp` 2.0, mode `read-only`; its default mode `agent` asks for almost nothing) | file edits, commands needing more than the read-only sandbox, network access | reads, searches, commands the read-only sandbox allows |
+| **Claude** (`claude-agent-acp` 0.84, mode `default`) | Edit/Write, Bash, WebFetch | Read, Grep, Glob, and anything an allow rule in your own Claude settings matches |
+
+So the level is `full` only when every excluded kind is one of `edit`, `delete`, `move`, `fetch`
+and the asking mode was set. It is `partial`, with a reason for each gap, when the list excludes
+reads/searches/thinking (never asked for), `execute` (read-only commands still run, though nothing
+that writes does), or `other` (MCP tools are not reliably asked for), or when the provider has no
+asking mode at all. A `"read-only"` reviewer is therefore reported `partial` — it cannot write, but
+it can still run commands that only read.
+
+Allow rules in a vendor CLI's own settings are applied before the hub is asked, so they can
+pre-approve a call the list excludes. Restricting tools at the source (for example Claude's
+`_meta.claudeCode.options.tools`) would close that, but it is per-vendor and not done here.
 
 ---
 
@@ -810,7 +849,8 @@ node test/nesting.mjs # a dispatched Claude child sees the hub's tools and runs 
 `npm test` runs the token-free unit suites (`test/*.test.mjs`) against `dist/`: registry
 persistence and resume across a restart (using a fake ACP adapter in `test/fixtures/`), wake retry,
 backoff, OpenCode port re-discovery and persisted wake targets, which agents a dispatch exposes
-the hub's own tools to, and worktree isolation against a scratch git repo.
+the hub's own tools to, worktree isolation against a scratch git repo, and tool-kind allowlists
+(the fake adapter can advertise a `mode` option and raise permission requests).
 
 Each prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
 spawns the `claude` provider as well as `codex`.
@@ -918,6 +958,9 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   for this, but the adapters do not appear to use it.
 - **`mode: "steer"`** needs an adapter advertising `_meta.steering.supported`. Codex does. Elsewhere
   the server falls back to cancel-then-prompt and reports `outcome: "startedNewTurn"`.
+- **Tool allowlists are only as strict as what the adapter asks about.** Reads are never asked
+  for, and read-only commands still run under Codex; see [Tool allowlists](#tool-allowlists) for
+  what `tools_enforcement: "partial"` means per provider.
 - **Isolated agents share one object store.** A worktree separates working trees and branches,
   not the repository: an agent can still `git checkout` another branch, and kept worktrees
   accumulate until you remove them. Isolation is local only — no remote or container sandbox.
