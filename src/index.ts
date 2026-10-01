@@ -12,6 +12,7 @@ import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from 
 import type { AgentRun } from "./agent-run.js";
 import type { TranscriptEvent } from "./types.js";
 import { parseToolKinds, TOOL_KINDS, type ToolKind } from "./tool-kinds.js";
+import { definitionDirs, findDefinition, loadDefinitions, type AgentDefinition } from "./definitions.js";
 
 const config = loadConfig();
 let bus: EventBus | null = null;
@@ -163,6 +164,32 @@ function toolKinds(tools: string | string[] | undefined): ToolKind[] | undefined
   return tools === undefined ? undefined : parseToolKinds(tools);
 }
 
+const AGENT_TYPE_SCHEMA = z
+  .string()
+  .optional()
+  .describe(
+    "Creation-time only. Name of an agent definition (a preset: persona, provider, model, effort, " +
+      "tools, ...) from <cwd>/.agent-hub/agents, ~/.agent-hub/agents or <cwd>/.claude/agents. " +
+      "Parameters passed explicitly on this call override the definition. agent_types lists them.",
+  );
+
+/** Look a definition up relative to the agent's cwd, so project presets win over user ones. */
+function definitionFor(agentType: string | undefined, cwd: string | undefined): AgentDefinition | undefined {
+  return agentType ? findDefinition(agentType, cwd ?? process.cwd()) : undefined;
+}
+
+/** What the caller should know about the preset that was applied. */
+function describeDefinition(def: AgentDefinition | undefined) {
+  if (!def) return {};
+  return {
+    agent_type: {
+      name: def.name,
+      source: def.source,
+      ...(def.ignored ? { ignored_fields: def.ignored } : {}),
+    },
+  };
+}
+
 const EFFORT_DESCRIPTION =
   'Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max). Codex instead carries it inside the model id, e.g. "gpt-6-astra[high]" — passing effort there is ignored. agent_models lists what a provider offers.';
 
@@ -281,31 +308,38 @@ server.registerTool(
         ),
       isolation: z.enum(["worktree"]).optional().describe(ISOLATION_DESCRIPTION),
       tools: TOOLS_SCHEMA,
+      agent_type: AGENT_TYPE_SCHEMA,
       wait: z.boolean().optional().describe("Block until the first turn completes."),
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
   },
   async (args, extra) => {
     let run: AgentRun;
+    let def: AgentDefinition | undefined;
     try {
+      def = definitionFor(args.agent_type, args.cwd);
+      const chat = args.chat_mode ?? def?.chat_mode;
       run = await registry.spawn({
-        provider: args.provider,
-        model: args.model,
+        provider: args.provider ?? def?.provider,
+        model: args.model ?? def?.model,
         cwd: args.cwd,
         name: args.name,
-        permissionMode: args.permission_mode ?? (args.chat_mode ? "deny" : undefined),
+        permissionMode:
+          args.permission_mode ??
+          def?.permission_mode ??
+          (chat || def?.allow_tools === false ? "deny" : undefined),
         mcpServers: args.mcp_servers,
-        orchestration: args.orchestration,
-        isolation: args.isolation,
-        tools: toolKinds(args.tools),
-        configOptions: buildConfigOptions(args.chat_mode, args.effort),
+        orchestration: args.orchestration ?? def?.orchestration,
+        isolation: args.isolation ?? def?.isolation,
+        tools: args.tools !== undefined ? toolKinds(args.tools) : def?.tools,
+        configOptions: buildConfigOptions(chat, args.effort ?? def?.effort),
       });
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
 
     try {
-      run.startTurn(withPersona(args.prompt, args.persona));
+      run.startTurn(withPersona(args.prompt, args.persona ?? def?.persona));
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -313,6 +347,7 @@ server.registerTool(
     if (!args.wait) {
       return json({
         ...summary(run),
+        ...describeDefinition(def),
         ...describeOrchestration(run),
         available_models: run.availableModels.map((m) => m.modelId),
         note: "Agent is running. Use agent_wait to block for the reply, or agent_status to poll.",
@@ -324,6 +359,7 @@ server.registerTool(
       const result = await run.wait((args.timeout_s ?? 300) * 1000);
       return json({
         ...summary(run),
+        ...describeDefinition(def),
         ...describeOrchestration(run),
         timed_out: result === null,
         reply: result?.turn.text ?? run.turns[run.turns.length - 1]?.text ?? "",
@@ -381,6 +417,7 @@ server.registerTool(
       tools: TOOLS_SCHEMA.describe(
         "Creation-time only. Like agent_dispatch's `tools`; a non-empty list implies allow_tools.",
       ),
+      agent_type: AGENT_TYPE_SCHEMA,
       timeout_s: z.number().min(1).max(3600).optional().describe("Default 300."),
       include_reasoning: z.boolean().optional(),
     },
@@ -388,6 +425,7 @@ server.registerTool(
   async (args, extra) => {
     let run: AgentRun | null = null;
     let created = false;
+    let def: AgentDefinition | undefined;
     let resumeError: string | undefined;
     try {
       run = await registry.findOrResume(args.agent);
@@ -399,18 +437,23 @@ server.registerTool(
 
     if (!run) {
       try {
-        const kinds = toolKinds(args.tools);
-        const tools = args.allow_tools || args.orchestration || Boolean(kinds?.length);
+        def = definitionFor(args.agent_type, args.cwd);
+        const kinds = args.tools !== undefined ? toolKinds(args.tools) : def?.tools;
+        const orchestration = args.orchestration ?? def?.orchestration;
+        // A definition that names a tool-using permission mode is asking for tools.
+        const allowTools =
+          args.allow_tools ?? def?.allow_tools ?? (def?.permission_mode ? def.permission_mode !== "deny" : undefined);
+        const tools = Boolean(allowTools || orchestration || kinds?.length);
         run = await registry.spawn({
-          provider: args.provider,
-          model: args.model,
+          provider: args.provider ?? def?.provider,
+          model: args.model ?? def?.model,
           cwd: args.cwd,
           name: args.agent,
-          permissionMode: tools ? "auto" : "deny",
-          orchestration: args.orchestration,
-          isolation: args.isolation,
+          permissionMode: tools ? (def?.permission_mode === "ask" ? "ask" : "auto") : "deny",
+          orchestration,
+          isolation: args.isolation ?? def?.isolation,
           tools: kinds,
-          configOptions: buildConfigOptions(!tools, args.effort),
+          configOptions: buildConfigOptions(def?.chat_mode ?? !tools, args.effort ?? def?.effort),
         });
         created = true;
       } catch (e) {
@@ -418,7 +461,7 @@ server.registerTool(
       }
     }
 
-    const text = created ? withPersona(args.message, args.persona) : args.message;
+    const text = created ? withPersona(args.message, args.persona ?? def?.persona) : args.message;
 
     // agent_ask is one exchange = one turn; routing a busy target through steer would
     // splice this message into whatever turn is already in flight. Make the caller choose
@@ -445,6 +488,7 @@ server.registerTool(
         agent: args.agent,
         agent_id: run.id,
         created,
+        ...describeDefinition(def),
         ...(resumeError ? { resume_failed: resumeError } : {}),
         model: run.model,
         ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
@@ -964,6 +1008,42 @@ server.registerTool(
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 11. types — the named presets agent_type can pick from
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "agent_types",
+  {
+    title: "List agent definitions",
+    description:
+      "List the named agent definitions (presets) that agent_dispatch/agent_ask accept as " +
+      "`agent_type`: Markdown files with YAML frontmatter in <cwd>/.agent-hub/agents, " +
+      "~/.agent-hub/agents and <cwd>/.claude/agents, searched in that order — the first file " +
+      "defining a name wins. Files that fail to parse are listed under `errors`.",
+    inputSchema: {
+      cwd: z.string().optional().describe("Project directory to search from. Defaults to the server cwd."),
+    },
+  },
+  async (args) => {
+    const cwd = args.cwd ?? process.cwd();
+    const { definitions, errors } = loadDefinitions(cwd);
+    return json({
+      search_path: definitionDirs(cwd).map((d) => d.dir),
+      definitions: definitions.map((d) => ({
+        name: d.name,
+        description: d.description,
+        source: d.source,
+        provider: d.provider,
+        model: d.model,
+        effort: d.effort,
+        tools: d.tools,
+        ...(d.ignored ? { ignored_fields: d.ignored } : {}),
+      })),
+      errors,
+    });
   },
 );
 

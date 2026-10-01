@@ -57,7 +57,7 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     return;
   }
   const state = load();
-  state.calls.push({ method, sessionId: params?.sessionId, cwd: params?.cwd, mcpServers: params?.mcpServers });
+  state.calls.push({ method, sessionId: params?.sessionId, cwd: params?.cwd, modelId: params?.modelId, mcpServers: params?.mcpServers });
   let result;
   switch (method) {
     case "initialize":

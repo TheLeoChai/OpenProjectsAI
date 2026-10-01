@@ -84,6 +84,8 @@ test("a registration survives a hub restart and follows OpenCode to its new port
   second.publish(turnEnd(1));
   await until(() => after.received.length === 1);
   assert.deepEqual(after.received, [`/session/${SESSION}/prompt_async`], "woken once, in the same session");
+  // The server has the request before the bus has recorded the response.
+  await until(() => second.listWake()[0].last);
   assert.match(second.listWake()[0].last, /^ok 204 /);
   assert.equal(second.listWake()[0].queued, 0);
 });

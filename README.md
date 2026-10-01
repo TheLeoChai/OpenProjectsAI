@@ -41,6 +41,7 @@ it makes a real back-and-forth possible instead of a one-shot review.
   - [Nested orchestration](#nested-orchestration)
   - [Isolation](#isolation)
   - [Tool allowlists](#tool-allowlists)
+  - [Agent definitions](#agent-definitions)
 - [Using it: debating a decision](#using-it-debating-a-decision)
 - [Using it: long jobs and being woken](#using-it-long-jobs-and-being-woken)
 - [The debate method](#the-debate-method)
@@ -338,6 +339,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   switched into its plan posture. `allow_tools: true` when you want it reading the repo.
 - **Personas** — pin a role for the life of a conversation, so you get objections instead of
   agreement.
+- **Agent definitions** — reusable presets ("reviewer", "builder") in Markdown files, picked by
+  `agent_type`, in the same format as Claude Code's `.claude/agents/*.md`.
 - **Model and reasoning-level selection** — Codex carries the level in the model id
   (`gpt-6-astra[low]` … `[ultra]`); Claude exposes it as a separate `effort` setting
   (`low` … `max`). `agent_models` reports both.
@@ -423,7 +426,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | Tool | Purpose |
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
-| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds. |
+| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset. |
 | `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
@@ -431,6 +434,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `agent_stop` | Cancel, close the session, kill the adapter process. The agent is retired: it is not auto-resumed later. An isolated agent's worktree is removed if it is untouched, otherwise kept and reported. |
 | `agent_resume` | Reattach to an agent's provider session after a hub restart or `agent_stop` — by `agent` name/id, or by raw `session_id` + `provider`. |
 | `agent_permission` | Answer a parked tool-call permission request. |
+| `agent_types` | List the agent definitions `agent_type` can name, where each came from, and any files that failed to parse. |
 | `agent_models` | A provider's models, reasoning variants, auth methods and capabilities. |
 | `agent_auth` | Run a provider's authenticate flow. |
 | `agent_events` | Event-bus address plus the exact wake-up invocations (Claude Code). |
@@ -450,11 +454,13 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `orchestration` | Creation-time only. Gives it agent-hub's own tools, so it can run agents of its own. Implies `allow_tools` |
 | `isolation` | Creation-time only. `"worktree"` runs it in a git worktree of its own — see [Isolation](#isolation) |
 | `tools` | Creation-time only. Tool kinds it may use — see [Tool allowlists](#tool-allowlists). A non-empty list implies `allow_tools` |
+| `agent_type` | Creation-time only. Start from a named preset — see [Agent definitions](#agent-definitions). Explicit parameters override it |
 | `timeout_s` | Default 300 |
 | `include_reasoning` | Also return the reasoning chunks |
 
 Returns `{agent, agent_id, created, model, round, reply, timed_out, error}`, plus
-`worktree: {path, branch}` for an isolated agent and, on creation, `tools` / `tools_enforcement`.
+`worktree: {path, branch}` for an isolated agent and, on creation, `tools` / `tools_enforcement` and
+`agent_type: {name, source}`.
 
 A busy agent is an **error**, not a silent steer — that would conflate two conversations into one
 turn record. Use `agent_send(mode: "steer")` for deliberate mid-turn injection, or `agent_wait` to
@@ -561,6 +567,66 @@ it can still run commands that only read.
 Allow rules in a vendor CLI's own settings are applied before the hub is asked, so they can
 pre-approve a call the list excludes. Restricting tools at the source (for example Claude's
 `_meta.claudeCode.options.tools`) would close that, but it is per-vendor and not done here.
+
+### Agent definitions
+
+Roles you use repeatedly — a reviewer, a builder — drift when their persona, provider, model and
+effort are retyped on every call. Put them in a file instead and pick it by name:
+
+```
+agent_dispatch(agent_type: "reviewer", prompt: "Review the diff on this branch.")
+agent_ask(agent: "rev", agent_type: "reviewer", message: "Is the retry logic sound?")
+```
+
+**Where.** Markdown files, searched nearest first; the first file defining a name wins, so a project
+definition overrides a user one of the same name:
+
+1. `<cwd>/.agent-hub/agents/*.md` — `cwd` is the call's `cwd`, or the server's
+2. `~/.agent-hub/agents/*.md`
+3. `<cwd>/.claude/agents/*.md` — existing Claude Code definitions, reused as they are
+
+**Format.** YAML frontmatter, then the persona as the body:
+
+```markdown
+---
+name: reviewer
+description: Skeptical reviewer for diffs. Reads, never edits.
+provider: claude
+model: claude-opus-5-5
+effort: high
+tools: read-only
+---
+You are a skeptical staff engineer reviewing a change. Lead with what breaks,
+then what is missing. Be blunt and brief.
+```
+
+| Field | Notes |
+|---|---|
+| `name` | Defaults to the file name |
+| `description` | Shown by `agent_types` |
+| `provider`, `model`, `effort` | As on `agent_dispatch` |
+| `permission_mode` | `auto`, `deny` or `ask` |
+| `chat_mode`, `allow_tools`, `orchestration` | `true` / `false` |
+| `isolation` | `worktree` — see [Isolation](#isolation) |
+| `tools` | Tool kinds, as a list (`[read, search]` or `- read` lines), a comma-separated string, or `read-only` / `all` — see [Tool allowlists](#tool-allowlists) |
+
+Anything you pass on the call itself overrides the definition, so `agent_type: "reviewer", model:
+"…"` is the reviewer on a different model. `agent_type` is creation-time only: once the agent exists
+it is ignored.
+
+**Claude Code files** (`.claude/agents/`) contribute `name`, `description`, the body, and `tools`,
+whose tool names are mapped to kinds (Read → read; Grep, Glob → search; Edit, Write → edit;
+Bash → execute; WebFetch, WebSearch → fetch; anything else → other). `model` is ignored there,
+since Claude Code's aliases (`sonnet`, `inherit`) are not model ids the hub can bind. Fields the hub
+does not use are listed back as `ignored_fields`.
+
+**Finding them.** `agent_types(cwd?)` lists every definition with its `name`, `description` and
+source file. A file with malformed frontmatter is listed under `errors` with the reason, and naming
+it in `agent_type` fails the call with the file's path — it never takes the server down. An unknown
+`agent_type` fails with the names that are available.
+
+The parser handles the subset of YAML agent files use (`key: value`, quoted strings, booleans,
+`[a, b]` and `- item` lists, `|` / `>` blocks); it is not a general YAML parser.
 
 ---
 
@@ -850,7 +916,9 @@ node test/nesting.mjs # a dispatched Claude child sees the hub's tools and runs 
 persistence and resume across a restart (using a fake ACP adapter in `test/fixtures/`), wake retry,
 backoff, OpenCode port re-discovery and persisted wake targets, which agents a dispatch exposes
 the hub's own tools to, worktree isolation against a scratch git repo, and tool-kind allowlists
-(the fake adapter can advertise a `mode` option and raise permission requests).
+(the fake adapter can advertise a `mode` option and raise permission requests), and agent
+definitions — parsing, search order, and `agent_type` driven through the real server over stdio
+(`test/fixtures/hub-client.mjs`).
 
 Each prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
 spawns the `claude` provider as well as `codex`.
