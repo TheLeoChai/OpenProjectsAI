@@ -566,22 +566,33 @@ export class AgentRun {
    * Block until the current turn ends. This is the orchestrator's "pause" —
    * an MCP tool call that returns exactly when the agent has replied.
    */
-  wait(timeoutMs: number): Promise<TurnEndPayload | null> {
+  wait(timeoutMs: number, signal?: AbortSignal): Promise<TurnEndPayload | null> {
     if (this.state !== "running" && this.state !== "awaiting_permission" && this.state !== "starting") {
       const last = this.turns[this.turns.length - 1];
       return Promise.resolve(last ? { agentId: this.id, turn: last, state: this.state } : null);
     }
     return new Promise((resolve) => {
-      const waiter = (r: TurnEndPayload | null) => {
+      const giveUp = () => {
         clearTimeout(timer);
-        resolve(r);
-      };
-      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", giveUp);
         this.waiters = this.waiters.filter((w) => w !== waiter);
         resolve(null);
-      }, timeoutMs);
+      };
+      const waiter = (r: TurnEndPayload | null) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", giveUp);
+        resolve(r);
+      };
+      const timer = setTimeout(giveUp, timeoutMs);
+      // Lets a wait on several agents drop the losers' waiters once one has answered.
+      signal?.addEventListener("abort", giveUp);
       this.waiters.push(waiter);
     });
+  }
+
+  /** Whether wait() would return at once, because no turn is in flight. */
+  get settled(): boolean {
+    return this.state !== "running" && this.state !== "awaiting_permission" && this.state !== "starting";
   }
 
   resolvePermission(requestId: string, optionId: string | null): boolean {

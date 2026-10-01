@@ -9,7 +9,7 @@ import { EventBus } from "./events.js";
 import type { WakeTarget } from "./wake.js";
 import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } from "./updates.js";
 import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from "./nesting.js";
-import type { AgentRun } from "./agent-run.js";
+import type { AgentRun, TurnEndPayload } from "./agent-run.js";
 import type { TranscriptEvent } from "./types.js";
 import { parseToolKinds, TOOL_KINDS, type ToolKind } from "./tool-kinds.js";
 import { definitionDirs, findDefinition, loadDefinitions, type AgentDefinition } from "./definitions.js";
@@ -704,48 +704,120 @@ server.registerTool(
 // ---------------------------------------------------------------------------
 // 6. wait — the orchestrator's pause
 // ---------------------------------------------------------------------------
+/** One agent's agent_wait result: its latest turn, and whether the wait ran out first. */
+function waitResult(run: AgentRun, result: TurnEndPayload | null, includeThoughts?: boolean) {
+  const last = result?.turn ?? run.turns[run.turns.length - 1];
+  return {
+    agent_id: run.id,
+    name: run.name,
+    state: run.state,
+    timed_out: result === null,
+    turn_index: last?.index,
+    stop_reason: last?.stopReason,
+    reply: last?.text ?? "",
+    ...(includeThoughts ? { reasoning: last?.thought ?? "" } : {}),
+    tool_calls: last?.toolCalls ?? [],
+    usage: last?.usage,
+    error: last?.error ?? run.error,
+    pending_permissions: [...run.pendingPermissions.values()].map((p) => ({
+      request_id: p.requestId,
+      options: p.options,
+    })),
+  };
+}
+
 server.registerTool(
   "agent_wait",
   {
-    title: "Wait for an agent to reply",
+    title: "Wait for one or several agents to reply",
     description:
       "Block until the agent finishes its current turn, then return the reply. This is how the " +
       "orchestrator pauses and is woken by the agent: the tool call returns the moment the agent " +
       "responds. Returns immediately with the last reply if the agent is already idle. On timeout " +
-      "it returns timed_out=true and the agent keeps running — call again to keep waiting.",
+      "it returns timed_out=true and the agent keeps running — call again to keep waiting. Pass " +
+      "agent_ids instead of agent_id to wait on several: mode='all' (default) returns every " +
+      "result once the slowest finishes or the timeout runs out; mode='any' returns the first to " +
+      "finish plus the ids still running.",
     inputSchema: {
-      agent_id: z.string().describe("Agent id or name."),
+      agent_id: z.string().optional().describe("Agent id or name. Give this or agent_ids."),
+      agent_ids: z
+        .array(z.string())
+        .min(1)
+        .optional()
+        .describe("Several agent ids or names to wait on together. Give this or agent_id."),
+      mode: z
+        .enum(["all", "any"])
+        .default("all")
+        .describe("With agent_ids: all = wait for every agent, any = return when the first finishes."),
       timeout_s: z.number().min(1).max(3600).default(300).describe("Max seconds to block. Default 300."),
       include_thoughts: z.boolean().optional(),
     },
   },
   async (args, extra) => {
-    let run: AgentRun;
-    try {
-      run = await registry.resolve(args.agent_id);
-    } catch (e) {
-      return fail(e instanceof Error ? e.message : String(e));
+    if ((args.agent_id === undefined) === (args.agent_ids === undefined)) {
+      return fail("pass exactly one of agent_id or agent_ids");
     }
-    const stop = heartbeat(extra as never, () => `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}`);
+
+    if (args.agent_id !== undefined) {
+      let run: AgentRun;
+      try {
+        run = await registry.resolve(args.agent_id);
+      } catch (e) {
+        return fail(e instanceof Error ? e.message : String(e));
+      }
+      const stop = heartbeat(extra as never, () => `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}`);
+      try {
+        return json(waitResult(run, await run.wait(args.timeout_s * 1000), args.include_thoughts));
+      } finally {
+        stop();
+      }
+    }
+
+    const runs: AgentRun[] = [];
+    for (const ref of args.agent_ids!) {
+      try {
+        const run = await registry.resolve(ref);
+        // Named twice (by name and by id, say): one wait, one result.
+        if (!runs.includes(run)) runs.push(run);
+      } catch (e) {
+        return fail(`agent_ids: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+
+    let done = 0;
+    const stop = heartbeat(extra as never, () => `${done}/${runs.length} done`);
+    const timeoutMs = args.timeout_s * 1000;
     try {
-      const result = await run.wait(args.timeout_s * 1000);
-      const last = result?.turn ?? run.turns[run.turns.length - 1];
+      if (args.mode === "all") {
+        const results = await Promise.all(
+          runs.map(async (run) => {
+            const r = await run.wait(timeoutMs);
+            if (r) done += 1;
+            return waitResult(run, r, args.include_thoughts);
+          }),
+        );
+        return json({ mode: "all", done, timed_out: done < runs.length, results });
+      }
+
+      type Finisher = { run: AgentRun; r: TurnEndPayload } | null;
+      const abort = new AbortController();
+      let timer: NodeJS.Timeout | undefined;
+      // A wait that times out must not win the race; only the shared deadline ends it empty.
+      const finishers = runs.map((run) =>
+        run.wait(timeoutMs, abort.signal).then((r) => (r ? { run, r } : new Promise<Finisher>(() => undefined))),
+      );
+      const deadline = new Promise<Finisher>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      });
+      const first = await Promise.race([...finishers, deadline]);
+      clearTimeout(timer);
+      abort.abort();
+      if (first) done = 1;
       return json({
-        agent_id: run.id,
-        name: run.name,
-        state: run.state,
-        timed_out: result === null,
-        turn_index: last?.index,
-        stop_reason: last?.stopReason,
-        reply: last?.text ?? "",
-        ...(args.include_thoughts ? { reasoning: last?.thought ?? "" } : {}),
-        tool_calls: last?.toolCalls ?? [],
-        usage: last?.usage,
-        error: last?.error ?? run.error,
-        pending_permissions: [...run.pendingPermissions.values()].map((p) => ({
-          request_id: p.requestId,
-          options: p.options,
-        })),
+        mode: "any",
+        timed_out: first === null,
+        result: first ? waitResult(first.run, first.r, args.include_thoughts) : null,
+        still_running: runs.filter((r) => r !== first?.run && !r.settled).map((r) => r.id),
       });
     } finally {
       stop();

@@ -428,7 +428,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
 | `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset. |
 | `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. |
-| `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. |
+| `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. `agent_ids` waits on several at once — see below. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
 | `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent, and `tools` / `tools_enforcement` for one with an allowlist. |
 | `agent_stop` | Cancel, close the session, kill the adapter process. The agent is retired: it is not auto-resumed later. An isolated agent's worktree is removed if it is untouched, otherwise kept and reported. |
@@ -465,6 +465,27 @@ Returns `{agent, agent_id, created, model, round, reply, timed_out, error}`, plu
 A busy agent is an **error**, not a silent steer — that would conflate two conversations into one
 turn record. Use `agent_send(mode: "steer")` for deliberate mid-turn injection, or `agent_wait` to
 wait for the agent to be free.
+
+### `agent_wait` on several agents
+
+After dispatching three reviewers, wait on them together instead of one after another:
+
+```
+agent_wait(agent_ids: ["r1", "r2", "r3"])               # mode "all" (default)
+agent_wait(agent_ids: ["r1", "r2", "r3"], mode: "any")  # whichever finishes first
+```
+
+Give exactly one of `agent_id` or `agent_ids`; a single `agent_id` behaves and answers exactly as
+before.
+
+- **`all`** blocks until every agent has finished or `timeout_s` runs out, and returns
+  `{mode, done, timed_out, results}`. `results` has one entry per agent, in the order asked, each in
+  the single-agent shape with its own `timed_out` — so a timeout hands back what finished and flags
+  what didn't.
+- **`any`** returns as soon as one agent finishes: `{mode, timed_out, result, still_running}`. An
+  agent that was already idle counts as finished at once. Call it again with the `still_running`
+  ids to take the next one.
+- An unknown id fails the call, naming it. Progress notifications read `2/3 done`.
 
 ### Agent states
 
