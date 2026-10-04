@@ -434,13 +434,14 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
 | `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset; `context` seeds it with a brief, files or another agent's history; `run_id` tags it as part of one run. |
-| `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. `output_schema` asks for structured output from the new turn. |
+| `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. `output_schema` asks for structured output from the new turn. `expected_session_id` / `expected_completed_turns` pin a `"turn"` send — see [Pinned sends](#pinned-sends). |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. `agent_ids` waits on several at once — see below. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
 | `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent, and `tools` / `tools_enforcement` for one with an allowlist. `run_id` lists one run's agents with their last results instead — see [Resuming a run](#resuming-a-run). |
 | `agent_stop` | Cancel, close the session, kill the adapter process. The agent is retired: it is not auto-resumed later. An isolated agent's worktree is removed if it is untouched, otherwise kept and reported. |
 | `agent_resume` | Reattach to an agent's provider session after a hub restart or `agent_stop` — by `agent` name/id, or by raw `session_id` + `provider`. |
 | `agent_permission` | Answer a parked tool-call permission request. |
+| `agent_release_claim` | Free a session whose last turn ended with an unknown outcome, once you have checked it. Sends nothing. |
 | `agent_types` | List the agent definitions `agent_type` can name, where each came from, and any files that failed to parse. |
 | `agent_models` | A provider's models, reasoning variants, auth methods and capabilities. |
 | `agent_auth` | Run a provider's authenticate flow. |
@@ -605,6 +606,41 @@ starts a fresh critic instead of continuing the one from `rel-42`. Without `run_
 as before. Agent definitions don't carry a `run_id`, since a run id belongs to one run, not to a
 role. A sub-orchestrator's agents live in its own state dir, so they are listed by its
 `agent_status`, not yours.
+
+### Pinned sends
+
+`agent_status` followed by `agent_send` is not atomic: another client can take a turn in between.
+When a message must land as one exact turn of one exact session — a reviewer's turn 1, say — pin it:
+
+```
+agent_send(agent_id: "reviewer", mode: "turn", message: "...",
+           expected_session_id: "<session_id from agent_status>",
+           expected_completed_turns: 1)
+```
+
+The hub checks both and reserves the session in one step, before anything reaches the provider.
+Every turn, from any tool and any hub sharing the state dir, takes the same reservation, so two
+callers pinning the same count send one prompt between them. A refusal sends nothing, and its
+message starts with a code:
+
+| Code | Meaning |
+|---|---|
+| `session_mismatch` | The agent is on another provider session. |
+| `turn_mismatch` | The session has a different number of turns than expected. |
+| `busy` | A turn is running or parked on a permission request, here or in another hub. |
+| `claim_pending` | An earlier turn's outcome is unknown (below). |
+| `claim_failed` | The reservation could not be written to disk. |
+
+A turn that ends in a provider error, a dead adapter, or a hub exiting mid-turn may or may not
+have reached the model, so the hub never retries it and leaves the session claimed: every new turn
+on it is refused with `claim_pending`, across restarts, until you check what happened and call
+`agent_release_claim` with the `pending_claim.claim_id` that `agent_status` shows. The unknown turn
+still counts toward `expected_completed_turns`. Reservations and per-session turn counts live in
+`<stateDir>/claims/`.
+
+These are custody records written by the same OS user as everything else in the state dir. They
+stop accidents between honest clients; they do not prove to a third party which turn a provider
+actually answered — see [docs/design/provider-origin-proof.md](docs/design/provider-origin-proof.md).
 
 ### Agent states
 
@@ -1061,8 +1097,9 @@ backoff, OpenCode port re-discovery and persisted wake targets, which agents a d
 the hub's own tools to, worktree isolation against a scratch git repo, and tool-kind allowlists
 (the fake adapter can advertise a `mode` option and raise permission requests), and agent
 definitions — parsing, search order, and `agent_type` driven through the real server over stdio
-(`test/fixtures/hub-client.mjs`); `agent_wait` on several agents, structured output and context
-seeding are driven the same way.
+(`test/fixtures/hub-client.mjs`); `agent_wait` on several agents, structured output, context
+seeding and pinned sends — concurrent callers across hubs, refusals, unknown outcomes surviving a
+restart — are driven the same way.
 
 Each prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
 spawns the `claude` provider as well as `codex`.

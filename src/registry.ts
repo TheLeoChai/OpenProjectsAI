@@ -5,6 +5,7 @@ import { hubMcpServer, orchestrationRefusal } from "./nesting.js";
 import { publishTurnEnd } from "./hooks.js";
 import type { EventBus } from "./events.js";
 import { AgentStore, type AgentRecord } from "./store.js";
+import { ClaimStore, TurnGate } from "./claims.js";
 import {
   createWorktree,
   ensureWorktree,
@@ -60,12 +61,14 @@ export class AgentRegistry {
   private agents = new Map<string, AgentRun>();
   private resuming = new Map<string, Promise<AgentRun>>();
   readonly store: AgentStore;
+  readonly claims: ClaimStore;
 
   constructor(
     private config: HubConfig,
     private bus: EventBus | null = null,
   ) {
     this.store = new AgentStore(path.join(config.stateDir, "agents.json"));
+    this.claims = new ClaimStore(path.join(config.stateDir, "claims"));
   }
 
   setBus(bus: EventBus | null): void {
@@ -246,6 +249,7 @@ export class AgentRegistry {
     };
 
     const run = new AgentRun(start);
+    if (!opts.ephemeral) run.gate = new TurnGate(this.claims, (sessionId) => this.store.turnsForSession(sessionId));
     const createdAt = this.store.find(run.id, { includeStopped: true })?.created_at ?? run.createdAt;
     const persist = () => {
       if (opts.ephemeral) return;

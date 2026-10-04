@@ -57,5 +57,11 @@ export async function startHub(t, { providers = { fake: {} }, cwd, dir: reuse } 
   /** Calls the fake provider `key` has received so far. */
   const providerCalls = (key = Object.keys(providers)[0]) =>
     JSON.parse(fs.readFileSync(path.join(dir, `${key}.json`), "utf8")).calls;
-  return { call, close, dir, home: dir, providerCalls };
+  /** Prompts the fake provider `key` has received, across every adapter process sharing it. */
+  const prompts = (key = Object.keys(providers)[0]) => {
+    const file = path.join(dir, `${key}.json.prompts`);
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  };
+  return { call, close, dir, home: dir, providerCalls, prompts };
 }

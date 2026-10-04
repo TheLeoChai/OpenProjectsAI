@@ -35,6 +35,9 @@ function fail(message: string) {
 
 function summary(run: AgentRun) {
   const last = run.turns[run.turns.length - 1];
+  // Only worth showing when it blocks new turns: one that is merely this agent's running turn is not news.
+  const pending = run.sessionId ? run.gate?.pending(run.sessionId) : null;
+  const claim = pending && !(pending.status === "in_flight" && !run.settled) ? pending : null;
   return {
     agent_id: run.id,
     name: run.name,
@@ -49,6 +52,7 @@ function summary(run: AgentRun) {
     ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
     ...(run.tools ? { tools: run.tools, tools_enforcement: run.toolsEnforcement } : {}),
     turns: run.totalTurns,
+    ...(claim ? { pending_claim: claim } : {}),
     created_at: run.createdAt,
     last_activity_at: run.lastActivityAt,
     error: run.error,
@@ -763,7 +767,11 @@ server.registerTool(
       "Continue the conversation with a running agent. mode='steer' injects the message into the " +
       "in-flight turn without killing it (the agent picks it up at its next step); mode='interrupt' " +
       "cancels the current turn first and then sends the message; mode='turn' requires the agent to " +
-      "be idle and starts a fresh turn. Use agent_ask instead for a plain back-and-forth.",
+      "be idle and starts a fresh turn. Use agent_ask instead for a plain back-and-forth. With " +
+      "mode='turn', expected_session_id and expected_completed_turns pin the send: it is refused " +
+      "unless the agent is on that session with exactly that many turns taken, checked and reserved " +
+      "atomically across every hub sharing the state dir. Refusals start with a code — " +
+      "session_mismatch, turn_mismatch, busy, claim_pending, claim_failed — and send nothing.",
     inputSchema: {
       agent_id: z.string().describe("Agent id, id prefix, or name."),
       message: z.string().min(1),
@@ -774,6 +782,20 @@ server.registerTool(
       output_schema: OUTPUT_SCHEMA.describe(
         "For the new turn this message starts (not with steer into a running turn). " + OUTPUT_SCHEMA.description,
       ),
+      expected_session_id: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("mode='turn' only. Refuse (session_mismatch) unless the agent is on this provider session."),
+      expected_completed_turns: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe(
+          "mode='turn' only. Refuse (turn_mismatch) unless exactly this many turns have been sent on the " +
+            "session — i.e. the new turn would get this index. A turn whose outcome is unknown counts as sent.",
+        ),
       wait: z.boolean().optional().describe("Block until the agent finishes replying."),
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
@@ -784,6 +806,11 @@ server.registerTool(
       run = await registry.resolve(args.agent_id);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
+    }
+
+    const pinned = args.expected_session_id !== undefined || args.expected_completed_turns !== undefined;
+    if (pinned && args.mode !== "turn") {
+      return fail('expected_session_id and expected_completed_turns need mode: "turn"');
     }
 
     let outcome = "startedNewTurn";
@@ -799,7 +826,10 @@ server.registerTool(
         await run.cancel();
         run.startTurn(args.message, structured);
       } else if (args.mode === "turn" || structured) {
-        run.startTurn(args.message, structured);
+        run.startTurn(args.message, structured, undefined, {
+          sessionId: args.expected_session_id,
+          completedTurns: args.expected_completed_turns,
+        });
       } else {
         outcome = (await run.steer(args.message)).outcome;
       }
@@ -1325,6 +1355,37 @@ server.registerTool(
       if (!record) return fail(`unknown agent "${args.agent_id}"`);
       const released = await registry.retire(record);
       return json({ agent_id: record.agent_id, name: record.name, state: "stopped", ...released });
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+);
+
+server.registerTool(
+  "agent_release_claim",
+  {
+    title: "Release a session's unresolved turn claim",
+    description:
+      "A turn whose outcome is unknown — the provider errored mid-turn, the adapter died, or the hub " +
+      "exited during it — leaves its provider session claimed, and every new turn on that session is " +
+      "refused with claim_pending so nothing is sent twice by accident. Once you have checked what the " +
+      "provider actually did, release the claim with the claim_id shown as pending_claim in " +
+      "agent_status. Nothing is sent. The unknown turn still counts toward expected_completed_turns.",
+    inputSchema: {
+      agent_id: z.string().describe("Agent id or name."),
+      claim_id: z.string().min(1).describe("The pending claim's id, as agent_status reports it."),
+    },
+  },
+  async (args) => {
+    try {
+      // Read the session from the record rather than resuming: releasing must not touch the provider.
+      const live = registry.find(args.agent_id);
+      const record = live ? undefined : registry.store.find(args.agent_id, { includeStopped: true });
+      const sessionId = live?.sessionId || record?.session_id;
+      if (!sessionId) return fail(`unknown agent "${args.agent_id}"`);
+      const runningHere = registry.list().some((a) => a.sessionId === sessionId && !a.settled);
+      const released = registry.claims.release(sessionId, args.claim_id, runningHere);
+      return json({ agent_id: live?.id ?? record?.agent_id, session_id: sessionId, released });
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }

@@ -33,6 +33,7 @@ import {
   type ToolKind,
   type ToolsEnforcement,
 } from "./tool-kinds.js";
+import { TurnRefused, type TurnExpectation, type TurnGate } from "./claims.js";
 
 /** Windows requires an explicit shell to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsShell(command: string): boolean {
@@ -150,6 +151,8 @@ export class AgentRun {
 
   /** Fired every time a turn reaches a terminal state. */
   onTurnEnd?: (payload: TurnEndPayload) => void;
+  /** Cross-hub reservation every new turn must take. Unset only for throwaway sessions. */
+  gate?: TurnGate;
 
   private proc: ChildProcess | null = null;
   private ctx: ClientContext | null = null;
@@ -159,7 +162,7 @@ export class AgentRun {
   private readonly maxEvents: number;
   private waiters: ((r: TurnEndPayload | null) => void)[] = [];
   private activeTurn: Turn | null = null;
-  private readonly priorTurns: number;
+  private priorTurns: number;
 
   constructor(opts: StartOptions) {
     this.id = opts.id ?? randomUUID();
@@ -422,13 +425,23 @@ export class AgentRun {
    * Send a prompt and run the turn in the background. Returns as soon as the
    * turn is accepted; use `wait()` (or the turn-end hook) for the reply.
    */
-  startTurn(text: string, structured?: StructuredRequest, resources?: unknown[]): Turn {
+  startTurn(text: string, structured?: StructuredRequest, resources?: unknown[], expect?: TurnExpectation): Turn {
     if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
-    if (this.state === "running") {
-      throw new Error(`agent ${this.id} is mid-turn; use mode "steer" or "interrupt"`);
+    if (this.state === "running" || this.state === "awaiting_permission") {
+      throw new TurnRefused("busy", `agent ${this.id} is mid-turn (${this.state}); use mode "steer" or "interrupt"`);
     }
     if (this.state === "failed" || this.state === "stopped") {
       throw new Error(`agent ${this.id} is ${this.state}: ${this.error ?? "no detail"}`);
+    }
+    if (expect?.sessionId !== undefined && expect.sessionId !== this.sessionId) {
+      throw new TurnRefused("session_mismatch", `agent ${this.id} is on session ${this.sessionId}, not ${expect.sessionId}`);
+    }
+    if (this.gate) {
+      const taken = this.gate.acquire(this.id, this.sessionId, this.totalTurns, expect?.completedTurns);
+      // Another hub took turns on this session: number on from them rather than reuse their indices.
+      this.priorTurns += taken - this.totalTurns;
+    } else if (expect?.completedTurns !== undefined) {
+      throw new TurnRefused("claim_failed", `agent ${this.id} has no durable turn record to check against`);
     }
     return this.beginTurn(structured ? withOutputInstruction(text, structured) : text, structured, undefined, resources);
   }
@@ -675,6 +688,8 @@ export class AgentRun {
   // --------------------------------------------------------------- internals
 
   private emitTurnEnd(turn: Turn) {
+    // Before waking anyone, so a caller's next turn finds the session already free.
+    this.gate?.settle(this.sessionId, this.totalTurns, turn.error);
     const payload: TurnEndPayload = { agentId: this.id, turn, state: this.state };
     this.push("turn_end", `stopReason=${turn.stopReason ?? "unknown"}`, { usage: turn.usage });
     this.flushWaiters(payload);

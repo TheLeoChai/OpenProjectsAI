@@ -73,6 +73,12 @@ export class AgentStore {
       .sort((a, b) => a.created_at.localeCompare(b.created_at));
   }
 
+  /** Most turns any agent on this provider session has recorded, read from disk. */
+  turnsForSession(sessionId: string): number {
+    this.records = this.read() ?? this.records;
+    return Math.max(0, ...this.list().filter((r) => r.session_id === sessionId).map((r) => r.turns ?? 0));
+  }
+
   /** Same lookup rules as the live registry: exact id, then name, then id prefix. */
   find(ref: string, opts: { includeStopped?: boolean } = {}): AgentRecord | undefined {
     const pool = this.list().filter((r) => opts.includeStopped || !r.stopped_at);
