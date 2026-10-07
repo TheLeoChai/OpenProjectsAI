@@ -16,7 +16,10 @@ Two different things can live in this file, and it is worth keeping them apart:
 
 ## Working on this repository
 
-- **Build:** `npm run build` (tsc). **Never** commit `dist/`.
+- **Build:** `npm run build` (tsc, then `scripts/build-info.mjs` writes `dist/build-info.json`).
+  **Never** commit `dist/`. `src/index.ts` is only the self-updating bootstrap; the server is
+  `src/hub.ts`. The bootstrap may import nothing but `self-update.ts`, and the hub must never
+  import `self-update.ts` at runtime — see the comment in `src/index.ts`.
 - **Tests** drive the built server over stdio and hit real vendor adapters, so they cost
   tokens. Build first, then run each once:
   `smoke`, `steer`, `busy`, `wake`, `debate`, `panel` (`node test/<name>.mjs`).

@@ -27,6 +27,7 @@ it makes a real back-and-forth possible instead of a one-shot review.
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
 - [Install](#install)
+  - [Running the newest build](#running-the-newest-build)
 - [Connecting it to Claude Code](#connecting-it-to-claude-code)
 - [Connecting it to OpenCode](#connecting-it-to-opencode)
 - [Providers and authentication](#providers-and-authentication)
@@ -154,6 +155,60 @@ cd mcp-agent-hub
 npm install
 npm run build
 ```
+
+### Running the newest build
+
+Run the hub from a git checkout of `main` and it keeps itself current. Each time a client starts it
+(every new Claude Code session spawns its own hub), the hub, before it starts serving:
+
+1. runs `git fetch origin main` and, if the checkout is behind, `git merge --ff-only origin/main`;
+2. if `dist/` was not built from the commit now checked out, runs `npm install` (only when
+   `package.json` or `package-lock.json` differ from what the current build was installed with),
+   compiles into a staging directory, starts the staged build as an MCP server and lists its tools;
+3. swaps the staged build into `dist/` with two renames, then loads it.
+
+So after a PR merges, the next session runs it with no manual steps.
+
+**Fail-safe.** If the fetch, merge, install, build or check fails, `dist/` is left exactly as it was
+and that build serves; the reason goes to stderr and into `hub_version`'s `startup_update`. A build
+or check that failed is not retried for the same commit on every start — the next commit, or a
+manual `npm run build`, clears it.
+
+**Local changes are never discarded.** The only command that touches the working tree is
+`git merge --ff-only`. It carries uncommitted edits along (an uncommitted adapter bump in
+`package.json`, say), and refuses outright, changing nothing, when the update would overwrite one —
+that is reported as `failed` at step `merge`, and stays that way until you commit, upstream or
+revert the edit. Nothing is stashed, reset or checked out. A checkout on another branch, on a
+detached HEAD, or with local commits that diverge from `origin/main` is left alone.
+
+**Bounded.** The hub waits at most `selfUpdateTimeoutMs` (default 20s) before it starts serving. If
+the update is still going — usually a slow `npm install` — it finishes in the background for the
+next session, and this session reports itself stale.
+
+**One hub builds at a time.** Hubs share the checkout, so the update runs under a lock file
+(`.self-update/lock`; a lock whose process has died, or that is over 30 minutes old, is taken over).
+A hub that finds the lock held waits within its time budget, then re-checks — usually finding the
+other hub has already built what it needed — or starts on the current build and reports `busy`.
+Hubs that are already running are unaffected by the swap: their code is loaded in memory.
+
+**Running sessions are not hot-reloaded.** A hub's agents are child processes of the hub, so
+replacing the process would kill them mid-turn. Instead `hub_version` (and the `build` field of
+`agent_status`) says whether the session is stale — a newer build is in `dist/`, or the build is
+behind `origin/main` — and a reconnect loads the new build (in Claude Code, `/mcp` → reconnect).
+Agents survive that through the saved registry: see [Resuming a run](#resuming-a-run).
+
+```
+hub_version()              # version, commit, built_at, stale, stale_reasons, startup_update
+hub_version(fetch: true)   # compare against a fresh fetch of origin/main instead of the last one
+```
+
+Use it to check that a feature is deployed before relying on it: `commit` is the build this
+process is running, not whatever is on disk.
+
+Turn it off with `AGENT_HUB_SELF_UPDATE=0` or `"selfUpdate": false` in the config. It is also off
+when the hub is not a git checkout, under `npm run dev`, and in nested hubs. `npm run build`
+writes `dist/build-info.json`, which is how a hub knows what it was built from; a build without it
+reports its commit as unknown and is rebuilt on the next start.
 
 ---
 
@@ -448,6 +503,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `agent_events` | Event-bus address plus the exact wake-up invocations (Claude Code). |
 | `agent_wake` | Register an orchestrator that accepts inbound messages, so finished turns are pushed to it (OpenCode). |
 | `agent_update` | Check for, or install, newer provider adapters — which is what makes new models visible. |
+| `hub_version` | The build this hub is running (version, commit, build time), whether it is stale, and what the startup self-update did — see [Running the newest build](#running-the-newest-build). |
 
 ### `agent_ask`
 
@@ -1041,6 +1097,8 @@ is worth keeping — in a decision doc you write deliberately.
   "eventsToken": null,
   "updateCheck": true,
   "autoUpdate": false,
+  "selfUpdate": true,
+  "selfUpdateTimeoutMs": 20000,
   "maxEvents": 5000,
   "maxNestingDepth": 1,
   "structuredRetries": 1,
@@ -1062,13 +1120,14 @@ rest.
 Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_DEFAULT_PROVIDER`,
 `AGENT_HUB_PERMISSION_MODE`, `AGENT_HUB_ON_TURN_END`, `AGENT_HUB_WEBHOOK_URL`,
 `AGENT_HUB_MAX_EVENTS`, `AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`, `AGENT_HUB_UPDATE_CHECK` (`0` disables),
-`AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
+`AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_SELF_UPDATE` (`0` disables, `1` overrides
+`"selfUpdate": false`), `AGENT_HUB_SELF_UPDATE_TIMEOUT_MS`, `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
 entirely), `AGENT_HUB_STRUCTURED_RETRIES` (correction turns for an `output_schema` reply that does
 not match; default `1`).
 
 `AGENT_HUB_DEPTH` is set by the hub itself when it spawns a copy inside a sub-orchestrator's
 session, and is not something to set by hand: a hub that sees it stays in the state directory its
-parent gave it and leaves the event bus and the update check to the top-level hub.
+parent gave it and leaves the event bus, the update check and the self-update to the top-level hub.
 
 ---
 
@@ -1099,7 +1158,9 @@ the hub's own tools to, worktree isolation against a scratch git repo, and tool-
 definitions — parsing, search order, and `agent_type` driven through the real server over stdio
 (`test/fixtures/hub-client.mjs`); `agent_wait` on several agents, structured output, context
 seeding and pinned sends — concurrent callers across hubs, refusals, unknown outcomes surviving a
-restart — are driven the same way.
+restart — are driven the same way. The self-update runs against scratch git repos: fast-forward
+and swap, local edits carried along or refused, failed fetch/merge/build/check leaving `dist/`
+alone, and three concurrent hubs building once under the lock.
 
 Each prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
 spawns the `claude` provider as well as `codex`.
@@ -1188,7 +1249,8 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
 
 ## Limits and known gaps
 
-- **Agents' adapter processes live in the server process**, so a restart kills them. The registry
+- **Agents' adapter processes live in the server process**, so a restart kills them — which is
+  also why a running hub is not hot-reloaded onto a new build, only reported stale. The registry
   itself is saved in `<stateDir>/agents.json` (agent id, name, provider, provider session id, cwd,
   settings), and the next reference to a lost agent reattaches via ACP `session/resume` (or
   `session/load`) under the same `agent_id`. The provider keeps the conversation, but the hub's

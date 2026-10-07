@@ -26,6 +26,7 @@ export async function startHub(t, { providers = { fake: {} }, cwd, dir: reuse } 
       defaultProvider: Object.keys(providers)[0],
       eventsPort: 0,
       updateCheck: false,
+      selfUpdate: false,
       providers: Object.fromEntries(
         Object.entries(providers).map(([key, env]) => [
           key,
