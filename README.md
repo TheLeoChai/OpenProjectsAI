@@ -1,5 +1,7 @@
 # mcp-agent-hub
 
+[![CI](https://github.com/exampleGW/mcp-agent-hub/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/exampleGW/mcp-agent-hub/actions/workflows/ci.yml)
+
 An MCP server that turns Claude Code into an **orchestrator of other AI agents**.
 
 Dispatch a GPT agent, argue with it, interrupt it mid-thought, read its transcript, run a panel of
@@ -137,7 +139,8 @@ It also cannot initiate anything. It has no channel to you, and none to another 
 
 ## Requirements
 
-- **Node.js 20+**
+- **Node.js 20+** on Windows, Linux or macOS. CI runs the token-free suite on all three with
+  Node 20, 22 and 24 (see [Tests](#tests)). The bundled Claude adapter itself declares Node 22+.
 - **Claude Code** (or any MCP client)
 - A paid account with at least one provider — see [authentication](#providers-and-authentication)
 
@@ -1123,7 +1126,9 @@ Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_DEF
 `AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_SELF_UPDATE` (`0` disables, `1` overrides
 `"selfUpdate": false`), `AGENT_HUB_SELF_UPDATE_TIMEOUT_MS`, `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
 entirely), `AGENT_HUB_STRUCTURED_RETRIES` (correction turns for an `output_schema` reply that does
-not match; default `1`).
+not match; default `1`), `AGENT_HUB_STOP_TIMEOUT_MS` (`stopTimeoutMs`: how long stopping an agent
+waits for its adapter to close the session, then to exit, before killing its process tree;
+default `500`. Windows skips the polite close and kills the tree straight away).
 
 `AGENT_HUB_DEPTH` is set by the hub itself when it spawns a copy inside a sub-orchestrator's
 session, and is not something to set by hand: a hub that sees it stays in the state directory its
@@ -1162,7 +1167,15 @@ restart — are driven the same way. The self-update runs against scratch git re
 and swap, local edits carried along or refused, failed fetch/merge/build/check leaving `dist/`
 alone, and three concurrent hubs building once under the lock.
 
-Each prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
+`npm test` runs through `test/run-tests.mjs`, which bounds the run so a hang fails instead of
+blocking: `--test-timeout` per test (120 s, `AGENT_HUB_TEST_TIMEOUT_MS`) on Node 20.11 and later, and
+an overall deadline (15 min, `AGENT_HUB_TEST_DEADLINE_MS`). `test/shutdown.test.mjs` checks by pid that
+no adapter, adapter child or hub outlives a closed client, including adapters behind a `.cmd` shim
+on Windows. [CI](.github/workflows/ci.yml) runs `npm test` on Windows, Linux and macOS with Node 20,
+22 and 24, keeps the Windows runner's `core.autocrlf=true`, and fails if any test process is still
+running afterwards. Per-area platform status is in [docs/cross-platform.md](docs/cross-platform.md).
+
+Each script prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
 spawns the `claude` provider as well as `codex`.
 
 **If you write your own harness:** `StdioClientTransport` passes only a small allowlist of
@@ -1196,8 +1209,11 @@ returns the live address, so read it rather than assuming. Set `eventsPort: 0` t
 
 If it reports *all ten* ports in use, you have orphaned servers. Builds before the stdin-close fix
 never exited when their MCP client disconnected, so one instance accumulated per session until the
-range was exhausted. Current builds shut down with their client; to clear strays left by an older
-one:
+range was exhausted. Builds before the process-tree fix could also leave adapter processes (and
+their children) behind, notably on Windows, where they hold their working folder locked
+(`EPERM` on delete). Current builds shut down with their client and end every adapter's whole
+process tree, so the commands below are only needed for strays from older builds, or after the
+hub was killed outright (see [Limits](#limits-and-known-gaps)):
 
 ```powershell
 # Windows — list first, then kill
@@ -1211,7 +1227,8 @@ pkill -f 'mcp-agent-hub.*index.js'
 ```
 
 Killing them is safe: agents do not survive a server restart anyway, and your editor respawns the
-one it needs.
+one it needs. Leftover adapters show up under their own command lines (`claude-agent-acp`,
+`codex-acp`, `cursor-agent`), not `index.js`.
 
 **A blocking call dies at 60 seconds** with `MCP error -32001: Request timed out`, even though you
 passed `timeout_s: 300`. Those are two different clocks: `timeout_s` bounds how long the *server*
@@ -1288,6 +1305,17 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   is behind and `agent_update` fixes it, but nothing installs automatically unless you set
   `autoUpdate`. `agent_update(action: "apply")` needs npm on PATH and write access to the checkout,
   so it won't work from a read-only or globally-installed copy.
+- **A hub that is killed outright cannot stop its adapters.** On a normal exit (client
+  disconnect, Ctrl+C, SIGTERM/SIGHUP, SIGBREAK on Windows) every adapter's process tree is ended
+  within about a second. After `SIGKILL` or Task Manager's End task, adapters live on until they
+  notice their stdin closed, which most ACP adapters do but which is up to the adapter. The hub
+  does not find or kill them on its next start. On Windows, an adapter that crashes while
+  its own children keep running leaves those children behind too, because `taskkill /T`
+  can no longer link them (no Job Object; see [docs/cross-platform.md](docs/cross-platform.md)).
+- **Platform specifics** are tracked in [docs/cross-platform.md](docs/cross-platform.md):
+  OpenCode port re-discovery is Linux-only, `onTurnEnd` hooks and `agent_update` installs are not
+  stopped with the hub, and Git for Windows needs `core.longpaths=true` for deep repos in a
+  worktree.
 - **Long blocking calls depend on the client honouring progress notifications.** See the 60-second
   entry under [Troubleshooting](#troubleshooting). Background dispatch plus a wake-up avoids the
   question entirely.

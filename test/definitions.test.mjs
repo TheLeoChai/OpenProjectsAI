@@ -58,6 +58,26 @@ test("frontmatter parses into a definition, body as persona", () => {
   assert.equal(lists.persona, undefined);
 });
 
+test("definitions saved with CRLF line endings parse the same as LF ones", (t) => {
+  const crlf = (s) => s.replace(/\n/g, "\r\n");
+  assert.deepEqual(
+    parseDefinition(crlf(REVIEWER), "/x/reviewer.md", "hub"),
+    parseDefinition(REVIEWER, "/x/reviewer.md", "hub"),
+  );
+  const blocks = "---\ntools:\n  - read\n  - edit\ndescription: |\n  line one\n  line two\n---\n";
+  const def = parseDefinition(crlf(blocks), "/x/builder.md", "hub");
+  assert.deepEqual(def.tools, ["read", "edit"]);
+  assert.equal(def.description, "line one\nline two");
+
+  // And from disk, through the same path agent_type takes, with a byte-order mark too.
+  const dir = tempDir(t);
+  write(path.join(dir, ".agent-hub", "agents", "reviewer.md"), "﻿" + crlf(REVIEWER));
+  const { definitions, errors } = loadDefinitions(dir, path.join(dir, "no-user-dir"));
+  assert.deepEqual(errors, []);
+  assert.equal(definitions[0].description, "Reviews a diff: blunt, brief");
+  assert.equal(definitions[0].persona, "You are a skeptical staff engineer.\nPoint out what breaks.");
+});
+
 test("Claude Code definitions map the fields the hub understands and note the rest", () => {
   const def = parseDefinition(
     "---\nname: code-reviewer\ndescription: Reviews code\ntools: Read, Grep, Glob, Bash, mcp__x__y\nmodel: sonnet\ncolor: blue\n---\nReview carefully.",
@@ -111,6 +131,11 @@ test("agent_dispatch(agent_type) applies the preset, and explicit parameters ove
   const listed = await hub.call("agent_types", {});
   assert.deepEqual(listed.definitions.map((d) => [d.name, d.description]), [["reviewer", "Reviews a diff: blunt, brief"]]);
   assert.equal(listed.search_path.length, 2, "cwd is HOME here, so the two .agent-hub dirs are one");
+  for (const dir of listed.search_path) {
+    // Fails on Windows when only HOME is isolated: os.homedir() there reads USERPROFILE.
+    const rel = path.relative(hub.home, dir);
+    assert.ok(!rel.startsWith("..") && !path.isAbsolute(rel), `${dir} is outside the test's home`);
+  }
 
   const r = await hub.call("agent_dispatch", { agent_type: "reviewer", prompt: "look", wait: true });
   assert.equal(r.provider, "fake2");

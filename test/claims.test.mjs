@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { startHub } from "./fixtures/hub-client.mjs";
+import { removeDir, startHub } from "./fixtures/hub-client.mjs";
 
 const code = (r) => /^(\w+):/.exec(r.error ?? "")?.[1];
 const claimsDir = (hub) => path.join(hub.dir, "runs", "claims");
@@ -171,7 +171,7 @@ test("processes racing for one session: exactly one acquires it", async (t) => {
   const { spawn } = await import("node:child_process");
   const os = await import("node:os");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-claims-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removeDir(dir));
   const claims = new URL("../dist/claims.js", import.meta.url).href;
   const startAt = Date.now() + 1500;
   // Each racer waits for a common instant, so the acquires genuinely overlap.
@@ -211,6 +211,6 @@ test("a second gate on the same session is refused while the first holds it, the
     assert.throws(() => b.acquire("rev", "s1", 1, 1), (e) => e.code === "turn_mismatch");
     assert.equal(b.acquire("rev", "s1", 1), 2, "an unpinned turn numbers on from the other gate's");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });

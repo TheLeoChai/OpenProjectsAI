@@ -1583,13 +1583,20 @@ async function main() {
   bus = await startBus();
   registry.setBus(bus);
 
-  const shutdown = async () => {
-    await registry.shutdown().catch(() => undefined);
-    await bus?.stop().catch(() => undefined);
-    process.exit(0);
-  };
+  // stdin close, stdin end and the transport's onclose all fire for one disconnect.
+  let stopping: Promise<void> | undefined;
+  const shutdown = () =>
+    (stopping ??= (async () => {
+      await registry.shutdown().catch(() => undefined);
+      await Promise.race([bus?.stop().catch(() => undefined), new Promise((r) => setTimeout(r, 300))]);
+      process.exit(0);
+    })());
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  // Closing the terminal sends SIGHUP on POSIX; on Windows, Ctrl+Break and closing the
+  // console window arrive as SIGBREAK / SIGHUP. Windows SIGTERM is never delivered.
+  process.on("SIGHUP", shutdown);
+  if (process.platform === "win32") process.on("SIGBREAK", shutdown);
   // A stdio MCP server outlives nothing: when the client goes away its end of the pipe
   // closes, and without this the process lingers forever holding its event-bus port.
   // Orphans accumulated across sessions until the whole port range was exhausted.

@@ -20,6 +20,7 @@ import type {
   Turn,
 } from "./types.js";
 import type { WorktreeInfo } from "./worktree.js";
+import { killTree, treeSpawnOptions } from "./process-tree.js";
 import {
   correctionPrompt,
   extractStructured,
@@ -94,6 +95,8 @@ export interface StartOptions {
   resumeSessionId?: string;
   /** Turns already taken in a resumed session, so turn numbering (and turn files) continue. */
   priorTurns?: number;
+  /** See HubConfig.stopTimeoutMs. */
+  stopTimeoutMs?: number;
 }
 
 export interface SessionConfigOptionInfo {
@@ -163,10 +166,12 @@ export class AgentRun {
   private waiters: ((r: TurnEndPayload | null) => void)[] = [];
   private activeTurn: Turn | null = null;
   private priorTurns: number;
+  private readonly stopTimeoutMs: number;
 
   constructor(opts: StartOptions) {
     this.id = opts.id ?? randomUUID();
     this.priorTurns = opts.priorTurns ?? 0;
+    this.stopTimeoutMs = opts.stopTimeoutMs ?? 500;
     this.provider = opts.provider;
     this.cwd = opts.cwd;
     this.model = opts.model;
@@ -198,6 +203,7 @@ export class AgentRun {
       env: buildEnv(opts.providerConfig),
       windowsHide: true,
       shell,
+      ...treeSpawnOptions,
     });
     this.proc = proc;
 
@@ -387,18 +393,32 @@ export class AgentRun {
     );
   }
 
+  /**
+   * Bounded: a busy or hung adapter may never answer session/close, and it is killed either
+   * way, so the polite close only gets `stopTimeoutMs` before the process tree is ended.
+   *
+   * Windows skips the polite close. taskkill finds descendants by parent pid, so an adapter
+   * that exits once its session closes — or on EOF, hence closing the connection last —
+   * would strand its own children before the kill could reach them. The kill there is
+   * forceful anyway (no SIGTERM to handle), so the close bought nothing but that race.
+   */
   async stop(): Promise<void> {
     this.state = "stopped";
     try {
-      if (this.ctx && this.sessionId) {
-        await this.ctx
-          .request<unknown, unknown>(AGENT_METHODS.session_close, { sessionId: this.sessionId })
-          .catch(() => undefined);
+      if (this.ctx && this.sessionId && process.platform !== "win32") {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          this.ctx
+            .request<unknown, unknown>(AGENT_METHODS.session_close, { sessionId: this.sessionId })
+            .catch(() => undefined),
+          new Promise((r) => (timer = setTimeout(r, this.stopTimeoutMs))),
+        ]);
+        clearTimeout(timer);
       }
     } finally {
-      this.closeConnection?.();
-      this.proc?.kill();
       this.flushWaiters(null);
+      if (this.proc) await killTree(this.proc, this.stopTimeoutMs);
+      this.closeConnection?.();
     }
   }
 

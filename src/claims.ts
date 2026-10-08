@@ -43,6 +43,28 @@ export interface Claim {
   error?: string;
 }
 
+/**
+ * Windows will not replace, recreate or open a claim file while another process has it open:
+ * rename over it fails, and a deleted file's name stays taken (EPERM) until its last handle
+ * closes. Racing hubs hold these files open only for the instant of a read, so the error
+ * clears by itself — it must not end a turn that won the claim. Elsewhere these codes mean
+ * what they say and are thrown at once.
+ */
+const TRANSIENT = process.platform === "win32" ? new Set(["EPERM", "EACCES", "EBUSY"]) : new Set<string>();
+const pause = new Int32Array(new SharedArrayBuffer(4));
+
+function retrying<T>(op: () => T): T {
+  // About 2 s in all. Synchronous like the rest of the claim, which must not interleave.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return op();
+    } catch (e) {
+      if (attempt >= 25 || !TRANSIENT.has((e as NodeJS.ErrnoException).code ?? "")) throw e;
+      Atomics.wait(pause, 0, 0, Math.min(5 * 2 ** attempt, 100) * (0.5 + Math.random()));
+    }
+  }
+}
+
 /** Write via a synced temp file, so a reader never sees a half-written record. */
 function writeDurable(file: string, data: string): string {
   const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
@@ -57,7 +79,13 @@ function writeDurable(file: string, data: string): string {
 }
 
 function replaceDurable(file: string, data: string): void {
-  fs.renameSync(writeDurable(file, data), file);
+  const tmp = writeDurable(file, data);
+  try {
+    retrying(() => fs.renameSync(tmp, file));
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /** Whether the hub that took a claim may still be running its turn. */
@@ -88,7 +116,7 @@ export class ClaimStore {
   read(sessionId: string): Claim | null {
     let raw: string;
     try {
-      raw = fs.readFileSync(`${this.base(sessionId)}.claim`, "utf8");
+      raw = retrying(() => fs.readFileSync(`${this.base(sessionId)}.claim`, "utf8"));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw e;
@@ -116,7 +144,7 @@ export class ClaimStore {
     fs.mkdirSync(this.dir, { recursive: true });
     const tmp = writeDurable(`${this.base(claim.session_id)}.claim`, JSON.stringify(claim, null, 2));
     try {
-      fs.linkSync(tmp, `${this.base(claim.session_id)}.claim`);
+      retrying(() => fs.linkSync(tmp, `${this.base(claim.session_id)}.claim`));
       return true;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
@@ -135,14 +163,16 @@ export class ClaimStore {
   remove(sessionId: string, claimId: string): boolean {
     const current = this.read(sessionId);
     if (!current || current.claim_id !== claimId) return false;
-    fs.rmSync(`${this.base(sessionId)}.claim`, { force: true });
+    retrying(() => fs.rmSync(`${this.base(sessionId)}.claim`, { force: true }));
     return true;
   }
 
   /** Turns sent to the session, or undefined before the hub has counted any. */
   turns(sessionId: string): number | undefined {
     try {
-      const raw = JSON.parse(fs.readFileSync(`${this.base(sessionId)}.json`, "utf8")) as { turns?: unknown };
+      const raw = JSON.parse(retrying(() => fs.readFileSync(`${this.base(sessionId)}.json`, "utf8"))) as {
+        turns?: unknown;
+      };
       if (typeof raw.turns !== "number") throw new Error("no turn count");
       return raw.turns;
     } catch (e) {

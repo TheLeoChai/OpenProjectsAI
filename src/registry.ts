@@ -246,6 +246,7 @@ export class AgentRegistry {
       id,
       resumeSessionId: opts.resumeSessionId,
       priorTurns: opts.priorTurns,
+      stopTimeoutMs: this.config.stopTimeoutMs,
     };
 
     const run = new AgentRun(start);
@@ -335,6 +336,8 @@ export class AgentRegistry {
   /**
    * Process exit. Deliberately leaves the store untouched — these agents were not
    * stopped by anyone, and the next hub process should be able to pick them up.
+   * Stops run in parallel, each bounded by stopTimeoutMs, so the whole thing finishes
+   * before an MCP client's 2 s grace runs out and it force-kills the hub.
    */
   async shutdown(): Promise<void> {
     await Promise.allSettled(this.list().map((a) => a.stop()));

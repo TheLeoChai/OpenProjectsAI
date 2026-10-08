@@ -91,4 +91,11 @@ export interface HubConfig {
   maxNestingDepth: number;
   /** Correction turns sent when a reply does not match its output_schema. Default 1. */
   structuredRetries?: number;
+  /**
+   * How long stopping an agent waits for its adapter to close the session, and then to exit
+   * after SIGTERM, before it is killed outright. Default 500. Shutdown has to finish inside
+   * the 2 s an MCP client gives a server before force-killing it. Windows has neither
+   * step: its tree kill is immediate (see AgentRun.stop), and only bounds the wait on taskkill.
+   */
+  stopTimeoutMs?: number;
 }

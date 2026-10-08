@@ -9,16 +9,62 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeAgent = path.join(here, "fake-acp-agent.mjs");
+/** The fake adapter behind a .cmd shim, as npx.cmd and cursor-agent.cmd are on Windows. */
+export const fakeAgentShim = path.join(here, "fake-acp-agent.cmd");
 const entry = path.join(here, "..", "..", "dist", "index.js");
+/** Hubs started on each state dir, the first being the one that created it. */
+const hubsByDir = new Map();
+
+/**
+ * Env that points a child's home folder at `dir`. Node's os.homedir() reads HOME on POSIX
+ * but USERPROFILE on Windows, so setting only HOME leaks the developer's real ~/.agent-hub
+ * into a Windows run. HOMEDRIVE/HOMEPATH are left alone: neither Node nor git prefers them
+ * over USERPROFILE/HOME.
+ */
+export const isolatedHome = (dir) => ({ HOME: dir, USERPROFILE: dir });
+
+export function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+/** Every adapter (and adapter grandchild) pid the fakes under `dir` have recorded. */
+export function adapterPids(dir) {
+  const pidDir = path.join(dir, "pids");
+  if (!fs.existsSync(pidDir)) return [];
+  return fs
+    .readdirSync(pidDir)
+    .map((f) => JSON.parse(fs.readFileSync(path.join(pidDir, f), "utf8")))
+    .flatMap((r) => [r.pid, r.grandchild].filter(Boolean));
+}
+
+/**
+ * Remove a temp dir, retrying while Windows still has files in it locked. A folder that
+ * will not go is reported, not thrown: failing here would hide the test's real result.
+ */
+export function removeDir(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (e) {
+    console.error(`[test] could not remove ${dir}: ${e.message}`);
+  }
+}
 
 /**
  * Start a hub whose providers are fake adapters. `providers` maps a provider key to extra
- * env for that fake (e.g. FAKE_ACP_MODES). Returns `call(tool, args)`, which resolves to
- * the parsed JSON result, or `{ error }` for a tool error. Passing the `dir` of an earlier
- * hub (after its `close()`) starts a restarted hub on the same state and provider sessions.
+ * env for that fake (e.g. FAKE_ACP_MODES), and `adapters` optionally replaces a provider's
+ * `{ command, args }`. Returns `call(tool, args)`, which resolves to the parsed JSON result,
+ * or `{ error }` for a tool error. Passing the `dir` of an earlier hub (after its `close()`)
+ * starts a restarted hub on the same state and provider sessions.
  */
-export async function startHub(t, { providers = { fake: {} }, cwd, dir: reuse } = {}) {
-  const dir = reuse ?? fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-client-"));
+export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd, dir: reuse } = {}) {
+  // Real path: on macOS the temp dir is under the /var -> /private/var symlink, and the hub's
+  // process.cwd() would not compare equal to a HOME given the unresolved form.
+  const dir = reuse ?? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-client-")));
   const config = path.join(dir, "config.json");
   fs.writeFileSync(
     config,
@@ -30,7 +76,17 @@ export async function startHub(t, { providers = { fake: {} }, cwd, dir: reuse } 
       providers: Object.fromEntries(
         Object.entries(providers).map(([key, env]) => [
           key,
-          { command: process.execPath, args: [fakeAgent], env: { FAKE_ACP_STATE: path.join(dir, `${key}.json`), ...env } },
+          {
+            command: process.execPath,
+            args: [fakeAgent],
+            ...adapters[key],
+            env: {
+              FAKE_ACP_STATE: path.join(dir, `${key}.json`),
+              FAKE_ACP_PID_DIR: path.join(dir, "pids"),
+              FAKE_ACP_NODE: process.execPath,
+              ...env,
+            },
+          },
         ]),
       ),
     }),
@@ -40,15 +96,35 @@ export async function startHub(t, { providers = { fake: {} }, cwd, dir: reuse } 
     args: [entry],
     cwd: cwd ?? dir,
     // The default allowlist would starve the spawned adapters of their environment.
-    env: { ...process.env, AGENT_HUB_CONFIG: config, AGENT_HUB_STATE_DIR: path.join(dir, "runs"), HOME: dir },
+    env: { ...process.env, AGENT_HUB_CONFIG: config, AGENT_HUB_STATE_DIR: path.join(dir, "runs"), ...isolatedHome(dir) },
     stderr: "ignore",
   });
   const client = new Client({ name: "test", version: "0" });
   await client.connect(transport);
+  const hubPid = transport.pid;
   const close = () => client.close().catch(() => undefined);
+  const hubs = reuse ? (hubsByDir.get(reuse) ?? []) : [];
+  hubsByDir.set(dir, hubs);
+  hubs.push({ close, hubPid });
   t.after(async () => {
-    await close();
-    if (!reuse) fs.rmSync(dir, { recursive: true, force: true });
+    // After hooks run in registration order, so the hub that made `dir` cleans up for every
+    // hub restarted on it, rather than deleting it under one that is still running.
+    if (reuse) return close();
+    await Promise.all(hubs.map((h) => h.close()));
+    hubsByDir.delete(dir);
+    // A safety net, so one test's leftovers can't hold the next one's files or keep the
+    // runner alive. The shutdown tests assert the hub needed none of it. A pid recorded by
+    // an adapter that has since died could in principle have been reused already; the
+    // window is the few seconds since close().
+    for (const pid of [...hubs.map((h) => h.hubPid), ...adapterPids(dir)]) {
+      if (pid && alive(pid)) {
+        console.error(`[test] killing leftover process ${pid} from ${dir}`);
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+    }
+    removeDir(dir);
   });
   const call = async (name, args = {}) => {
     const r = await client.callTool({ name, arguments: args });
@@ -64,5 +140,5 @@ export async function startHub(t, { providers = { fake: {} }, cwd, dir: reuse } 
     if (!fs.existsSync(file)) return [];
     return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   };
-  return { call, close, dir, home: dir, providerCalls, prompts };
+  return { call, close, dir, home: dir, hubPid, providerCalls, prompts };
 }

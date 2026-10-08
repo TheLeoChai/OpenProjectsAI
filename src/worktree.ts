@@ -72,8 +72,21 @@ export async function createWorktree(
   }
   return {
     info: { path: wtPath, branch, base, repo },
-    cwd: path.join(wtPath, path.relative(repo, cwd)),
+    cwd: path.join(wtPath, path.relative(realPath(repo), realPath(cwd))),
   };
+}
+
+/**
+ * git reports the top level fully resolved, so `cwd` must be too before the two are
+ * compared: through a symlink (macOS's /var -> /private/var temp dir) or an 8.3 short name
+ * (C:\Users\RUNNER~1) the relative path would climb out of the worktree.
+ */
+function realPath(p: string): string {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return path.resolve(p);
+  }
 }
 
 /**

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { removeDir } from "./hub-client.mjs";
 
 const buildInfo = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "scripts", "build-info.mjs");
 
@@ -27,17 +28,19 @@ export async function fakeBuild(outDir, root) {
 
 export function makeProject(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-selfupdate-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removeDir(dir));
   const upstream = path.join(dir, "upstream");
   const checkout = path.join(dir, "checkout");
   fs.mkdirSync(path.join(upstream, "src"), { recursive: true });
   git(upstream, "init", "-q", "-b", "main");
+  // Git for Windows defaults core.autocrlf to true, which would check app.js out as "v1\r\n".
+  git(upstream, "config", "core.autocrlf", "false");
   fs.writeFileSync(path.join(upstream, "package.json"), JSON.stringify({ name: "fake", version: "1.0.0" }, null, 2) + "\n");
   fs.writeFileSync(path.join(upstream, "src", "app.js"), "v1\n");
   fs.writeFileSync(path.join(upstream, ".gitignore"), "dist/\n.dist-*/\n.self-update/\nnode_modules/\n");
   git(upstream, "add", "-A");
   git(upstream, "commit", "-q", "-m", "v1");
-  git(dir, "clone", "-q", upstream, checkout);
+  git(dir, "clone", "-q", "-c", "core.autocrlf=false", upstream, checkout);
   fs.mkdirSync(path.join(checkout, "node_modules"));
 
   /** Commit `files` (path -> content) upstream; returns the new commit. */

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        # package.json engines is ">=20"; 20 stays in the matrix until engines moves past it.
+        node: [20, 22, 24]
+    steps:
+      # Deliberately no git config step: the Windows runner keeps core.autocrlf=true, which
+      # is what the worktree line-ending tests guard against.
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      # Token-free suites only (test/*.test.mjs, fake ACP adapters). The *.mjs scripts beside
+      # them use real providers and credentials and are never run here.
+      - run: npm test
+      # The cross-process claim race is timing-dependent; one pass proves little.
+      - name: Claim race, 20 consecutive runs
+        shell: bash
+        run: |
+          for i in $(seq 20); do
+            node --test --test-timeout=60000 --test-name-pattern="exactly one acquires" test/claims.test.mjs > race.log 2>&1 \
+              || { cat race.log; echo "::error::claim race failed on run $i"; exit 1; }
+          done
+
+      - name: No test processes left running (POSIX)
+        if: (success() || failure()) && runner.os != 'Windows'
+        shell: bash
+        run: |
+          if pgrep -fl 'fake-acp-agent|dist/index\.js'; then
+            echo "::error::processes started by the test suite outlived it"
+            exit 1
+          fi
+      - name: No test processes left running (Windows)
+        if: (success() || failure()) && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $left = Get-CimInstance Win32_Process |
+            Where-Object { $_.CommandLine -match 'fake-acp-agent|dist[\\/]index\.js' }
+          if ($left) {
+            $left | Format-Table ProcessId, ParentProcessId, CommandLine -AutoSize | Out-String -Width 4096
+            Write-Output "::error::processes started by the test suite outlived it"
+            exit 1
+          }

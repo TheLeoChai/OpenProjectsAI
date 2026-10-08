@@ -1,0 +1,146 @@
+# Cross-platform audit (example-209)
+
+Status of each platform-sensitive area on Windows, Linux and macOS. "Tested" means a test in
+`npm test` covers it; CI (`.github/workflows/ci.yml`) is configured to run that suite on
+`windows-latest`, `ubuntu-latest` and `macos-latest` with Node 20, 22 and 24. Verification in
+this change: Linux Node 20.20.2, 22.23.2 and 24.21.0, and Windows Node 22.23.1 with
+`core.autocrlf=true`: 67 passed, 0 failed, 1 platform-specific skip on each. Windows also
+checked for orphaned test processes after the suite. macOS and the hosted CI matrix have
+not been executed; read macOS entries as coverage configured and reasoned from the code.
+
+Legend: **ok** works, with a test or by inspection as noted · **gap** a known limit, documented ·
+**bug** a defect, with a follow-up issue.
+
+## Process lifetime (example-206)
+
+| Area | Windows | Linux / macOS |
+|---|---|---|
+| Stop is bounded | ok, tested (forceful tree kill) | ok, tested (bounded graceful close) |
+| Whole adapter tree killed on stop/shutdown | ok, tested (`taskkill /T /F`) | ok, tested (own process group, SIGTERM then SIGKILL) |
+| Adapter behind a `.cmd` shim | ok, tested (Windows only, since shims don't exist elsewhere) | n/a |
+| Adapter that exits on `session/close` or EOF, leaving children | ok, tested (no polite close; stdin closed after the kill) | ok, tested |
+| Adapter that exits spontaneously (crash), leaving children | **gap** (see below) | ok (group kill), not tested |
+| Hub killed outright (SIGKILL, TerminateProcess) | **gap** | **gap** |
+
+**Decision: `taskkill`, not a Job Object.** A Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+is the only Windows mechanism that also ends adapters when the hub itself is terminated, and when
+an adapter exits on its own and leaves children behind. Node has no API for Job Objects, so using
+one means a native addon (or an FFI dependency) compiled for every Node ABI we support. For now
+that costs more than the residual risk below. `taskkill /T` finds descendants by parent pid, so:
+
+- On Windows `AgentRun.stop()` sends no `session/close` and goes straight to the tree kill, and
+  it closes the adapter's stdin only after the kill. Otherwise an adapter that exits once its
+  session closes, or on EOF, would unlink its children from the tree before taskkill reached
+  them. The kill is forceful there anyway (Windows has no SIGTERM to handle), so the close
+  bought nothing but that race. The cost: an adapter that saves state only on `session/close`
+  doesn't get to. The bundled providers save sessions as they go, which resume after a hub
+  restart already relies on. POSIX keeps the bounded polite close followed by SIGTERM.
+- An adapter that exits spontaneously (a crash) while its children keep running leaves
+  children the hub can no longer find on Windows. On POSIX the process group outlives its
+  leader, so they are still killed there. This needs its own follow-up (a Job Object would
+  close it).
+- `killTree` waits at most the grace period for taskkill. If taskkill takes longer it is left to
+  finish rather than killed, and since Windows does not end a child with its parent it completes
+  even after the hub exits.
+
+**Timing.** An MCP client closes the hub's stdin, waits 2 s, then sends SIGTERM (on Windows that is
+an immediate `TerminateProcess`), then SIGKILL 2 s later. The hub shuts down on stdin close. Each
+agent's stop waits up to `stopTimeoutMs` (default 500) for `session/close`, then up to the same
+again for the tree to exit, and agents stop in parallel. On Windows the first wait is skipped.
+So shutdown takes about 1 s even with
+hung adapters, which is tested with three busy agents that ignore both `session/close` and
+SIGTERM.
+
+**POSIX process groups.** Adapters are spawned with `detached: true`, which on POSIX also means
+`setsid`: they have no controlling terminal. Ctrl+C in a terminal reaches only the hub, which
+stops them through its SIGINT handler. The hub handles SIGINT, SIGTERM and SIGHUP, plus SIGBREAK
+on Windows. An adapter that moves its own children into another group or session escapes the
+group kill.
+
+**Hard kill: no orphan recovery.** If the hub is killed outright, nothing runs to stop its
+adapters. Most ACP adapters exit when their stdin closes, which happens when the hub dies, but
+that depends on the adapter. Recording adapter pids and killing them on the next start was
+considered and not built. Several live hubs can share one state directory, so a pid file read at
+startup cannot tell "orphaned" from "owned by a sibling hub". Proving a pid has not been reused
+needs process start times, which have no portable source (`/proc` on Linux, `ps -o lstart` on
+macOS, CIM on Windows). This needs its own follow-up issue.
+
+## Child processes other than adapters
+
+| Area | Status |
+|---|---|
+| `onTurnEnd` hook (`src/hooks.ts`) | **gap, by design.** It is fire-and-forget (`detached`, `unref`) so a slow hook never delays a turn. It is not tracked, has no timeout, and is not killed at shutdown, because it may be delivering the very turn-end the hub is exiting after. Now spawned with `windowsHide`. On Windows, `cmd.exe /c <command>` is spawned without `windowsVerbatimArguments`, so libuv escapes inner `"` as `\"`, which cmd.exe does not understand. A command containing quotes is probably mangled (**likely bug, not reproduced**, follow-up). |
+| `agent_update` npm install (`src/updates.ts`) | **gap, by design.** It is awaited and not killed at shutdown: interrupting `npm install` midway can leave `node_modules` half-written, which is worse than letting it finish. It has no timeout (follow-up). It works from paths with spaces, because the checkout path is passed as `cwd` and never spliced into the command line, and the arguments are fixed package names. |
+
+## Spawning adapters
+
+| Area | Windows | Linux / macOS |
+|---|---|---|
+| Bundled adapters (`process.execPath` + resolved JS entry) | ok, no shell | ok |
+| `.cmd`/`.bat` commands (`needsShell`, `quoteCmdArg`) | **bug**: cmd.exe still expands `%VAR%` inside double quotes, and a quoted argument ending in `\` reaches the program with a literal `"`. Only provider `args` from config pass through this, never prompts. | n/a |
+| `npx` fallback | ok (`npx.cmd`) | ok |
+| Cursor lookup (`resolveCursorCommand`) | **bug (unverified)**: the bare-name candidate is tried before `.cmd`/`.exe`, so an extensionless npm shell shim on PATH would be picked and fail to spawn. | ok |
+
+## Signals
+
+SIGINT and SIGTERM were already handled. SIGHUP (terminal closed) and, on Windows, SIGBREAK
+(Ctrl+Break, console closed) now run the same bounded shutdown. Windows never delivers SIGTERM.
+
+## Paths
+
+| Area | Status |
+|---|---|
+| Home folder in tests | ok, tested. `USERPROFILE` is set alongside `HOME`, since `os.homedir()` reads USERPROFILE on Windows. HOMEDRIVE/HOMEPATH are not read by Node or preferred by git, so they are left alone. |
+| Worktree cwd through a symlink, junction or 8.3 short name | **fixed, tested.** git reports the resolved top level, so an unresolved `cwd` (macOS `/var` → `/private/var`, or `C:\Users\RUNNER~1`) produced a relative path that climbed out of the worktree, putting the agent back in the original checkout. |
+| Worktree path length (`MAX_PATH`) | **gap**. The worktree root is `<stateDir>/worktrees/<8 hex>`, which is short, but deep repos can still exceed 260 characters under a deep state dir. Git for Windows needs `core.longpaths=true` for those, and the hub does not set it. |
+| Branch names from agent names | ok, except that an agent name containing `..` yields an invalid ref. `git worktree add` then fails with a clear error (**bug**, minor, follow-up). |
+| Case-insensitive comparison (`definitionDirs` dedupe) | **gap, harmless.** Paths are compared as strings, so a home folder reached by a different case or a symlink is listed twice in `search_path`. Definitions are still deduplicated by name. |
+| `\\?\` and UNC `cwd` | Not tested or verified. The hub passes them through unchanged to `spawn` and `git -C`. |
+
+## Line endings
+
+| Area | Status |
+|---|---|
+| Worktree "has work?" check under `core.autocrlf=true` / `input` | ok, tested. An untouched worktree, with LF, CRLF and mixed blobs, is clean and removed on stop. The test repos pin `core.autocrlf=false` so the developer's global setting cannot change them. |
+| Definition files saved with CRLF (and a BOM) | ok, tested. Same result as LF, persona included. |
+| `test/fixtures/fake-acp-agent.cmd` | Checked out with CRLF everywhere (`.gitattributes`). |
+
+## File handling
+
+| Area | Status |
+|---|---|
+| `agents.json` / `wake-targets.json` write-then-rename | ok by inspection. Node opens files with `FILE_SHARE_DELETE`, so another hub reading the file does not block the rename. Antivirus or indexers can still cause a transient `EPERM`. The write is then logged and dropped, not retried (follow-up). |
+| Turn claims (`src/claims.ts`, example-226) | **fixed, tested.** On Windows 8 processes racing for one session gave zero winners: the winner's rewrite of its claim (rename over it) failed with `EPERM` while losers were reading that file, so it gave the claim up as `claim_failed`. Each claim-file operation now retries `EPERM`/`EACCES`/`EBUSY` for about 2 s on Windows only, which also covers a just-deleted claim whose name stays taken until its last reader closes it. The exclusive create is still `link(2)`, so a reader never sees a half-written claim. |
+
+## Event bus and wake-ups
+
+| Area | Status |
+|---|---|
+| Bind, HTTP long-poll, websocket, webhook | ok. Plain Node `http`/`ws` on 127.0.0.1, covered by the wake suites. |
+| OpenCode port re-discovery | **gap**: Linux only (reads `/proc`). A macOS version would need `lsof -iTCP -sTCP:LISTEN -a -c opencode`, and a Windows one `Get-NetTCPConnection` joined to processes, both spawning a tool on every failed delivery. Not built. Re-register with the new URL instead. |
+
+## Tests
+
+`npm test` is `node test/run-tests.mjs`. It lists `test/*.test.mjs` itself, because Node 20 and
+Windows shells don't expand the glob. It adds `--test-timeout` (default 120 s, from
+`AGENT_HUB_TEST_TIMEOUT_MS`) where the runtime supports it (Node ≥ 20.11), and stops the whole run
+after an overall deadline (default 15 min, from `AGENT_HUB_TEST_DEADLINE_MS`). A hung test fails
+instead of blocking forever. CI then fails the job if any `fake-acp-agent` or `dist/index.js`
+process outlived the suite.
+
+## Follow-up issues
+
+The audit's remaining defects and unverified risks are tracked separately under example-209.
+Investigation tickets are not claims of reproduced failures.
+
+| Issue | Remaining work |
+|---|---|
+| [example-210](https://linear.app/example/issue/example-210) | Safe orphan recovery after a hard-killed hub |
+| [example-211](https://linear.app/example/issue/example-211) | Children of independently crashed Windows adapters |
+| [example-212](https://linear.app/example/issue/example-212) | Literal percent variables and trailing backslashes in Windows adapter args |
+| [example-213](https://linear.app/example/issue/example-213) | Investigate quoted Windows hook commands |
+| [example-214](https://linear.app/example/issue/example-214) | Investigate Cursor selecting an extensionless Windows shim |
+| [example-215](https://linear.app/example/issue/example-215) | Consecutive dots in worktree branch names |
+| [example-216](https://linear.app/example/issue/example-216) | Investigate transient Windows state-file replacement failures |
+| [example-217](https://linear.app/example/issue/example-217) | Bounded npm update installs and interruption policy |
+| [example-218](https://linear.app/example/issue/example-218) | Advertised Node support versus bundled adapter engines |

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { selfUpdate } from "../dist/self-update.js";
+import { removeDir } from "./fixtures/hub-client.mjs";
 import { fakeBuild, git, makeProject } from "./fixtures/self-update-project.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -234,7 +235,7 @@ test("a checkout that is not on main is left alone", async (t) => {
 /** A copy of this repo's dist/, so its build-info can be rewritten without touching the real one. */
 function copyOfDist(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-version-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeDir(root));
   fs.cpSync(path.join(repoRoot, "dist"), path.join(root, "dist"), { recursive: true });
   fs.symlinkSync(path.join(repoRoot, "node_modules"), path.join(root, "node_modules"), "junction");
   return root;

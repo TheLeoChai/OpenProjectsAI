@@ -78,7 +78,7 @@ test("a restarted OpenCode server is found on its new port and the target follow
   assert.match(progress[0], /rediscovered OpenCode server: .*37865 -> .*43185/);
 });
 
-test("discoverOpenCodePorts finds the listening port of a process named opencode", { skip: process.platform !== "linux" }, async (t) => {
+test("discoverOpenCodePorts finds the listening port of a process named opencode", { skip: process.platform !== "linux" && "port discovery currently requires Linux /proc" }, async (t) => {
   const child = spawn(
     process.execPath,
     ["-e", "require('http').createServer().listen(0,'127.0.0.1',function(){console.log(this.address().port)})", "opencode", "serve"],

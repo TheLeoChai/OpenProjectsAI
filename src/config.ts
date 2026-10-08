@@ -120,6 +120,7 @@ export function loadConfig(): HubConfig {
       DEFAULT_MAX_NESTING_DEPTH,
     ),
     structuredRetries: parseDepth(process.env.AGENT_HUB_STRUCTURED_RETRIES, 1),
+    stopTimeoutMs: parseDepth(process.env.AGENT_HUB_STOP_TIMEOUT_MS, 500),
   };
 
   if (fs.existsSync(CONFIG_PATH)) {
@@ -139,6 +140,9 @@ export function loadConfig(): HubConfig {
     if (raw.maxNestingDepth !== undefined) base.maxNestingDepth = raw.maxNestingDepth;
     if (raw.structuredRetries !== undefined && process.env.AGENT_HUB_STRUCTURED_RETRIES === undefined) {
       base.structuredRetries = raw.structuredRetries;
+    }
+    if (raw.stopTimeoutMs !== undefined && process.env.AGENT_HUB_STOP_TIMEOUT_MS === undefined) {
+      base.stopTimeoutMs = raw.stopTimeoutMs;
     }
   }
 

@@ -125,7 +125,8 @@ export function parseDefinition(text: string, file: string, format: "hub" | "cla
   const match = /^﻿?---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/.exec(text);
   if (!match) fail("no frontmatter — the file must start with a --- block");
   const fields = parseFrontmatter(match![1], fail);
-  const body = match![2].trim();
+  // A file saved on Windows must give the same persona as one saved anywhere else.
+  const body = match![2].replace(/\r\n/g, "\n").trim();
 
   const def: AgentDefinition = { name: path.basename(file, ".md"), source: file };
   const ignored: string[] = [];

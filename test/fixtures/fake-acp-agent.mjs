@@ -11,13 +11,45 @@
 // error — a provider failure that leaves unclear whether the turn happened.
 // Every prompt received is appended to `<FAKE_ACP_STATE>.prompts`, one JSON line each: append
 // survives several adapters sharing the state file, which their read-modify-write does not.
+//
+// Process-lifetime knobs, for the shutdown tests: FAKE_ACP_PID_DIR records `<pid>.json`
+// there (with the grandchild's pid, if any); FAKE_ACP_GRANDCHILD=1 starts a child process
+// of its own that never exits; FAKE_ACP_HANG_CLOSE=1 never answers session/close;
+// FAKE_ACP_IGNORE_SIGTERM=1 survives SIGTERM, so only a hard kill ends it; and
+// FAKE_ACP_EXIT_ON_EOF=1 / FAKE_ACP_EXIT_ON_CLOSE=1 exit cleanly when stdin ends or after
+// answering session/close — leaving any grandchild behind, as a careless adapter would.
 import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+// The grandchild only has to exist; it inherits the env, so it must not act on the knobs.
+const isGrandchild = process.argv.includes("--grandchild");
+if (isGrandchild) {
+  setInterval(() => {}, 1 << 30);
+} else {
+  if (process.env.FAKE_ACP_IGNORE_SIGTERM === "1") process.on("SIGTERM", () => {});
+  const grandchild =
+    process.env.FAKE_ACP_GRANDCHILD === "1"
+      ? spawn(process.execPath, [fileURLToPath(import.meta.url), "--grandchild"], { stdio: "ignore", windowsHide: true }).pid
+      : undefined;
+  if (process.env.FAKE_ACP_PID_DIR) {
+    fs.mkdirSync(process.env.FAKE_ACP_PID_DIR, { recursive: true });
+    fs.writeFileSync(path.join(process.env.FAKE_ACP_PID_DIR, `${process.pid}.json`), JSON.stringify({ pid: process.pid, grandchild }));
+  }
+}
 
 const stateFile = process.env.FAKE_ACP_STATE;
 const load = () => (fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, "utf8")) : { sessions: {}, calls: [] });
-const save = (s) => fs.writeFileSync(stateFile, JSON.stringify(s));
+// Several fakes can share one state file; a reader must never see half a write.
+const save = (s) => {
+  fs.writeFileSync(`${stateFile}.${process.pid}`, JSON.stringify(s));
+  fs.renameSync(`${stateFile}.${process.pid}`, stateFile);
+};
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+// Writes to a pipe are asynchronous on macOS; exiting straight away could drop the last reply.
+const exitAfterFlush = () => process.stdout.write("", () => process.exit(0));
 const modes = process.env.FAKE_ACP_MODES?.split(",");
 const modeOption = (current) => ({
   id: "mode",
@@ -54,7 +86,9 @@ async function askPermissions(sessionId, text) {
   return outcomes.length ? ` [${outcomes.join(" ")}]` : "";
 }
 
-readline.createInterface({ input: process.stdin }).on("line", async (line) => {
+const rl = isGrandchild ? null : readline.createInterface({ input: process.stdin });
+if (process.env.FAKE_ACP_EXIT_ON_EOF === "1") rl?.on("close", exitAfterFlush);
+rl?.on("line", async (line) => {
   if (!line.trim()) return;
   const { id, method, params, result: answer } = JSON.parse(line);
   if (!method && pending.has(id)) {
@@ -62,7 +96,7 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     pending.delete(id);
     return;
   }
-  const state = load();
+  let state = load();
   state.calls.push({ method, sessionId: params?.sessionId, cwd: params?.cwd, modelId: params?.modelId, mcpServers: params?.mcpServers });
   let result;
   switch (method) {
@@ -98,7 +132,6 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       break;
     case "session/prompt": {
       save(state); // the permission round-trip below can interleave with other lines
-      const s = state.sessions[params.sessionId];
       const text = params.prompt
         .map((p) => (p.type === "resource" ? `[resource ${p.resource.uri} ${p.resource.text.length}]` : p.text))
         .join("");
@@ -106,6 +139,10 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       const permissions = await askPermissions(params.sessionId, text);
       const sleep = Number(/SLEEP:(\d+)/.exec(text)?.[1] ?? 0);
       if (sleep) await new Promise((r) => setTimeout(r, sleep));
+      // Other fakes sharing the file may have saved meanwhile; writing back the copy loaded
+      // before the wait would drop the sessions they created, and crash them on their next prompt.
+      state = load();
+      const s = state.sessions[params.sessionId];
       s.history.push(text);
       if (text.includes("FAIL:")) {
         save(state);
@@ -127,6 +164,15 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       result = { stopReason: "end_turn" };
       break;
     }
+    case "session/close":
+      if (process.env.FAKE_ACP_HANG_CLOSE === "1") return save(state);
+      if (process.env.FAKE_ACP_EXIT_ON_CLOSE === "1") {
+        save(state);
+        send({ id, result: {} });
+        return exitAfterFlush();
+      }
+      result = {};
+      break;
     default:
       result = {};
   }

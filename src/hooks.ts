@@ -62,6 +62,7 @@ function runCommand(command: string, record: Record<string, unknown>, markerFile
   const child = spawn(shell, args, {
     detached: !isWin,
     stdio: "ignore",
+    windowsHide: true,
     env: {
       ...process.env,
       AGENT_HUB_AGENT_ID: String(record.agent_id ?? ""),

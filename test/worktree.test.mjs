@@ -6,6 +6,7 @@ import test from "node:test";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { AgentRegistry } from "../dist/registry.js";
+import { removeDir } from "./fixtures/hub-client.mjs";
 
 const fixture = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-acp-agent.mjs");
 
@@ -28,18 +29,25 @@ function hubConfig(dir) {
 
 const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 
-/** A scratch repo with one commit, plus a temp dir for hub state. */
-function setup(t) {
+/**
+ * A scratch repo with one commit, plus a temp dir for hub state. Line endings are pinned in
+ * the repo itself, so the developer's global core.autocrlf (true by default in Git for
+ * Windows) cannot change what a checkout contains.
+ */
+function setup(t, { autocrlf = "false", files = { "pkg/a.txt": "original\n" } } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-worktree-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removeDir(dir));
   const repo = path.join(dir, "repo");
   fs.mkdirSync(path.join(repo, "pkg"), { recursive: true });
   git(repo, "init", "-q");
   git(repo, "config", "user.email", "test@example.com");
   git(repo, "config", "user.name", "test");
-  fs.writeFileSync(path.join(repo, "pkg", "a.txt"), "original\n");
+  git(repo, "config", "core.autocrlf", "false");
+  git(repo, "config", "core.eol", "lf");
+  for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(repo, file), text);
   git(repo, "add", ".");
   git(repo, "commit", "-qm", "init");
+  git(repo, "config", "core.autocrlf", autocrlf);
   return { dir, repo };
 }
 
@@ -98,6 +106,42 @@ test("agent_stop removes an untouched worktree and branch, and keeps one with wo
   assert.equal(keptCommitted.worktree.commits, 1);
   assert.ok(branches(repo).includes(committed.worktree.branch));
 });
+
+test("a cwd reached through a symlink or junction still maps into the worktree", async (t) => {
+  const { dir, repo } = setup(t);
+  const link = path.join(dir, "link");
+  fs.symlinkSync(repo, link, "junction"); // a junction needs no privilege on Windows
+  const registry = new AgentRegistry(hubConfig(dir));
+  try {
+    const run = await registry.spawn({ name: "linked", cwd: path.join(link, "pkg"), isolation: "worktree" });
+    assert.equal(run.cwd, path.join(run.worktree.path, "pkg"));
+    assert.ok(fs.existsSync(path.join(run.cwd, "a.txt")));
+  } finally {
+    await registry.shutdown();
+  }
+});
+
+for (const autocrlf of ["true", "input"]) {
+  test(`an untouched worktree is clean, and removed on agent_stop, under core.autocrlf=${autocrlf}`, async (t) => {
+    // LF and CRLF blobs both: a checkout converts the first (autocrlf=true) and must not
+    // flag the second (committed before the setting) as modified either.
+    const { dir, repo } = setup(t, {
+      autocrlf,
+      files: { "pkg/a.txt": "original\n", "pkg/crlf.txt": "one\r\ntwo\r\n", "pkg/mixed.txt": "a\nb\r\n" },
+    });
+    const registry = new AgentRegistry(hubConfig(dir));
+    t.after(() => registry.shutdown());
+    const run = await registry.spawn({ name: "idle", cwd: repo, isolation: "worktree" });
+    if (autocrlf === "true") {
+      assert.equal(fs.readFileSync(path.join(run.cwd, "pkg", "a.txt"), "utf8"), "original\r\n", "the checkout was converted");
+    }
+    assert.equal(git(run.cwd, "status", "--porcelain"), "");
+
+    const gone = await registry.remove(run.id);
+    assert.deepEqual(gone.worktree, { path: run.worktree.path, branch: run.worktree.branch, removed: true });
+    assert.ok(!fs.existsSync(run.worktree.path));
+  });
+}
 
 test("a resumed isolated agent is reattached in the same worktree", async (t) => {
   const { dir, repo } = setup(t);
