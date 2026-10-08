@@ -1,3 +1,5 @@
+import type { PromptSource } from "./message-file.js";
+
 export type AgentState =
   | "starting"
   | "idle"
@@ -40,6 +42,8 @@ export interface Turn {
   structuredError?: string[];
   /** Set on a hub-sent correction turn: the index of the turn whose output it corrects. */
   correctionOf?: number;
+  /** The message body came from a file (message_file / prompt_file). */
+  promptSource?: PromptSource;
 }
 
 export interface PendingPermission {
@@ -98,4 +102,6 @@ export interface HubConfig {
    * step: its tree kill is immediate (see AgentRun.stop), and only bounds the wait on taskkill.
    */
   stopTimeoutMs?: number;
+  /** Largest file message_file / prompt_file will send. Default 256 KiB. */
+  messageFileMaxBytes?: number;
 }

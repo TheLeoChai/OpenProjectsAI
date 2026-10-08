@@ -16,6 +16,7 @@ import { CONTEXT_LIMITS, describeContext, loadContext, renderContext, type Loade
 import { parseToolKinds, TOOL_KINDS, type ToolKind } from "./tool-kinds.js";
 import { definitionDirs, findDefinition, loadDefinitions, type AgentDefinition } from "./definitions.js";
 import { describeBuild, HUB_VERSION } from "./build-info.js";
+import { DEFAULT_MESSAGE_FILE_MAX_BYTES, readMessageFile, type PromptSource } from "./message-file.js";
 
 const config = loadConfig();
 let bus: EventBus | null = null;
@@ -253,6 +254,42 @@ const CONTEXT_SCHEMA = z
       "of transcript (most recent turns kept); the result reports what was cut as context_truncated.",
   );
 
+const MAX_FILE_KIB = (config.messageFileMaxBytes ?? DEFAULT_MESSAGE_FILE_MAX_BYTES) / 1024;
+
+function fileSchema(inline: string) {
+  return z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      `Absolute path of a UTF-8 file whose contents are sent as the ${inline}, byte for byte — no ` +
+        `trimming or normalisation. Instead of \`${inline}\`, for large prepared text you should not ` +
+        `have to re-type. Capped at ${MAX_FILE_KIB} KiB (messageFileMaxBytes). The turn records ` +
+        "prompt_source {path, sha256, bytes} so delivery can be checked against the file. persona, " +
+        "context and output_schema still add their own text around it, as they do for an inline message.",
+    );
+}
+
+const STRIP_TRAILING_NEWLINE_SCHEMA = z
+  .boolean()
+  .optional()
+  .describe("With a file: drop one trailing newline (\\n or \\r\\n) from it. Default false.");
+
+/** The message body from exactly one of an inline string and a file, read before anything is spawned or sent. */
+function messageBody(
+  names: [inline: string, file: string],
+  inline: string | undefined,
+  file: string | undefined,
+  strip: boolean | undefined,
+): { text: string; source?: PromptSource } {
+  if (inline !== undefined && file !== undefined) throw new Error(`give either ${names[0]} or ${names[1]}, not both`);
+  if (file !== undefined) {
+    return readMessageFile(file, config.messageFileMaxBytes ?? DEFAULT_MESSAGE_FILE_MAX_BYTES, strip);
+  }
+  if (inline === undefined) throw new Error(`${names[0]} or ${names[1]} is required`);
+  return { text: inline };
+}
+
 const RUN_ID_SCHEMA = z
   .string()
   .min(1)
@@ -390,7 +427,9 @@ server.registerTool(
       "agent dispatch agents of its own, and isolation=\"worktree\" to give it a git worktree of " +
       "its own so parallel builders do not edit the same tree.",
     inputSchema: {
-      prompt: z.string().min(1).describe("Initial instruction for the agent."),
+      prompt: z.string().min(1).optional().describe("Initial instruction for the agent. Or prompt_file."),
+      prompt_file: fileSchema("prompt"),
+      strip_trailing_newline: STRIP_TRAILING_NEWLINE_SCHEMA,
       provider: z
         .string()
         .optional()
@@ -448,7 +487,9 @@ server.registerTool(
     let def: AgentDefinition | undefined;
     let structured: ReturnType<typeof outputRequest>;
     let seed: LoadedContext | undefined;
+    let body: ReturnType<typeof messageBody>;
     try {
+      body = messageBody(["prompt", "prompt_file"], args.prompt, args.prompt_file, args.strip_trailing_newline);
       structured = outputRequest(args.output_schema);
       seed = readContext(args.context, args.cwd);
       def = definitionFor(args.agent_type, args.cwd);
@@ -475,15 +516,19 @@ server.registerTool(
 
     const seeded = seed ? renderContext(seed, run.acceptsEmbeddedContext) : undefined;
     try {
-      run.startTurn(
-        withPersona((seeded?.prefix ?? "") + args.prompt, args.persona ?? def?.persona),
+      const turn = run.startTurn(
+        withPersona((seeded?.prefix ?? "") + body.text, args.persona ?? def?.persona),
         structured,
         seeded?.resources,
       );
+      if (body.source) turn.promptSource = body.source;
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
-    const seedReport = seed ? describeContext(seed, run.acceptsEmbeddedContext) : {};
+    const seedReport = {
+      ...(seed ? describeContext(seed, run.acceptsEmbeddedContext) : {}),
+      ...(body.source ? { prompt_source: body.source } : {}),
+    };
 
     if (!args.wait) {
       return json({
@@ -536,7 +581,9 @@ server.registerTool(
         `${RUN_ID_SCHEMA.description} With run_id, \`agent\` is only matched against that run's ` +
           "agents, so a name reused from an earlier run starts a fresh agent instead of continuing it.",
       ),
-      message: z.string().min(1).describe("What to say to the agent this round."),
+      message: z.string().min(1).optional().describe("What to say to the agent this round. Or message_file."),
+      message_file: fileSchema("message"),
+      strip_trailing_newline: STRIP_TRAILING_NEWLINE_SCHEMA,
       persona: z
         .string()
         .optional()
@@ -573,7 +620,9 @@ server.registerTool(
   },
   async (args, extra) => {
     let structured: ReturnType<typeof outputRequest>;
+    let body: ReturnType<typeof messageBody>;
     try {
+      body = messageBody(["message", "message_file"], args.message, args.message_file, args.strip_trailing_newline);
       structured = outputRequest(args.output_schema);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
@@ -621,8 +670,8 @@ server.registerTool(
 
     const seeded = seed ? renderContext(seed, run.acceptsEmbeddedContext) : undefined;
     const text = created
-      ? withPersona((seeded?.prefix ?? "") + args.message, args.persona ?? def?.persona)
-      : args.message;
+      ? withPersona((seeded?.prefix ?? "") + body.text, args.persona ?? def?.persona)
+      : body.text;
 
     // agent_ask is one exchange = one turn; routing a busy target through steer would
     // splice this message into whatever turn is already in flight. Make the caller choose
@@ -636,7 +685,8 @@ server.registerTool(
     }
 
     try {
-      run.startTurn(text, structured, seeded?.resources);
+      const turn = run.startTurn(text, structured, seeded?.resources);
+      if (body.source) turn.promptSource = body.source;
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -651,6 +701,7 @@ server.registerTool(
         created,
         ...describeDefinition(def),
         ...(seed ? describeContext(seed, run.acceptsEmbeddedContext) : {}),
+        ...(body.source ? { prompt_source: body.source } : {}),
         ...(resumeError ? { resume_failed: resumeError } : {}),
         model: run.model,
         ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
@@ -709,6 +760,7 @@ server.registerTool(
         complete: Boolean(last.endedAt),
         stop_reason: last.stopReason,
         prompt: last.prompt,
+        ...(last.promptSource ? { prompt_source: last.promptSource } : {}),
         ...replyFields(run, last),
         ...(args.include_thoughts ? { reasoning: last.thought } : {}),
         tool_calls: last.toolCalls,
@@ -725,6 +777,7 @@ server.registerTool(
         turns: run.turns.map((t) => ({
           index: t.index,
           prompt: t.prompt,
+          ...(t.promptSource ? { prompt_source: t.promptSource } : {}),
           reply: t.text,
           stop_reason: t.stopReason,
           started_at: t.startedAt,
@@ -774,7 +827,9 @@ server.registerTool(
       "session_mismatch, turn_mismatch, busy, claim_pending, claim_failed — and send nothing.",
     inputSchema: {
       agent_id: z.string().describe("Agent id, id prefix, or name."),
-      message: z.string().min(1),
+      message: z.string().min(1).optional().describe("Or message_file."),
+      message_file: fileSchema("message"),
+      strip_trailing_newline: STRIP_TRAILING_NEWLINE_SCHEMA,
       mode: z
         .enum(["steer", "interrupt", "turn"])
         .default("steer")
@@ -813,6 +868,14 @@ server.registerTool(
       return fail('expected_session_id and expected_completed_turns need mode: "turn"');
     }
 
+    let body: ReturnType<typeof messageBody>;
+    try {
+      body = messageBody(["message", "message_file"], args.message, args.message_file, args.strip_trailing_newline);
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+    const sourceReport = body.source ? { prompt_source: body.source } : {};
+
     let outcome = "startedNewTurn";
     try {
       const structured = outputRequest(args.output_schema);
@@ -822,22 +885,25 @@ server.registerTool(
             'flight. Use mode: "interrupt" or wait for the agent and use mode: "turn".',
         );
       }
+      let turn: Turn;
       if (args.mode === "interrupt") {
         await run.cancel();
-        run.startTurn(args.message, structured);
+        turn = run.startTurn(body.text, structured);
       } else if (args.mode === "turn" || structured) {
-        run.startTurn(args.message, structured, undefined, {
+        turn = run.startTurn(body.text, structured, undefined, {
           sessionId: args.expected_session_id,
           completedTurns: args.expected_completed_turns,
         });
       } else {
-        outcome = (await run.steer(args.message)).outcome;
+        ({ outcome, turn } = await run.steer(body.text));
       }
+      // A steer spliced into a running turn is not that turn's prompt, so only a turn it began is tagged.
+      if (body.source && outcome === "startedNewTurn") turn.promptSource = body.source;
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
 
-    if (!args.wait) return json({ ...summary(run), outcome });
+    if (!args.wait) return json({ ...summary(run), outcome, ...sourceReport });
 
     const stop = heartbeat(extra as never, () => `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}`);
     try {
@@ -845,6 +911,7 @@ server.registerTool(
       return json({
         ...summary(run),
         outcome,
+        ...sourceReport,
         timed_out: result === null,
         ...replyFields(run, result?.turn ?? run.turns[run.turns.length - 1]),
       });

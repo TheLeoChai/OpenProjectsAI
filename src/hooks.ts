@@ -24,6 +24,7 @@ export function publishTurnEnd(config: HubConfig, payload: TurnEndPayload, meta:
     turn_index: payload.turn.index,
     stop_reason: payload.turn.stopReason,
     prompt: payload.turn.prompt,
+    ...(payload.turn.promptSource ? { prompt_source: payload.turn.promptSource } : {}),
     text: payload.turn.text,
     error: payload.turn.error,
     usage: payload.turn.usage,

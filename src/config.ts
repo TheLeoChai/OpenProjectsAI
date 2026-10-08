@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { DEFAULT_MAX_NESTING_DEPTH, parseDepth } from "./nesting.js";
+import { DEFAULT_MESSAGE_FILE_MAX_BYTES } from "./message-file.js";
 import type { HubConfig, ProviderConfig } from "./types.js";
 
 const require_ = createRequire(import.meta.url);
@@ -121,6 +122,7 @@ export function loadConfig(): HubConfig {
     ),
     structuredRetries: parseDepth(process.env.AGENT_HUB_STRUCTURED_RETRIES, 1),
     stopTimeoutMs: parseDepth(process.env.AGENT_HUB_STOP_TIMEOUT_MS, 500),
+    messageFileMaxBytes: parseDepth(process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES, DEFAULT_MESSAGE_FILE_MAX_BYTES),
   };
 
   if (fs.existsSync(CONFIG_PATH)) {
@@ -143,6 +145,9 @@ export function loadConfig(): HubConfig {
     }
     if (raw.stopTimeoutMs !== undefined && process.env.AGENT_HUB_STOP_TIMEOUT_MS === undefined) {
       base.stopTimeoutMs = raw.stopTimeoutMs;
+    }
+    if (raw.messageFileMaxBytes !== undefined && process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES === undefined) {
+      base.messageFileMaxBytes = raw.messageFileMaxBytes;
     }
   }
 

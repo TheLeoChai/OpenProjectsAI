@@ -491,8 +491,8 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | Tool | Purpose |
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
-| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset; `context` seeds it with a brief, files or another agent's history; `run_id` tags it as part of one run. |
-| `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. `output_schema` asks for structured output from the new turn. `expected_session_id` / `expected_completed_turns` pin a `"turn"` send — see [Pinned sends](#pinned-sends). |
+| `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset; `context` seeds it with a brief, files or another agent's history; `run_id` tags it as part of one run. `prompt_file` sends a file's contents as the prompt — see [Sending a file](#sending-a-file). |
+| `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. `output_schema` asks for structured output from the new turn. `expected_session_id` / `expected_completed_turns` pin a `"turn"` send — see [Pinned sends](#pinned-sends). `message_file` sends a file's contents byte-exact — see [Sending a file](#sending-a-file). |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. `agent_ids` waits on several at once — see below. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
 | `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent, and `tools` / `tools_enforcement` for one with an allowlist. `run_id` lists one run's agents with their last results instead — see [Resuming a run](#resuming-a-run). |
@@ -514,6 +514,7 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 |---|---|
 | `agent` | Handle for this partner, e.g. `"gpt"`. Reused across calls to continue the conversation |
 | `message` | What to say this round |
+| `message_file` | Instead of `message`: absolute path of a file sent byte-exact — see [Sending a file](#sending-a-file). `strip_trailing_newline` drops one final newline |
 | `persona` | Creation-time only. Role held for the whole conversation |
 | `provider` / `model` / `cwd` | Creation-time only |
 | `effort` | Creation-time only. Reasoning level where the provider exposes one separately (Claude). Ignored by Codex, which puts it in the model id |
@@ -700,6 +701,28 @@ still counts toward `expected_completed_turns`. Reservations and per-session tur
 These are custody records written by the same OS user as everything else in the state dir. They
 stop accidents between honest clients; they do not prove to a third party which turn a provider
 actually answered — see [docs/design/provider-origin-proof.md](docs/design/provider-origin-proof.md).
+
+### Sending a file
+
+A large prepared packet — a reviewer's evaluation packet, an auditor's fixtures — does not have to
+pass through the orchestrator's own output. `agent_send` and `agent_ask` take `message_file`, and
+`agent_dispatch` takes `prompt_file`, in place of the inline text:
+
+```
+agent_send(agent_id: "auditor", mode: "turn", message_file: "/runs/p4/packet-2.md",
+           expected_session_id: "...", expected_completed_turns: 1)
+```
+
+The file must be an absolute path to valid UTF-8, no larger than `messageFileMaxBytes` (default
+256 KiB). Its bytes are sent unchanged — no trimming, line-ending or BOM changes — unless
+`strip_trailing_newline: true` drops one final `\n` or `\r\n`. A missing, oversized, empty or
+non-UTF-8 file, or both an inline message and a file, is refused before anything is spawned or sent.
+
+The turn records `prompt_source: {path, sha256, bytes}` (of the file as read) beside the exact
+`prompt`, in `turn-<n>.json`, `latest.json`, `agent_transcript` and the call's result, so delivery
+can be checked against the file. `persona` and `context` on a new agent, and `output_schema`, still
+add their own text around the file's contents, as they would around an inline message. A file
+steered into a running turn is reported in the call's result but not recorded on that turn.
 
 ### Agent states
 
@@ -1105,6 +1128,7 @@ is worth keeping — in a decision doc you write deliberately.
   "maxEvents": 5000,
   "maxNestingDepth": 1,
   "structuredRetries": 1,
+  "messageFileMaxBytes": 262144,
   "onTurnEnd": "powershell -c \"New-BurntToastNotification -Text 'agent done'\"",
   "webhookUrl": "http://127.0.0.1:9999/agent-done",
   "providers": {
@@ -1128,7 +1152,9 @@ Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_DEF
 entirely), `AGENT_HUB_STRUCTURED_RETRIES` (correction turns for an `output_schema` reply that does
 not match; default `1`), `AGENT_HUB_STOP_TIMEOUT_MS` (`stopTimeoutMs`: how long stopping an agent
 waits for its adapter to close the session, then to exit, before killing its process tree;
-default `500`. Windows skips the polite close and kills the tree straight away).
+default `500`. Windows skips the polite close and kills the tree straight away),
+`AGENT_HUB_MESSAGE_FILE_MAX_BYTES` (`messageFileMaxBytes`: the largest `message_file` /
+`prompt_file`; default `262144`).
 
 `AGENT_HUB_DEPTH` is set by the hub itself when it spawns a copy inside a sub-orchestrator's
 session, and is not something to set by hand: a hub that sees it stays in the state directory its
