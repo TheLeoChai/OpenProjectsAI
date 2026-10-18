@@ -25,6 +25,38 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 // The grandchild only has to exist; it inherits the env, so it must not act on the knobs.
+/**
+ * Windows refuses a write, a rename or a directory creation while another process holds the
+ * target open — even for the instant of a read — and returns EPERM, EACCES or EBUSY. Several
+ * fakes share this file's state file and pid directory, and three adapters starting at once
+ * hit it often enough to have been the suite's main flake: the throw killed the fake
+ * mid-handshake, and the hub reported it as
+ * `failed to start provider "fake": ACP connection closed`.
+ *
+ * Same idea as the hub's own state writes (src/fs-retry.ts), kept separate and tiny on
+ * purpose: a fixture that imported the code under test could hide a bug in it.
+ *
+ * Deliberately *much* shorter than the hub's two seconds. The wait is synchronous, so while it
+ * runs this fake answers nothing — and an adapter that stops answering is indistinguishable
+ * from one that has hung, which is precisely what several of these tests assert about. Measured
+ * with four processes racing over one file: a collision takes up to about 150 ms to clear, so
+ * the budget is ~300 ms — enough to cover it twice over, and far enough inside the hub's
+ * 500 ms stop budget to be invisible to the timing tests. On Windows no save happens on the
+ * stop path at all (it sends no session/close there), and off Windows this never retries.
+ */
+const transient = new Set(process.platform === "win32" ? ["EPERM", "EACCES", "EBUSY"] : []);
+const pause = new Int32Array(new SharedArrayBuffer(4));
+const retrying = (op) => {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return op();
+    } catch (e) {
+      if (attempt >= 15 || !transient.has(e?.code)) throw e;
+      Atomics.wait(pause, 0, 0, 20);
+    }
+  }
+};
+
 const isGrandchild = process.argv.includes("--grandchild");
 if (isGrandchild) {
   setInterval(() => {}, 1 << 30);
@@ -35,17 +67,28 @@ if (isGrandchild) {
       ? spawn(process.execPath, [fileURLToPath(import.meta.url), "--grandchild"], { stdio: "ignore", windowsHide: true }).pid
       : undefined;
   if (process.env.FAKE_ACP_PID_DIR) {
-    fs.mkdirSync(process.env.FAKE_ACP_PID_DIR, { recursive: true });
-    fs.writeFileSync(path.join(process.env.FAKE_ACP_PID_DIR, `${process.pid}.json`), JSON.stringify({ pid: process.pid, grandchild }));
+    // Concurrent creation of the same directory is itself a Windows race, and this runs in
+    // the handshake window where a throw looks to the hub like the adapter never starting.
+    retrying(() => fs.mkdirSync(process.env.FAKE_ACP_PID_DIR, { recursive: true }));
+    retrying(() =>
+      fs.writeFileSync(
+        path.join(process.env.FAKE_ACP_PID_DIR, `${process.pid}.json`),
+        JSON.stringify({ pid: process.pid, grandchild }),
+      ),
+    );
   }
 }
 
 const stateFile = process.env.FAKE_ACP_STATE;
-const load = () => (fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, "utf8")) : { sessions: {}, calls: [] });
-// Several fakes can share one state file; a reader must never see half a write.
+
+const load = () =>
+  fs.existsSync(stateFile)
+    ? JSON.parse(retrying(() => fs.readFileSync(stateFile, "utf8")))
+    : { sessions: {}, calls: [] };
+// Write-then-rename, so a reader never sees half a write.
 const save = (s) => {
   fs.writeFileSync(`${stateFile}.${process.pid}`, JSON.stringify(s));
-  fs.renameSync(`${stateFile}.${process.pid}`, stateFile);
+  retrying(() => fs.renameSync(`${stateFile}.${process.pid}`, stateFile));
 };
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 // Writes to a pipe are asynchronous on macOS; exiting straight away could drop the last reply.
