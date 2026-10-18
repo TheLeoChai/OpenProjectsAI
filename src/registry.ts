@@ -6,6 +6,7 @@ import { publishTurnEnd } from "./hooks.js";
 import type { EventBus } from "./events.js";
 import { AgentStore, type AgentRecord } from "./store.js";
 import { ClaimStore, TurnGate } from "./claims.js";
+import { AdapterOwners, type RecoveryOutcome } from "./adapter-owners.js";
 import {
   createWorktree,
   ensureWorktree,
@@ -62,6 +63,7 @@ export class AgentRegistry {
   private resuming = new Map<string, Promise<AgentRun>>();
   readonly store: AgentStore;
   readonly claims: ClaimStore;
+  readonly owners: AdapterOwners;
 
   constructor(
     private config: HubConfig,
@@ -69,6 +71,17 @@ export class AgentRegistry {
   ) {
     this.store = new AgentStore(path.join(config.stateDir, "agents.json"));
     this.claims = new ClaimStore(path.join(config.stateDir, "claims"));
+    this.owners = new AdapterOwners(config.stateDir);
+  }
+
+  /**
+   * End the adapters a previous hub was killed outright before it could stop (example-210).
+   *
+   * Called once at startup. It costs nothing when there is nothing to recover, and it never
+   * touches an adapter another live hub sharing the state directory still owns.
+   */
+  async recoverOrphanedAdapters(): Promise<RecoveryOutcome> {
+    return this.owners.recoverOrphans();
   }
 
   setBus(bus: EventBus | null): void {
@@ -247,6 +260,7 @@ export class AgentRegistry {
       resumeSessionId: opts.resumeSessionId,
       priorTurns: opts.priorTurns,
       stopTimeoutMs: this.config.stopTimeoutMs,
+      owners: this.owners,
     };
 
     const run = new AgentRun(start);

@@ -19,14 +19,17 @@ Legend: **ok** works, with a test or by inspection as noted · **gap** a known l
 | Whole adapter tree killed on stop/shutdown | ok, tested (`taskkill /T /F`) | ok, tested (own process group, SIGTERM then SIGKILL) |
 | Adapter behind a `.cmd` shim | ok, tested (Windows only, since shims don't exist elsewhere) | n/a |
 | Adapter that exits on `session/close` or EOF, leaving children | ok, tested (no polite close; stdin closed after the kill) | ok, tested |
-| Adapter that exits spontaneously (crash), leaving children | **gap** (see below) | ok (group kill), not tested |
-| Hub killed outright (SIGKILL, TerminateProcess) | **gap** | **gap** |
+| Adapter that exits spontaneously (crash), leaving children | ok, tested (example-211: children swept by exact start-time proof) | ok (group kill), tested |
+| Hub killed outright (SIGKILL, TerminateProcess) | ok, tested (example-210: the next hub recovers proven orphans) | ok, tested |
 
-**Decision: `taskkill`, not a Job Object.** A Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-is the only Windows mechanism that also ends adapters when the hub itself is terminated, and when
-an adapter exits on its own and leaves children behind. Node has no API for Job Objects, so using
-one means a native addon (or an FFI dependency) compiled for every Node ABI we support. For now
-that costs more than the residual risk below. `taskkill /T` finds descendants by parent pid, so:
+**Decision: `taskkill` plus the process table, not a Job Object.** A Job Object with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` would cover both of the cases `taskkill /T` cannot, but Node
+has no API for one, so using it means a native addon (or an FFI dependency) compiled for every
+Node ABI we support — still more than this is worth. Both cases are instead closed by reading the
+process table (`src/process-table.ts`), which costs a spawned tool but no build step and no
+native dependency: a PowerShell CIM query on Windows, `/proc` on Linux, `ps` elsewhere. It is
+read at two moments only, startup orphan recovery (example-210) and an adapter exiting on its own
+(example-211), never on a hot path. `taskkill /T` finds descendants by parent pid, so:
 
 - On Windows `AgentRun.stop()` sends no `session/close` and goes straight to the tree kill, and
   it closes the adapter's stdin only after the kill. Otherwise an adapter that exits once its
@@ -36,9 +39,14 @@ that costs more than the residual risk below. `taskkill /T` finds descendants by
   doesn't get to. The bundled providers save sessions as they go, which resume after a hub
   restart already relies on. POSIX keeps the bounded polite close followed by SIGTERM.
 - An adapter that exits spontaneously (a crash) while its children keep running leaves
-  children the hub can no longer find on Windows. On POSIX the process group outlives its
-  leader, so they are still killed there. This needs its own follow-up (a Job Object would
-  close it).
+  children `taskkill /T` can no longer link to a dead parent on Windows. On POSIX the process
+  group outlives its leader, so the group kill still reaches them. **Fixed on Windows
+  (example-211)**: the hub sees the `exit` event, notes the exact moment, and sweeps the process
+  table for descendants of that pid. Reusing the dead adapter's pid is the hazard there, and
+  the exit time closes it — a process that reused the pid can only have started *after* the
+  adapter exited, so a candidate must have started while the adapter was alive. Windows reports
+  process creation to 100 ns, so both bounds are exact and the query may take as long as it
+  likes. Anything outside the window is reported, not killed.
 - `killTree` waits at most the grace period for taskkill. If taskkill takes longer it is left to
   finish rather than killed, and since Windows does not end a child with its parent it completes
   even after the hub exits.
@@ -57,13 +65,38 @@ stops them through its SIGINT handler. The hub handles SIGINT, SIGTERM and SIGHU
 on Windows. An adapter that moves its own children into another group or session escapes the
 group kill.
 
-**Hard kill: no orphan recovery.** If the hub is killed outright, nothing runs to stop its
+**Hard kill: orphan recovery (example-210).** If the hub is killed outright, nothing runs to stop its
 adapters. Most ACP adapters exit when their stdin closes, which happens when the hub dies, but
-that depends on the adapter. Recording adapter pids and killing them on the next start was
-considered and not built. Several live hubs can share one state directory, so a pid file read at
-startup cannot tell "orphaned" from "owned by a sibling hub". Proving a pid has not been reused
-needs process start times, which have no portable source (`/proc` on Linux, `ps -o lstart` on
-macOS, CIM on Windows). This needs its own follow-up issue.
+that depends on the adapter. Each spawned adapter is now recorded in
+`<stateDir>/adapters/<agent_id>.<pid>.json` (`src/adapter-owners.ts`), and the next hub to start
+ends the ones it can *prove* are orphaned. The two objections that stopped a plain pid file are
+answered rather than ignored:
+
+- **A sibling hub's adapters.** Several live hubs can share one state directory, so the owning
+  hub's pid *and its own start identity* are recorded. A record whose hub is still running is
+  left strictly alone; a record whose hub pid is live but is now a different process is treated
+  as orphaned.
+- **A reused pid.** The adapter's start identity is recorded too, read from the same process
+  table. A mismatch means "already gone", never "kill it". A record whose identity could not be
+  captured — the query is asynchronous, so a hub killed within a second or two of a dispatch
+  leaves one — is **reported, never acted on**.
+
+Records for another host sharing the directory are ignored, and recovery runs in the background
+after the transport is up, so it never delays the first dispatch. With no records it costs
+nothing at all: the process table is not read.
+
+**The remaining limit.** Children of an orphaned adapter which has *itself* already exited are
+reported (`possible_orphan_children`), not killed: with the parent gone there is no bound left
+on when its pid might have been reused, so a candidate cannot be shown to be its child rather
+than a stranger's. Killing an innocent process is worse than leaving one behind.
+
+**Worth knowing when testing this.** Whether a hard-killed parent leaves a plain child behind is
+the *host's* business, not the hub's. Measured on Windows 11: a child of a process ended with
+`TerminateProcess` dies with it, because the launching host (a terminal, an IDE, a CI runner)
+owns a job object the child joined; a `detached` child survives. On Linux and macOS it survives
+either way. So `test/orphan-recovery.test.mjs` proves the kill path against a deliberately
+detached orphan, and the end-to-end hard-kill test asserts the outcome that matters — nothing of
+the dead hub's is left running once the next hub has started — reporting which path got there.
 
 ## Child processes other than adapters
 
@@ -133,13 +166,11 @@ process outlived the suite.
 The audit's remaining defects and unverified risks are tracked separately under example-209.
 Investigation tickets are not claims of reproduced failures.
 
-example-216 and example-217 are addressed in the two tables above. example-212, example-213, example-214 and example-215 are fixed above; each was reproduced on Windows first,
+example-210 and example-211 are closed under Process lifetime. example-216 and example-217 are addressed in the two tables above. example-212, example-213, example-214 and example-215 are fixed above; each was reproduced on Windows first,
 and the reproduction is kept as a test (`test/win-cmd.test.mjs`, `test/cursor-lookup.test.mjs`,
 `test/worktree.test.mjs`). Verified on Windows 11, Node 22.23.1, `core.autocrlf=true`:
 123 passed, 0 failed, 1 platform-specific skip, with no test process left behind.
 
 | Issue | Remaining work |
 |---|---|
-| [example-210](https://linear.app/example/issue/example-210) | Safe orphan recovery after a hard-killed hub |
-| [example-211](https://linear.app/example/issue/example-211) | Children of independently crashed Windows adapters |
 | [example-218](https://linear.app/example/issue/example-218) | Advertised Node support versus bundled adapter engines |

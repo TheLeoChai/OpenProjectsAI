@@ -22,6 +22,7 @@ import type {
 import type { WorktreeInfo } from "./worktree.js";
 import { killTree, treeSpawnOptions } from "./process-tree.js";
 import { cmdInvocation, cmdLine } from "./win-cmd.js";
+import { sweepCrashedAdapterChildren, type AdapterOwners } from "./adapter-owners.js";
 import {
   correctionPrompt,
   extractStructured,
@@ -88,6 +89,8 @@ export interface StartOptions {
   priorTurns?: number;
   /** See HubConfig.stopTimeoutMs. */
   stopTimeoutMs?: number;
+  /** Records this adapter's pid so a hard-killed hub's orphans can be found (example-210). */
+  owners?: AdapterOwners;
 }
 
 export interface SessionConfigOptionInfo {
@@ -149,6 +152,8 @@ export class AgentRun {
   gate?: TurnGate;
 
   private proc: ChildProcess | null = null;
+  /** Set at spawn; records this adapter so a later hub can recover it (example-210). */
+  private owners?: AdapterOwners;
   private ctx: ClientContext | null = null;
   private closeConnection: (() => void) | null = null;
   private seq = 0;
@@ -197,6 +202,10 @@ export class AgentRun {
       ...treeSpawnOptions,
     });
     this.proc = proc;
+    this.owners = opts.owners;
+    // Recorded before anything can go wrong with the session: the record is what a later hub
+    // uses to end this process if this one is killed outright (example-210).
+    this.owners?.record(this.id, proc.pid, [invocation.command, ...invocation.args].join(" "));
 
     let stderrTail = "";
     proc.stderr?.on("data", (d: Buffer) => {
@@ -204,11 +213,16 @@ export class AgentRun {
     });
     proc.on("error", (e) => this.fail(`adapter process error: ${e.message}`));
     proc.on("exit", (code, signal) => {
+      const exitedAt = new Date();
       if (this.state !== "stopped") {
         this.fail(
           `adapter process exited (code=${code} signal=${signal}). stderr tail: ${stderrTail.slice(-800)}`,
         );
+        // It exited on its own, so nothing ran to take its children with it: on Windows
+        // taskkill can no longer link them to a dead parent (example-211).
+        void this.sweepOrphanedChildren(proc.pid, exitedAt);
       }
+      this.owners?.release(this.id, proc.pid);
     });
 
     const stream = ndJsonStream(
@@ -408,8 +422,42 @@ export class AgentRun {
       }
     } finally {
       this.flushWaiters(null);
-      if (this.proc) await killTree(this.proc, this.stopTimeoutMs);
+      if (this.proc) {
+        const pid = this.proc.pid;
+        await killTree(this.proc, this.stopTimeoutMs);
+        // The tree is gone, so there is nothing for a later hub to recover.
+        this.owners?.release(this.id, pid);
+      }
       this.closeConnection?.();
+    }
+  }
+
+  /**
+   * Children of an adapter that crashed or exited by itself. Reported rather than silent,
+   * because a left-behind child holds a model session and a lock on the agent's worktree.
+   */
+  private async sweepOrphanedChildren(pid: number | undefined, exitedAt: Date): Promise<void> {
+    if (pid === undefined || process.platform !== "win32") return;
+    try {
+      const { killed, unproven } = await sweepCrashedAdapterChildren(
+        pid,
+        this.owners?.adapterStartedAt(pid) ?? null,
+        exitedAt,
+      );
+      if (killed.length) {
+        console.error(
+          `[agent-hub] adapter for ${this.id} exited on its own; ended ${killed.length} ` +
+            `child process(es) it left behind: ${killed.join(", ")}`,
+        );
+      }
+      if (unproven.length) {
+        console.error(
+          `[agent-hub] adapter for ${this.id} exited on its own; left ${unproven.length} ` +
+            `process(es) that could not be proven to be its children: ${unproven.join(", ")}`,
+        );
+      }
+    } catch (e) {
+      console.error(`[agent-hub] could not sweep children of the adapter for ${this.id}:`, e);
     }
   }
 

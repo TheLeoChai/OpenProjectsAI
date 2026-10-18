@@ -1334,13 +1334,16 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   `AGENT_HUB_UPDATE_TIMEOUT_MS` (10 minutes) and then reports `outcome: "timeout"`; npm is left
   running rather than killed, because an interrupted `npm install` leaves `node_modules`
   half-written, so an install can outlive the hub.
-- **A hub that is killed outright cannot stop its adapters.** On a normal exit (client
-  disconnect, Ctrl+C, SIGTERM/SIGHUP, SIGBREAK on Windows) every adapter's process tree is ended
-  within about a second. After `SIGKILL` or Task Manager's End task, adapters live on until they
-  notice their stdin closed, which most ACP adapters do but which is up to the adapter. The hub
-  does not find or kill them on its next start. On Windows, an adapter that crashes while
-  its own children keep running leaves those children behind too, because `taskkill /T`
-  can no longer link them (no Job Object; see [docs/cross-platform.md](docs/cross-platform.md)).
+- **A hub that is killed outright stops its adapters only on the next start.** On a normal exit
+  (client disconnect, Ctrl+C, SIGTERM/SIGHUP, SIGBREAK on Windows) every adapter's process tree is
+  ended within about a second. After `SIGKILL` or Task Manager's End task nothing runs to stop
+  them, so they live on until the **next hub** starts: it reads the ownership records in
+  `<stateDir>/adapters/` and ends the adapters it can prove are orphaned — never one a sibling hub
+  sharing the state directory still owns, and never a pid that has since been reused. A record
+  whose start identity was not captured in time is reported (`agent_status.orphan_recovery`)
+  rather than acted on. Children of an orphaned adapter that has itself already exited are
+  reported too, not killed, because with the parent gone there is nothing left to prove them by.
+  See [docs/cross-platform.md](docs/cross-platform.md).
 - **Platform specifics** are tracked in [docs/cross-platform.md](docs/cross-platform.md):
   OpenCode port re-discovery is Linux-only, `onTurnEnd` hooks and `agent_update` installs are not
   stopped with the hub, and Git for Windows needs `core.longpaths=true` for deep repos in a

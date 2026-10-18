@@ -8,6 +8,7 @@ import { AgentRegistry, CHAT_CONFIG_OPTIONS } from "./registry.js";
 import { EventBus } from "./events.js";
 import type { WakeTarget } from "./wake.js";
 import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } from "./updates.js";
+import type { RecoveryOutcome } from "./adapter-owners.js";
 import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from "./nesting.js";
 import type { AgentRun, TurnEndPayload } from "./agent-run.js";
 import type { TranscriptEvent, Turn } from "./types.js";
@@ -22,6 +23,8 @@ const config = loadConfig();
 let bus: EventBus | null = null;
 /** Filled in by a background check at startup; surfaced through agent_status. */
 let updateReport: UpdateReport | null = null;
+/** What startup orphan recovery did, for agent_status. Null until it has run. */
+let orphanRecovery: RecoveryOutcome | null = null;
 const registry = new AgentRegistry(config);
 
 const server = new McpServer({ name: "mcp-agent-hub", version: HUB_VERSION });
@@ -957,6 +960,9 @@ server.registerTool(
         orchestration: describeOrchestrationPolicy(),
         build: await describeBuild(),
         adapter_updates: describeUpdates(),
+        ...(orphanRecovery && Object.values(orphanRecovery).some((v) => v.length)
+          ? { orphan_recovery: orphanRecovery }
+          : {}),
         ...(registry.store.persistFailure()
           ? {
               state_not_persisted: registry.store.persistFailure(),
@@ -1647,6 +1653,38 @@ async function startBus(): Promise<EventBus | null> {
 }
 
 /**
+ * Runs after the transport is up, like the update check: reading the process table costs a
+ * spawned tool (about 1.7 s on Windows), and recovering an earlier hub's leftovers is never
+ * worth delaying this hub's first dispatch for. It costs nothing when there is nothing to
+ * recover — no records, no process table read.
+ */
+async function recoverOrphansInBackground() {
+  try {
+    const outcome = await registry.recoverOrphanedAdapters();
+    orphanRecovery = outcome;
+    for (const a of outcome.stopped) {
+      console.error(
+        `[agent-hub] ended orphaned adapter pid ${a.pid} (agent ${a.agent_id}) left by a hub that ` +
+          `was killed outright, with ${a.descendants} descendant process(es).`,
+      );
+    }
+    for (const a of outcome.unproven) {
+      console.error(`[agent-hub] left adapter pid ${a.pid} (agent ${a.agent_id}) alone: ${a.reason}`);
+    }
+    if (outcome.possible_orphan_children.length) {
+      console.error(
+        `[agent-hub] ${outcome.possible_orphan_children.length} process(es) look like children of an ` +
+          "adapter that is itself already gone. They were not killed, because with the adapter dead " +
+          "there is no way left to prove the pid was not reused: " +
+          outcome.possible_orphan_children.map((c) => c.pid).join(", "),
+      );
+    }
+  } catch (e) {
+    console.error("[agent-hub] orphan recovery failed:", e);
+  }
+}
+
+/**
  * Runs after the transport is up so a slow or offline registry can never delay or break
  * startup. A failed check leaves the report unknown rather than claiming freshness.
  */
@@ -1709,6 +1747,7 @@ async function main() {
   transport.onclose = () => void shutdown();
   await server.connect(transport);
   void checkAdaptersInBackground();
+  void recoverOrphansInBackground();
 
   console.error(
     `[agent-hub] ready. providers=${Object.keys(config.providers).join(",")} ` +

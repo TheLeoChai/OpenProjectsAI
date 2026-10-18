@@ -18,6 +18,10 @@
 // FAKE_ACP_IGNORE_SIGTERM=1 survives SIGTERM, so only a hard kill ends it; and
 // FAKE_ACP_EXIT_ON_EOF=1 / FAKE_ACP_EXIT_ON_CLOSE=1 exit cleanly when stdin ends or after
 // answering session/close — leaving any grandchild behind, as a careless adapter would.
+// FAKE_ACP_CRASH_AFTER_MS=<n> dies of its own accord after n ms with nobody asking, which is
+// the one case taskkill cannot clean up afterwards (example-211); and FAKE_ACP_KEEPALIVE=1 holds
+// a timer open so losing stdin is not enough to end it, which is what makes it a real orphan
+// when its hub is killed outright (example-210).
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -77,6 +81,11 @@ if (isGrandchild) {
       ),
     );
   }
+  // Not unref'd: the point is to outlive the hub, as an adapter that polls or holds a socket does.
+  if (process.env.FAKE_ACP_KEEPALIVE === "1") setInterval(() => {}, 1 << 30);
+  const crashAfter = Number(process.env.FAKE_ACP_CRASH_AFTER_MS ?? 0);
+  // process.exit, not an error: a crash the hub was not told about and cannot have caused.
+  if (crashAfter > 0) setTimeout(() => process.exit(7), crashAfter).unref();
 }
 
 const stateFile = process.env.FAKE_ACP_STATE;
