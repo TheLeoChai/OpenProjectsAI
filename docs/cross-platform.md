@@ -2,7 +2,7 @@
 
 Status of each platform-sensitive area on Windows, Linux and macOS. "Tested" means a test in
 `npm test` covers it; CI (`.github/workflows/ci.yml`) is configured to run that suite on
-`windows-latest`, `ubuntu-latest` and `macos-latest` with Node 20, 22 and 24. Verification in
+`windows-latest`, `ubuntu-latest` and `macos-latest` with Node 22 and 24. Verification in
 this change: Linux Node 20.20.2, 22.23.2 and 24.21.0, and Windows Node 22.23.1 with
 `core.autocrlf=true`: 67 passed, 0 failed, 1 platform-specific skip on each. Windows also
 checked for orphaned test processes after the suite. macOS and the hosted CI matrix have
@@ -163,14 +163,33 @@ process outlived the suite.
 
 ## Follow-up issues
 
-The audit's remaining defects and unverified risks are tracked separately under example-209.
-Investigation tickets are not claims of reproduced failures.
+All nine follow-ups the audit raised (example-210 to example-218) are now closed, and each is described
+in the table above that covers its area. The investigation tickets were treated as investigations:
+example-213 and example-214 were reproduced on Windows before being fixed, and example-216 — where no real
+antivirus or indexer lock could be reproduced — was decided by fault injection instead.
 
-example-210 and example-211 are closed under Process lifetime. example-216 and example-217 are addressed in the two tables above. example-212, example-213, example-214 and example-215 are fixed above; each was reproduced on Windows first,
-and the reproduction is kept as a test (`test/win-cmd.test.mjs`, `test/cursor-lookup.test.mjs`,
-`test/worktree.test.mjs`). Verified on Windows 11, Node 22.23.1, `core.autocrlf=true`:
-123 passed, 0 failed, 1 platform-specific skip, with no test process left behind.
+| Issue | Where it is covered | Evidence |
+|---|---|---|
+| [example-210](https://linear.app/example/issue/example-210) | Process lifetime — orphan recovery | `test/orphan-recovery.test.mjs` |
+| [example-211](https://linear.app/example/issue/example-211) | Process lifetime — crashed-adapter children | `test/orphan-recovery.test.mjs` |
+| [example-212](https://linear.app/example/issue/example-212) | Spawning adapters | `test/win-cmd.test.mjs` |
+| [example-213](https://linear.app/example/issue/example-213) | Child processes other than adapters | `test/win-cmd.test.mjs` |
+| [example-214](https://linear.app/example/issue/example-214) | Spawning adapters | `test/cursor-lookup.test.mjs` |
+| [example-215](https://linear.app/example/issue/example-215) | Paths | `test/worktree.test.mjs` |
+| [example-216](https://linear.app/example/issue/example-216) | File handling | `test/fs-retry.test.mjs` |
+| [example-217](https://linear.app/example/issue/example-217) | Child processes other than adapters | `test/update-bounds.test.mjs` |
+| [example-218](https://linear.app/example/issue/example-218) | Node support (below) | `test/bundled-adapters.test.mjs` |
 
-| Issue | Remaining work |
-|---|---|
-| [example-218](https://linear.app/example/issue/example-218) | Advertised Node support versus bundled adapter engines |
+## Node support
+
+The advertised floor is **Node 22** (`package.json` engines `>=22`), because the bundled Claude
+ACP adapter declares `>=22` and Node 20 went out of support in April 2026. A fake ACP adapter
+passing on Node 20 proved nothing about the real ones, which was example-218's point, so
+`test/bundled-adapters.test.mjs` starts each bundled adapter for real and completes the ACP
+`initialize` handshake with it — no session, no prompt, no credentials and no tokens. The same
+file keeps `package.json`, the CI matrix and the README's Requirements from drifting apart: CI may
+not run a runtime below the floor, must include the floor itself, and the README must name both.
+
+Verified on Windows 11, Node 22.23.1, `core.autocrlf=true` — 161 passed, 0 failed, 1
+platform-specific skip, with no fixture process left behind. macOS and Linux coverage is the
+hosted CI matrix.

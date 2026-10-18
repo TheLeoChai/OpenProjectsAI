@@ -1,12 +1,10 @@
 // `npm test`: every test/*.test.mjs under node:test, bounded so a hang fails instead of
-// blocking forever. A script rather than `node --test test/*.test.mjs` because Node 20
-// does not expand that glob itself and Windows shells don't either, and because
-// --test-timeout only exists from Node 20.11 / 21.2 — older runtimes get the overall
-// deadline alone. Pass file paths to run just those.
+// blocking forever. A script rather than `node --test test/*.test.mjs` because Windows shells
+// do not expand that glob. Pass file paths to run just those.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { killTree, treeSpawnOptions } from "../dist/process-tree.js";
 
@@ -29,29 +27,13 @@ const overallMs = Number(process.env.AGENT_HUB_TEST_DEADLINE_MS ?? 15 * 60_000);
 const concurrency = Number(
   process.env.AGENT_HUB_TEST_CONCURRENCY ?? Math.max(1, Math.min(4, os.availableParallelism?.() ?? os.cpus().length)),
 );
-// Asked rather than inferred from the version: the flag's arrival is not something to guess
-// at across the supported range, and an unknown flag makes the whole run exit before a single
-// test has started.
-const hasConcurrency =
-  spawnSync(process.execPath, [`--test-concurrency=${concurrency}`, "--version"], {
-    stdio: "ignore",
-    windowsHide: true,
-  }).status === 0;
-
 const files = process.argv.slice(2).length
   ? process.argv.slice(2)
   : fs.readdirSync(here).filter((f) => f.endsWith(".test.mjs")).sort().map((f) => path.join(here, f));
-const [major, minor] = process.versions.node.split(".").map(Number);
-const hasTestTimeout = major > 21 || (major === 21 && minor >= 2) || (major === 20 && minor >= 11);
 
 const child = spawn(
   process.execPath,
-  [
-    "--test",
-    ...(hasConcurrency ? [`--test-concurrency=${concurrency}`] : []),
-    ...(hasTestTimeout ? [`--test-timeout=${perTestMs}`] : []),
-    ...files,
-  ],
+  ["--test", `--test-concurrency=${concurrency}`, `--test-timeout=${perTestMs}`, ...files],
   // Its own process group, so the deadline can take the per-file test processes with it.
   { stdio: "inherit", ...treeSpawnOptions },
 );

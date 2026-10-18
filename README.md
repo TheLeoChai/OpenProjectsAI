@@ -139,8 +139,10 @@ It also cannot initiate anything. It has no channel to you, and none to another 
 
 ## Requirements
 
-- **Node.js 20+** on Windows, Linux or macOS. CI runs the token-free suite on all three with
-  Node 20, 22 and 24 (see [Tests](#tests)). The bundled Claude adapter itself declares Node 22+.
+- **Node.js 22+** on Windows, Linux or macOS. CI runs the token-free suite on all three with
+  Node 22 and 24 (see [Tests](#tests)). The floor is 22 because the bundled Claude adapter
+  requires it, and because Node 20 went out of support in April 2026 — `test/bundled-adapters.test.mjs`
+  starts each bundled adapter for real and keeps this claim, package.json and CI in step.
 - **Claude Code** (or any MCP client)
 - A paid account with at least one provider — see [authentication](#providers-and-authentication)
 
@@ -1194,11 +1196,11 @@ and swap, local edits carried along or refused, failed fetch/merge/build/check l
 alone, and three concurrent hubs building once under the lock.
 
 `npm test` runs through `test/run-tests.mjs`, which bounds the run so a hang fails instead of
-blocking: `--test-timeout` per test (120 s, `AGENT_HUB_TEST_TIMEOUT_MS`) on Node 20.11 and later, and
-an overall deadline (15 min, `AGENT_HUB_TEST_DEADLINE_MS`). `test/shutdown.test.mjs` checks by pid that
+blocking: `--test-timeout` per test (120 s, `AGENT_HUB_TEST_TIMEOUT_MS`) and an overall deadline
+(15 min, `AGENT_HUB_TEST_DEADLINE_MS`). `test/shutdown.test.mjs` checks by pid that
 no adapter, adapter child or hub outlives a closed client, including adapters behind a `.cmd` shim
-on Windows. [CI](.github/workflows/ci.yml) runs `npm test` on Windows, Linux and macOS with Node 20,
-22 and 24, keeps the Windows runner's `core.autocrlf=true`, and fails if any test process is still
+on Windows. [CI](.github/workflows/ci.yml) runs `npm test` on Windows, Linux and macOS with Node 22
+and 24, keeps the Windows runner's `core.autocrlf=true`, and fails if any test process is still
 running afterwards. Per-area platform status is in [docs/cross-platform.md](docs/cross-platform.md).
 
 Each script prints `… OK` on success. `panel.mjs` additionally needs Anthropic credentials, since it
