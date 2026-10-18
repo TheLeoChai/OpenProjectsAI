@@ -3,6 +3,8 @@ import http from "node:http";
 import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { deliverWakeWithRetry, reattachTarget, type RetryOptions, type WakeTarget } from "./wake.js";
+import { replaceFileSync } from "./fs-retry.js";
+import type { PersistFailure } from "./store.js";
 
 export interface AgentEvent {
   type: string;
@@ -78,6 +80,8 @@ export class EventBus {
   private recent: AgentEvent[] = [];
   private seq = 0;
   private wakeEntries = new Map<string, WakeEntry>();
+  /** The last wake-target write that did not reach disk; reported by agent_wake(action: "list"). */
+  private wakePersistFailure: PersistFailure | null = null;
   private queueTimer: NodeJS.Timeout | null = null;
   private flushing: Promise<void> | null = null;
 
@@ -146,10 +150,18 @@ export class EventBus {
     try {
       fs.mkdirSync(path.dirname(this.wakeFile), { recursive: true });
       const body: WakeFile = { version: 2, targets: Object.fromEntries(entries) };
-      const tmp = `${this.wakeFile}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(body, null, 2));
-      fs.renameSync(tmp, this.wakeFile);
+      // Atomic replacement, retried past a transient Windows lock (example-216). The read above
+      // is what keeps a concurrent hub's registrations, so losing this write would silently
+      // drop a wake target: a permanent failure is reported by agent_wake(action: "list").
+      replaceFileSync(this.wakeFile, JSON.stringify(body, null, 2));
+      this.wakePersistFailure = null;
     } catch (e) {
+      this.wakePersistFailure = {
+        file: this.wakeFile,
+        at: new Date().toISOString(),
+        code: (e as NodeJS.ErrnoException)?.code ?? null,
+        message: e instanceof Error ? e.message : String(e),
+      };
       console.error(`[agent-hub] could not persist wake targets ${this.wakeFile}:`, e);
     }
   }
@@ -232,6 +244,11 @@ export class EventBus {
       removed = entries.delete(id);
     });
     return removed;
+  }
+
+  /** A wake-target write that never reached disk, so the registration is this hub's only copy. */
+  wakeFailure(): PersistFailure | null {
+    return this.wakePersistFailure;
   }
 
   listWake(): { id: string; target: WakeTarget; last?: string; queued: number }[] {

@@ -1330,7 +1330,10 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
 - **The model catalogue is only as fresh as the installed adapter.** The server tells you when one
   is behind and `agent_update` fixes it, but nothing installs automatically unless you set
   `autoUpdate`. `agent_update(action: "apply")` needs npm on PATH and write access to the checkout,
-  so it won't work from a read-only or globally-installed copy.
+  so it won't work from a read-only or globally-installed copy. The call waits at most
+  `AGENT_HUB_UPDATE_TIMEOUT_MS` (10 minutes) and then reports `outcome: "timeout"`; npm is left
+  running rather than killed, because an interrupted `npm install` leaves `node_modules`
+  half-written, so an install can outlive the hub.
 - **A hub that is killed outright cannot stop its adapters.** On a normal exit (client
   disconnect, Ctrl+C, SIGTERM/SIGHUP, SIGBREAK on Windows) every adapter's process tree is ended
   within about a second. After `SIGKILL` or Task Manager's End task, adapters live on until they

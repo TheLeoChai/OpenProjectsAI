@@ -957,6 +957,14 @@ server.registerTool(
         orchestration: describeOrchestrationPolicy(),
         build: await describeBuild(),
         adapter_updates: describeUpdates(),
+        ...(registry.store.persistFailure()
+          ? {
+              state_not_persisted: registry.store.persistFailure(),
+              warning:
+                "the agent table could not be written, so agents recorded since then are only in " +
+                "this hub's memory and could not be resumed after a restart",
+            }
+          : {}),
         agents: registry.list().map(summary),
         resumable: registry.resumable().map((r) => ({
           agent_id: r.agent_id,
@@ -1215,6 +1223,14 @@ server.registerTool(
           last_delivery: t.last ?? "(nothing delivered yet)",
           queued: t.queued,
         })),
+        ...(bus.wakeFailure()
+          ? {
+              not_persisted: bus.wakeFailure(),
+              warning:
+                "a wake-target write did not reach disk, so these registrations are only in this " +
+                "hub's memory and will not survive a restart",
+            }
+          : {}),
       });
     }
 
@@ -1290,17 +1306,31 @@ server.registerTool(
     const result = await applyUpdates();
     updateReport = await checkForUpdates();
     const changed = result.updated.filter((u) => u.from !== u.to);
+    // `outcome` is the honest answer: a timeout or a failed npm can still have moved some
+    // versions, and must not be reported as a completed update (example-217).
+    const note =
+      result.outcome === "timeout"
+        ? `npm did not finish within ${result.stillRunning?.afterMs} ms. It was left running rather than ` +
+          "killed, because interrupting an install leaves node_modules half-written — so the update is " +
+          "neither applied nor rolled back yet. Wait, then call agent_update(action: \"check\") again. " +
+          "The install can outlive this hub."
+        : result.outcome === "failed"
+          ? "npm failed; nothing can be assumed about the versions listed above. See npm_output_tail."
+          : changed.length
+            ? "New adapters are live for the next agent spawned — no restart needed. Call " +
+              "agent_models to see the refreshed catalogue."
+            : "Everything was already current." + (before.length ? "" : " (No prior check to compare against.)");
     return json({
       ok: result.ok,
+      outcome: result.outcome,
+      ...(result.stillRunning ? { npm_still_running: result.stillRunning } : {}),
+      ...(result.exitCode !== undefined && result.exitCode !== 0 ? { npm_exit_code: result.exitCode } : {}),
       changed: changed.length
         ? changed.map((u) => `${u.name}: ${u.from ?? "(absent)"} -> ${u.to ?? "(absent)"}`)
         : [],
       unchanged: result.updated.filter((u) => u.from === u.to).map((u) => `${u.name}@${u.to}`),
       now: describeUpdates(),
-      note: changed.length
-        ? "New adapters are live for the next agent spawned — no restart needed. Call " +
-          "agent_models to see the refreshed catalogue."
-        : "Everything was already current." + (before.length ? "" : " (No prior check to compare against.)"),
+      note,
       npm_output_tail: result.output.slice(-600),
     });
   },
@@ -1637,9 +1667,14 @@ async function checkAdaptersInBackground() {
     updateReport = await checkForUpdates();
     const changed = result.updated.filter((u) => u.from !== u.to);
     console.error(
-      changed.length
-        ? `[agent-hub] adapters updated: ${changed.map((u) => `${u.name} ${u.from}->${u.to}`).join(", ")}`
-        : "[agent-hub] auto-update made no changes.",
+      result.outcome === "timeout"
+        ? `[agent-hub] auto-update did not finish within ${result.stillRunning?.afterMs} ms; npm was left ` +
+          "running, so the adapter tree may be part-way through an install."
+        : result.outcome === "failed"
+          ? "[agent-hub] auto-update failed; adapter versions are unchanged or partly applied."
+          : changed.length
+            ? `[agent-hub] adapters updated: ${changed.map((u) => `${u.name} ${u.from}->${u.to}`).join(", ")}`
+            : "[agent-hub] auto-update made no changes.",
     );
   } catch (e) {
     console.error("[agent-hub] adapter update check failed:", e);

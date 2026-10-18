@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { retrying } from "./fs-retry.js";
 
 export type RefusalCode = "busy" | "session_mismatch" | "turn_mismatch" | "claim_pending" | "claim_failed";
 
@@ -41,28 +42,6 @@ export interface Claim {
   holder: string;
   claimed_at: string;
   error?: string;
-}
-
-/**
- * Windows will not replace, recreate or open a claim file while another process has it open:
- * rename over it fails, and a deleted file's name stays taken (EPERM) until its last handle
- * closes. Racing hubs hold these files open only for the instant of a read, so the error
- * clears by itself — it must not end a turn that won the claim. Elsewhere these codes mean
- * what they say and are thrown at once.
- */
-const TRANSIENT = process.platform === "win32" ? new Set(["EPERM", "EACCES", "EBUSY"]) : new Set<string>();
-const pause = new Int32Array(new SharedArrayBuffer(4));
-
-function retrying<T>(op: () => T): T {
-  // About 2 s in all. Synchronous like the rest of the claim, which must not interleave.
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return op();
-    } catch (e) {
-      if (attempt >= 25 || !TRANSIENT.has((e as NodeJS.ErrnoException).code ?? "")) throw e;
-      Atomics.wait(pause, 0, 0, Math.min(5 * 2 ** attempt, 100) * (0.5 + Math.random()));
-    }
-  }
 }
 
 /** Write via a synced temp file, so a reader never sees a half-written record. */

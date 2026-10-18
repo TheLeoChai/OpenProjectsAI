@@ -3,6 +3,15 @@ import path from "node:path";
 import type { PermissionMode } from "./types.js";
 import type { WorktreeInfo } from "./worktree.js";
 import type { ToolKind } from "./tool-kinds.js";
+import { replaceFileSync } from "./fs-retry.js";
+
+/** A state write that did not reach disk, even after the transient-lock retries. */
+export interface PersistFailure {
+  file: string;
+  at: string;
+  code: string | null;
+  message: string;
+}
 
 /**
  * What it takes to reattach to an agent's conversation after this process is gone.
@@ -95,27 +104,62 @@ export class AgentStore {
   }
 
   upsert(record: AgentRecord): void {
-    this.edit((records) => records.set(record.agent_id, record));
+    this.edit((records) => records.set(record.agent_id, record), [record.agent_id]);
   }
 
   markStopped(agentId: string): void {
     this.edit((records) => {
       const r = records.get(agentId) ?? this.records.get(agentId);
       if (r) records.set(agentId, { ...r, stopped_at: new Date().toISOString() });
-    });
+    }, [agentId]);
   }
 
-  private edit(mutate: (records: Map<string, AgentRecord>) => void): void {
+  /**
+   * The last write that could not be persisted, so a caller can say so rather than reporting
+   * an agent as recorded when it is not. Cleared by the next successful write. Surfaced
+   * through `agent_status`.
+   */
+  private failure: PersistFailure | null = null;
+
+  /**
+   * This hub's own records that a failed write left only in memory. Every edit re-reads the
+   * file to keep a sibling hub's records, which on its own would drop these the next time
+   * round, so they are carried forward until a write lands. Only records this hub wrote are
+   * carried: replaying a stale copy of a sibling's record could undo its latest change.
+   */
+  private unpersisted = new Map<string, AgentRecord>();
+
+  persistFailure(): PersistFailure | null {
+    return this.failure;
+  }
+
+  private edit(mutate: (records: Map<string, AgentRecord>) => void, touched: string[]): void {
     const records = this.read() ?? new Map(this.records);
+    for (const [id, record] of this.unpersisted) records.set(id, record);
     mutate(records);
     this.records = records;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      // Write-then-rename so a crash mid-write never leaves a truncated table behind.
-      const tmp = `${this.file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ agents: this.list() }, null, 2));
-      fs.renameSync(tmp, this.file);
+      // Write-then-rename so a crash mid-write never leaves a truncated table behind, and
+      // retried on Windows, where an antivirus scanner or indexer holding the file open
+      // fails the rename for a moment (example-216). Replacement stays atomic, so a sibling hub
+      // reading the table sees either the whole old copy or the whole new one.
+      replaceFileSync(this.file, JSON.stringify({ agents: this.list() }, null, 2));
+      this.unpersisted.clear();
+      this.failure = null;
     } catch (e) {
+      // In memory the change stands; on disk it did not land. A resume after this hub exits
+      // would not find the agent, so the failure is both carried forward and reported.
+      for (const id of touched) {
+        const record = records.get(id);
+        if (record) this.unpersisted.set(id, record);
+      }
+      this.failure = {
+        file: this.file,
+        at: new Date().toISOString(),
+        code: (e as NodeJS.ErrnoException)?.code ?? null,
+        message: e instanceof Error ? e.message : String(e),
+      };
       console.error(`[agent-hub] could not persist agent store ${this.file}:`, e);
     }
   }

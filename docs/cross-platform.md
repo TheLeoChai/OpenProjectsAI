@@ -70,7 +70,7 @@ macOS, CIM on Windows). This needs its own follow-up issue.
 | Area | Status |
 |---|---|
 | `onTurnEnd` hook (`src/hooks.ts`) | **gap, by design.** It is fire-and-forget (`detached`, `unref`) so a slow hook never delays a turn. It is not tracked, has no timeout, and is not killed at shutdown, because it may be delivering the very turn-end the hub is exiting after. Now spawned with `windowsHide`. The quoting defect is **fixed, tested** (example-213): reproduced on Windows, where `spawn(cmd.exe, ["/c", command])` had libuv escape the command's own `"` as `\"`, so a hook whose path was quoted did not run at all (`'\"C:\...\hook.cmd\"' is not recognized`). It is now `cmd.exe /d /s /c "<command>"` with `windowsVerbatimArguments`. |
-| `agent_update` npm install (`src/updates.ts`) | **gap, by design.** It is awaited and not killed at shutdown: interrupting `npm install` midway can leave `node_modules` half-written, which is worse than letting it finish. It has no timeout (follow-up). It works from paths with spaces, because the checkout path is passed as `cwd` and never spliced into the command line, and the arguments are fixed package names. |
+| `agent_update` npm install (`src/updates.ts`) | **bounded, tested** (example-217). The *wait* now has a deadline (`AGENT_HUB_UPDATE_TIMEOUT_MS`, 10 min), not the install: on the deadline the hub stops waiting, unrefs npm and reports `outcome: "timeout"` with the pid still running. npm is deliberately **not** killed — interrupting `npm install` leaves `node_modules` half-written, which is worse than an out-of-date adapter — so the install may outlive the hub (Windows does not end a child with its parent; elsewhere the child is unref'd). Success is read off the installed versions on disk, never off npm's output, so a timeout or a non-zero exit can never be reported as a completed update. It works from paths with spaces, because the checkout is passed as `cwd` and never spliced into the command line, and the arguments are fixed package names. |
 
 ## Spawning adapters
 
@@ -109,7 +109,7 @@ SIGINT and SIGTERM were already handled. SIGHUP (terminal closed) and, on Window
 
 | Area | Status |
 |---|---|
-| `agents.json` / `wake-targets.json` write-then-rename | ok by inspection. Node opens files with `FILE_SHARE_DELETE`, so another hub reading the file does not block the rename. Antivirus or indexers can still cause a transient `EPERM`. The write is then logged and dropped, not retried (follow-up). |
+| `agents.json` / `wake-targets.json` write-then-rename | **fixed, tested** (example-216). Node opens files with `FILE_SHARE_DELETE`, so another hub reading the file does not block the rename, and no real antivirus or indexer lock was reproduced — so the decision was made by fault injection instead (`test/fs-retry.test.mjs`). Both writes now go through `replaceFileSync`, which retries `EPERM`/`EACCES`/`EBUSY` for about 2 s on Windows only, the same policy as the claim files. Replacement stays atomic, so a concurrent hub still reads either the whole old table or the whole new one, and the read-modify-write still keeps a sibling's records. A failure that outlives the retries is reported — `agent_status.state_not_persisted`, `agent_wake(action: "list").not_persisted` — rather than only logged, and the records this hub wrote are carried forward to the next write instead of being dropped by the next re-read. |
 | Turn claims (`src/claims.ts`, example-226) | **fixed, tested.** On Windows 8 processes racing for one session gave zero winners: the winner's rewrite of its claim (rename over it) failed with `EPERM` while losers were reading that file, so it gave the claim up as `claim_failed`. Each claim-file operation now retries `EPERM`/`EACCES`/`EBUSY` for about 2 s on Windows only, which also covers a just-deleted claim whose name stays taken until its last reader closes it. The exclusive create is still `link(2)`, so a reader never sees a half-written claim. |
 
 ## Event bus and wake-ups
@@ -133,7 +133,7 @@ process outlived the suite.
 The audit's remaining defects and unverified risks are tracked separately under example-209.
 Investigation tickets are not claims of reproduced failures.
 
-example-212, example-213, example-214 and example-215 are fixed above; each was reproduced on Windows first,
+example-216 and example-217 are addressed in the two tables above. example-212, example-213, example-214 and example-215 are fixed above; each was reproduced on Windows first,
 and the reproduction is kept as a test (`test/win-cmd.test.mjs`, `test/cursor-lookup.test.mjs`,
 `test/worktree.test.mjs`). Verified on Windows 11, Node 22.23.1, `core.autocrlf=true`:
 123 passed, 0 failed, 1 platform-specific skip, with no test process left behind.
@@ -142,6 +142,4 @@ and the reproduction is kept as a test (`test/win-cmd.test.mjs`, `test/cursor-lo
 |---|---|
 | [example-210](https://linear.app/example/issue/example-210) | Safe orphan recovery after a hard-killed hub |
 | [example-211](https://linear.app/example/issue/example-211) | Children of independently crashed Windows adapters |
-| [example-216](https://linear.app/example/issue/example-216) | Investigate transient Windows state-file replacement failures |
-| [example-217](https://linear.app/example/issue/example-217) | Bounded npm update installs and interruption policy |
 | [example-218](https://linear.app/example/issue/example-218) | Advertised Node support versus bundled adapter engines |
