@@ -28,13 +28,30 @@ function bundledAdapter(specifier: string, label: string): ProviderConfig | null
 const NPX = process.platform === "win32" ? "npx.cmd" : "npx";
 
 /**
+ * Extensions to try per PATH directory, in the order Windows itself would run them.
+ *
+ * The bare name must come last there (example-214). `npm install` lays an extensionless POSIX
+ * shell shim down beside the `.cmd` one, and trying the bare name first picked that shim and
+ * then failed with ENOENT, because Windows cannot start a shell script. It stays in the list
+ * as a last resort, for an extensionless native binary that CreateProcess can in fact run.
+ */
+function pathExtensions(): string[] {
+  if (process.platform !== "win32") return [""];
+  const pathext = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .filter(Boolean)
+    .map((e) => (e.startsWith(".") ? e : `.${e}`).toLowerCase());
+  return [...pathext, ""];
+}
+
+/**
  * Cursor renamed its CLI binary from `cursor-agent` to `agent`, and both are in the
  * wild. Probe PATH for the specific name first so we never grab an unrelated `agent`
  * off someone's PATH when the real thing is installed under its old name.
  */
-function resolveCursorCommand(): string {
-  const exts = process.platform === "win32" ? ["", ".cmd", ".exe", ".bat"] : [""];
-  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+export function resolveCursorCommand(pathValue = process.env.PATH ?? ""): string {
+  const exts = pathExtensions();
+  const dirs = pathValue.split(path.delimiter).filter(Boolean);
   for (const name of ["cursor-agent", "agent"]) {
     for (const dir of dirs) {
       for (const ext of exts) {

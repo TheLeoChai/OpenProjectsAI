@@ -31,10 +31,34 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout.trim();
 }
 
-/** Agent names are free text; branch names are git refs. */
-function branchSlug(name: string | undefined): string {
-  const slug = (name ?? "agent").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
-  return (slug || "agent").slice(0, 40);
+/**
+ * Agent names are free text; branch names are git refs.
+ *
+ * Dropping everything outside `[A-Za-z0-9._-]` is not enough on its own: a ref may not
+ * contain `..`, so an agent called `review..builder` produced a branch `git worktree add`
+ * refused (example-215). Consecutive dots collapse to one, which keeps the name readable, and
+ * the leading/trailing trim runs again after truncation, which can expose a new trailing
+ * dot or dash. The unique `-<shortId>` suffix the caller appends is what keeps two agents
+ * with the same name apart, so collapsing is safe.
+ */
+export function branchSlug(name: string | undefined): string {
+  const slug = (name ?? "agent")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 40)
+    .replace(/[-.]+$/g, "");
+  return slug || "agent";
+}
+
+/** The short, path-safe form of an agent id used for both the worktree and the branch. */
+export function shortAgentId(agentId: string): string {
+  return agentId.replace(/-/g, "").slice(0, 8);
+}
+
+/** The branch an isolated agent works on. Exported so tests can check the ref git will see. */
+export function worktreeBranch(name: string | undefined, shortId: string): string {
+  return `agent-hub/${branchSlug(name)}-${shortId}`;
 }
 
 /**
@@ -61,9 +85,9 @@ export async function createWorktree(
     throw new Error(`isolation "worktree": ${repo} has no commits yet, so there is nothing to branch from`);
   }
 
-  const shortId = agentId.replace(/-/g, "").slice(0, 8);
+  const shortId = shortAgentId(agentId);
   const wtPath = path.join(stateDir, "worktrees", shortId);
-  const branch = `agent-hub/${branchSlug(name)}-${shortId}`;
+  const branch = worktreeBranch(name, shortId);
   fs.mkdirSync(path.dirname(wtPath), { recursive: true });
   try {
     await git(repo, "worktree", "add", "-b", branch, wtPath, base);

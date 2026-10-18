@@ -69,7 +69,7 @@ macOS, CIM on Windows). This needs its own follow-up issue.
 
 | Area | Status |
 |---|---|
-| `onTurnEnd` hook (`src/hooks.ts`) | **gap, by design.** It is fire-and-forget (`detached`, `unref`) so a slow hook never delays a turn. It is not tracked, has no timeout, and is not killed at shutdown, because it may be delivering the very turn-end the hub is exiting after. Now spawned with `windowsHide`. On Windows, `cmd.exe /c <command>` is spawned without `windowsVerbatimArguments`, so libuv escapes inner `"` as `\"`, which cmd.exe does not understand. A command containing quotes is probably mangled (**likely bug, not reproduced**, follow-up). |
+| `onTurnEnd` hook (`src/hooks.ts`) | **gap, by design.** It is fire-and-forget (`detached`, `unref`) so a slow hook never delays a turn. It is not tracked, has no timeout, and is not killed at shutdown, because it may be delivering the very turn-end the hub is exiting after. Now spawned with `windowsHide`. The quoting defect is **fixed, tested** (example-213): reproduced on Windows, where `spawn(cmd.exe, ["/c", command])` had libuv escape the command's own `"` as `\"`, so a hook whose path was quoted did not run at all (`'\"C:\...\hook.cmd\"' is not recognized`). It is now `cmd.exe /d /s /c "<command>"` with `windowsVerbatimArguments`. |
 | `agent_update` npm install (`src/updates.ts`) | **gap, by design.** It is awaited and not killed at shutdown: interrupting `npm install` midway can leave `node_modules` half-written, which is worse than letting it finish. It has no timeout (follow-up). It works from paths with spaces, because the checkout path is passed as `cwd` and never spliced into the command line, and the arguments are fixed package names. |
 
 ## Spawning adapters
@@ -77,9 +77,9 @@ macOS, CIM on Windows). This needs its own follow-up issue.
 | Area | Windows | Linux / macOS |
 |---|---|---|
 | Bundled adapters (`process.execPath` + resolved JS entry) | ok, no shell | ok |
-| `.cmd`/`.bat` commands (`needsShell`, `quoteCmdArg`) | **bug**: cmd.exe still expands `%VAR%` inside double quotes, and a quoted argument ending in `\` reaches the program with a literal `"`. Only provider `args` from config pass through this, never prompts. | n/a |
+| `.cmd`/`.bat` commands (`needsCmd`, `src/win-cmd.ts`) | **fixed, tested** (example-212). cmd.exe expanded `%VAR%` even inside double quotes, and a quoted argument ending in `\` reached the program with a literal `"`. Each `%` is now emitted between quoted runs as `^%`, and backslashes before any quote — the closing one included — are doubled. Everything else stays inside the quotes, because a shim's `%*` makes cmd.exe parse the tail a second time and a caret-escaped `&` would split the command on that pass. | n/a |
 | `npx` fallback | ok (`npx.cmd`) | ok |
-| Cursor lookup (`resolveCursorCommand`) | **bug (unverified)**: the bare-name candidate is tried before `.cmd`/`.exe`, so an extensionless npm shell shim on PATH would be picked and fail to spawn. | ok |
+| Cursor lookup (`resolveCursorCommand`) | **fixed, tested** (example-214). Reproduced: with both npm shims in one PATH directory the bare name was picked and `spawn` failed with `ENOENT`. Candidates are now tried in `PATHEXT` order, with the bare name last — still reachable for an extensionless native binary, which `CreateProcess` can run. | ok |
 
 ## Signals
 
@@ -93,7 +93,7 @@ SIGINT and SIGTERM were already handled. SIGHUP (terminal closed) and, on Window
 | Home folder in tests | ok, tested. `USERPROFILE` is set alongside `HOME`, since `os.homedir()` reads USERPROFILE on Windows. HOMEDRIVE/HOMEPATH are not read by Node or preferred by git, so they are left alone. |
 | Worktree cwd through a symlink, junction or 8.3 short name | **fixed, tested.** git reports the resolved top level, so an unresolved `cwd` (macOS `/var` → `/private/var`, or `C:\Users\RUNNER~1`) produced a relative path that climbed out of the worktree, putting the agent back in the original checkout. |
 | Worktree path length (`MAX_PATH`) | **gap**. The worktree root is `<stateDir>/worktrees/<8 hex>`, which is short, but deep repos can still exceed 260 characters under a deep state dir. Git for Windows needs `core.longpaths=true` for those, and the hub does not set it. |
-| Branch names from agent names | ok, except that an agent name containing `..` yields an invalid ref. `git worktree add` then fails with a clear error (**bug**, minor, follow-up). |
+| Branch names from agent names | **fixed, tested** (example-215). A name containing `..` yielded a ref git refuses, so `git worktree add` failed. Consecutive dots now collapse to one and the trim runs again after truncation; every generated ref is checked with `git check-ref-format`, including punctuation-only names, non-ASCII names and the truncation boundary. |
 | Case-insensitive comparison (`definitionDirs` dedupe) | **gap, harmless.** Paths are compared as strings, so a home folder reached by a different case or a symlink is listed twice in `search_path`. Definitions are still deduplicated by name. |
 | `\\?\` and UNC `cwd` | Not tested or verified. The hub passes them through unchanged to `spawn` and `git -C`. |
 
@@ -133,14 +133,15 @@ process outlived the suite.
 The audit's remaining defects and unverified risks are tracked separately under example-209.
 Investigation tickets are not claims of reproduced failures.
 
+example-212, example-213, example-214 and example-215 are fixed above; each was reproduced on Windows first,
+and the reproduction is kept as a test (`test/win-cmd.test.mjs`, `test/cursor-lookup.test.mjs`,
+`test/worktree.test.mjs`). Verified on Windows 11, Node 22.23.1, `core.autocrlf=true`:
+123 passed, 0 failed, 1 platform-specific skip, with no test process left behind.
+
 | Issue | Remaining work |
 |---|---|
 | [example-210](https://linear.app/example/issue/example-210) | Safe orphan recovery after a hard-killed hub |
 | [example-211](https://linear.app/example/issue/example-211) | Children of independently crashed Windows adapters |
-| [example-212](https://linear.app/example/issue/example-212) | Literal percent variables and trailing backslashes in Windows adapter args |
-| [example-213](https://linear.app/example/issue/example-213) | Investigate quoted Windows hook commands |
-| [example-214](https://linear.app/example/issue/example-214) | Investigate Cursor selecting an extensionless Windows shim |
-| [example-215](https://linear.app/example/issue/example-215) | Consecutive dots in worktree branch names |
 | [example-216](https://linear.app/example/issue/example-216) | Investigate transient Windows state-file replacement failures |
 | [example-217](https://linear.app/example/issue/example-217) | Bounded npm update installs and interruption policy |
 | [example-218](https://linear.app/example/issue/example-218) | Advertised Node support versus bundled adapter engines |

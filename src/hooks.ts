@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { HubConfig } from "./types.js";
 import type { TurnEndPayload } from "./agent-run.js";
+import { cmdInvocation } from "./win-cmd.js";
 
 /**
  * Fan out a completed turn to every out-of-band channel that is configured.
@@ -58,12 +59,18 @@ export function publishTurnEnd(config: HubConfig, payload: TurnEndPayload, meta:
 
 function runCommand(command: string, record: Record<string, unknown>, markerFile: string) {
   const isWin = process.platform === "win32";
-  const shell = isWin ? process.env.ComSpec || "cmd.exe" : "/bin/sh";
-  const args = isWin ? ["/c", command] : ["-c", command];
-  const child = spawn(shell, args, {
+  // `onTurnEnd` is a shell command, so it is handed over whole for the shell to parse. On
+  // Windows that needs `windowsVerbatimArguments`: otherwise libuv escapes the command's own
+  // quotes as `\"`, which cmd.exe reads literally — a hook whose path was quoted did not run
+  // at all ("'\"C:\...\hook.cmd\"' is not recognized"). See src/win-cmd.ts.
+  const invocation = isWin
+    ? cmdInvocation(command)
+    : { command: "/bin/sh", args: ["-c", command], options: {} };
+  const child = spawn(invocation.command, invocation.args, {
     detached: !isWin,
     stdio: "ignore",
     windowsHide: true,
+    ...invocation.options,
     env: {
       ...process.env,
       AGENT_HUB_AGENT_ID: String(record.agent_id ?? ""),

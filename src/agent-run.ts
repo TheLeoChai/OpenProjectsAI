@@ -21,6 +21,7 @@ import type {
 } from "./types.js";
 import type { WorktreeInfo } from "./worktree.js";
 import { killTree, treeSpawnOptions } from "./process-tree.js";
+import { cmdInvocation, cmdLine } from "./win-cmd.js";
 import {
   correctionPrompt,
   extractStructured,
@@ -36,19 +37,9 @@ import {
 } from "./tool-kinds.js";
 import { TurnRefused, type TurnExpectation, type TurnGate } from "./claims.js";
 
-/** Windows requires an explicit shell to spawn a .cmd/.bat file at all (EINVAL otherwise). */
-function needsShell(command: string): boolean {
+/** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
+function needsCmd(command: string): boolean {
   return process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
-}
-
-/**
- * cmd.exe-safe quoting for one argument. Node's `shell: true` + array-args combination
- * only concatenates (DEP0190) rather than escaping, so build the command line ourselves
- * instead of handing Node an args array to splice in unescaped.
- */
-function quoteCmdArg(arg: string): string {
-  if (arg !== "" && !/[\s"^&|<>()%!]/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
 }
 
 /**
@@ -187,22 +178,22 @@ export class AgentRun {
   // ---------------------------------------------------------------- lifecycle
 
   async start(opts: StartOptions): Promise<void> {
-    // Node refuses to exec .cmd/.bat directly since the CVE-2024-27980 fix — it wants an
-    // explicit shell opt-in (npx.cmd, cursor-agent.cmd). Quote the argv into one command line
-    // ourselves rather than handing Node `{shell: true}` with an args array, which only
-    // concatenates rather than escaping (DEP0190).
-    const shell = needsShell(opts.providerConfig.command);
-    const command = shell
-      ? [opts.providerConfig.command, ...opts.providerConfig.args].map(quoteCmdArg).join(" ")
-      : opts.providerConfig.command;
-    const args = shell ? [] : opts.providerConfig.args;
+    // Node refuses to exec .cmd/.bat directly since the CVE-2024-27980 fix (npx.cmd,
+    // cursor-agent.cmd), so those go through cmd.exe. Build and quote that command line
+    // ourselves — `{shell: true}` with an args array only concatenates (DEP0190), and
+    // cmd.exe would otherwise expand `%VAR%` in a provider's args and eat a trailing
+    // backslash. See src/win-cmd.ts.
+    const viaCmd = needsCmd(opts.providerConfig.command);
+    const invocation = viaCmd
+      ? cmdInvocation(cmdLine(opts.providerConfig.command, opts.providerConfig.args))
+      : { command: opts.providerConfig.command, args: opts.providerConfig.args, options: {} };
 
-    const proc = spawn(command, args, {
+    const proc = spawn(invocation.command, invocation.args, {
       cwd: opts.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       env: buildEnv(opts.providerConfig),
       windowsHide: true,
-      shell,
+      ...invocation.options,
       ...treeSpawnOptions,
     });
     this.proc = proc;
