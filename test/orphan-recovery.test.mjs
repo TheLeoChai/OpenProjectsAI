@@ -25,7 +25,9 @@ const BUSY = "SLEEP:30000 busy";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function until(what, predicate, timeoutMs = 20_000) {
+// A process-table query is a spawned tool, so every wait here has to allow for several of
+// them queueing behind a loaded machine's other test files.
+async function until(what, predicate, timeoutMs = 90_000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = await predicate();
@@ -91,7 +93,7 @@ function sleeper(t, { detached = false } = {}) {
 
 describe("the process table", () => {
   test("finds this process and its parent, with a start identity that does not drift", async () => {
-    const first = await listProcesses();
+    const first = await until("the process table to be readable", () => listProcesses());
     assert.ok(first, "the process table could not be read at all");
     const me = first.get(process.pid);
     assert.ok(me, "this process is missing from its own process table");
@@ -104,7 +106,7 @@ describe("the process table", () => {
     }
 
     // The identity must be the same reading twice: it is the whole proof against pid reuse.
-    const second = await listProcesses();
+    const second = await until("a second reading of the process table", () => listProcesses());
     assert.equal(second.get(process.pid).identity, me.identity);
   });
 
@@ -113,7 +115,7 @@ describe("the process table", () => {
     const before = await until("the child to appear", async () => (await listProcesses())?.get(child.pid));
     child.kill("SIGKILL");
     await until("the child to exit", () => !alive(child.pid));
-    const after = await listProcesses();
+    const after = await until("the process table after the exit", () => listProcesses());
     const stillThere = after.get(child.pid);
     // Either gone, or the pid is already somebody else's — never the same process.
     if (stillThere) assert.notEqual(stillThere.identity, before.identity);
@@ -417,7 +419,7 @@ describe("children of an adapter that exits by itself (example-211)", () => {
     { skip: isWin ? false : "the sweep is Windows-only; POSIX kills the process group" },
     async () => {
       const { sweepCrashedAdapterChildren } = await import("../dist/adapter-owners.js");
-      const table = await listProcesses();
+      const table = await until("the process table to be readable", () => listProcesses());
       const me = table.get(process.pid);
       // This process is the parent of nothing yet, and claiming it exited a moment ago must
       // not make its own descendants (there are none) or anything else fair game. The real

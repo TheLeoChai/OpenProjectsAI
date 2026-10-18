@@ -39,18 +39,23 @@ export type ProcessTable = Map<number, ProcessInfo>;
  * as "unknown", never as "no such process": killing on an unproven record is the one thing
  * this must not do.
  */
-export async function listProcesses(): Promise<ProcessTable | null> {
-  try {
-    const rows = isWin
-      ? await windowsRows()
-      : process.platform === "linux"
-        ? linuxRows()
-        : await bsdRows();
-    const table: ProcessTable = new Map();
-    for (const row of rows) table.set(row.pid, row);
-    return table.size ? table : null;
-  } catch {
-    return null;
+export async function listProcesses(attempts = 2): Promise<ProcessTable | null> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const rows = isWin
+        ? await windowsRows()
+        : process.platform === "linux"
+          ? linuxRows()
+          : await bsdRows();
+      const table: ProcessTable = new Map();
+      for (const row of rows) table.set(row.pid, row);
+      if (table.size) return table;
+    } catch {
+      // Spawning the query is itself a process, and on a loaded machine that can fail or time
+      // out. Worth one more go, because the caller's fallback is to prove nothing.
+    }
+    if (attempt >= attempts) return null;
+    await new Promise((r) => setTimeout(r, 500).unref());
   }
 }
 
