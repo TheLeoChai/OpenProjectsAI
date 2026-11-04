@@ -358,7 +358,7 @@ function readContext(spec: z.infer<typeof CONTEXT_SCHEMA>, cwd: string | undefin
 }
 
 const EFFORT_DESCRIPTION =
-  'Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max). Codex instead carries it inside the model id, e.g. "gpt-6-astra[high]" — passing effort there is ignored. agent_models lists what a provider offers.';
+  'Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max; Antigravity: low|medium|high). Codex instead carries it inside the model id, e.g. "gpt-6-astra[high]" — passing effort there is ignored. agent_models lists what a provider offers.';
 
 /**
  * Merge the discussion-mode preset with an explicit reasoning level. Options the
@@ -421,7 +421,7 @@ server.registerTool(
     title: "Dispatch an AI agent",
     description:
       "Start a new external AI agent session with an initial prompt and return its agent_id. " +
-      "Optionally pick provider (codex | claude | gemini | any configured), model, and reasoning " +
+      "Optionally pick provider (codex | claude | antigravity | cursor | gemini | any configured), model, and reasoning " +
       "variant (e.g. 'gpt-5.6-sol[high]'). Give it a `name` to address it by that name afterwards. " +
       "Set chat_mode=true for discussion/debate (no tool use, plan posture). By default the call " +
       "returns immediately and the agent runs in the background — block on agent_wait, poll " +

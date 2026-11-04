@@ -274,19 +274,27 @@ export class AgentRun {
           this.sessionId = opts.resumeSessionId ?? session.sessionId;
           this.configOptions = (session.configOptions ?? []) as SessionConfigOptionInfo[];
 
-          // Two shapes in the wild: Codex advertises a `models` block, while the Claude
-          // adapter publishes the same choice as a `model` entry in `configOptions`.
-          // Reading only the first left newer Claude models invisible.
+          // Three shapes in the wild: Codex advertises a `models` block, the Claude
+          // adapter publishes the choice as a `model` entry in `configOptions`, and
+          // Antigravity (`agy acp`) publishes both — per-tier ids (`gemini-4-argon-high`)
+          // in `models.availableModels` and base family ids (`gemini-4-argon`) in the
+          // `model` config option alongside a `thought_level` option. Merge both when
+          // both are present so either form can be listed and selected.
           const modelOption = this.findConfigOption("model");
+          const fromOption = (modelOption?.options ?? []).map((o) => ({
+            modelId: o.value,
+            name: o.name,
+            description: o.description ?? undefined,
+          }));
           if (session.models?.availableModels?.length) {
-            this.availableModels = session.models.availableModels;
+            const seen = new Set(session.models.availableModels.map((m: { modelId: string }) => m.modelId));
+            this.availableModels = [
+              ...session.models.availableModels,
+              ...fromOption.filter((m) => !seen.has(m.modelId)),
+            ];
             if (session.models.currentModelId) this.model = session.models.currentModelId;
           } else if (modelOption) {
-            this.availableModels = (modelOption.options ?? []).map((o) => ({
-              modelId: o.value,
-              name: o.name,
-              description: o.description ?? undefined,
-            }));
+            this.availableModels = fromOption;
             if (modelOption.currentValue) this.model = String(modelOption.currentValue);
           }
 
@@ -390,12 +398,19 @@ export class AgentRun {
     );
   }
 
-  /** Match a config option by id, or failing that by category (adapters differ). */
+  /**
+   * Match a config option by id, or failing that by category (adapters differ: Claude
+   * names its reasoning level `effort`, while Antigravity names it `thought_level`).
+   */
   findConfigOption(idOrCategory: string): SessionConfigOptionInfo | undefined {
-    return (
-      this.configOptions.find((o) => o.id === idOrCategory) ??
-      this.configOptions.find((o) => o.category === idOrCategory)
-    );
+    const aliases = idOrCategory === "effort" ? ["effort", "thought_level"] : [idOrCategory];
+    for (const key of aliases) {
+      const found =
+        this.configOptions.find((o) => o.id === key) ??
+        this.configOptions.find((o) => o.category === key);
+      if (found) return found;
+    }
+    return undefined;
   }
 
   /**
@@ -671,11 +686,17 @@ export class AgentRun {
    */
   async setConfigOption(configId: string, value: string | boolean): Promise<void> {
     if (!this.ctx) throw new Error("no live connection");
-    await this.ctx.request<unknown, unknown>(AGENT_METHODS.session_set_config_option, {
-      sessionId: this.sessionId,
-      configId,
-      value,
-    });
+    const res = await this.ctx.request<{ configOptions?: SessionConfigOptionInfo[] }, unknown>(
+      AGENT_METHODS.session_set_config_option,
+      {
+        sessionId: this.sessionId,
+        configId,
+        value,
+      },
+    );
+    if (Array.isArray(res?.configOptions)) {
+      this.configOptions = res.configOptions;
+    }
     this.push("config_changed", `${configId}=${String(value)}`);
   }
 
@@ -811,6 +832,13 @@ export class AgentRun {
       case "usage_update": {
         if (turn) turn.usage = { used: u.used, size: u.size, cost: u.cost };
         this.push(kind, `used=${u.used}/${u.size}`, u);
+        break;
+      }
+      case "config_option_update": {
+        if (Array.isArray(u.configOptions)) {
+          this.configOptions = u.configOptions;
+        }
+        this.push(kind, undefined, u);
         break;
       }
       case "plan": {

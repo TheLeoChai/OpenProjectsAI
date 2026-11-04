@@ -65,6 +65,22 @@ export function resolveCursorCommand(pathValue = process.env.PATH ?? ""): string
 }
 
 /**
+ * Probe PATH for the Antigravity CLI binary (`agy`) in PATHEXT order so Windows resolves
+ * `agy.exe` or `agy.cmd` directly rather than an extensionless POSIX shim.
+ */
+export function resolveAntigravityCommand(pathValue = process.env.PATH ?? ""): string {
+  const exts = pathExtensions();
+  const dirs = pathValue.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, "agy" + ext);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return process.platform === "win32" ? "agy.exe" : "agy";
+}
+
+/**
  * The adapter refuses to start when it detects Claude Code's own session markers
  * ("cannot be launched inside another Claude Code session"). Since this server is
  * normally spawned *by* Claude Code, those markers are always inherited — strip them
@@ -83,6 +99,14 @@ function builtinProviders(): Record<string, ProviderConfig> {
       command: NPX,
       args: ["-y", "@google/gemini-cli", "--experimental-acp"],
       label: "Google Gemini CLI",
+    },
+    // Google Antigravity CLI speaks ACP natively (`agy acp`), exposing Gemini 4 Argon,
+    // Gemini 3.8 Flash, and partner models. Requires `agy` on PATH; authenticate with
+    // an interactive `agy` session, `agy acp --login`, or agent_auth(provider="antigravity").
+    antigravity: {
+      command: resolveAntigravityCommand(),
+      args: ["acp"],
+      label: "Google Antigravity CLI (Gemini 4 Argon, Gemini 3.8 Flash)",
     },
     // Cursor CLI speaks ACP natively (`cursor-agent acp`), so a Cursor
     // subscription reaches Grok/Composer/etc through the same tools. Requires

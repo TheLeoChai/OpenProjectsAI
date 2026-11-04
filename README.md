@@ -31,10 +31,12 @@ it makes a real back-and-forth possible instead of a one-shot review.
 - [Install](#install)
   - [Running the newest build](#running-the-newest-build)
 - [Connecting it to Claude Code](#connecting-it-to-claude-code)
+- [Connecting it to Antigravity](#connecting-it-to-antigravity)
 - [Connecting it to OpenCode](#connecting-it-to-opencode)
 - [Providers and authentication](#providers-and-authentication)
   - [OpenAI Codex](#openai-codex-chatgpt-subscription-or-api-key)
   - [Anthropic Claude](#anthropic-claude)
+  - [Google Antigravity (Gemini 4 Argon)](#google-antigravity-gemini-4-argon)
   - [Cursor (Grok, Composer)](#cursor-grok-composer)
   - [Google Gemini](#google-gemini)
   - [Any other ACP agent](#any-other-acp-agent)
@@ -64,8 +66,8 @@ to have the plan *changed while you are still writing it*, because you had to de
 you made it. That needs frequent, cheap, short exchanges — not one big review.
 
 The second reason is disagreement that isn't yours. A Claude Code session reasoning with itself
-shares all of its own blind spots. A GPT or Grok agent brings a different training run and a
-genuinely different prior.
+shares all of its own blind spots. A GPT, Gemini 4 Argon or Grok agent brings a different training
+run and a genuinely different prior.
 
 ### The design decision: build almost none of it
 
@@ -74,11 +76,12 @@ server implements none of them:
 
 | Problem | Who solves it | What we do |
 |---|---|---|
-| OAuth, API keys, credential storage | the vendor CLIs (`codex`, `agent`, `gemini`) | call the protocol's `authenticate` method |
+| OAuth, API keys, credential storage | the vendor CLIs (`codex`, `agy`, `agent`, `gemini`) | call the protocol's `authenticate` method |
 | A standard wire protocol for agent sessions | [**Agent Client Protocol** (ACP)](https://agentclientprotocol.com) — JSON-RPC 2.0 over stdio | speak it as a client |
 | Protocol client, schema, types | [`@agentclientprotocol/sdk`](https://www.npmjs.com/package/@agentclientprotocol/sdk) | depend on it |
 | Wrapping OpenAI Codex as an ACP agent | [`@agentclientprotocol/codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) | spawn it |
 | Wrapping Claude as an ACP agent | [`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) | spawn it |
+| Wrapping Google Antigravity (Gemini 4 Argon) | Antigravity CLI (`agy acp`) speaks ACP natively | spawn it |
 | Wrapping Cursor (Grok, Composer) | Cursor CLI speaks ACP natively | spawn it |
 | Wrapping Gemini | Gemini CLI `--experimental-acp` | spawn it |
 | MCP server plumbing | [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) | depend on it |
@@ -113,11 +116,11 @@ Claude Code ──── MCP (stdio JSON-RPC) ────► mcp-agent-hub     
                                                  │
                                                  │ ACP (stdio JSON-RPC)
                                                  ▼
-                                          codex-acp / agent acp    (child process, one per agent)
+                                          codex-acp / agy acp      (child process, one per agent)
                                                  │
                                                  │ HTTPS + that vendor's credentials
                                                  ▼
-                                           OpenAI / Anthropic / Cursor
+                                           OpenAI / Anthropic / Google / Cursor
 ```
 
 ### What each party sees
@@ -148,7 +151,8 @@ It also cannot initiate anything. It has no channel to you, and none to another 
 
 You do **not** need to install the Codex, Claude or Gemini CLIs globally. `npm install` brings the
 Codex adapter (and its `codex` binary) into `node_modules`, and the Claude and Gemini adapters are
-fetched on demand. **Cursor is the exception** — its CLI is a separately distributed binary.
+fetched on demand. **Antigravity (`agy`) and Cursor (`agent`) are the exceptions** — their CLIs are
+separately distributed native binaries that speak ACP directly.
 
 ---
 
@@ -236,6 +240,23 @@ not appear, `claude mcp list` shows whether the server is registered and connect
 
 Install the optional `/debate` skill too — see [The debate method](#the-debate-method).
 
+### Connecting it to Antigravity
+
+Add `agent-hub` to `~/.gemini/config/mcp_config.json` (user-wide) or `.agents/mcp_config.json`
+(project-scoped):
+
+```json
+{
+  "mcpServers": {
+    "agent-hub": {
+      "command": "node",
+      "args": ["/absolute/path/to/mcp-agent-hub/dist/index.js"],
+      "timeoutSeconds": 600
+    }
+  }
+}
+```
+
 ### Connecting it to OpenCode
 
 `opencode.json` in your project (or `~/.config/opencode/opencode.json` for all projects):
@@ -277,6 +298,7 @@ Two routes into any provider:
 ```bash
 # 1. Log in with the vendor CLI once. Credentials live wherever that CLI puts them.
 codex login          # → ~/.codex/auth.json
+agy                  # → Google OAuth / API key login
 agent login          # → ~/.cursor/sdk/auth.json
 ```
 
@@ -335,10 +357,44 @@ inside a Claude Code session. Any provider entry can do the same:
 { "providers": { "my-agent": { "command": "...", "args": [], "unsetEnv": ["SOME_MARKER"] } } }
 ```
 
+### Google Antigravity (Gemini 4 Argon)
+
+Antigravity CLI (`agy`) speaks ACP natively via `agy acp` and exposes **Gemini 4 Argon**
+(`gemini-4-argon` and per-tier `gemini-4-argon-low`, `gemini-4-argon-medium`,
+`gemini-4-argon-high`) alongside `gemini-3.8-flash`.
+
+**1. Install the CLI.**
+
+```powershell
+irm https://antigravity.google/install.ps1 | iex      # Windows
+```
+```bash
+curl -fsSL https://antigravity.google/install.sh | sh # macOS / Linux
+```
+
+**2. Verify and log in.** Launch `agy` once to sign in with Google (`oauth-personal` /
+`oauth-business`), or set `GEMINI_API_KEY` (`gemini-api-key`).
+
+```bash
+agy --version
+```
+
+**3. Use it.** You can either pick the base family (`gemini-4-argon`) with `effort: "low" | "medium" | "high"` (which sets Antigravity's `thought_level` config option), or pick a tiered model id directly (`gemini-4-argon-high`):
+
+```
+agent_models(provider: "antigravity")
+agent_ask(agent: "argon", provider: "antigravity",
+          model: "gemini-4-argon", effort: "high",
+          persona: "a skeptical staff engineer. Be blunt and brief.",
+          message: "...")
+```
+
+Advertised methods: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`.
+
 ### Cursor (Grok, Composer)
 
-Cursor CLI speaks ACP natively, so a Cursor subscription needs no third-party adapter. It is the
-one provider whose CLI you must install yourself.
+Cursor CLI speaks ACP natively, so a Cursor subscription needs no third-party adapter. It is a
+provider whose CLI you must install yourself.
 
 **1. Install the CLI.** This is separate from the Cursor editor — an old editor install does not
 matter, and having the editor does not give you the CLI.
@@ -406,7 +462,8 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   `agent_type`, in the same format as Claude Code's `.claude/agents/*.md`.
 - **Model and reasoning-level selection** — Codex carries the level in the model id
   (`gpt-6-astra[low]` … `[ultra]`); Claude exposes it as a separate `effort` setting
-  (`low` … `max`). `agent_models` reports both.
+  (`low` … `max`); Antigravity supports both (`gemini-4-argon-high` or `model: "gemini-4-argon"`
+  with `effort: "high"`). `agent_models` reports both.
 - **Mid-turn steering** — inject an instruction into a running turn without killing it. The agent
   picks it up at its next step and abandons what it was doing.
 - **Structured output** — `output_schema` on a turn returns the reply's JSON parsed and validated
@@ -444,6 +501,12 @@ agent_ask(agent: "gpt", model: "gpt-6-astra[high]", message: "…")
 # Claude: the level is a separate `effort` setting
 agent_ask(agent: "cl", provider: "claude",
           model: "claude-fable-5-1[1m]", effort: "max", message: "…")
+
+# Antigravity (Gemini 4 Argon): supports both `effort` (`thought_level`) and tiered model ids
+agent_ask(agent: "argon", provider: "antigravity",
+          model: "gemini-4-argon", effort: "high", message: "…")
+agent_ask(agent: "argon", provider: "antigravity",
+          model: "gemini-4-argon-high", message: "…")
 ```
 
 `effort` is ignored by providers that don't offer it (it's dropped at session start with a

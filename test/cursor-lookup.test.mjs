@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { resolveCursorCommand } from "../dist/config.js";
+import { resolveCursorCommand, resolveAntigravityCommand, loadConfig } from "../dist/config.js";
 
 const isWin = process.platform === "win32";
 
@@ -101,6 +101,37 @@ describe("resolveCursorCommand", () => {
       assert.equal(path.dirname(resolveCursorCommand(dir)), dir);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveAntigravityCommand", () => {
+  test("resolves agy from PATH and falls back to agy.exe/agy when missing", () => {
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), "agent hub agy empty "));
+    const dir = shimDir({ name: "agy" });
+    try {
+      assert.equal(resolveAntigravityCommand(empty), isWin ? "agy.exe" : "agy");
+      const found = resolveAntigravityCommand(dir);
+      assert.match(path.basename(found), /^agy/);
+      assert.equal(path.dirname(found), dir);
+    } finally {
+      for (const d of [empty, dir]) fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("registers antigravity as a builtin provider speaking acp", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-cfg-"));
+    const prev = process.env.AGENT_HUB_STATE_DIR;
+    process.env.AGENT_HUB_STATE_DIR = tmp;
+    try {
+      const cfg = loadConfig();
+      assert.ok(cfg.providers.antigravity, "expected antigravity builtin provider");
+      assert.deepEqual(cfg.providers.antigravity.args, ["acp"]);
+      assert.match(cfg.providers.antigravity.label ?? "", /Antigravity.*Gemini 4 Argon/i);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_HUB_STATE_DIR;
+      else process.env.AGENT_HUB_STATE_DIR = prev;
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });
