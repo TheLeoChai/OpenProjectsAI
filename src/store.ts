@@ -37,6 +37,10 @@ export interface AgentRecord {
   turns?: number;
   /** Caller-chosen id of the run (plan) this agent was dispatched for. */
   run_id?: string;
+  /** Archive path where completed turn files were moved (e.g. example\example\\runs\\...). */
+  archived_dir?: string;
+  /** Parent session id in the cross-CLI session registry. */
+  parent_session_id?: string;
   created_at: string;
   updated_at: string;
   /** Set by agent_stop. A stopped agent is only brought back by an explicit agent_resume. */

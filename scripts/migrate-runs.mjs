@@ -1,0 +1,433 @@
+#!/usr/bin/env node
+/**
+ * Safe, idempotent migration & archival of completed mcp-agent-hub runs and worktrees
+ * from C:\Users\<user>\.agent-hub\runs to an archive drive (e.g. exampleexample).
+ *
+ * Safety invariants:
+ *   1. Never touches any agent_id currently listed in <stateDir>/adapters/*.json whose
+ *      hub_pid or adapter_pid is alive.
+ *   2. Never deletes a worktree unless git confirms 0 commits beyond base AND a completely
+ *      clean working tree (no modified or untracked files).
+ *   3. Cross-drive worktree moves use `git worktree move` (or robocopy /MOVE + `git worktree repair`)
+ *      so git back-pointers remain valid, and atomically rewrite `agents.json`.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SCRATCH_RE = /^w\d+-/i;
+
+function pidAlive(pid) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+}
+
+function git(cwd, args) {
+  return execFileSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function replaceFileSync(file, data) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, data, "utf8");
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+/** Cross-volume directory move (falls back to robocopy on Windows or cp+rm on POSIX). */
+function moveDirCrossVolume(src, dst) {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  try {
+    fs.renameSync(src, dst);
+    return;
+  } catch (e) {
+    if (e?.code !== "EXDEV" && e?.code !== "EPERM") throw e;
+  }
+  if (process.platform === "win32") {
+    fs.mkdirSync(dst, { recursive: true });
+    try {
+      execFileSync(
+        "robocopy",
+        [src, dst, "/E", "/MOVE", "/MT:16", "/R:2", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"],
+        { windowsHide: true, stdio: "ignore" },
+      );
+    } catch (e) {
+      // Robocopy exit codes 0..7 indicate success (1 = files copied, 2 = extra, 3 = both, etc.).
+      if (typeof e?.status !== "number" || e.status >= 8) throw e;
+    }
+    if (fs.existsSync(src)) {
+      fs.rmSync(src, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+    return;
+  }
+  fs.cpSync(src, dst, { recursive: true, force: true });
+  fs.rmSync(src, { recursive: true, force: true });
+}
+
+/** Read live agent_ids from <stateDir>/adapters/*.json whose hub or adapter process is alive. */
+export function liveAdapterAgentIds(stateDir) {
+  const live = new Set();
+  const dir = path.join(stateDir, "adapters");
+  if (!fs.existsSync(dir)) return live;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const rec = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+      if (rec?.agent_id && (pidAlive(rec.hub_pid) || pidAlive(rec.adapter_pid))) {
+        live.add(rec.agent_id);
+      }
+    } catch {
+      // Unreadable ownership record — ignore.
+    }
+  }
+  return live;
+}
+
+function inspectWorktreeGit(wtPath, base) {
+  try {
+    const dirty = git(wtPath, ["status", "--porcelain"]).length > 0;
+    let commits = 0;
+    if (base) {
+      commits = Number(git(wtPath, ["rev-list", "--count", `${base}..HEAD`]));
+    } else {
+      commits = 1; // Unknown base — treat conservatively as having commits.
+    }
+    return { ok: true, commits, dirty };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+function readGitdirRepo(wtPath) {
+  try {
+    const dotGit = fs.readFileSync(path.join(wtPath, ".git"), "utf8").trim();
+    const m = /^gitdir:\s*(.+)$/i.exec(dotGit);
+    if (!m) return null;
+    const gitdir = path.resolve(wtPath, m[1].trim());
+    // <repo>/.git/worktrees/<name> -> <repo>
+    const idx = gitdir.replace(/\\/g, "/").lastIndexOf("/.git/worktrees/");
+    if (idx > 0) return gitdir.slice(0, idx);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function migrateRuns(opts = {}) {
+  const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
+  const archiveDir = opts.archiveDir ?? "example\example";
+  const apply = Boolean(opts.apply);
+  const pruneCleanWorktrees = Boolean(opts.pruneCleanWorktrees);
+  const worktreeAgeHours = opts.worktreeAgeHours ?? 24;
+  const cleanWorktreeAgeDays = opts.cleanWorktreeAgeDays ?? 30;
+  const runAgeDays = opts.runAgeDays ?? 7;
+  const onlyAgent = opts.onlyAgent ?? null;
+  const now = opts.now ?? Date.now();
+
+  const report = {
+    mode: apply ? "apply" : "dry-run",
+    stateDir,
+    archiveDir,
+    liveProtectedAgents: [],
+    worktrees: { pruned: [], moved: [], skipped: [], errors: [] },
+    scratch: { moved: [], skipped: [], errors: [] },
+    runs: { archived: [], skipped: [], errors: [] },
+    agentsJsonUpdated: false,
+  };
+
+  if (!fs.existsSync(stateDir)) return report;
+
+  const liveSet = liveAdapterAgentIds(stateDir);
+  report.liveProtectedAgents = [...liveSet];
+
+  const agentsFile = path.join(stateDir, "agents.json");
+  let agentsData = { agents: [] };
+  if (fs.existsSync(agentsFile)) {
+    agentsData = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
+  }
+  const agents = Array.isArray(agentsData.agents) ? agentsData.agents : [];
+  const byWorktreeBase = new Map();
+  const byAgentId = new Map();
+  for (const a of agents) {
+    if (a?.agent_id) byAgentId.set(a.agent_id, a);
+    if (a?.worktree?.path) {
+      byWorktreeBase.set(path.basename(a.worktree.path), a);
+    }
+  }
+
+  let agentsDirty = false;
+  const liveWorktreeDirs = new Set();
+  for (const id of liveSet) {
+    const a = byAgentId.get(id);
+    if (a?.worktree?.path) liveWorktreeDirs.add(path.basename(a.worktree.path));
+  }
+
+  // 1. Worktrees
+  const wtRoot = path.join(stateDir, "worktrees");
+  if (fs.existsSync(wtRoot)) {
+    for (const entry of fs.readdirSync(wtRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const shortId = entry.name;
+      const wtPath = path.join(wtRoot, shortId);
+      const record = byWorktreeBase.get(shortId);
+
+      if (onlyAgent && record?.agent_id !== onlyAgent) continue;
+      if (liveWorktreeDirs.has(shortId) || (record && liveSet.has(record.agent_id))) {
+        report.worktrees.skipped.push({ shortId, reason: "live_adapter" });
+        continue;
+      }
+
+      const st = fs.statSync(wtPath);
+      const refTime = record ? Math.max(Date.parse(record.updated_at || record.created_at || 0), st.mtimeMs) : st.mtimeMs;
+      const ageHours = (now - refTime) / 3_600_000;
+      const ageDays = ageHours / 24;
+
+      if (!onlyAgent && ageHours < worktreeAgeHours) {
+        report.worktrees.skipped.push({ shortId, reason: `recent (${ageHours.toFixed(1)}h)` });
+        continue;
+      }
+
+      const repo = record?.worktree?.repo ?? readGitdirRepo(wtPath);
+      const base = record?.worktree?.base ?? null;
+      const branch = record?.worktree?.branch ?? null;
+      const inspected = inspectWorktreeGit(wtPath, base);
+
+      const isOldEnoughToPrune = Boolean(onlyAgent || record?.stopped_at || ageDays >= cleanWorktreeAgeDays);
+      if (pruneCleanWorktrees && isOldEnoughToPrune && inspected.ok && inspected.commits === 0 && !inspected.dirty && repo && fs.existsSync(repo)) {
+        if (apply) {
+          try {
+            git(repo, ["worktree", "remove", "--force", wtPath]);
+            if (branch) {
+              try {
+                git(repo, ["branch", "-D", branch]);
+              } catch {
+                // Branch may already be gone or checked out elsewhere.
+              }
+            }
+            if (record && !record.stopped_at) {
+              record.stopped_at = new Date(now).toISOString();
+              agentsDirty = true;
+            }
+            report.worktrees.pruned.push({ shortId, repo, branch, agent_id: record?.agent_id ?? null });
+          } catch (e) {
+            report.worktrees.errors.push({ shortId, action: "prune", error: e instanceof Error ? e.message : String(e) });
+          }
+        } else {
+          report.worktrees.pruned.push({ shortId, repo, branch, agent_id: record?.agent_id ?? null });
+        }
+        continue;
+      }
+
+      // Preserve by migrating to archiveDir/worktrees/<shortId>
+      const dst = path.join(archiveDir, "worktrees", record ? shortId : path.join("orphaned", shortId));
+      if (apply) {
+        try {
+          let movedViaGit = false;
+          if (repo && fs.existsSync(repo)) {
+            try {
+              fs.mkdirSync(path.dirname(dst), { recursive: true });
+              git(repo, ["worktree", "move", wtPath, dst]);
+              movedViaGit = true;
+            } catch {
+              // Cross-volume or dirty submodules: fall back to robocopy + git worktree repair.
+            }
+          }
+          if (!movedViaGit) {
+            moveDirCrossVolume(wtPath, dst);
+            if (repo && fs.existsSync(repo)) {
+              try {
+                git(repo, ["worktree", "repair", dst]);
+              } catch {
+                // Best-effort repair.
+              }
+            }
+          }
+          if (record?.worktree) {
+            const oldWt = record.worktree.path;
+            record.worktree.path = dst;
+            if (record.cwd && oldWt && record.cwd.toLowerCase().startsWith(oldWt.toLowerCase())) {
+              record.cwd = dst + record.cwd.slice(oldWt.length);
+            }
+            agentsDirty = true;
+          }
+          report.worktrees.moved.push({
+            shortId,
+            dst,
+            commits: inspected.ok ? inspected.commits : null,
+            dirty: inspected.ok ? inspected.dirty : null,
+            agent_id: record?.agent_id ?? null,
+          });
+        } catch (e) {
+          report.worktrees.errors.push({ shortId, action: "move", error: e instanceof Error ? e.message : String(e) });
+        }
+      } else {
+        report.worktrees.moved.push({
+          shortId,
+          dst,
+          commits: inspected.ok ? inspected.commits : null,
+          dirty: inspected.ok ? inspected.dirty : null,
+          agent_id: record?.agent_id ?? null,
+        });
+      }
+    }
+  }
+
+  // 2. Ad-hoc scratch folders (w107-*, w108-*, w115-*, etc.)
+  if (!onlyAgent) {
+    for (const entry of fs.readdirSync(stateDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !SCRATCH_RE.test(entry.name)) continue;
+      const src = path.join(stateDir, entry.name);
+      const ageHours = (now - fs.statSync(src).mtimeMs) / 3_600_000;
+      if (ageHours < worktreeAgeHours) {
+        report.scratch.skipped.push({ name: entry.name, reason: `recent (${ageHours.toFixed(1)}h)` });
+        continue;
+      }
+      const dst = path.join(archiveDir, "scratch", entry.name);
+      if (apply) {
+        try {
+          moveDirCrossVolume(src, dst);
+          report.scratch.moved.push({ name: entry.name, dst });
+        } catch (e) {
+          report.scratch.errors.push({ name: entry.name, error: e instanceof Error ? e.message : String(e) });
+        }
+      } else {
+        report.scratch.moved.push({ name: entry.name, dst });
+      }
+    }
+  }
+
+  // 3. Completed UUID run folders (> runAgeDays old, or onlyAgent)
+  for (const entry of fs.readdirSync(stateDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !UUID_RE.test(entry.name)) continue;
+    const agentId = entry.name;
+    if (onlyAgent && agentId !== onlyAgent) continue;
+    if (liveSet.has(agentId)) {
+      report.runs.skipped.push({ agentId, reason: "live_adapter" });
+      continue;
+    }
+    const src = path.join(stateDir, agentId);
+    const st = fs.statSync(src);
+    const record = byAgentId.get(agentId);
+    const refTime = record ? Math.max(Date.parse(record.updated_at || record.created_at || 0), st.mtimeMs) : st.mtimeMs;
+    const ageDays = (now - refTime) / 86_400_000;
+    if (!onlyAgent && ageDays < runAgeDays) {
+      report.runs.skipped.push({ agentId, reason: `recent (${ageDays.toFixed(1)}d)` });
+      continue;
+    }
+    const ym = new Date(refTime || now).toISOString().slice(0, 7);
+    const dst = path.join(archiveDir, "runs", ym, agentId);
+    if (apply) {
+      try {
+        moveDirCrossVolume(src, dst);
+        if (record) {
+          record.archived_dir = dst;
+          agentsDirty = true;
+        }
+        report.runs.archived.push({ agentId, dst });
+      } catch (e) {
+        report.runs.errors.push({ agentId, error: e instanceof Error ? e.message : String(e) });
+      }
+    } else {
+      report.runs.archived.push({ agentId, dst });
+    }
+  }
+
+  if (apply && agentsDirty && fs.existsSync(agentsFile)) {
+    // Re-read latest agents.json and merge only our path/archived_dir/stopped_at mutations
+    // so concurrent live hubs never lose newly created records.
+    const latest = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
+    const latestList = Array.isArray(latest.agents) ? latest.agents : [];
+    const mutatedById = new Map(agents.map((a) => [a.agent_id, a]));
+    for (const r of latestList) {
+      const m = mutatedById.get(r.agent_id);
+      if (!m) continue;
+      if (m.worktree?.path && r.worktree) r.worktree.path = m.worktree.path;
+      if (m.cwd && r.cwd !== m.cwd) r.cwd = m.cwd;
+      if (m.archived_dir) r.archived_dir = m.archived_dir;
+      if (m.stopped_at && !r.stopped_at) r.stopped_at = m.stopped_at;
+    }
+    replaceFileSync(agentsFile, JSON.stringify({ agents: latestList }, null, 2));
+    report.agentsJsonUpdated = true;
+  }
+
+  return report;
+}
+
+// CLI entrypoint
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  const argv = process.argv.slice(2);
+  const flag = (name) => argv.includes(name);
+  const opt = (name, fallback) => {
+    const i = argv.indexOf(name);
+    return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : fallback;
+  };
+
+  const apply = flag("--apply") && !flag("--dry-run");
+  const result = migrateRuns({
+    apply,
+    pruneCleanWorktrees: flag("--prune-clean-worktrees"),
+    stateDir: opt("--state-dir", undefined),
+    archiveDir: opt("--archive-dir", "example\example"),
+    worktreeAgeHours: Number(opt("--worktree-age-hours", "24")),
+    cleanWorktreeAgeDays: Number(opt("--clean-worktree-age-days", "30")),
+    runAgeDays: Number(opt("--run-age-days", "7")),
+    onlyAgent: opt("--only-agent", null),
+  });
+
+  const summary = {
+    mode: result.mode,
+    stateDir: result.stateDir,
+    archiveDir: result.archiveDir,
+    liveProtectedAgents: result.liveProtectedAgents.length,
+    worktrees: {
+      pruned: result.worktrees.pruned.length,
+      moved: result.worktrees.moved.length,
+      skipped: result.worktrees.skipped.length,
+      errors: result.worktrees.errors.length,
+    },
+    scratch: {
+      moved: result.scratch.moved.length,
+      skipped: result.scratch.skipped.length,
+      errors: result.scratch.errors.length,
+    },
+    runs: {
+      archived: result.runs.archived.length,
+      skipped: result.runs.skipped.length,
+      errors: result.runs.errors.length,
+    },
+    agentsJsonUpdated: result.agentsJsonUpdated,
+    errors: [
+      ...result.worktrees.errors,
+      ...result.scratch.errors,
+      ...result.runs.errors,
+    ].slice(0, 20),
+  };
+
+  console.log(JSON.stringify(summary, null, 2));
+  if (apply && fs.existsSync(result.archiveDir)) {
+    try {
+      fs.appendFileSync(
+        path.join(result.archiveDir, "migrate.log"),
+        `${new Date().toISOString()} ${JSON.stringify(summary)}\n`,
+      );
+    } catch {
+      // Non-fatal.
+    }
+  }
+  process.exit(summary.errors.length > 0 ? 1 : 0);
+}

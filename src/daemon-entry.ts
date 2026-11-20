@@ -1,0 +1,28 @@
+import os from "node:os";
+import path from "node:path";
+import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./session-daemon.js";
+
+const baseDir = path.join(os.homedir(), ".agent-hub");
+const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
+const host = process.env.AGENT_HUB_DAEMON_HOST ?? "127.0.0.1";
+const dbPath = process.env.AGENT_HUB_SESSIONS_DB ?? path.join(baseDir, "sessions.db");
+const tokenFile = process.env.AGENT_HUB_DAEMON_TOKEN_FILE ?? path.join(baseDir, "daemon.token");
+
+const token = loadOrCreateDaemonToken(tokenFile);
+const daemon = new SessionDaemon({ port, host, dbPath, token });
+
+const stop = () => {
+  void daemon.stop().finally(() => process.exit(0));
+};
+process.on("SIGINT", stop);
+process.on("SIGTERM", stop);
+if (process.platform === "win32") process.on("SIGBREAK", stop);
+
+daemon.start().catch((e) => {
+  if ((e as NodeJS.ErrnoException)?.code === "EADDRINUSE") {
+    // Another hub won the race to start the singleton daemon.
+    process.exit(0);
+  }
+  console.error("[session-daemon] fatal:", e);
+  process.exit(1);
+});

@@ -4,6 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { DEFAULT_MAX_NESTING_DEPTH, parseDepth } from "./nesting.js";
 import { DEFAULT_MESSAGE_FILE_MAX_BYTES } from "./message-file.js";
+import { DEFAULT_DAEMON_PORT } from "./session-daemon.js";
 import type { HubConfig, ProviderConfig } from "./types.js";
 
 const require_ = createRequire(import.meta.url);
@@ -164,6 +165,22 @@ export function loadConfig(): HubConfig {
     structuredRetries: parseDepth(process.env.AGENT_HUB_STRUCTURED_RETRIES, 1),
     stopTimeoutMs: parseDepth(process.env.AGENT_HUB_STOP_TIMEOUT_MS, 500),
     messageFileMaxBytes: parseDepth(process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES, DEFAULT_MESSAGE_FILE_MAX_BYTES),
+    archiveDir: process.env.AGENT_HUB_ARCHIVE_DIR,
+    archiveOnStop:
+      process.env.AGENT_HUB_ARCHIVE_ON_STOP !== undefined
+        ? process.env.AGENT_HUB_ARCHIVE_ON_STOP === "1"
+        : undefined,
+    daemonPort:
+      process.env.AGENT_HUB_DAEMON_PORT !== undefined
+        ? Number(process.env.AGENT_HUB_DAEMON_PORT)
+        : undefined,
+    daemonUrl: process.env.AGENT_HUB_DAEMON_URL,
+    daemonToken: process.env.AGENT_HUB_DAEMON_TOKEN,
+    sessionsDbPath: process.env.AGENT_HUB_SESSIONS_DB,
+    daemonTokenFile: process.env.AGENT_HUB_DAEMON_TOKEN_FILE,
+    clientCli: process.env.AGENT_HUB_CLIENT_CLI,
+    parentSessionId: process.env.AGENT_HUB_PARENT_SESSION_ID,
+    selfSessionId: process.env.AGENT_HUB_SELF_SESSION_ID,
   };
 
   if (fs.existsSync(CONFIG_PATH)) {
@@ -190,6 +207,33 @@ export function loadConfig(): HubConfig {
     if (raw.messageFileMaxBytes !== undefined && process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES === undefined) {
       base.messageFileMaxBytes = raw.messageFileMaxBytes;
     }
+    if (raw.archiveDir !== undefined && process.env.AGENT_HUB_ARCHIVE_DIR === undefined) {
+      base.archiveDir = raw.archiveDir;
+    }
+    if (raw.archiveOnStop !== undefined && process.env.AGENT_HUB_ARCHIVE_ON_STOP === undefined) {
+      base.archiveOnStop = raw.archiveOnStop;
+    }
+    if (raw.daemonPort !== undefined && process.env.AGENT_HUB_DAEMON_PORT === undefined) {
+      base.daemonPort = raw.daemonPort;
+    }
+    if (raw.sessionsDbPath !== undefined && process.env.AGENT_HUB_SESSIONS_DB === undefined) {
+      base.sessionsDbPath = raw.sessionsDbPath;
+    }
+    if (raw.daemonTokenFile !== undefined && process.env.AGENT_HUB_DAEMON_TOKEN_FILE === undefined) {
+      base.daemonTokenFile = raw.daemonTokenFile;
+    }
+    if (raw.clientCli !== undefined && process.env.AGENT_HUB_CLIENT_CLI === undefined) {
+      base.clientCli = raw.clientCli;
+    }
+  }
+
+  // Resolve defaults after config file merge.
+  const hubRoot = path.join(os.homedir(), ".agent-hub");
+  if (!base.sessionsDbPath) base.sessionsDbPath = path.join(hubRoot, "sessions.db");
+  if (!base.daemonTokenFile) base.daemonTokenFile = path.join(hubRoot, "daemon.token");
+  if (base.archiveOnStop === undefined) base.archiveOnStop = Boolean(base.archiveDir);
+  if (base.daemonPort === undefined) {
+    base.daemonPort = base.eventsPort > 0 && hubDepth === 0 ? DEFAULT_DAEMON_PORT : 0;
   }
 
   // A nested hub is configured by its parent through the environment, and the user's
@@ -198,6 +242,7 @@ export function loadConfig(): HubConfig {
   if (hubDepth > 0) {
     if (process.env.AGENT_HUB_STATE_DIR) base.stateDir = process.env.AGENT_HUB_STATE_DIR;
     base.eventsPort = 0;
+    base.daemonPort = 0;
     base.updateCheck = false;
     base.autoUpdate = false;
   }

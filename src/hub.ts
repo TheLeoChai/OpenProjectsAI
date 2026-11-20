@@ -1,11 +1,17 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { loadConfig } from "./config.js";
 import { AgentRegistry, CHAT_CONFIG_OPTIONS } from "./registry.js";
 import { EventBus } from "./events.js";
+import { SessionClient } from "./session-client.js";
+import { ensureDaemon } from "./session-daemon.js";
 import type { WakeTarget } from "./wake.js";
 import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } from "./updates.js";
 import type { RecoveryOutcome } from "./adapter-owners.js";
@@ -21,6 +27,8 @@ import { DEFAULT_MESSAGE_FILE_MAX_BYTES, readMessageFile, type PromptSource } fr
 
 const config = loadConfig();
 let bus: EventBus | null = null;
+let sessionClient: SessionClient | null = null;
+const hubSessionId = config.selfSessionId ?? randomUUID();
 /** Filled in by a background check at startup; surfaced through agent_status. */
 let updateReport: UpdateReport | null = null;
 /** What startup orphan recovery did, for agent_status. Null until it has run. */
@@ -309,10 +317,17 @@ const RUN_ID_SCHEMA = z
  */
 function lastTurnOnDisk(agentId: string) {
   let t: Record<string, any>;
+  const primary = path.join(config.stateDir, agentId, "latest.json");
   try {
-    t = JSON.parse(fs.readFileSync(path.join(config.stateDir, agentId, "latest.json"), "utf8"));
+    t = JSON.parse(fs.readFileSync(primary, "utf8"));
   } catch {
-    return null;
+    const archivedDir = registry.store.find(agentId, { includeStopped: true })?.archived_dir;
+    if (!archivedDir) return null;
+    try {
+      t = JSON.parse(fs.readFileSync(path.join(archivedDir, "latest.json"), "utf8"));
+    } catch {
+      return null;
+    }
   }
   const corrected = typeof t.original_text === "string";
   return {
@@ -1456,6 +1471,35 @@ server.registerTool(
 // ---------------------------------------------------------------------------
 // Lifecycle / auth / model helpers
 // ---------------------------------------------------------------------------
+function triggerArchiveOffload(agentId?: string): void {
+  if (!config.archiveDir || !config.archiveOnStop || config.hubDepth > 0) return;
+  const script = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "migrate-runs.mjs");
+  if (!fs.existsSync(script)) return;
+  const args = [
+    script,
+    "--apply",
+    "--state-dir",
+    config.stateDir,
+    "--archive-dir",
+    config.archiveDir,
+    "--worktree-age-hours",
+    "0",
+    "--run-age-days",
+    "0",
+  ];
+  if (agentId) args.push("--only-agent", agentId);
+  try {
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+  } catch {
+    // Non-fatal: nightly scheduled task will pick it up.
+  }
+}
+
 server.registerTool(
   "agent_stop",
   {
@@ -1472,12 +1516,14 @@ server.registerTool(
       if (live) {
         await live.cancel().catch(() => undefined);
         const released = await registry.remove(live.id);
+        triggerArchiveOffload(live.id);
         return json({ agent_id: live.id, name: live.name, state: "stopped", ...released });
       }
       // Lost in a restart: retiring the record is what keeps it from being auto-resumed.
       const record = registry.store.find(args.agent_id);
       if (!record) return fail(`unknown agent "${args.agent_id}"`);
       const released = await registry.retire(record);
+      triggerArchiveOffload(record.agent_id);
       return json({ agent_id: record.agent_id, name: record.name, state: "stopped", ...released });
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
@@ -1624,6 +1670,204 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
+// Cross-CLI Session Relationship Registry & Parent/Child Messaging
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "session_tree",
+  {
+    title: "Inspect the cross-CLI parent/child session tree",
+    description:
+      "Return the persistent parent/child session hierarchy (ancestors, siblings, and descendants) " +
+      "for this session or a specified session_id across all CLIs on this machine.",
+    inputSchema: {
+      session_id: z.string().optional().describe("Session id to inspect. Defaults to this hub's session."),
+    },
+  },
+  async (args) => {
+    if (!sessionClient) return fail("session registry daemon is disabled or unavailable");
+    try {
+      const tree = await sessionClient.getTree(args.session_id ?? hubSessionId);
+      return json(tree);
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+);
+
+server.registerTool(
+  "session_list",
+  {
+    title: "List sessions across all CLIs",
+    description:
+      "Query the persistent cross-CLI session registry (Claude Code, Codex, Antigravity, Cursor, " +
+      "OpenCode, and spawned ACP subagents) by status, cli_type, root_only, or run_id.",
+    inputSchema: {
+      status: z.string().optional().describe("Filter by status: active, idle, awaiting_reply, stopped, archived."),
+      cli_type: z.string().optional().describe("Filter by CLI type, e.g. claude-code, codex, antigravity, acp-codex."),
+      root_only: z.boolean().optional().describe("When true, return only top-level human sessions."),
+      parent_session_id: z.string().optional().describe("Filter by direct parent_session_id."),
+      run_id: z.string().optional().describe("Filter by run_id."),
+      limit: z.number().int().min(1).max(500).optional(),
+    },
+  },
+  async (args) => {
+    if (!sessionClient) return fail("session registry daemon is disabled or unavailable");
+    try {
+      const res = await sessionClient.listSessions(args);
+      return json({ self_session_id: hubSessionId, ...res });
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+);
+
+server.registerTool(
+  "session_inbox",
+  {
+    title: "Read inbound messages from subagents or parent sessions",
+    description:
+      "Read messages routed to this session (or a specified session_id) via the cross-CLI session " +
+      "daemon, such as progress updates, blockers, questions, or results sent via parent_message.",
+    inputSchema: {
+      session_id: z.string().optional().describe("Defaults to this hub's session."),
+      unread_only: z.boolean().optional().describe("Default true: return only unacknowledged messages."),
+      ack: z.boolean().optional().describe("When true, mark returned messages as acknowledged."),
+    },
+  },
+  async (args) => {
+    if (!sessionClient) return fail("session registry daemon is disabled or unavailable");
+    try {
+      const targetId = args.session_id ?? hubSessionId;
+      const { messages } = await sessionClient.getInbox(targetId, args.unread_only ?? true);
+      if (args.ack) {
+        await Promise.allSettled(messages.map((m) => sessionClient!.ackMessage(m.msg_id)));
+      }
+      return json({ session_id: targetId, messages });
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+);
+
+server.registerTool(
+  "child_reply",
+  {
+    title: "Reply to a subagent message or send a message to a child session",
+    description:
+      "Deliver a reply to a subagent that messaged you (waking it if it called parent_message with " +
+      "wait_for_reply: true) or send an instruction to a child session's inbox.",
+    inputSchema: {
+      to_session_id: z.string().min(1).describe("Target child session_id."),
+      message: z.string().min(1).describe("Reply or instruction body."),
+      reply_to_msg_id: z.string().optional().describe("msg_id being answered, to wake a waiting child."),
+      kind: z.enum(["reply", "steer", "progress"]).optional().describe("Default: reply."),
+    },
+  },
+  async (args) => {
+    if (!sessionClient) return fail("session registry daemon is disabled or unavailable");
+    try {
+      if (args.reply_to_msg_id) {
+        await sessionClient.ackMessage(args.reply_to_msg_id).catch(() => undefined);
+      }
+      const res = await sessionClient.sendMessage({
+        from_session_id: hubSessionId,
+        to_session_id: args.to_session_id,
+        kind: args.kind ?? "reply",
+        body: args.message,
+        reply_to_msg_id: args.reply_to_msg_id ?? null,
+      });
+      return json(res);
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+);
+
+server.registerTool(
+  "parent_message",
+  {
+    title: "Send a message to this session's parent",
+    description:
+      "When running inside a spawned subagent or nested sub-orchestrator, send a structured " +
+      "update, question, blocker, or result back to the parent session.",
+    inputSchema: {
+      kind: z.enum(["progress", "question", "blocker", "result"]).default("progress"),
+      message: z.string().min(1),
+      wait_for_reply: z.boolean().optional(),
+      timeout_s: z.number().int().min(1).max(1800).optional(),
+    },
+  },
+  async (args) => {
+    if (!sessionClient) return fail("session registry daemon is disabled or unavailable");
+    if (!config.parentSessionId) return fail("this hub is a top-level session and has no parent_session_id");
+    try {
+      const sent = await sessionClient.sendMessage({
+        from_session_id: hubSessionId,
+        to_session_id: config.parentSessionId,
+        kind: args.kind,
+        body: args.message,
+      });
+      if (!args.wait_for_reply) {
+        return json({ ok: true, msg_id: sent.message.msg_id, to_session_id: config.parentSessionId, delivered: sent.delivered });
+      }
+      const waited = await sessionClient.waitForReply(sent.message.msg_id, args.timeout_s ?? 120);
+      return json({
+        ok: true,
+        msg_id: sent.message.msg_id,
+        to_session_id: config.parentSessionId,
+        delivered: sent.delivered,
+        timed_out: waited.timed_out,
+        reply: waited.reply,
+      });
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+);
+
+server.registerResource(
+  "session_tree_resource",
+  "agent-hub://sessions/tree",
+  { title: "Current session hierarchy tree", mimeType: "application/json" },
+  async (uri) => {
+    const data = sessionClient
+      ? await sessionClient.getTree(hubSessionId).catch((e) => ({ error: String(e) }))
+      : { error: "session registry daemon disabled" };
+    return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(data, null, 2) }] };
+  },
+);
+
+server.registerResource(
+  "session_inbox_resource",
+  "agent-hub://sessions/inbox",
+  { title: "Unread messages for this session", mimeType: "application/json" },
+  async (uri) => {
+    const data = sessionClient
+      ? await sessionClient.getInbox(hubSessionId, true).catch((e) => ({ error: String(e) }))
+      : { error: "session registry daemon disabled" };
+    return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(data, null, 2) }] };
+  },
+);
+
+// ---------------------------------------------------------------------------
+
+/** Connect to (or auto-start) the singleton cross-CLI SessionDaemon. */
+async function startSessionClient(): Promise<SessionClient | null> {
+  if (config.daemonUrl && config.daemonToken) {
+    return new SessionClient(config.daemonUrl, config.daemonToken);
+  }
+  if (!config.daemonPort || config.daemonPort <= 0) return null;
+  try {
+    return await ensureDaemon({
+      port: config.daemonPort,
+      dbPath: config.sessionsDbPath!,
+      tokenFile: config.daemonTokenFile!,
+    });
+  } catch (e) {
+    console.error("[agent-hub] session daemon unavailable:", e instanceof Error ? e.message : String(e));
+    return null;
+  }
+}
 
 /** Bind the event bus, walking a few ports if the preferred one is taken. */
 async function startBus(): Promise<EventBus | null> {
@@ -1723,11 +1967,35 @@ async function main() {
   bus = await startBus();
   registry.setBus(bus);
 
+  sessionClient = await startSessionClient();
+  if (sessionClient) {
+    await sessionClient
+      .registerSession({
+        session_id: hubSessionId,
+        parent_session_id: config.parentSessionId ?? null,
+        cli_type: config.clientCli ?? (config.hubDepth > 0 ? "nested-hub" : "mcp-client"),
+        cwd: process.cwd(),
+        status: "active",
+        hub_pid: process.pid,
+        host: os.hostname(),
+        channel_type: bus ? "ws_monitor" : "mcp_poll",
+        channel_endpoint: bus ? { events_url: bus.address } : null,
+      })
+      .catch((e) => console.error("[agent-hub] session registration failed:", e));
+    registry.setSessionContext(sessionClient, hubSessionId);
+  }
+
   // stdin close, stdin end and the transport's onclose all fire for one disconnect.
   let stopping: Promise<void> | undefined;
   const shutdown = () =>
     (stopping ??= (async () => {
       await registry.shutdown().catch(() => undefined);
+      if (sessionClient) {
+        await Promise.race([
+          sessionClient.updateSession(hubSessionId, { status: "stopped" }).catch(() => undefined),
+          new Promise((r) => setTimeout(r, 300)),
+        ]);
+      }
       await Promise.race([bus?.stop().catch(() => undefined), new Promise((r) => setTimeout(r, 300))]);
       process.exit(0);
     })());

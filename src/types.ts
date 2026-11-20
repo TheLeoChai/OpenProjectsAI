@@ -104,4 +104,24 @@ export interface HubConfig {
   stopTimeoutMs?: number;
   /** Largest file message_file / prompt_file will send. Default 256 KiB. */
   messageFileMaxBytes?: number;
+  /** Archive root (e.g. example\example) for offloaded runs and worktrees. */
+  archiveDir?: string;
+  /** Offload stopped runs/worktrees to archiveDir on agent_stop / hub shutdown. */
+  archiveOnStop?: boolean;
+  /** Port for the singleton cross-CLI SessionDaemon. 0 disables it. */
+  daemonPort?: number;
+  /** Explicit daemon URL (set by a parent hub for nested hubs / uplink servers). */
+  daemonUrl?: string;
+  /** Explicit daemon bearer token (set by a parent hub for nested hubs / uplink servers). */
+  daemonToken?: string;
+  /** SQLite path for the cross-CLI session registry. */
+  sessionsDbPath?: string;
+  /** Token file path for the singleton daemon. */
+  daemonTokenFile?: string;
+  /** Calling CLI identifier (e.g. claude-code, codex, antigravity, cursor, opencode). */
+  clientCli?: string;
+  /** Parent session id when this hub runs inside a spawned subagent. */
+  parentSessionId?: string;
+  /** Pre-assigned session id for this hub process in the session registry. */
+  selfSessionId?: string;
 }

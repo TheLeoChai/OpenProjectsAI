@@ -1,9 +1,11 @@
 import path from "node:path";
+import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { AgentRun, type StartOptions } from "./agent-run.js";
-import { hubMcpServer, orchestrationRefusal } from "./nesting.js";
+import { hubMcpServer, orchestrationRefusal, uplinkMcpServer, type SessionLinkEnv } from "./nesting.js";
 import { publishTurnEnd } from "./hooks.js";
 import type { EventBus } from "./events.js";
+import type { SessionClient } from "./session-client.js";
 import { AgentStore, type AgentRecord } from "./store.js";
 import { ClaimStore, TurnGate } from "./claims.js";
 import { AdapterOwners, type RecoveryOutcome } from "./adapter-owners.js";
@@ -64,6 +66,8 @@ export class AgentRegistry {
   readonly store: AgentStore;
   readonly claims: ClaimStore;
   readonly owners: AdapterOwners;
+  private sessionClient: SessionClient | null = null;
+  private parentSessionId: string | null = null;
 
   constructor(
     private config: HubConfig,
@@ -72,6 +76,11 @@ export class AgentRegistry {
     this.store = new AgentStore(path.join(config.stateDir, "agents.json"));
     this.claims = new ClaimStore(path.join(config.stateDir, "claims"));
     this.owners = new AdapterOwners(config.stateDir);
+  }
+
+  setSessionContext(client: SessionClient | null, parentSessionId: string | null): void {
+    this.sessionClient = client;
+    this.parentSessionId = parentSessionId;
   }
 
   /**
@@ -225,11 +234,25 @@ export class AgentRegistry {
     // the mcpServers list is built rather than being minted inside the run.
     const id = opts.id ?? randomUUID();
 
+    const sessionLink: SessionLinkEnv | undefined =
+      !opts.ephemeral && this.sessionClient && this.parentSessionId
+        ? {
+            daemonUrl: this.sessionClient.url,
+            daemonToken: this.sessionClient.authToken,
+            parentSessionId: this.parentSessionId,
+            selfSessionId: id,
+            clientCli: `acp-${key}`,
+          }
+        : undefined;
+
     let mcpServers = opts.mcpServers;
     if (opts.orchestration) {
       const refusal = orchestrationRefusal(this.config, permissionMode);
       if (refusal) throw new Error(`orchestration not available: ${refusal}`);
-      mcpServers = [...(opts.mcpServers ?? []), hubMcpServer(this.config, id)];
+      mcpServers = [...(mcpServers ?? []), hubMcpServer(this.config, id, sessionLink)];
+    }
+    if (sessionLink) {
+      mcpServers = [...(mcpServers ?? []), uplinkMcpServer(sessionLink)];
     }
 
     let cwd = opts.cwd ?? process.cwd();
@@ -284,6 +307,7 @@ export class AgentRegistry {
         updated_at: new Date().toISOString(),
         turns: run.totalTurns,
         run_id: opts.runId,
+        ...(this.parentSessionId ? { parent_session_id: this.parentSessionId } : {}),
       });
     };
 
@@ -326,6 +350,27 @@ export class AgentRegistry {
 
     this.agents.set(run.id, run);
     persist();
+    if (sessionLink && this.sessionClient) {
+      void this.sessionClient
+        .registerSession({
+          session_id: run.id,
+          parent_session_id: sessionLink.parentSessionId,
+          cli_type: `acp-${run.provider}`,
+          provider: run.provider,
+          model: run.model ?? null,
+          provider_session_id: run.sessionId || null,
+          agent_id: run.id,
+          name: run.name ?? null,
+          run_id: run.runId ?? null,
+          cwd: run.cwd,
+          worktree_path: run.worktree?.path ?? null,
+          status: "active",
+          hub_pid: process.pid,
+          host: os.hostname(),
+          channel_type: "mcp_poll",
+        })
+        .catch(() => undefined);
+    }
     return run;
   }
 
@@ -338,12 +383,18 @@ export class AgentRegistry {
     await run.stop();
     this.agents.delete(run.id);
     this.store.markStopped(run.id);
+    if (this.sessionClient) {
+      void this.sessionClient.updateSession(run.id, { status: "stopped" }).catch(() => undefined);
+    }
     return run.worktree ? { worktree: await releaseWorktree(run.worktree) } : {};
   }
 
   /** Retire an agent that is only on disk — lost in a restart, so there is no process to stop. */
   async retire(record: AgentRecord): Promise<{ worktree?: WorktreeRelease }> {
     this.store.markStopped(record.agent_id);
+    if (this.sessionClient) {
+      void this.sessionClient.updateSession(record.agent_id, { status: "stopped" }).catch(() => undefined);
+    }
     return record.worktree ? { worktree: await releaseWorktree(record.worktree) } : {};
   }
 

@@ -5,9 +5,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startupUpdate } from "./self-update.js";
 
-const update = await startupUpdate(path.dirname(fileURLToPath(import.meta.url)));
-try {
-  await import("./hub.js");
-} finally {
-  update.loaded();
+const isUplink = process.env.AGENT_HUB_MODE === "uplink";
+if (isUplink) {
+  await import("./uplink.js");
+} else {
+  const update = await startupUpdate(path.dirname(fileURLToPath(import.meta.url)));
+  try {
+    await import("./hub.js");
+  } finally {
+    update.loaded();
+  }
 }
