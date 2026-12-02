@@ -48,11 +48,13 @@ it makes a real back-and-forth possible instead of a one-shot review.
   - [Tool allowlists](#tool-allowlists)
   - [Agent definitions](#agent-definitions)
   - [Resuming a run](#resuming-a-run)
+- [Cross-CLI sessions and subagent messaging](#cross-cli-sessions-and-subagent-messaging)
 - [Using it: debating a decision](#using-it-debating-a-decision)
 - [Using it: long jobs and being woken](#using-it-long-jobs-and-being-woken)
 - [The debate method](#the-debate-method)
   - [What to put in AGENTS.md](#what-to-put-in-agentsmd)
 - [Configuration](#configuration)
+- [Maintenance scripts](#maintenance-scripts)
 - [Tests](#tests)
 - [Troubleshooting](#troubleshooting)
 - [Limits and known gaps](#limits-and-known-gaps)
@@ -553,6 +555,15 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 
 ## Tool reference
 
+The server also sends short `instructions` to the client on connect. Which tool for which job:
+
+- To talk to a model or get a second opinion, use `agent_ask`.
+- To hand off real work, use `agent_dispatch` (returns at once), then `agent_wait` for the reply.
+- To follow up, use `agent_send`. To list agents, use `agent_status`. When done, `agent_stop`.
+- Everything else (`agent_resume`, `agent_events`, `agent_wake`, `agent_permission`, `agent_release_claim`, `agent_models`, `agent_auth`, `agent_update`, `hub_version`, `agent_types`, `session_*`) is situational.
+
+For a second Claude account, define an extra provider (for example `example` with `CLAUDE_CONFIG_DIR` pointing at the second profile) in `~/.agent-hub/config.json`, see [Any other ACP agent](#any-other-acp-agent), and pass `provider: "example"`.
+
 | Tool | Purpose |
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
@@ -571,6 +582,11 @@ March and pins an Agent SDK several minor versions back, so it advertises a stal
 | `agent_events` | Event-bus address plus the exact wake-up invocations (Claude Code). |
 | `agent_wake` | Register an orchestrator that accepts inbound messages, so finished turns are pushed to it (OpenCode). |
 | `agent_update` | Check for, or install, newer provider adapters — which is what makes new models visible. |
+| `session_tree` | The cross-CLI parent/child session hierarchy for this session or a given `session_id`. See [Cross-CLI sessions](#cross-cli-sessions-and-subagent-messaging). |
+| `session_list` | Query the cross-CLI session registry by `status`, `cli_type`, `root_only`, `parent_session_id` or `run_id`. |
+| `session_inbox` | Read messages routed to this session (progress, questions, blockers, results). `ack: true` marks them read. |
+| `child_reply` | Answer a subagent that sent `parent_message` (waking it), or send an instruction to a child session. |
+| `parent_message` | From inside a spawned subagent: send progress, a question, a blocker or a result to the parent session; `wait_for_reply` blocks for the answer. |
 | `hub_version` | The build this hub is running (version, commit, build time), whether it is stale, and what the startup self-update did — see [Running the newest build](#running-the-newest-build). |
 
 ### `agent_ask`
@@ -953,6 +969,31 @@ The parser handles the subset of YAML agent files use (`key: value`, quoted stri
 
 ---
 
+## Cross-CLI sessions and subagent messaging
+
+A small local daemon (`SessionDaemon`) keeps a registry of sessions across every CLI that connects a hub: Claude Code, Codex, Antigravity, Cursor, OpenCode, and the ACP subagents the hub spawns. It stores a parent/child tree and a message inbox per session in SQLite, so a subagent can report back to whoever started it.
+
+- The first hub to start launches the daemon if none is running. It listens on `127.0.0.1:8786` by default and keeps its database at `~/.agent-hub/sessions.db` and a bearer token at `~/.agent-hub/daemon.token`.
+- Set `AGENT_HUB_DAEMON_PORT=0` to turn it off. The `session_*`, `child_reply` and `parent_message` tools then return "session registry daemon is disabled or unavailable".
+- Each hub tags itself with `AGENT_HUB_CLIENT_CLI` (`claude-code`, `codex`, and so on). `scripts/sync-cli-configs.mjs` sets that for every installed CLI, see [Maintenance scripts](#maintenance-scripts).
+- A sub-orchestrator (an agent dispatched with `orchestration: true`) gets `AGENT_HUB_DAEMON_URL`, `AGENT_HUB_DAEMON_TOKEN`, `AGENT_HUB_PARENT_SESSION_ID` and `AGENT_HUB_SELF_SESSION_ID` from its parent hub, so `parent_message` knows where to send.
+
+Tools:
+
+| Tool | Use |
+|---|---|
+| `session_tree` | Ancestors, siblings and descendants of this session or a `session_id`. |
+| `session_list` | Filter sessions by `status` (active, idle, awaiting_reply, stopped, archived), `cli_type`, `root_only`, `parent_session_id`, `run_id`, `limit`. |
+| `session_inbox` | Messages sent to this session. `unread_only` defaults to true; `ack: true` marks the returned ones read. |
+| `child_reply` | `to_session_id` plus `message`; set `reply_to_msg_id` to wake a child that is waiting; `kind` is `reply`, `steer` or `progress`. |
+| `parent_message` | Only in a subagent. `kind` is `progress`, `question`, `blocker` or `result`; `wait_for_reply` blocks up to `timeout_s` (default 120) for a `child_reply`. |
+
+Two MCP resources expose the same data read-only: `agent-hub://sessions/tree` (this session's hierarchy) and `agent-hub://sessions/inbox` (unread messages).
+
+For a worker you started with `agent_dispatch`, `agent_wait` and `agent_send` already cover the conversation. The session tools matter when the child is a different CLI's own session, or when a nested subagent needs to ask its parent something while it runs.
+
+---
+
 ## Using it: debating a decision
 
 **Open with a position, not a question.** A question gets a survey of options; a position gets a
@@ -1221,9 +1262,40 @@ default `500`. Windows skips the polite close and kills the tree straight away),
 `AGENT_HUB_MESSAGE_FILE_MAX_BYTES` (`messageFileMaxBytes`: the largest `message_file` /
 `prompt_file`; default `262144`).
 
+Session daemon and archive settings (each also readable from `config.json` as `daemonPort`,
+`sessionsDbPath`, `daemonTokenFile`, `clientCli`, `archiveDir`, `archiveOnStop`):
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_HUB_DAEMON_PORT` | Port of the session daemon this hub starts or joins. Default `8786`; `0` disables it. |
+| `AGENT_HUB_DAEMON_HOST` | Bind address when the standalone daemon starts (`dist/daemon-entry.js`). Default `127.0.0.1`. |
+| `AGENT_HUB_DAEMON_URL`, `AGENT_HUB_DAEMON_TOKEN` | Join an already-running daemon instead of starting one. Set by a parent hub for its sub-orchestrators. |
+| `AGENT_HUB_DAEMON_TOKEN_FILE` | Where the daemon's bearer token lives. Default `~/.agent-hub/daemon.token`. |
+| `AGENT_HUB_SESSIONS_DB` | SQLite file for the registry. Default `~/.agent-hub/sessions.db`. |
+| `AGENT_HUB_CLIENT_CLI` | Which CLI this hub serves (`claude-code`, `codex`, `antigravity`, `cursor`, `opencode`). |
+| `AGENT_HUB_SELF_SESSION_ID`, `AGENT_HUB_PARENT_SESSION_ID` | This hub's session id and its parent's. Set by a parent hub; do not set by hand. |
+| `AGENT_HUB_ARCHIVE_DIR` | Archive location for finished runs and worktrees. |
+| `AGENT_HUB_ARCHIVE_ON_STOP` | `1` runs `scripts/migrate-runs.mjs` for an agent as soon as `agent_stop` retires it. Needs `AGENT_HUB_ARCHIVE_DIR`. |
+| `AGENT_HUB_TEST_CONCURRENCY` | How many test files `npm test` runs at once. Default is the core count, capped at 4. |
+
+`AGENT_HUB_AGENT_ID`, `AGENT_HUB_TURN_INDEX` and `AGENT_HUB_STOP_REASON` are set by the hub for
+`onTurnEnd` hook commands; read them, do not set them.
+
 `AGENT_HUB_DEPTH` is set by the hub itself when it spawns a copy inside a sub-orchestrator's
 session, and is not something to set by hand: a hub that sees it stays in the state directory its
 parent gave it and leaves the event bus, the update check and the self-update to the top-level hub.
+
+---
+
+## Maintenance scripts
+
+Three scripts in `scripts/`. None run automatically except where stated.
+
+| Script | What it does |
+|---|---|
+| `node scripts/sync-cli-configs.mjs [--apply]` | Dry run by default. Edits the MCP config of Claude Code, Codex, Antigravity, Cursor and OpenCode (and `~/.agent-hub/config.json`) so each sets `AGENT_HUB_CLIENT_CLI` and points at this checkout's `dist/index.js`. Writes a timestamped `.bak-` copy of every file it changes. |
+| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive drive. Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--clean-worktree-age-days` (30), `--run-age-days` (7), `--prune-clean-worktrees`, `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, and only deletes a worktree with no commits beyond its base and a clean tree. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
+| `pwsh scripts/register-nightly-task.ps1` | Windows only. Registers a daily Task Scheduler job (`AgentHub-Nightly-Archive`, 03:30, parameters `-Time`, `-ArchiveDir`) that runs `migrate-runs.mjs --apply`. |
 
 ---
 
