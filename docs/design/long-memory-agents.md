@@ -7,8 +7,10 @@ called agent_send 188 times, agent_wait 64, agent_dispatch 51, agent_status 16, 
 the other 17 tools never.
 
 The rulings settle most of what the first draft left open. Where this revision still disagrees
-with the plan it says so in place. Spots the separate verifier is checking are marked UNVERIFIED
-and left as they are until its results arrive.
+with the plan it says so in place. The CLI and cloud facts the design rests on were checked by a
+separate verifier the same day; its report is `docs/design/verification-2026-12-02.md` (source
+notes in `verification-2026-12-02-notes/`), and the last section of this document lists what it
+confirmed, what it broke, and what is still open with the test that settles each.
 
 ## 1. The target system
 
@@ -111,7 +113,8 @@ example rejected the 90% top-3 gate: routing should use the agent already workin
 projects must be stored and new ones actively distinguished from existing ones, and a request to
 an agent the calling session manages must not be duplicated into a copy while it is busy unless
 the MCP call asks for it. So routing is a set of ordered rules the hub applies deterministically
-and explains. Lexical search survives only as a tiebreaker inside a project.
+and explains. Lexical search (SQLite FTS5 with bm25, confirmed working in node:sqlite on this
+machine) survives only as a tiebreaker inside a project.
 
 ### The project registry
 
@@ -201,10 +204,21 @@ points are where memory is enforced.
 | Path | At turn end | Compaction | Injection at wake |
 |---|---|---|---|
 | Hub-spawned ACP agents (Claude, example, Codex, Antigravity, Cursor, any ACP command) | A memory worker (cheap model, Sonnet by default, provider configurable) reads the turn's prompt, reply and tool summaries and rewrites the high and mid rows under their caps. The agent may also write them directly through new uplink tools `memory_update(tier, content)` and `memory_read()`, and templates instruct it to; but the worker runs whether or not it did. The turn is appended to `turns` with its token count. | When the low tier's token count passes the cap, the hub folds the oldest turns into high and mid (same worker), moves `compacted_through`, and replaces the provider session: it starts a fresh session on the same harness from opinion document, template, high, mid and the turns still in the low tier, retires the old provider session, and keeps the agent id. This is forced compaction that behaves identically on every provider because it never relies on the provider's own compaction. | The same renderer for every provider: opinion core tier, then the template, then high, then mid, then low cut to fit, in that order, as the `context` prefix the hub already supports. Only the delivery differs (ACP prompt, CLI resume prompt, cloud push). |
-| Interactive Claude sessions (either account) registered by hooks | Stop hook posts the turn's transcript delta to the daemon; the worker updates tiers for the session's agent row. | Claude compacts on its own; the PreCompact hook (example already runs one that archives the transcript) posts the transcript to the daemon first, so the fold into high and mid happens from the full text, and the hub's low tier is rebuilt from its own `turns`, not from Claude's summary. UNVERIFIED: that PreCompact delivers the transcript path in time and that a Stop hook sees the full turn; the verifier is checking hook and compaction support per CLI. | On resume with `claude --bg --resume`, the message carries high and mid as a prefix, because the provider session already holds its own low tier. |
-| Interactive Codex sessions | `notify` on turn completion (UNVERIFIED on 0.165.0) posts to the daemon; else the daemon reads the rollout file at the next registration scan. | Codex's own compaction is opaque; the hub keeps its own low tier from rollouts and compacts into tiers on its own schedule. | `codex exec resume <id> "<prefix + message>"`. |
-| Interactive Antigravity sessions | UNVERIFIED; until probed, Antigravity is enforced only on the hub-spawned path. | same | same |
+| Interactive Claude sessions (either account) registered by hooks | Stop hook (confirmed: it receives `transcript_path` and `last_assistant_message`) posts the turn to the daemon; the worker updates tiers for the session's agent row. | Steered native compaction. The PreCompact hook's stdout becomes the compaction instructions (confirmed, 10,000-character cap), so the hub returns the high and mid tiers plus "fold the rest into this shape"; `SessionStart` with the `compact` matcher re-injects the tiers afterwards as `additionalContext` (confirmed). The window is set per session with `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (100,000 or more, confirmed) to the low-tier cap. example's existing PreCompact archive hook keeps running first. | `SessionStart` `additionalContext` carries high and mid on `startup`, `resume` and `compact`, so the provider session's own history is the low tier. |
+| Interactive Codex sessions | `notify` on `agent-turn-complete` (confirmed in the config docs) posts thread id, cwd and last message to the daemon; Codex hooks (confirmed, on by default; `Stop` and `SessionStart` exist) are the second channel; the rollout file is read at the next scan if both fail. | Approximated native compaction. `compact_prompt` (confirmed) carries a standing instruction to fold into the three tiers; `model_auto_compact_token_limit` (confirmed, settable with `-c`) is set to the low-tier cap; `SessionStart` with `source: "compact"` re-injects the tiers (confirmed). `PreCompact` can only block, not steer, so the hub does not rely on it. | `SessionStart` `additionalContext` (confirmed) on startup, resume and compact; `codex exec resume <id> "<message>"` for the wake itself. |
+| Interactive Gemini CLI sessions | `AfterAgent` hook (the Stop equivalent; confirmed) posts the turn; `SessionStart` `additionalContext` is confirmed. | Hub-owned compaction. `PreCompress` is advisory only and there is no custom compaction prompt (confirmed), so the hub cannot steer Gemini's summary. The hub sets `model.compressionThreshold` high to delay Gemini's own compression, tracks tokens itself, and at its own cap folds the oldest turns into the tiers and resumes a fresh session (`gemini --resume <id>` exists) with the tiers injected at `SessionStart`. | `SessionStart` `additionalContext`. |
+| Interactive Antigravity sessions | `Stop` hook (confirmed in the docs; a forum report says Stop hooks did not fire on one IDE build, so reliability on the CLI is UNVERIFIED) posts the turn; the scan of its conversation store is the backstop. | Hub-owned compaction. No compaction hook and no documented threshold (confirmed); only a manual `/compact <message>`, which works headless with `-p`. The hub tracks tokens, and at its own cap either runs `agy -c -p "/compact <tiers instruction>"` or starts a fresh conversation from the tiers; until the auto-compaction clamp is verified the Antigravity low-tier cap starts at 200k, not 300k. | `SessionStart` `injectSteps` with a `systemMessage` (confirmed; there is no `additionalContext` field here); resume by `agy --conversation <id>`. |
 | Cloud sessions (section 6) | The cloud session calls `memory_update` over the tunnel; the hub's worker also runs on whatever the session reports through `parent_message`. | Cloud sessions are short-lived per task; compaction is a new cloud session from tiers. | The dispatch message carries the tiers. |
+
+Who owns compaction, provider by provider, after verification:
+
+| Provider | Native compaction steerable by the hub? | Owner | Mechanism |
+|---|---|---|---|
+| Claude Code | Yes: PreCompact stdout steers the summary, window settable | Claude, steered by the hub | PreCompact hook plus SessionStart(compact) re-injection |
+| Codex | Partly: standing `compact_prompt`, threshold settable, no per-event steering | Codex, with the hub's standing prompt | `compact_prompt` plus SessionStart(compact) |
+| Gemini CLI | No: PreCompress is advisory | Hub | delay native compression, fold at the hub's cap, resume with tiers injected |
+| Antigravity | No: manual `/compact` only, threshold undocumented | Hub | same, with a lower starting cap |
+| Any hub-spawned ACP agent | Not needed | Hub | session replacement at the cap (the path above) |
 
 Memory discipline is a metric: the share of turns after which the high or mid tier changed. A
 template whose agents show low discipline gets its memory instruction strengthened by the nightly
@@ -295,15 +309,17 @@ registry.ts and is its own milestone.
 
 ### What each harness supports today
 
-Checked on this machine on 2 December 2026 (Claude Code 2.1.334, Codex CLI 0.165.0; the
-Antigravity CLI was not on PATH in the shell used). Rows marked UNVERIFIED are with the verifier.
+Checked on this machine on 2 December 2026 (Claude Code 2.1.334, Codex CLI 0.165.0, Node
+24.11.1; Gemini CLI and Antigravity are not installed here, so their rows are from their docs).
+Sources and test transcripts are in `verification-2026-12-02.md`.
 
-| Harness | Cold start | Resume an idle session with a message | Reach a running session | Hooks the hub can use |
+| Harness | Cold start | Session stopped: resume with a message | Session process alive and idle | Hooks the hub can use |
 |---|---|---|---|---|
-| Claude Code, either account | `claude --bg -p "<prompt>"` with `CLAUDE_CONFIG_DIR` for example; or ACP (exists) | `claude --bg --resume <id> -p "<msg>"` continues under the same id, or starts a copy and says so if already running (UNVERIFIED on an idle interactive session); `--fork-session` for a copy | No inbound channel to an interactive turn; outward websocket only | SessionStart, Stop, UserPromptSubmit, PreCompact; a Stop hook can return a block decision with a reason that continues the session (UNVERIFIED field names) |
-| Claude cloud | `claude --cloud "<description>"` | `claude -p "<msg>" --cloud session_<id>` (verified 18 Nov on both accounts) | same | none from the hub; the tunnel replaces them |
-| Codex | `codex exec`; or ACP (exists) | `codex exec resume <id> "<prompt>"`; `codex fork` | `codex queue` (UNVERIFIED that it wakes an idle session); ACP steer for hub-spawned | `notify` on turn completion (UNVERIFIED on 0.165.0) |
-| Antigravity | `agy acp` (exists) | ACP session/load (UNVERIFIED) | ACP steer for hub-spawned | UNVERIFIED |
+| Claude Code, either account | `claude --bg -p "<prompt>"` with `CLAUDE_CONFIG_DIR` for example (needs a trusted workspace; refused otherwise); or ACP (exists) | `claude --bg --resume <id> "<msg>"`: confirmed by test to continue under the same id with history kept. `--fork-session` for a copy. | Never `--bg --resume`: confirmed by test that it starts a duplicate session when the original is still running, which is exactly the copy example's example forbids. Use cross-session messaging instead: every session binds an inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, named pipe on Windows); a message to an idle session starts a new turn (confirmed by test). An `asyncRewake` hook exiting 2 also wakes an idle session (confirmed in docs). | SessionStart (`additionalContext`, matchers startup, resume, clear, compact, fork), Stop (block with reason continues the session: confirmed by test, `stop_hook_active` guards loops), PreCompact (stdout steers the summary), PostCompact, UserPromptSubmit |
+| Claude cloud | `claude --cloud "<description>"` | `claude -p "<msg>" --cloud session_<id>` (verified 18 Nov on both accounts) | same | none from the hub; the tunnel replaces them (section on cloud) |
+| Codex | `codex exec`; or ACP (exists) | `codex exec resume <id> "<prompt>"` (confirmed); `codex fork` (confirmed); `codex queue --thread <id> --message "<msg>" --resume` resumes a thread that is not loaded (confirmed in docs; needs the local app-server daemon) | `codex queue` queues for a loaded thread and a queued item starts when the thread is idle (from the source PR; that an already-idle thread wakes at once is UNVERIFIED); ACP steer for hub-spawned; app-server `turn/start` and `turn/steer` | `notify` on `agent-turn-complete` (confirmed), hooks on by default with SessionStart, Stop (block continues with reason), PreCompact (block only), PostCompact, SessionEnd (confirmed) |
+| Gemini CLI | `gemini -p` | `gemini --resume <id>` (confirmed in docs) | none documented | SessionStart (`additionalContext`), AfterAgent (deny with reason, the Stop equivalent), PreCompress (advisory only) |
+| Antigravity | `agy -p`; `agy acp` (exists) | `agy --conversation <id>` (confirmed in docs; there is no `--resume` flag); ACP session/load UNVERIFIED (settle by installing `agy` and reading the adapter's `initialize` capabilities) | ACP steer for hub-spawned only | SessionStart (`injectSteps`), Stop (`continue` with reason); no compaction hook; reliability on the CLI UNVERIFIED |
 
 ### Registration of every session
 
@@ -327,13 +343,35 @@ harness whose check failed and name the fix.
 
 ### Delivery without timers
 
-When a message is enqueued the daemon tries, in order: a live channel (ACP steer for a daemon-hosted
-agent, websocket if the session is monitoring, the tunnel for a cloud session); the harness resume
-command if the session is idle (`claude --bg --resume`, `codex exec resume`), run detached with
-the message and the memory prefix as the prompt; otherwise the inbox, drained by the recipient's
-Stop hook, which asks the daemon once for unread messages and, if there are any, returns a block
-decision whose reason is the message so the session continues. No polling anywhere. Each delivery
-records `delivered_by`.
+The daemon first decides whether the recipient's process is alive, from its registration
+(hook-reported pid, `claude agents --json`, the Codex app-server listing) and the process table.
+That check exists because the verifier showed the two cases need different commands, and the wrong
+one duplicates an agent.
+
+Process alive and idle: a live channel. For a daemon-hosted ACP agent, steer or a new turn. For an
+interactive Claude session, a message on its inbox socket, whose path and token the SessionStart
+hook reported at registration; the session starts a new turn with it. For Codex, `codex queue`
+on the loaded thread. For a cloud session, the tunnel or the provider's push command.
+
+Process alive and busy: the inbox, drained by the recipient's Stop hook, which asks the daemon
+once for unread messages and, if there are any, returns a block decision whose reason is the
+message so the session continues (confirmed by test on Claude; Codex and Antigravity Stop hooks
+have the same shape in their docs).
+
+Process stopped: the harness resume command, run detached with the memory prefix and the message
+as the prompt: `claude --bg --resume <id>` in a trusted workspace, `codex exec resume <id>` or
+`codex queue --resume`, `gemini --resume <id>`, `agy --conversation <id>`.
+
+Never: `claude --bg --resume` on a session that is running. If the liveness check is uncertain
+the daemon uses the inbox and the Stop-hook drain, which cannot duplicate anything.
+
+No polling anywhere. Each delivery records `delivered_by`.
+
+Two caveats from the verification: a receiving Claude session in bypass-permissions mode holds
+cross-session messages for approval unless the sender is also bypassing, so hub-spawned Claude
+agents and the daemon's sender identity are configured to match; and the inbox socket's wire
+format beyond the auth line is still UNVERIFIED, so M3 starts by settling it from the docs'
+inbox-socket section or a `--debug` log.
 
 ### Cloud: invoked and invoking back
 
@@ -345,13 +383,35 @@ hub's own MCP, which is better than either: the cloud session is a full particip
 | Piece | Design |
 |---|---|
 | Exposure | The daemon serves the hub's MCP over streamable HTTP on loopback; `cloudflared` runs as a Windows service with a named tunnel to a hostname example owns (say `hub.<domain>`), so nothing listens on the public internet from this machine. |
-| Authentication, edge | Cloudflare Access in front of the hostname, service-token policy: a remote caller must present `CF-Access-Client-Id` and `CF-Access-Client-Secret`; nothing without them reaches the daemon. UNVERIFIED by the verifier: MCP clients in Claude cloud, Codex cloud and Antigravity can send custom headers. |
+| Authentication, edge | Cloudflare Access in front of the hostname with a Service Auth policy: a remote caller must present `CF-Access-Client-Id` and `CF-Access-Client-Secret` (confirmed in Cloudflare's docs); nothing without them reaches the daemon. Which clients can send those headers is in the feasibility table below. For clients that can only do OAuth, Cloudflare's MCP portal with managed OAuth in front of the same tunnel is the second door. |
 | Authentication, hub | A second check inside the daemon: a hub bearer token per remote caller, from `remote_callers`, with label, expiry, allowed tools, allowed projects and a rate limit. Cloudflare proves the request came through Access; the hub token says which lane it is. |
 | Narrowed tool set | Remote callers see `parent_message`, `parent_inbox`, `memory_update`, `memory_read`, `agent_wake` (message an agent in an allowed project), `agent_status` (own run only), `agent_route` (allowed projects only). `agent_dispatch` and `agent_ask` are not offered remotely unless a caller's row allows them, and then only with `permission_mode: ask`. Every remote call is logged with caller, tool and project. |
-| Invoking a cloud agent | The hub creates the cloud session (`claude --cloud`, `codex cloud exec`; Antigravity UNVERIFIED) with a prompt that carries the memory prefix and the agent id, and pushes later messages with `claude -p "<msg>" --cloud session_<id>` or the provider's equivalent. |
+| Invoking a cloud agent | The hub creates the cloud session (`claude --cloud`, `codex cloud exec`, `agy --remote-agent --conversation=<id>`) with a prompt that carries the memory prefix and the agent id, and pushes later messages with `claude -p "<msg>" --cloud session_<id>` or the provider's equivalent. |
 | Invoking back | The cloud session calls `parent_message` or `agent_wake` over the tunnel; the daemon delivers to the local orchestrator by the same ladder as any message. Results arrive as a message plus a branch or PR. |
-| Forcing the MCP into cloud lanes | Each repository that cloud lanes work in carries a project-scoped `.mcp.json` (or the provider's equivalent) naming the hub's tunnel URL, with the Access and hub tokens taken from environment variables set in the cloud environment's settings, never committed. The dispatch prompt's first line tells the lane to confirm `session_whoami` answers before doing anything else; a lane that cannot reach the hub reports it and stops. UNVERIFIED: that Claude cloud honours `.mcp.json` or a `--mcp-config` on `--cloud`, and the Codex cloud and Antigravity equivalents. |
+| Forcing the MCP into cloud lanes | Each repository that cloud lanes work in carries a committed, project-scoped `.mcp.json` naming the hub's tunnel URL as an HTTP server with `headers` (confirmed: cloud sessions load the repo's `.mcp.json` in a single-repository session, and `.mcp.json` headers expand `${VAR}`). The Access and hub tokens come from the cloud environment, never the repo: preferably as network secrets, which Anthropic's proxy attaches for the listed host (whether one secret can carry both Access header rows is UNVERIFIED; if not, two secrets or `${CF_ID}`/`${CF_SECRET}` environment variables, readable by anyone using the environment, acceptable for personal use). The tunnel hostname is added to the environment's allowed domains, since a `.mcp.json` server is not a connector and does not bypass the allowlist. The dispatch prompt's first line tells the lane to confirm `session_whoami` answers before doing anything else; a lane that cannot reach the hub reports it and stops. Cloud threads started inside a claude.ai "project" get no `.mcp.json`, so lanes are always dispatched as single-repository sessions. |
+| Transport | Streamable HTTP with short request and response, not a long SSE stream: Cloudflare's proxy read timeout is 125 seconds (confirmed), so any stream the daemon does keep open sends a heartbeat well under 100 seconds, and the live cloudflared test is the first task of M7. |
 | Kill switch | A file the daemon checks before any remote delivery, and a `remote_callers` row can be disabled in one update. |
+
+Callback feasibility per provider, after verification:
+
+| Provider | Can the cloud agent reach the hub MCP? | Verdict | Fallback when it cannot |
+|---|---|---|---|
+| Claude Code cloud (`claude --cloud`) | Yes: repo `.mcp.json` HTTP server with custom headers, host allowlisted, secrets by network secret or environment variable | Feasible now | not needed |
+| claude.ai connector path | Connectors need Anthropic's infrastructure to reach the host on 443; custom request headers are a limited beta and Anthropic approves each header name, so `CF-Access-Client-*` is UNVERIFIED | Not relied on | use the `.mcp.json` path above |
+| Codex cloud tasks | MCP in cloud tasks is undocumented and a community report says a configured server was not exposed; the internet allowlist may be restricted to GET, HEAD and OPTIONS, which would block MCP POSTs | Unlikely; UNVERIFIED (settle in the Codex cloud environment settings or with OpenAI support) | GitHub webhook relay (below) |
+| ChatGPT custom connectors | OAuth or no-auth only in the documented modes; custom headers UNVERIFIED and probably absent | OAuth door only | Cloudflare MCP portal with managed OAuth in front of the tunnel; build only when a ChatGPT-side agent is wanted |
+| Codex CLI, local | `[mcp_servers.x]` with `url`, `bearer_token_env_var`, `http_headers`, `env_http_headers` (confirmed) | Feasible (and local lanes use stdio anyway) | not needed |
+| Antigravity Remote Agents (`agy --remote-agent --conversation=<id>`, CLI 1.4.12 or later) | Antigravity MCP supports remote Streamable HTTP servers with `headers` (confirmed in its docs); whether that holds on the Remote Agents surface, and its egress rules, are UNVERIFIED | Plausible; test first | GitHub webhook relay |
+| Gemini CLI | remote MCP with headers confirmed, but it is a local CLI, not a cloud agent | n/a | n/a |
+| Jules | fixed partner list with API-key auth; no custom server | Not usable | not pursued |
+
+The fallback relay for a provider that cannot call back: every cloud lane's result is a branch or
+PR, so a GitHub webhook (pull request opened or synchronised, issue comment, check run) is pointed
+at the daemon's `/notify` endpoint through the same tunnel and the same Access policy, with
+GitHub's HMAC signature checked inside the daemon. The daemon maps the branch to the agent row and
+delivers "your lane finished" as a message. That is a push, not a timer. Only if a provider offers
+neither MCP nor a PR does the hub fall back to one bounded status check per wake (`codex cloud
+status`), and it says so in the dispatch result.
 
 ## 7. The nightly orchestrator (dreaming) and self-tuning
 
@@ -514,13 +574,13 @@ projects between turns: it reads the registry each turn and keeps only its own t
 | Milestone | Builds | Acceptance test |
 |---|---|---|
 | M0 Rows, templates, opinions | `projects`, `templates`, `opinions`, `limits` tables with history; loader reads rows and renders files; opinion v0 by hand from the example-mode rules; export and `agent_admin(history, diff, show)` | A dispatch with `agent_type: reviewer` on Codex, Claude and Antigravity: each agent states three of example's rules when asked. `agent_admin(diff)` shows a hand edit with its history row. A template over the ceiling is refused with the limit named. |
-| M1 Memory tiers | `agent_memory` and `turns` rows; uplink `memory_update` and `memory_read`; memory worker at turn end; forced compaction by session replacement; renderer order | A Claude agent is told a fact in turn 2 and run past a 20k-token test cap; after forced compaction it still answers about the fact; the same test passes on Codex and Antigravity with the same tiers. A Codex copy of a busy Claude agent answers the question from its tiers. |
+| M1 Memory tiers | `agent_memory` and `turns` rows; uplink `memory_update` and `memory_read`; memory worker at turn end; compaction per the ownership table (Claude PreCompact steering and window, Codex `compact_prompt` and threshold, hub-owned for Gemini and Antigravity and for ACP agents); renderer order | A Claude agent is told a fact in turn 2 and run past a 20k-token test cap; after compaction it still answers about the fact, and the PreCompact hook's instructions are visible in the summary; the same test passes on Codex through `compact_prompt`, and on Antigravity through hub-owned session replacement. A Codex copy of a busy Claude agent answers the question from its tiers. |
 | M2 Projects and routing | project registry and resolution; rules R1 to R8; `agent_route`; `routing_decisions` | A worktree of a known repo resolves to the same project; an unknown repo returns `project_unknown`; a message to a busy agent the caller manages is queued, not copied; `copy: true` copies and says so. |
-| M3 One daemon and wake | bus folded into the daemon; hooks on both Claude accounts; registration scan; Stop-hook drain; resume delivery; doctor and sync extended | A Claude orchestrator dispatches a Codex agent and ends its turn with nothing waiting; when the agent finishes the orchestrator continues within 30 seconds. Doctor is green on both accounts and Codex. A session started with hooks disabled is still registered after the scan. |
+| M3 One daemon and wake | bus folded into the daemon; hooks on both Claude accounts, with SessionStart reporting the inbox socket and token; registration scan; liveness check; Stop-hook drain; inbox-socket delivery for live idle Claude sessions; resume delivery for stopped ones; `codex queue` and `notify`; doctor and sync extended (including workspace trust for project roots) | A Claude orchestrator dispatches a Codex agent and ends its turn with nothing waiting; when the agent finishes the orchestrator continues within 30 seconds. The same test with the orchestrator's process stopped resumes it under the same session id. A deliberate attempt to wake a running session never produces a second session id. Doctor is green on both accounts and Codex. A session started with hooks disabled is still registered after the scan. |
 | M4 Dreaming, applied | dream orchestrator and helpers; admission rules; `changes`; canary and rollback; report | Seven nights. Every change row has two episodes or a example correction; a seeded bad rule (worse rework on canary) is rolled back by the next run; a seeded duplicate template is reported as a merge candidate; the morning report reads in two minutes. |
 | M5 Self-tuning, split and merge | limits tuning; overlap; split and merge application; decay | A limit moves only within its floor and ceiling and only with a measured reason; a seeded two-job template is split after seven runs with a correct re-routing table. |
 | M6 Agent host and any-provider manager | adapters hosted by the daemon; pipeline restart; manager and orchestrator templates; Gemini or Codex manager | A dream run restarts the pipeline while an agent is mid-turn; the agent finishes and is moved to the new version at its next wake. A Gemini manager answers "status of two projects" from two orchestrators' tiers without either running. |
-| M7 Cloud | tunnel, Access, `remote_callers`, narrowed remote tools, `.mcp.json` in lane repos, cloud providers for Claude and Codex | A Claude cloud lane reports `session_whoami` over the tunnel, works, calls `parent_message`, and the local orchestrator wakes within 30 seconds. A request without the Access headers never reaches the daemon; a caller outside its project allowlist is refused and logged. |
+| M7 Cloud | live cloudflared test first (Streamable HTTP and heartbeat); tunnel, Access Service Auth, `remote_callers`, narrowed remote tools, `.mcp.json` in lane repos with network secrets; GitHub webhook relay with signature check; `claude-cloud` provider; `codex-cloud` on the relay; Antigravity Remote Agents after its header test | A Claude cloud lane reports `session_whoami` over the tunnel, works, calls `parent_message`, and the local orchestrator wakes within 30 seconds. A Codex cloud task that opens a PR wakes the orchestrator through the webhook relay with no status poll. A request without the Access headers never reaches the daemon; a webhook with a bad signature is dropped and logged; a caller outside its project allowlist is refused and logged. |
 
 The bootstrap audit runs beside M0 and M1 on example; M0 ships with the hand-made opinion v0.
 
@@ -537,25 +597,62 @@ Still open, each with the recommended answer first:
 1. Adapters move from the hub process to the daemon (agent host), which is the only way a restart
    leaves running agents alone. Recommended yes, as M6; until then the dream run restarts only
    hubs with no running turn.
-2. The first remote callers: Claude cloud lanes on example only (recommended), adding Codex cloud
-   when its MCP support is verified.
+2. The first remote callers: Claude cloud lanes on example only (recommended), since that is
+   the one cloud surface verified to load a remote MCP with headers; Codex cloud joins through the
+   webhook relay, and Antigravity Remote Agents after its header test.
 3. The tunnel hostname and Cloudflare Access setup need example's Cloudflare account; this is an action
    for him, not a design choice.
 
-## UNVERIFIED, with the verifier
+## Verification: what was confirmed, what changed, what is still open
 
-Left marked until its results arrive:
+Full report with quotes, URLs and test transcripts: `verification-2026-12-02.md`.
 
-- Claude Code Stop hook: a block decision with a reason continues the session; exact JSON fields.
-- `claude --bg --resume <id> -p "<msg>"` on an idle interactive session continues the same
-  conversation.
-- `codex queue` waking an idle session; `notify` on 0.165.0.
-- Antigravity: ACP session load or resume; any cloud or platform dispatch; hooks.
-- Node 22's bundled SQLite built with FTS5.
-- Per-CLI hook and compaction support (PreCompact transcript access on Claude; Codex and
-  Antigravity equivalents).
-- Cloud MCP feasibility: custom headers from Claude cloud, Codex cloud and Antigravity MCP clients;
-  `.mcp.json` or `--mcp-config` honoured by `claude --cloud`; Codex cloud MCP configuration.
+### Confirmed, and now relied on
+
+| Claim | Verdict | How |
+|---|---|---|
+| Claude Stop hook returning `{"decision":"block","reason":...}` continues the session with the reason as input; `stop_hook_active` guards loops | Confirmed | Live test: APPLE then PINEAPPLE on a throwaway session; hooks reference |
+| `claude --bg --resume <id> "<msg>"` on a stopped session continues under the same id with history | Confirmed | Live test |
+| Cross-session messaging wakes an idle Claude session into a new turn; each session exposes `CLAUDE_CODE_MESSAGING_SOCKET` and token | Confirmed | Live test and the cross-session messaging docs |
+| `asyncRewake` hooks wake an idle session on exit 2 | Confirmed | Hooks docs |
+| Claude PreCompact stdout steers the summary; SessionStart(compact) re-injects; `CLAUDE_CODE_AUTO_COMPACT_WINDOW` sets the window | Confirmed | Hooks, env-vars and model-config docs |
+| Codex `notify` on `agent-turn-complete`, hooks on by default (SessionStart, Stop block-continues, PreCompact block-only), `compact_prompt`, `model_auto_compact_token_limit`, `exec resume`, `fork`, `queue` exists | Confirmed | Codex docs at learn.chatgpt.com and local `--help` |
+| Antigravity resumes with `--conversation <id>`, runs in the cloud with `--remote-agent`, has SessionStart `injectSteps` and Stop hooks, manual `/compact <message>` only | Confirmed (docs only; `agy` not installed here) | antigravity.google docs |
+| Gemini CLI: SessionStart `additionalContext`, AfterAgent as Stop equivalent, PreCompress advisory, `compressionThreshold` | Confirmed (docs) | geminicli docs |
+| FTS5 in node:sqlite | Confirmed on Node 24.11.1 (SQLite 3.50.4) | Live script with bm25 and snippet |
+| Claude cloud loads the repo's `.mcp.json` HTTP servers with headers in a single-repository session; allowed domains and network secrets exist | Confirmed | cloud-environments and mcp docs |
+| Cloudflare Tunnel publishes a local service outbound-only; Access service tokens are two request headers under a Service Auth policy; MCP portals accept service tokens | Confirmed | Cloudflare docs |
+
+### What the results changed in this design
+
+- Waking a live idle Claude session uses the inbox socket (or an `asyncRewake` hook), never
+  `--bg --resume`, which the test showed starts a duplicate session. The daemon now checks
+  liveness first and falls back to the Stop-hook drain when unsure.
+- Compaction is owned per provider: steered native compaction on Claude, a standing prompt on
+  Codex, hub-owned session replacement on Gemini and Antigravity and on all ACP-spawned agents.
+  Antigravity's low-tier cap starts at 200k.
+- Cloud callbacks are designed per provider: Claude cloud through `.mcp.json`; Codex cloud and
+  anything else without MCP through a signed GitHub webhook relay; OAuth-only clients through
+  Cloudflare's MCP portal when wanted. The tunnel uses short Streamable HTTP exchanges because of
+  the 125-second proxy timeout.
+- `--bg` needs a trusted workspace, so doctor checks trust for every project root.
+
+### Still open, with the test that settles each
+
+| Item | Settles it |
+|---|---|
+| Inbox socket wire format after the auth line | The docs' inbox-socket section, or one `--debug` log of a SendMessage; first task of M3 |
+| `--bg --resume` on a session attached in a terminal (as opposed to a background one) | Run it against a throwaway attached session; the design never does it, so this only sharpens the liveness check |
+| `codex queue` waking an already-idle loaded thread at once | `codex queue` against a throwaway thread hosted by the app-server |
+| Codex `/compact <instructions>` | `codex` TUI `/help` |
+| Antigravity: ACP `session/load`, auto-compaction threshold or clamp, Stop-hook reliability on the CLI | Install `agy`; read `initialize` capabilities; settings schema or release notes; a Stop-hook test |
+| FTS5 on Node 22 (the package floor) | Run `scripts/fts5.mjs` from the verification notes under Node 22 |
+| `CF-Access-Client-*` approved as claude.ai connector header names | Try saving one in Organization settings, Connectors; not needed for the `.mcp.json` path |
+| One network secret carrying both Access header rows | Try it in Edit cloud environment, Network secrets; else two secrets or environment variables |
+| SSE through cloudflared and the heartbeat interval | Live cloudflared test; the design uses short Streamable HTTP so this only matters for streams |
+| Codex cloud MCP and POST through its allowlist | Codex cloud environment settings or OpenAI support; the relay covers the no case |
+| ChatGPT custom connector headers | Official docs; the portal OAuth door covers the no case |
+| Antigravity Remote Agents: headers and egress | Remote Agents docs or a test session |
 
 ## Appendix A: example's plan, verbatim (2 December 2026)
 
