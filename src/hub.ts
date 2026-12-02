@@ -35,7 +35,22 @@ let updateReport: UpdateReport | null = null;
 let orphanRecovery: RecoveryOutcome | null = null;
 const registry = new AgentRegistry(config);
 
-const server = new McpServer({ name: "mcp-agent-hub", version: HUB_VERSION });
+const HUB_INSTRUCTIONS = [
+  "agent-hub runs other AI agents (Codex, Claude, Antigravity, Cursor, Gemini) as background sessions you can talk to.",
+  "Pick the tool by job:",
+  "- Talk to a model or get a second opinion: agent_ask. One call is one exchange; reuse the same `agent` name to continue. Tools are off by default.",
+  "- Hand off real work (build, review, research): agent_dispatch, then agent_wait for the reply. Dispatch returns at once (wait defaults to false), so you can start several and agent_wait with agent_ids.",
+  "- Follow up on an agent: agent_send (mode 'turn' for a new turn once it is idle, 'steer' to redirect a running turn).",
+  "- List agents and their state: agent_status. Read what was said: agent_transcript.",
+  "- Finished with an agent: agent_stop. Each one holds a live process; do not leave them running.",
+  "Providers: codex is the default. `claude` is Claude on the main account, `example` is Claude on the second account (use it to spread load). agent_models lists models for a provider.",
+  "Parallel builders that edit files: pass isolation: 'worktree' so each gets its own git worktree and branch; an untouched worktree is removed on agent_stop.",
+  "A dispatched agent cannot see your conversation. Put what it needs in the prompt, prompt_file or context, and cap reply length.",
+  "A busy agent refuses agent_ask and agent_send(mode 'turn'). agent_wait for it, or steer it.",
+  "Advanced options (agent_type presets, output_schema, orchestration, tool allowlists, pinned sends, wake-ups, session_* messaging) are in the README, section 'Tool reference'.",
+].join(String.fromCharCode(10));
+
+const server = new McpServer({ name: "mcp-agent-hub", version: HUB_VERSION }, { instructions: HUB_INSTRUCTIONS });
 
 /** MCP tool results are text; hand the orchestrator parseable JSON. */
 function json(value: unknown) {
@@ -436,8 +451,11 @@ server.registerTool(
     title: "Dispatch an AI agent",
     description:
       "Start a new external AI agent session with an initial prompt and return its agent_id. " +
-      "Optionally pick provider (codex | claude | antigravity | cursor | gemini | any configured), model, and reasoning " +
-      "variant (e.g. 'gpt-5.6-sol[high]'). Give it a `name` to address it by that name afterwards. " +
+      "Use this for work you hand off (build, review, research) and collect with agent_wait; use agent_ask " +
+      "to converse. Optionally pick provider (codex | claude | example | antigravity | cursor | gemini | any " +
+      "configured), model, and reasoning variant (e.g. 'gpt-5.6-sol[high]'). Give it a `name` to address it by " +
+      "that name afterwards. Other options: agent_type (named preset), context (seed files/text/another agent's " +
+      "history), tools (limit tool kinds), run_id (group agents into one run), output_schema (JSON result). " +
       "Set chat_mode=true for discussion/debate (no tool use, plan posture). By default the call " +
       "returns immediately and the agent runs in the background — block on agent_wait, poll " +
       "agent_status, or subscribe to the event bus (see agent_events). Set wait=true to block for " +
@@ -1210,7 +1228,10 @@ server.registerTool(
       "`last_delivery` and `queued`), and an OpenCode server that restarted on a new port is found " +
       "again automatically — on the next turn end and at hub startup.",
     inputSchema: {
-      action: z.enum(["register", "unregister", "list"]).default("list"),
+      action: z
+        .enum(["register", "unregister", "list"])
+        .default("list")
+        .describe("list = show registrations and delivery results (default), register = add or replace one, unregister = remove by id."),
       id: z
         .string()
         .optional()
@@ -1307,14 +1328,13 @@ server.registerTool(
   {
     title: "Check for or install newer provider adapters",
     description:
-      "The list of models a provider offers comes from the adapter package this server " +
-      "spawns, so an out-of-date adapter hides models that already exist — that is the only " +
-      "thing here that goes stale, since the catalogue itself is read live on every session. " +
+      "Update the provider adapter packages so newer models become visible. " +
       "action='check' compares installed against the npm registry; action='apply' installs " +
       "the newest adapters. No restart is needed: the next agent spawned uses the new one. " +
-      "Run agent_models afterwards to see what appeared.",
+      "Run agent_models afterwards to see what appeared. (The model list comes from the adapter, " +
+      "so an out-of-date adapter hides models that already exist.)",
     inputSchema: {
-      action: z.enum(["check", "apply"]).default("check"),
+      action: z.enum(["check", "apply"]).default("check").describe("check = report only, apply = install newest adapters."),
     },
   },
   async (args) => {
@@ -1570,8 +1590,8 @@ server.registerTool(
       "Answer a tool-call permission request that an agent running with permission_mode='ask' is " +
       "blocked on. Pass option_id to allow, or omit it to cancel the tool call.",
     inputSchema: {
-      agent_id: z.string(),
-      request_id: z.string(),
+      agent_id: z.string().describe("Agent id or name that is blocked (state awaiting_permission)."),
+      request_id: z.string().describe("The pending request's id, as agent_status reports it."),
       option_id: z.string().optional().describe("Omit to deny/cancel."),
     },
   },
@@ -1596,9 +1616,9 @@ server.registerTool(
       "reasoning variants), its authentication methods, and its capabilities. Also usable on a " +
       "live agent_id without spawning anything.",
     inputSchema: {
-      provider: z.string().optional(),
+      provider: z.string().optional().describe("Provider key, e.g. codex, claude, example. Defaults to the configured default."),
       agent_id: z.string().optional().describe("Inspect an existing agent instead of spawning one."),
-      cwd: z.string().optional(),
+      cwd: z.string().optional().describe("Working directory for the throwaway session. Defaults to the server cwd."),
     },
   },
   async (args) => {
@@ -1644,9 +1664,9 @@ server.registerTool(
       "OAuth method opens a browser flow owned by the provider's adapter; credentials are stored " +
       "by that vendor CLI, never by this server.",
     inputSchema: {
-      provider: z.string().optional(),
-      method_id: z.string().optional(),
-      cwd: z.string().optional(),
+      provider: z.string().optional().describe("Provider key to authenticate. Defaults to the configured default."),
+      method_id: z.string().optional().describe("Auth method from the list this tool returns, e.g. 'chat-gpt' or 'api-key'. Omit to list methods."),
+      cwd: z.string().optional().describe("Working directory for the throwaway session. Defaults to the server cwd."),
     },
   },
   async (args) => {
@@ -1707,7 +1727,7 @@ server.registerTool(
       root_only: z.boolean().optional().describe("When true, return only top-level human sessions."),
       parent_session_id: z.string().optional().describe("Filter by direct parent_session_id."),
       run_id: z.string().optional().describe("Filter by run_id."),
-      limit: z.number().int().min(1).max(500).optional(),
+      limit: z.number().int().min(1).max(500).optional().describe("Maximum sessions to return."),
     },
   },
   async (args) => {
@@ -1791,10 +1811,10 @@ server.registerTool(
       "When running inside a spawned subagent or nested sub-orchestrator, send a structured " +
       "update, question, blocker, or result back to the parent session.",
     inputSchema: {
-      kind: z.enum(["progress", "question", "blocker", "result"]).default("progress"),
-      message: z.string().min(1),
-      wait_for_reply: z.boolean().optional(),
-      timeout_s: z.number().int().min(1).max(1800).optional(),
+      kind: z.enum(["progress", "question", "blocker", "result"]).default("progress").describe("What this message is. Default progress."),
+      message: z.string().min(1).describe("Message body for the parent."),
+      wait_for_reply: z.boolean().optional().describe("Block until the parent answers with child_reply. Default false."),
+      timeout_s: z.number().int().min(1).max(1800).optional().describe("Timeout when wait_for_reply=true. Default 120."),
     },
   },
   async (args) => {
