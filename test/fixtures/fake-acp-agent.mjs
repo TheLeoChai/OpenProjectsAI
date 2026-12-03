@@ -90,14 +90,53 @@ if (isGrandchild) {
 
 const stateFile = process.env.FAKE_ACP_STATE;
 
-const load = () =>
-  fs.existsSync(stateFile)
-    ? JSON.parse(retrying(() => fs.readFileSync(stateFile, "utf8")))
-    : { sessions: {}, calls: [] };
+// Every fake sharing a state file does load → change → save, and rename makes each write whole
+// but not the three steps: two fakes that load before either saves lose one of the changes. The
+// loser's session vanishes from the file, and on its next prompt `state.sessions[id]` is
+// undefined and the fake dies with a TypeError, which the hub reports as a failed agent. Three
+// agents dispatched back to back hit it often enough to fail test/wait.test.mjs on macOS. So
+// `load` takes a lock that only `save` releases; the two are always called as a pair, in one
+// synchronous stretch (the prompt handler saves before it awaits and loads again after).
+// mkdir fails if the directory exists, on every OS. The lock is held for a read and a write;
+// one older than STALE_MS belongs to a fake that was killed inside that stretch.
+const lockDir = `${stateFile}.lock`;
+const STALE_MS = 2000;
+const lock = () => {
+  for (;;) {
+    try {
+      fs.mkdirSync(lockDir);
+      return;
+    } catch (e) {
+      // EPERM/EACCES: Windows, while the previous holder's directory is still being removed.
+      if (!["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(e?.code)) throw e;
+      try {
+        if (Date.now() - fs.statSync(lockDir).mtimeMs > STALE_MS) fs.rmSync(lockDir, { recursive: true, force: true });
+      } catch {}
+      Atomics.wait(pause, 0, 0, 2);
+    }
+  }
+};
+const unlock = () => retrying(() => fs.rmSync(lockDir, { recursive: true, force: true }));
+
+const load = () => {
+  lock();
+  try {
+    return fs.existsSync(stateFile)
+      ? JSON.parse(retrying(() => fs.readFileSync(stateFile, "utf8")))
+      : { sessions: {}, calls: [] };
+  } catch (e) {
+    unlock();
+    throw e;
+  }
+};
 // Write-then-rename, so a reader never sees half a write.
 const save = (s) => {
-  fs.writeFileSync(`${stateFile}.${process.pid}`, JSON.stringify(s));
-  retrying(() => fs.renameSync(`${stateFile}.${process.pid}`, stateFile));
+  try {
+    fs.writeFileSync(`${stateFile}.${process.pid}`, JSON.stringify(s));
+    retrying(() => fs.renameSync(`${stateFile}.${process.pid}`, stateFile));
+  } finally {
+    unlock();
+  }
 };
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 // Writes to a pipe are asynchronous on macOS; exiting straight away could drop the last reply.
