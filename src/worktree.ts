@@ -156,7 +156,7 @@ export async function releaseWorktree(info: WorktreeInfo): Promise<WorktreeRelea
 }
 
 /** git's words for a folder or file another process still has open (Windows), as opposed to a refusal such as a locked worktree. */
-const HELD = /Permission denied|Device or resource busy|being used by another process|Directory not empty|Invalid argument/i;
+const HELD = /Permission denied|Device or resource busy|being used by another process|Directory not empty/i;
 
 /**
  * `git worktree remove --force`, allowing for a folder that Windows still holds for a moment: the agent's adapter was
