@@ -35,6 +35,15 @@ const DEFAULT_NOTIFY: readonly NotifyEvent[] = ["delivered", "failed", "reply", 
 /** Events about the recipient's session rather than about one message: these become a subscription. */
 const SESSION_EVENTS: readonly NotifyEvent[] = ["turn_end", "completed", "waiting_input"];
 
+function pidIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /** What a hook or relay may report to POST /v1/notify, and the session status it implies. */
 const HOOK_EVENTS: Record<string, SessionStatus> = {
   turn_start: "running",
@@ -72,6 +81,11 @@ export interface SessionDaemonOptions {
   liveness?: LivenessDeps;
   retry?: Partial<RetryPolicy>;
   resumeSettleMs?: number;
+  /** Engine tuning, mostly for tests: see EngineOptions. */
+  leaseMs?: number;
+  statusTtlMs?: number;
+  noticeRate?: { max: number; windowMs: number };
+  retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
 }
 
 /** Read an existing bearer token or create a fresh 256-bit random token on disk. */
@@ -134,6 +148,10 @@ export class SessionDaemon {
         liveness: opts.liveness,
         retry: opts.retry,
         resumeSettleMs: opts.resumeSettleMs,
+        leaseMs: opts.leaseMs,
+        statusTtlMs: opts.statusTtlMs,
+        noticeRate: opts.noticeRate,
+        retention: opts.retention,
         log: (m) => console.error(`[session-daemon] ${m}`),
       });
       // Its own wake-target file: the hub's standalone bus keeps `wake-targets.json`, and two buses
@@ -427,12 +445,20 @@ export class SessionDaemon {
    * Turn an address (comms-contract.md 1.4) into the session id a message is stored under. An id the
    * daemon has not seen yet is kept as written, so a message to a session that registers later still waits for it.
    */
-  private resolveRecipient(address: string): { id: string } | { error: string; status: number; candidates?: SessionRecord[] } {
+  private resolveRecipient(address: string, hold = false): { id: string } | { error: string; status: number; candidates?: SessionRecord[] } {
     const r = this.db.resolveAddress(address);
     if (r.session) return { id: r.session.session_id };
     if (r.candidates.length > 1) return { error: r.reason ?? "ambiguous address", status: 409, candidates: r.candidates };
-    if (address.startsWith("session:")) return { id: address.slice("session:".length) };
-    return { id: address };
+    if (hold) return { id: address.startsWith("session:") ? address.slice("session:".length) : address };
+    // Fail fast: a message stored under a string nobody owns is a queue nobody will ever read.
+    const live = this.db.liveNames();
+    return {
+      status: 404,
+      error:
+        `unknown recipient "${address}": no registered session has that id or name` +
+        (live.length ? ` (registered names: ${live.join(", ")})` : "") +
+        ". Pass hold: true to queue it for a session that has not registered yet.",
+    };
   }
 
   private async postMessage(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -447,7 +473,7 @@ export class SessionDaemon {
     if (body.notify !== undefined && (!Array.isArray(body.notify) || body.notify.some((e) => !NOTIFY_EVENTS.includes(e)))) {
       return this.sendJson(res, 400, { error: `notify must be a list of: ${NOTIFY_EVENTS.join(", ")}` });
     }
-    const to = this.resolveRecipient(body.to_session_id);
+    const to = this.resolveRecipient(body.to_session_id, body.hold === true);
     if ("error" in to) {
       return this.sendJson(res, to.status, {
         error: to.error,
@@ -473,6 +499,7 @@ export class SessionDaemon {
     }
 
     const msg = enqueued.message;
+    if (enqueued.created) engine.noteEnqueued();
     if (msg.reply_to_msg_id) this.resolveReplyWaiters(msg.reply_to_msg_id, msg);
     const target = this.db.getSession(to.id);
     // Websocket watchers see the message arrive. A session whose own channel is the websocket gets it from the ladder instead.
@@ -523,6 +550,9 @@ export class SessionDaemon {
 
     const patch: UpdateSessionPatch = { status: HOOK_EVENTS[event] };
     if (typeof body.pid === "number" && body.pid > 0) patch.adapter_pid = body.pid;
+    // The process that just sent this event is alive, so a recorded pid that is not running is stale
+    // (a resumed session under a new process). Left in place it would read as "stopped" and be resumed again.
+    else if (session.adapter_pid && !pidIsAlive(session.adapter_pid)) patch.adapter_pid = null;
     const updated = this.db.updateSession(session.session_id, patch) ?? session;
     this.broadcast(updated.parent_session_id, { type: "session_updated", session: updated });
 
@@ -543,13 +573,24 @@ export class SessionDaemon {
       failed: `Agent ${who} failed${str("error") ? `: ${str("error")}` : ""}.`,
       waiting_input: `Agent ${who} is waiting for input.`,
     };
+    // A turn that only notices caused does not notify anyone in turn: that is what stops two sessions
+    // that watch each other from echoing forever. A turn a peer's message or a human caused does.
+    const turnLevel = event === "turn_end" || event === "completed" || event === "failed";
+    const noticeCaused = turnLevel && session.turn_cause === "notice";
+    if (turnLevel) this.db.setTurnCause(updated.session_id, null);
     let notified = 0;
-    if (text[event]) {
+    if (text[event] && !noticeCaused) {
       notified = engine.fanout(updated, event as NotifyEvent, preview ? `${text[event]}\n\nLast message:\n${preview}` : text[event], str("event_id") ?? undefined);
     }
     // Its own queue may be deliverable now: it is idle or running again with a known state.
     engine.onLivenessChange(updated.session_id);
-    return this.sendJson(res, 200, { ok: true, session_id: updated.session_id, status: updated.status, notified });
+    return this.sendJson(res, 200, {
+      ok: true,
+      session_id: updated.session_id,
+      status: updated.status,
+      notified,
+      ...(noticeCaused ? { suppressed: "the turn was caused only by notices" } : {}),
+    });
   }
 
   private async handleComms(
@@ -750,6 +791,8 @@ export class SessionDaemon {
         }
         const session = this.db.registerSession(body);
         this.broadcast(session.parent_session_id, { type: "session_registered", session });
+        // Messages held for this name (sent with hold: true before it existed) are now this session's.
+        if (this.engine) this.db.adoptPending(session);
         this.engine?.onLivenessChange(session.session_id);
         return this.sendJson(res, 200, nameRequested ? { ...session, name_requested: nameRequested } : session);
       }
@@ -816,7 +859,9 @@ export class SessionDaemon {
 
       const ackMatch = /^\/v1\/messages\/([^/]+)\/ack$/.exec(pathname);
       if (method === "POST" && ackMatch) {
-        const msg = this.db.markMessageStatus(decodeURIComponent(ackMatch[1]), "acked");
+        const ackId = decodeURIComponent(ackMatch[1]);
+        // With the contract on, an ack is also what completes a delivery the Stop hook was holding.
+        const msg = this.engine ? this.engine.onAck(ackId) : this.db.markMessageStatus(ackId, "acked");
         if (!msg) return this.sendJson(res, 404, { error: "message not found" });
         return this.sendJson(res, 200, msg);
       }

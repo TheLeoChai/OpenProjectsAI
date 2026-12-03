@@ -193,13 +193,18 @@ test("inbox rung: the hook drain returns queued messages in order once, then ack
   const drained = await client.drainInbox("hooked");
   assert.deepEqual(drained.messages.map((m) => m.body), ["first", "second"]);
   assert.match(drained.messages[0].envelope, /msg_id=/);
-  assert.equal(drained.messages[0].delivered_by, "hook_inbox");
-  assert.equal((await client.drainInbox("hooked")).messages.length, 0);
+  // Drained is not delivered: the hook may die before it shows the model anything.
+  assert.equal((await client.getInbox("hooked", false)).messages.every((m) => m.delivery_status === "queued"), true);
+  assert.equal((await client.drainInbox("hooked")).messages.length, 0, "a leased message is not handed out twice");
 
   await client.ackMessage(a.message.msg_id);
-  // An acked message is never rewritten as delivered by a late retry.
   const after = await client.getInbox("hooked", false);
-  assert.equal(after.messages.find((m) => m.msg_id === a.message.msg_id).delivery_status, "acked");
+  const row = after.messages.find((m) => m.msg_id === a.message.msg_id);
+  assert.equal(row.delivery_status, "acked");
+  assert.equal(row.delivered_by, "hook_inbox");
+  // The sender hears "delivered" at the ack, not at the drain.
+  assert.ok((await client.getInbox("sender", false)).messages.some((m) => m.metadata?.notice === "delivered" && m.metadata.about_msg_id === a.message.msg_id));
+  assert.ok(!(await client.getInbox("sender", false)).messages.some((m) => m.metadata?.notice === "delivered" && m.metadata.about_msg_id === b.message.msg_id));
 });
 
 test("stopped: resume carries the message as the first prompt, under a claim that is released", async (t) => {
@@ -529,7 +534,7 @@ test("daemon restart: queued messages are delivered once, in order, by the new d
 test("a message for a session that registers later is delivered when it registers", async (t) => {
   const { client, prov } = await startDaemon(t);
   await reg(client, "sender");
-  const early = await send(client, "sender", "latecomer", "you are not here yet");
+  const early = await send(client, "sender", "latecomer", "you are not here yet", { hold: true });
   assert.equal(early.delivered, false);
   assert.equal(early.registered, false);
   prov.listing.set("latecomer", "idle");

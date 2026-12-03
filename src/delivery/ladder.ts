@@ -60,6 +60,12 @@ export interface EngineOptions {
   liveness?: LivenessDeps;
   /** How long a provider listing is reused before it is read again. Events clear it sooner. Default 1 s. */
   statusTtlMs?: number;
+  /** How long a hook may hold drained messages before acking them; after that they are queued again. Default 60 s. */
+  leaseMs?: number;
+  /** Safety net for turn notices: at most `max` per subscription per `windowMs`. Default 10 per minute. */
+  noticeRate?: { max: number; windowMs: number };
+  /** Bounds on stored messages and subscriptions. Defaults: 14 days, 20000 rows, 7 days for a recipient that never registers. */
+  retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
   retry?: Partial<RetryPolicy>;
   /** How long an earlier resume that ended without an answer blocks another one. Default 30 s. */
   resumeSettleMs?: number;
@@ -134,6 +140,8 @@ export class DeliveryEngine {
   private readonly inflight = new Set<string>();
   private readonly last = new Map<string, AttemptResult>();
   private stopped = false;
+  private readonly noticeLog = new Map<string, number[]>();
+  private sinceLastPrune = 0;
   private readonly batchCache = new Map<string, { at: number; p: Promise<Map<string, ListingReport>> }>();
   private readonly singleCache = new Map<string, { at: number; p: Promise<ListingReport | null> }>();
 
@@ -177,8 +185,13 @@ export class DeliveryEngine {
     void this.drain(sessionId, { force: true }).catch((e) => this.log(`drain ${sessionId}: ${String(e)}`));
   }
 
-  /** Daemon start: everything that was queued when the last daemon went away is tried again, once, in order. */
+  /**
+   * Daemon start: what a hook was holding when the last daemon went away is queued again (its ack can
+   * never arrive), then everything queued is tried again, once, in order.
+   */
   async recover(): Promise<void> {
+    this.opts.db.clearLeases();
+    this.pruneNow();
     for (const id of this.opts.db.recipientsWithQueued()) {
       if (this.stopped) return;
       await this.drain(id, { force: true }).catch((e) => this.log(`recover ${id}: ${String(e)}`));
@@ -186,25 +199,76 @@ export class DeliveryEngine {
   }
 
   /**
-   * The Stop-hook drain: hand the recipient every message still queued, oldest first, and mark
-   * them delivered by `hook_inbox`. The hook acks them (POST /v1/messages/:id/ack) after the model
-   * has seen them; until then a second drain does not return them again.
+   * The Stop-hook drain: hand the recipient every message still queued, oldest first, under a lease.
+   * A drained message is NOT delivered yet: the hook may die before it shows the model anything. It
+   * becomes delivered when the hook acks it (`onAck`); if no ack comes before the lease ends, or the
+   * daemon restarts, it is queued again. A second drain does not return a message under lease.
    */
-  drainForHook(sessionId: string): Promise<{ messages: (SessionMessage & { envelope: string })[] }> {
+  drainForHook(sessionId: string): Promise<{ messages: (SessionMessage & { envelope: string })[]; lease_ms: number }> {
+    const leaseMs = this.opts.leaseMs ?? 60_000;
     return this.withLock(sessionId, async () => {
       const out: (SessionMessage & { envelope: string })[] = [];
+      // Earlier messages the hook still holds must be acked (or expire) first, or a newer one would pass them.
+      if (this.opts.db.leasedFor(sessionId).length) return { messages: out, lease_ms: leaseMs };
+      const until = new Date(Date.now() + leaseMs).toISOString();
       for (const m of this.opts.db.queuedFor(sessionId)) {
         if (this.inflight.has(m.msg_id)) continue;
-        if (!this.opts.db.markDelivered(m.msg_id, "hook_inbox", "drained by the session's Stop hook", m.mode_used ?? "queue")) {
-          continue;
-        }
+        this.opts.db.leaseMessage(m.msg_id, until);
+        this.opts.db.noteQueued(m.msg_id, "handed to the session's Stop hook; waiting for its ack");
         const fresh = this.opts.db.getMessage(m.msg_id)!;
-        this.tell(fresh, "delivered", `Message ${m.msg_id} was picked up by ${this.nameOf(sessionId)} (hook_inbox).`);
         out.push({ ...fresh, envelope: renderEnvelope(fresh, this.opts.db.getSession(fresh.from_session_id)) });
       }
       this.cancelTimer(sessionId);
-      return { messages: out };
+      // If the hook never acks, the message must come back without anyone polling for it.
+      if (out.length) this.schedule(sessionId, leaseMs + 5);
+      return { messages: out, lease_ms: leaseMs };
     });
+  }
+
+  /**
+   * The hook (or the model through it) acknowledges a message. For one the hook was holding this is
+   * the moment it counts as delivered: the sender is told then, not at the drain.
+   */
+  onAck(msgId: string): SessionMessage | null {
+    const db = this.opts.db;
+    const before = db.getMessage(msgId);
+    if (!before) return null;
+    if (before.delivery_status === "queued") {
+      if (db.markDelivered(msgId, "hook_inbox", "acked by the session's Stop hook", before.mode_used ?? "queue")) {
+        this.noteDelivered(db.getMessage(msgId)!);
+        this.tell(db.getMessage(msgId)!, "delivered", `Message ${msgId} was picked up by ${this.nameOf(before.to_session_id)} (hook_inbox).`);
+      }
+    }
+    return db.markMessageStatus(msgId, "acked");
+  }
+
+  /** Apply the retention bounds; tell the senders of messages that expired unregistered. */
+  pruneNow(): void {
+    const r = this.opts.db.prune({ maxAgeMs: 14 * 86_400_000, maxRows: 20_000, pendingMaxAgeMs: 7 * 86_400_000, ...this.opts.retention });
+    for (const id of r.expired) {
+      const m = this.opts.db.getMessage(id);
+      if (m) this.tell(m, "failed", `Message ${id} to ${m.to_session_id} expired: no session ever registered under that name or id.`);
+    }
+  }
+
+  /** Called per enqueue: prune every few hundred messages instead of on a timer. */
+  noteEnqueued(): void {
+    if (++this.sinceLastPrune >= 200) {
+      this.sinceLastPrune = 0;
+      this.pruneNow();
+    }
+  }
+
+  /** What a delivery says about the turn it will cause (see SessionRecord.turn_cause). */
+  private noteDelivered(m: SessionMessage): void {
+    const session = this.opts.db.getSession(m.to_session_id);
+    if (!session) return;
+    const system = m.metadata?.system === true || m.from_session_id === DAEMON_SENDER;
+    if (!system) {
+      if (session.turn_cause !== "message") this.opts.db.setTurnCause(session.session_id, "message");
+    } else if (session.turn_cause === null) {
+      this.opts.db.setTurnCause(session.session_id, "notice");
+    }
   }
 
   /** The state and evidence `GET /v1/sessions/:id/status` reports. */
@@ -218,7 +282,19 @@ export class DeliveryEngine {
    */
   fanout(session: SessionRecord, event: NotifyEvent, text: string, eventId?: string): number {
     let n = 0;
+    const rate = this.opts.noticeRate ?? { max: 10, windowMs: 60_000 };
     for (const sub of this.opts.db.activeSubscriptions(session.session_id, event)) {
+      // Safety net behind the turn-cause rule: however a loop forms, one subscription can only
+      // produce so many notices a minute.
+      const now = Date.now();
+      const recent = (this.noticeLog.get(sub.sub_id) ?? []).filter((t) => now - t < rate.windowMs);
+      if (recent.length >= rate.max) {
+        this.log(`subscription ${sub.sub_id}: ${rate.max} notices in ${rate.windowMs} ms, dropping this one`);
+        this.noticeLog.set(sub.sub_id, recent);
+        continue;
+      }
+      recent.push(now);
+      this.noticeLog.set(sub.sub_id, recent);
       const { created } = this.opts.db.enqueueIdempotent({
         msg_id: eventId ? `evt:${sub.sub_id}:${event}:${eventId}` : undefined,
         from_session_id: DAEMON_SENDER,
@@ -270,6 +346,14 @@ export class DeliveryEngine {
 
   private async drainLocked(sessionId: string, force: boolean): Promise<void> {
     if (this.stopped) return;
+    if (this.opts.db.leasedFor(sessionId).length) {
+      // A hook is holding earlier messages and has not acked them. Anything newer waits behind them,
+      // or it would reach the session first.
+      for (const later of this.opts.db.queuedFor(sessionId)) {
+        this.opts.db.noteQueued(later.msg_id, "waiting behind messages its Stop hook holds");
+      }
+      return;
+    }
     for (const m of this.opts.db.queuedFor(sessionId)) {
       if (this.stopped) return;
       if (this.inflight.has(m.msg_id)) continue;
@@ -308,6 +392,7 @@ export class DeliveryEngine {
     if (r.delivered) {
       const marked = db.markDelivered(m.msg_id, r.channel ?? r.rung, `${r.rung}: ${r.detail}`, r.modeUsed);
       if (marked) {
+        this.noteDelivered(db.getMessage(m.msg_id)!);
         this.tell(db.getMessage(m.msg_id)!, "delivered", `Message ${m.msg_id} reached ${this.nameOf(m.to_session_id)} via ${r.channel ?? r.rung} (${r.rung}).`);
       }
       this.cancelTimerIfEmpty(m.to_session_id);

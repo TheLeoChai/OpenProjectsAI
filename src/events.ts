@@ -86,6 +86,10 @@ export class EventBus {
   private flushing: Promise<void> | null = null;
   /** Extra consumers of every published event (the daemon's own websocket subscribers when the bus is embedded). */
   private sinks = new Set<(line: string) => void>();
+  /** Set by startEmbedded: failed wakes are retried by a one-shot backoff timer, not by the standalone bus's 60 s interval. */
+  private embedded = false;
+  private flushTimer: NodeJS.Timeout | null = null;
+  private flushDelayMs = 0;
 
   constructor(
     private readonly port: number,
@@ -181,16 +185,30 @@ export class EventBus {
   /**
    * Run inside the session daemon instead of on its own port (comms-contract.md, WP2): no listener
    * is opened; the daemon routes `/v1/wait`, `/v1/events` and `/v1/recent` to `serve()` and feeds
-   * websocket subscribers through `addSink`. Persisted wake targets are repaired and drained once,
-   * and a failed turn-end is retried on the same queue timer the standalone bus uses.
+   * websocket subscribers through `addSink`. Persisted wake targets are repaired and drained once at
+   * start. After that nothing runs on an interval: a turn-end that could not be delivered arms one
+   * backoff timer (2 s, doubling, capped at 5 min), which re-arms only while something is still
+   * queued and is not running at all when nothing is.
    */
   startEmbedded(): void {
+    this.embedded = true;
     void this.recoverWake().catch((e) => console.error("[agent-hub] wake recovery failed:", e));
-    const every = this.wakeOptions.queueIntervalMs ?? 60_000;
-    this.queueTimer = setInterval(() => {
+  }
+
+  /** Arm the single retry timer if a queued wake needs one. */
+  private armFlush(): void {
+    if (!this.embedded || this.flushTimer) return;
+    const queued = [...this.wakeEntries.values()].some((e) => e.pending.length > 0);
+    if (!queued) {
+      this.flushDelayMs = 0;
+      return;
+    }
+    this.flushDelayMs = Math.min(300_000, this.flushDelayMs ? this.flushDelayMs * 2 : (this.wakeOptions.queueIntervalMs ?? 2000));
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
       void this.flushQueued().catch(() => undefined);
-    }, every);
-    this.queueTimer.unref();
+    }, this.flushDelayMs);
+    this.flushTimer.unref();
   }
 
   async start(): Promise<void> {
@@ -242,6 +260,8 @@ export class EventBus {
   async stop(): Promise<void> {
     if (this.queueTimer) clearInterval(this.queueTimer);
     this.queueTimer = null;
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
     for (const w of this.waiters) {
       clearTimeout(w.timer);
       w.resolve(null);
@@ -332,6 +352,7 @@ export class EventBus {
       }
     })().finally(() => {
       this.flushing = null;
+      this.armFlush();
     });
     return this.flushing;
   }
@@ -450,7 +471,10 @@ export class EventBus {
         : `FAILED${tries}: ${r.detail ?? r.status}${moved}${queueSize(live.pending.length)}`;
     });
 
-    if (!r.ok) console.error(`[agent-hub] wake target ${id} failed${tries}:`, r.detail ?? r.status);
+    if (!r.ok) {
+      console.error(`[agent-hub] wake target ${id} failed${tries}:`, r.detail ?? r.status);
+      this.armFlush();
+    }
     return r.ok;
   }
 

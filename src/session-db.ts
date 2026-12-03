@@ -64,6 +64,12 @@ export interface SessionRecord {
   account: string | null;
   /** A human is typing in this session: deliveries use only channels shown in its own transcript, never a resume. */
   human_attended: boolean;
+  /**
+   * What has been delivered to it since its last turn ended: "notice" if only daemon notices, "message"
+   * if anything a peer or human wrote, null if nothing. A turn caused only by notices does not notify
+   * anyone in turn, which is what stops two sessions that watch each other from echoing forever.
+   */
+  turn_cause: "notice" | "message" | null;
   created_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -137,6 +143,12 @@ export interface SessionMessage {
   notify: NotifyEvent[];
   /** Events already told, so each notice is sent once. */
   notified: NotifyEvent[];
+  /**
+   * Set while the recipient's Stop hook holds the message after a drain and has not acked it yet.
+   * The message is not delivered until the ack; if the hook dies, the lease runs out (or the daemon
+   * restarts) and it is queued again.
+   */
+  lease_until: string | null;
 }
 
 export interface EnqueueMessageInput {
@@ -149,6 +161,12 @@ export interface EnqueueMessageInput {
   reply_to_msg_id?: string | null;
   mode?: DeliveryMode;
   notify?: NotifyEvent[];
+  /**
+   * Queue the message even though no session has this id or name yet; it moves to the session that
+   * registers under it. Without this an unknown recipient is an error (a typo must not become a
+   * queue nobody will ever read).
+   */
+  hold?: boolean;
 }
 
 export interface Subscription {
@@ -200,6 +218,7 @@ function toSession(row: Record<string, unknown>): SessionRecord {
     channel_endpoint: parseJson(row.channel_endpoint),
     account: row.account ? String(row.account) : null,
     human_attended: Number(row.human_attended ?? 0) === 1,
+    turn_cause: row.turn_cause === "notice" || row.turn_cause === "message" ? row.turn_cause : null,
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     ended_at: row.ended_at ? String(row.ended_at) : null,
@@ -227,6 +246,7 @@ function toMessage(row: Record<string, unknown>): SessionMessage {
     mode_used: row.mode_used ? (String(row.mode_used) as ModeUsed) : null,
     notify: parseList(row.notify),
     notified: parseList(row.notified),
+    lease_until: row.lease_until ? String(row.lease_until) : null,
   };
 }
 
@@ -345,6 +365,8 @@ export class SessionDb {
     this.ensureColumn("messages", "mode_used", "TEXT");
     this.ensureColumn("messages", "notify", "TEXT");
     this.ensureColumn("messages", "notified", "TEXT");
+    this.ensureColumn("messages", "lease_until", "TEXT");
+    this.ensureColumn("sessions", "turn_cause", "TEXT");
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {
@@ -661,12 +683,104 @@ export class SessionDb {
     return { message: this.getMessage(msgId)!, created: true };
   }
 
-  /** Messages still waiting for a channel, oldest first. rowid is arrival order; created_at can tie. */
+  /**
+   * Messages still waiting for a channel, oldest first. rowid is arrival order; created_at can tie.
+   * A message the recipient's hook is holding (an unexpired lease) is not waiting for a channel.
+   */
   queuedFor(sessionId: string): SessionMessage[] {
     const rows = this.db
-      .prepare("SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'queued' ORDER BY rowid ASC")
-      .all(sessionId) as Record<string, unknown>[];
+      .prepare(
+        "SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'queued' AND (lease_until IS NULL OR lease_until <= ?) ORDER BY rowid ASC",
+      )
+      .all(sessionId, new Date().toISOString()) as Record<string, unknown>[];
     return rows.map(toMessage);
+  }
+
+  /** Messages a hook holds under a lease, not yet acked. */
+  leasedFor(sessionId: string): SessionMessage[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'queued' AND lease_until > ? ORDER BY rowid ASC",
+      )
+      .all(sessionId, new Date().toISOString()) as Record<string, unknown>[];
+    return rows.map(toMessage);
+  }
+
+  leaseMessage(msgId: string, untilIso: string): void {
+    this.db
+      .prepare("UPDATE messages SET lease_until = ? WHERE msg_id = ? AND delivery_status = 'queued'")
+      .run(untilIso, msgId);
+  }
+
+  /** Every lease ends: what a hook was holding when the daemon went away is queued again. Returns the recipients affected. */
+  clearLeases(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT to_session_id FROM messages WHERE delivery_status = 'queued' AND lease_until IS NOT NULL")
+      .all() as { to_session_id: string }[];
+    this.db.prepare("UPDATE messages SET lease_until = NULL WHERE lease_until IS NOT NULL").run();
+    return rows.map((r) => r.to_session_id);
+  }
+
+  setTurnCause(sessionId: string, cause: "notice" | "message" | null): void {
+    this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
+  }
+
+  /**
+   * A session registered (or was renamed): messages held for its name, addressed to a session that
+   * did not exist then, now belong to it. Only unresolved ones move; a message to a real session is never retargeted.
+   */
+  adoptPending(session: SessionRecord): number {
+    if (!session.name) return 0;
+    const r = this.db
+      .prepare(
+        `UPDATE messages SET to_session_id = ?, delivery_detail = 'recipient registered'
+         WHERE delivery_status = 'queued' AND lower(to_session_id) = lower(?) AND to_session_id != ?
+           AND to_session_id NOT IN (SELECT session_id FROM sessions)`,
+      )
+      .run(session.session_id, session.name, session.session_id);
+    return Number(r.changes);
+  }
+
+  /**
+   * Bounded growth: delivered, acked and failed messages older than `maxAgeMs` go, and so do the
+   * oldest beyond `maxRows`; a queued message to a session that never registered is failed after
+   * `pendingMaxAgeMs` (and returned, so its sender can be told); subscriptions past their expiry go.
+   */
+  prune(opts: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number }): { deleted: number; expired: string[]; subscriptions: number } {
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const doneCutoff = new Date(now - opts.maxAgeMs).toISOString();
+    const pendingCutoff = new Date(now - opts.pendingMaxAgeMs).toISOString();
+    const done = "delivery_status IN ('delivered','acked','failed')";
+    let deleted = Number(
+      this.db
+        .prepare(`DELETE FROM messages WHERE ${done} AND COALESCE(acked_at, delivered_at, created_at) < ?`)
+        .run(doneCutoff).changes,
+    );
+    deleted += Number(
+      this.db
+        .prepare(
+          `DELETE FROM messages WHERE ${done} AND rowid NOT IN (SELECT rowid FROM messages WHERE ${done} ORDER BY rowid DESC LIMIT ?)`,
+        )
+        .run(opts.maxRows).changes,
+    );
+    // Expired last, so a message that has just failed survives this pass and its sender can be told.
+    const expired = (
+      this.db
+        .prepare(
+          "SELECT msg_id FROM messages WHERE delivery_status = 'queued' AND created_at < ? AND to_session_id NOT IN (SELECT session_id FROM sessions)",
+        )
+        .all(pendingCutoff) as { msg_id: string }[]
+    ).map((r) => r.msg_id);
+    if (expired.length) {
+      this.db
+        .prepare(
+          "UPDATE messages SET delivery_status = 'failed', delivery_detail = 'expired: the recipient never registered' WHERE delivery_status = 'queued' AND created_at < ? AND to_session_id NOT IN (SELECT session_id FROM sessions)",
+        )
+        .run(pendingCutoff);
+    }
+    const subscriptions = Number(this.db.prepare("DELETE FROM subscriptions WHERE expires_at <= ?").run(nowIso).changes);
+    return { deleted, expired, subscriptions };
   }
 
   /** Every recipient that has something queued, so a restarted daemon knows whom to drain. */
@@ -701,7 +815,7 @@ export class SessionDb {
     const r = this.db
       .prepare(
         `UPDATE messages SET delivery_status = 'delivered', delivered_by = ?, delivery_detail = ?,
-           mode_used = ?, delivered_at = ?, next_attempt_at = NULL
+           mode_used = ?, delivered_at = ?, next_attempt_at = NULL, lease_until = NULL
          WHERE msg_id = ? AND delivery_status = 'queued'`,
       )
       .run(by, detail, modeUsed, new Date().toISOString(), msgId);

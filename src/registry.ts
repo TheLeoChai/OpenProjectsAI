@@ -336,6 +336,21 @@ export class AgentRegistry {
         preview: payload.turn.text.slice(0, 400),
         error: payload.turn.error,
       });
+      if (process.env.AGENT_HUB_COMMS === "1") {
+        // With the communication contract on, a hub-spawned agent's turn end also goes to the daemon:
+        // its bus on the daemon port (/v1/wait, /v1/events), its subscriptions and its session state.
+        // An agent the daemon does not know is a 404 (the event is still published there); not fatal.
+        void this.sessionClient
+          ?.notify({
+            event: payload.turn.error ? "failed" : "turn_end",
+            session_id: run.id,
+            agent_id: run.id,
+            last_assistant_message: payload.turn.text.slice(0, 4000),
+            ...(payload.turn.error ? { error: String(payload.turn.error) } : {}),
+            event_id: `${run.id}:${payload.turn.index}`,
+          })
+          .catch(() => undefined);
+      }
     };
 
     try {
