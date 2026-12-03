@@ -1135,7 +1135,7 @@ A summoned lane can call back into the hub through a narrow, token guarded MCP e
 |---|---|---|
 | Claude (either account) | The account trusts the folder. Trust is per folder; a trusted parent does not count. | Fails in under a second with the exact commands to run once: `cd` to the folder, set `CLAUDE_CONFIG_DIR` for a second account, run `claude`, choose "Yes, I trust this folder", then `/exit`. |
 | Codex Cloud | An environment id, created at https://chatgpt.com/codex/settings/environments and set as `cloud.codex.environment_id` in the config file, as `AGENT_HUB_CODEX_CLOUD_ENV`, or with `--env`. | Fails at once, says where to set it, and starts nothing. |
-| Antigravity Remote Agents | `agy` is signed in. The summon runs `agy --remote-agent -i` under a pseudo terminal, because agy rejects `--print` with `--remote-agent`. | Fails with "agy is not signed in". The check drives `agy` in a pseudo terminal, so it takes about 35 seconds. |
+| Antigravity Remote Agents | `agy` is signed in. The summon runs `agy --remote-agent -i` under a pseudo terminal, because agy rejects `--print` with `--remote-agent`. | Fails with "agy is not signed in" before anything starts. The check is `agy usage`, which lists quotas when signed in and starts no session; it takes about 5 seconds. `doctor` runs the same check. Whether the account has Remote Agents cannot be read without starting one. |
 
 `doctor` lists what is missing: remote callers, `cloudflared`, the Codex environment. The Cloudflare Tunnel that exposes the endpoint is not set up or tested yet; the operator steps are in [cloudflare-setup.md](cloudflare-setup.md).
 

@@ -275,26 +275,29 @@ test("Antigravity: summon runs `agy --remote-agent -i <envelope>` under a pseudo
   const r = await startCloudLane({ providers: cloudProviders(run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
   assert.equal(r.ok, true);
   assert.equal(r.cloud_session_id, "3f2b8c1e-1111-4222-8333-444455556666");
-  assert.equal(path.basename(calls[0].command).replace(/\.(exe|cmd)$/i, ""), "agy");
-  assert.deepEqual(calls[0].args.slice(0, 2), ["--remote-agent", "-i"]);
-  assert.match(calls[0].args[2], /^\[agent-hub\] lane=/);
-  assert.equal(calls[0].idleSec, 30, "a signed-out or waiting agy is given up on quickly");
-  assert.equal(r.verified, "unverified", "the live run is blocked on sign in, so this stays unverified");
+  assert.deepEqual(calls[0].args, ["usage"], "the sign-in precondition runs first and starts no session");
+  assert.equal(path.basename(calls[1].command).replace(/\.(exe|cmd)$/i, ""), "agy");
+  assert.deepEqual(calls[1].args.slice(0, 2), ["--remote-agent", "-i"]);
+  assert.match(calls[1].args[2], /^\[agent-hub\] lane=/);
+  assert.equal(calls[1].idleSec, 30, "a waiting agy is given up on quickly");
+  assert.equal(r.verified, "unverified", "a real remote start has not been run, so this stays unverified");
 
   const withProject = recorder({ agy: { stdout: "conversation 3f2b8c1e-1111-4222-8333-444455556666" } });
   const p2 = await startCloudLane({ providers: cloudProviders(withProject.run) }, { provider: "antigravity", task: "t", cwd: process.cwd(), environmentId: "my-remote-project" });
   assert.equal(p2.ok, true);
-  assert.deepEqual(withProject.calls[0].args.slice(0, 3), ["--remote-agent", "--project", "my-remote-project"]);
+  assert.deepEqual(withProject.calls[1].args.slice(0, 3), ["--remote-agent", "--project", "my-remote-project"]);
   const push = cloudChannels(cloudProviders(withProject.run)).find((c) => c.key === "antigravity");
   await push.ops.cloud_push.run({ session: { session_id: "x", provider_session_id: "c-1", account: "main" }, envelope: "[agent-hub] hi", message: {}, mode: "queue" });
-  assert.deepEqual(withProject.calls[1].args.slice(0, 3), ["--remote-agent", "--conversation=c-1", "-i"]);
+  assert.deepEqual(withProject.calls[2].args.slice(0, 3), ["--remote-agent", "--conversation=c-1", "-i"]);
 
-  const signedOut = recorder({ agy: { code: 123, idle: true, stdout: "Authentication required. Please sign in to continue." } });
+  // What agy 1.5.23 prints for `agy usage` when signed out: the precondition refuses and no remote start is attempted.
+  const signedOut = recorder({ agy: (args) => (args[0] === "usage" ? { code: 1, stdout: "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in." } : { stdout: "conversation 3f2b8c1e-1111-4222-8333-444455556666" }) });
   const so = await startCloudLane({ providers: cloudProviders(signedOut.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
   assert.equal(so.ok, false);
   assert.match(so.error, /not signed in/);
+  assert.deepEqual(signedOut.calls.map((c) => c.args[0]), ["usage"], "nothing is started on the provider when the precondition fails");
 
-  const silent = recorder({ agy: { code: 123, idle: true, stdout: "agy\nsome unexpected screen\nthat names no conversation" } });
+  const silent = recorder({ agy: (args) => (args[0] === "usage" ? { stdout: "Gemini Models\tWeekly Limit Remaining\t99%" } : { code: 123, idle: true, stdout: "agy\nsome unexpected screen\nthat names no conversation" }) });
   const sl = await startCloudLane({ providers: cloudProviders(silent.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
   assert.equal(sl.ok, false, "no conversation id on the screen is a failure, not a guess");
   assert.match(sl.error, /unexpected screen/);
@@ -445,9 +448,17 @@ test("doctor reports the switch, callers, relay secret and what it cannot check 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-doctor-"));
   const configPath = path.join(dir, "config.json");
   fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true }, remote_callers: [] }));
-  const lines = await cloudDoctor({ AGENT_HUB_CONFIG: configPath, AGENT_HUB_REMOTE_OFF_FILE: path.join(dir, "off"), PATH: process.env.PATH });
+  let asked = 0;
+  const agySignIn = async () => (asked++, { ok: false, notFound: false, detail: "agy is not signed in (agy usage: Please sign in)" });
+  const lines = await cloudDoctor({ AGENT_HUB_CONFIG: configPath, AGENT_HUB_REMOTE_OFF_FILE: path.join(dir, "off"), PATH: process.env.PATH }, { agySignIn });
   fs.rmSync(dir, { recursive: true, force: true });
   const by = (name) => lines.find((l) => l.name === name);
+  if (by("agy").status === "ok") {
+    assert.equal(asked, 1, "doctor runs the same sign-in check a summon runs first");
+    assert.equal(by("agy sign-in").status, "WARN");
+    assert.match(by("agy sign-in").detail, /not signed in/);
+    assert.equal(by("agy remote agents").status, "UNVERIFIED");
+  }
   assert.equal(by("remote callers").status, "FAIL", "on, with no valid caller: the lane could never authenticate");
   assert.equal(by("github relay secret").status, "WARN");
   assert.equal(by("tunnel").status, "UNVERIFIED");

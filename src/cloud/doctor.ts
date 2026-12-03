@@ -1,5 +1,5 @@
 import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActive, loadRemoteConfig } from "../remote/callers.js";
-import { agyCommand } from "./antigravity-remote.js";
+import { agyCommand, agySignInCheck } from "./antigravity-remote.js";
 import { CODEX_ENV_KEY, CODEX_ENV_VAR, loadCloudSettings } from "./config.js";
 import { resolveOnPath } from "./exec.js";
 
@@ -16,7 +16,10 @@ const DAY = 86_400_000;
  * provider's side (the Access service token's validity, a cloud environment's secrets) cannot be
  * read from here, so those lines say UNVERIFIED and name the command that settles each.
  */
-export async function cloudDoctor(env: NodeJS.ProcessEnv = process.env): Promise<DoctorLine[]> {
+export async function cloudDoctor(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: { agySignIn?: () => Promise<{ ok: boolean; notFound: boolean; detail: string }> } = {},
+): Promise<DoctorLine[]> {
   const out: DoctorLine[] = [];
   let cfg;
   try {
@@ -47,6 +50,12 @@ export async function cloudDoctor(env: NodeJS.ProcessEnv = process.env): Promise
   for (const [bin, why] of [["claude", "Claude cloud"], ["codex", "Codex cloud"], ["agy", "Antigravity Remote Agents"], ["cloudflared", "the tunnel"]] as const) {
     const found = resolveOnPath(bin === "agy" ? agyCommand() : bin);
     out.push({ status: found ? "ok" : "WARN", name: bin, detail: found ? (bin === "agy" ? `found at ${found}` : "on PATH") : `not found (needed for ${why})` });
+    if (bin === "agy" && found) {
+      // The same check a summon runs first: `agy usage` needs a sign-in and starts no session.
+      const auth = await (deps.agySignIn ?? (() => agySignInCheck()))();
+      out.push({ status: auth.ok ? "ok" : "WARN", name: "agy sign-in", detail: auth.detail });
+      out.push({ status: "UNVERIFIED", name: "agy remote agents", detail: "whether this account has Remote Agents shows only when one starts; a summon reports agy's screen if it does not" });
+    }
   }
 
   out.push(

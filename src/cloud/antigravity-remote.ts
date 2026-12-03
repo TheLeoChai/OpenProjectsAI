@@ -16,10 +16,14 @@ import type { CloudProvider, CloudStarted } from "./types.js";
  * --print yet". So a remote agent is started the interactive way: `agy --remote-agent [--project <p>] -i "<prompt>"`,
  * which needs a terminal, so it runs under a pseudo terminal like Claude's `--cloud` does, and has no JSON output.
  *
- * LIVE RUN BLOCKED: `agy` is installed but not signed in on this machine (`agy usage`: "Please sign in"), so what the
- * interactive remote run prints, how a conversation id shows on the screen, and whether closing the local terminal
- * leaves the remote agent running are UNVERIFIED. The command line is tested as built; the parser looks for a
- * conversation UUID on the screen, and a screen that names none is reported with its last lines rather than guessed at.
+ * PRECONDITION: before anything starts, `agy usage` (a read-only quota listing that needs a sign-in and starts no
+ * session) must answer with quotas; a signed-out agy answers "Please sign in" and the summon stops there.
+ *
+ * NOT RUN LIVE: a real remote start was never run (it creates a remote agent on someone's account), so what the
+ * interactive remote run prints, how a conversation id shows on the screen, whether the account has Remote Agents, and
+ * whether closing the local terminal leaves the remote agent running are UNVERIFIED. The command line is tested as
+ * built; the parser looks for a conversation UUID on the screen, and a screen that names none is reported with its
+ * last lines rather than guessed at.
  * Reports come back through the GitHub relay unless a Remote Agent turns out to honour MCP headers.
  */
 
@@ -52,6 +56,23 @@ export function antigravityDeliverArgs(conversationId: string, message: string):
 
 const NOT_SIGNED_IN = /sign in|signed in|log ?in|authenticat/i;
 
+/**
+ * Whether agy is signed in, from `agy usage`: it lists quotas when signed in and asks to sign in otherwise, and it
+ * starts no session. Used as the summon's precondition and by `doctor`.
+ */
+export async function agySignInCheck(run: CliRunner = runCli, command: string = agyCommand()): Promise<{ ok: boolean; notFound: boolean; detail: string }> {
+  const r = await run(command, ["usage"], { timeoutMs: 30_000 });
+  if (r.notFound) return { ok: false, notFound: true, detail: brief(r) };
+  const text = (r.stdout + r.stderr).trim();
+  if (r.timedOut) return { ok: false, notFound: false, detail: "agy usage did not answer within 30 s" };
+  const lines = text.split(/\r?\n/).filter(Boolean);
+  if (!text || NOT_SIGNED_IN.test(text) || r.code !== 0) {
+    const said = lines[0]?.slice(0, 120) || `exit ${r.code}`;
+    return { ok: false, notFound: false, detail: `agy is not signed in (agy usage: ${said}): run agy once without arguments and sign in, then summon again` };
+  }
+  return { ok: true, notFound: false, detail: `signed in (agy usage lists ${lines.length} quota lines)` };
+}
+
 export function antigravityRemote(run: CliRunner = runCli, command: string | (() => string) = agyCommand, pty: CliRunner = runInPty): CloudProvider {
   const cmd = () => (typeof command === "function" ? command() : command);
   // A test that substitutes only `run` gets its recorder used for the terminal run too.
@@ -64,6 +85,9 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
       mechanism: "agy --remote-agent [--project <p>] -i <prompt> under a pseudo terminal (agy rejects --print with --remote-agent)",
       verified: "unverified",
       run: async (spec) => {
+        // The precondition, checked before anything starts on the provider's side.
+        const auth = await agySignInCheck(run, cmd());
+        if (!auth.ok) return { ok: false, cloudSessionId: null, url: null, detail: auth.detail, unavailable: true };
         // `environmentId` carries the remote project id or name here (agy has no environment concept).
         const r = await term(cmd(), antigravityStartArgs(spec.prompt, spec.environmentId), {
           cwd: spec.cwd,
