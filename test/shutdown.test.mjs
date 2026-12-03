@@ -11,6 +11,15 @@ import { adapterPids, alive, fakeAgentShim, removeDir, startHub } from "./fixtur
 
 const fixture = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-acp-agent.mjs");
 const BUSY = "SLEEP:30000 busy";
+/**
+ * How long after agent_stop / registry.shutdown() returns the tree may still be dying. On
+ * Windows killTree gives taskkill 500 ms and then returns, leaving it to finish (see
+ * src/process-tree.ts), so "returned" does not mean "gone". taskkill itself takes 80-200 ms
+ * on an idle machine and over 2 s when many processes compete for the CPU, as the whole suite
+ * running four files at once does; a fixed 2 s here failed that way. Polling ends the moment
+ * the tree is gone, so the bound only matters when something is really stuck.
+ */
+const KILL_COMPLETES_MS = 20_000;
 
 async function allGone(pids, withinMs) {
   const deadline = Date.now() + withinMs;
@@ -56,7 +65,7 @@ test("agent_stop ends the whole tree of an adapter that exits on session/close o
   const pids = adapterPids(hub.dir);
   assert.equal(pids.length, 2);
   await hub.call("agent_stop", { agent_id: "busy" });
-  assert.deepEqual(await allGone(pids, 2000), [], "adapter and grandchild are gone");
+  assert.deepEqual(await allGone(pids, KILL_COMPLETES_MS), [], "adapter and grandchild are gone");
   assert.ok(alive(hub.hubPid), "the hub itself keeps serving");
 });
 
@@ -116,5 +125,5 @@ test("registry.shutdown() with three busy, unresponsive agents finishes in under
   await registry.shutdown();
   const took = Date.now() - started;
   assert.ok(took < 1500, `shutdown took ${took} ms`);
-  assert.deepEqual(await allGone(pids, 1000), [], "the whole tree of every agent is gone");
+  assert.deepEqual(await allGone(pids, KILL_COMPLETES_MS), [], "the whole tree of every agent is gone");
 });
