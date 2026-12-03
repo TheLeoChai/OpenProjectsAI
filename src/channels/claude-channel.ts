@@ -49,6 +49,14 @@ export interface ClaudeChannelOptions {
   onWarning?: (message: string) => void;
   /** How long a retry of a message already written to the socket looks at the transcript again (it never writes it a second time). */
   recheckMs?: number;
+  /**
+   * How long a background session this channel resumed or started may take to register its inbox socket (its SessionStart
+   * hook) before an idle one is stopped and resumed with the next message instead. Without the hook in its profile there
+   * is no wait. Default 15 s.
+   */
+  registerWaitMs?: number;
+  /** How long such a second resume has to show the message in the session's transcript before it is reported ambiguous. Default 30 s. */
+  resumeConfirmMs?: number;
   home?: string;
 }
 
@@ -160,6 +168,16 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
   const widened = /^(\d+)\.(\d+)$/.exec(process.env.AGENT_HUB_CLAUDE_WIRE_MAX ?? "");
   const wireRange = options.wireRange ?? (widened ? { ...WIRE_RANGE, maxMinor: [Number(widened[1]), Number(widened[2])] as [number, number] } : WIRE_RANGE);
   const recheckMs = options.recheckMs ?? 1500;
+  const registerWaitMs = options.registerWaitMs ?? 15_000;
+  const resumeConfirmMs = options.resumeConfirmMs ?? 30_000;
+  /** Whether a profile's settings install the hub's SessionStart hook: only then can a resumed session register a socket. */
+  const hasSessionStartHook = (configDir: string | null): boolean => {
+    try {
+      return fs.readFileSync(path.join(configDir ?? path.join(home, ".claude"), "settings.json"), "utf8").includes("hooks/claude/session-start.mjs");
+    } catch {
+      return false;
+    }
+  };
   const warned = new Set<string>();
   const warn = (message: string) => {
     if (warned.has(message)) return;
@@ -264,6 +282,9 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     run: async (req) => {
       const socket = endpointString(req.session, "socket");
       if (!socket) {
+        // An idle background session that will never register a socket is resumed again instead; a busy one (deliver) waits.
+        const again = verb === "wake" ? await reResume(req) : null;
+        if (again) return again;
         return {
           ok: false,
           detail: "no inbox socket registered for this session (its SessionStart hook has not reported one, or it was resumed and has not re-registered yet)",
@@ -349,7 +370,12 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     supported: true,
     mechanism: "claude --bg --resume",
     verified: "confirmed",
-    run: async (req): Promise<ChannelOutcome> => {
+    run: (req) => runResume(req),
+  };
+
+  /** `claude --bg --resume <id> "<envelope>"`: the resume op, and the second resume of a background session that never registered a socket. */
+  async function runResume(req: ChannelRequest): Promise<ChannelOutcome> {
+    {
       const sid = claudeSessionId(req.session);
       if (!sid) return { ok: false, detail: "the session has no Claude session id to resume" };
       const prompt = fitEnvelope(req.envelope, maxPrompt, req.message.msg_id, spillDir).text;
@@ -388,11 +414,65 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
           provider_session_id: sid,
           channel_type: "claude_socket",
           // The old process's socket and token are gone; the resumed session's SessionStart hook registers new ones.
-          channel_endpoint: { config_dir: configDir, short_id: out.shortId, socket: null, token: null },
+          // When it was resumed, so a message to it can tell how long it has had to register a socket.
+          channel_endpoint: { config_dir: configDir, short_id: out.shortId, socket: null, token: null, resumed_at: new Date().toISOString() },
         },
       };
-    },
-  };
+    }
+  }
+
+  /**
+   * A background session (`claude --bg`) with no inbox socket. Its socket only reaches the hub through the SessionStart
+   * hook, so on a profile without that hook it never does, and the idle session is never stopped either (so it is never
+   * resumed): the message would wait for good. After `registerWaitMs` (at once without the hook) an idle one is stopped and
+   * resumed with this message. Exactly once: a copy already in the transcript is the delivery, and the new resume counts as
+   * delivered only when the message shows up in the transcript; otherwise it is ambiguous and the ladder's confirm() decides.
+   */
+  async function reResume(req: ChannelRequest): Promise<ChannelOutcome | null> {
+    const s = req.session;
+    const shortId = endpointString(s, "short_id");
+    const sid = claudeSessionId(s);
+    if (!shortId || !sid || s.channel_type !== "claude_socket") return null;
+    const configDir = configDirOf(s, profiles());
+    const resumedAt = Date.parse(endpointString(s, "resumed_at") ?? "");
+    const waitMs = hasSessionStartHook(configDir) ? registerWaitMs : 0;
+    if (Number.isFinite(resumedAt) && Date.now() - resumedAt < waitMs) {
+      return { ok: false, detail: `the resumed background session has not registered its inbox socket yet; waiting up to ${Math.round(waitMs / 1000)} s for its SessionStart hook, then it is resumed again with this message` };
+    }
+    const msgId = req.message.msg_id;
+    let transcript = transcriptPathOf(s, home);
+    if (transcript && transcriptShows(transcript, msgId)) return { ok: true, detail: "already in the session's transcript; not sent again", mode: "queue" };
+    let listed: AgentEntry | undefined;
+    try {
+      listed = (await listAgents(cmd, configDir)).find((e) => e.sessionId === sid);
+    } catch (e) {
+      return { ok: false, detail: `cannot read claude agents to check the background session is idle: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    if (listed && toReport(listed).state !== "idle") {
+      return { ok: false, detail: `the background session has no inbox socket and is ${toReport(listed).state}; it is resumed with this message once it is idle` };
+    }
+    const target = listed?.id ?? shortId;
+    if (listed) {
+      const r = await runClaude(cmd, ["stop", target], { env: profileEnv(configDir), timeoutMs: 20_000 });
+      if (r.code !== 0) return { ok: false, detail: `claude stop ${target} failed before resuming again: ${(r.stderr || r.stdout).trim().slice(0, 200)}` };
+      // `--bg --resume` of a session that is still running starts a copy instead: wait for the process to end.
+      for (const end = Date.now() + 5000; listed.pid > 0 && pidAlive(listed.pid) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 100));
+    }
+    hints.delete(sid);
+    const from = transcript ? sizeOf(transcript) : 0;
+    const out = await runResume(req);
+    if (!out.ok) return out;
+    transcript ??= transcriptPathOf(s, home);
+    if (transcript && (await appearsInTranscript(transcript, from, msgId, resumeConfirmMs))) {
+      return { ...out, mode: "queue", detail: `stopped idle background session ${target} (no inbox socket) and ${out.detail}; seen in the transcript` };
+    }
+    return {
+      ...out,
+      ok: false,
+      ambiguous: true,
+      detail: `stopped idle background session ${target} (no inbox socket) and ${out.detail}, but the message did not appear in its transcript within ${Math.round(resumeConfirmMs / 1000)} s; not sent again, the ladder's confirm() looks for it`,
+    };
+  }
 
   const start: Op<ChannelRequest> = {
     supported: true,

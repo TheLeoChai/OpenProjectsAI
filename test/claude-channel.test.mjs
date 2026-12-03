@@ -316,6 +316,60 @@ test("resume in an untrusted workspace is refused with claude's own words, not r
   assert.equal(fake.callsOf("--bg").length, 2, "each message tried once, neither retried");
 });
 
+test("re-audit 2b F2: a resumed background session that never registers a socket gets the next message by another resume, confirmed in its transcript, once each, and the one after is not blocked", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-home-")); // no SessionStart hook in this profile
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { client, fake, daemon, dir } = await start(t, { channelOptions: { home, resumeConfirmMs: 2000 } });
+  const transcript = path.join(dir, "sess-bg.jsonl");
+  fs.writeFileSync(transcript, "");
+  await reg(client, "sender");
+  await reg(client, "w1", { provider_session_id: "sess-bg-0000001", status: "stopped", cwd: os.tmpdir(), channel_endpoint: { transcript_path: transcript } });
+  fake.set({ listing: [], short: "bg000001", transcript });
+  const m1 = await send(client, "sender", "w1", "first");
+  assert.equal(m1.rung, "resume");
+  assert.equal(m1.delivered, true);
+
+  // The resumed session is alive and idle, and no hook ever registers its socket.
+  fake.set({ listing: [entry("sess-bg-0000001", "idle", { pid: 0, kind: "background", id: "bg000001" })], short: "bg000002" });
+  const m2 = await send(client, "sender", "w1", "second");
+  assert.equal(m2.delivered, true, m2.detail);
+  assert.equal(m2.rung, "wake");
+  assert.match(m2.detail, /stopped idle background session bg000001 .*seen in the transcript/);
+  assert.deepEqual(fake.callsOf("stop").map((c) => c.args), [["stop", "bg000001"]]);
+
+  fake.set({ listing: [entry("sess-bg-0000001", "idle", { pid: 0, kind: "background", id: "bg000002" })], short: "bg000003" });
+  const m3 = await send(client, "sender", "w1", "third");
+  assert.equal(m3.delivered, true, m3.detail);
+  assert.equal(daemon.db.getSession("w1").channel_endpoint.short_id, "bg000003");
+  const text = fs.readFileSync(transcript, "utf8");
+  for (const m of [m1, m2, m3]) assert.equal(text.split(`msg_id=${m.message.msg_id}`).length - 1, 1, "each message reached the session exactly once");
+  assert.equal(fake.callsOf("--bg").length, 3);
+});
+
+test("re-audit 2b F2: with the SessionStart hook installed the resumed session gets a bounded wait to register, then is resumed again; a busy one is never stopped", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-home-"));
+  fs.mkdirSync(path.join(home, ".claude"));
+  fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ command: "node /x/hooks/claude/session-start.mjs" }] }] } }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { client, fake, dir } = await start(t, { channelOptions: { home, registerWaitMs: 150, resumeConfirmMs: 2000 }, options: { retry: { baseMs: 40, maxMs: 200, maxAttempts: 8 } } });
+  const transcript = path.join(dir, "sess-bg2.jsonl");
+  fs.writeFileSync(transcript, "");
+  await reg(client, "sender");
+  await reg(client, "w1", { provider_session_id: "sess-bg-0000002", status: "stopped", cwd: os.tmpdir(), channel_endpoint: { transcript_path: transcript } });
+  fake.set({ listing: [], short: "bgh00001", transcript });
+  assert.equal((await send(client, "sender", "w1", "first")).delivered, true);
+
+  fake.set({ listing: [entry("sess-bg-0000002", "busy", { pid: 0, kind: "background", id: "bgh00001" })] });
+  const busy = await send(client, "sender", "w1", "while busy");
+  assert.equal(busy.delivered, false);
+  assert.equal(fake.callsOf("stop").length, 0, "a busy session is not stopped");
+
+  fake.set({ listing: [entry("sess-bg-0000002", "idle", { pid: 0, kind: "background", id: "bgh00001" })], short: "bgh00002" });
+  for (let i = 0; i < 100 && !fs.readFileSync(transcript, "utf8").includes(`msg_id=${busy.message.msg_id}`); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(fs.readFileSync(transcript, "utf8").includes(`msg_id=${busy.message.msg_id}`), "resumed again with it after the wait");
+  assert.deepEqual(fake.callsOf("stop").map((c) => c.args), [["stop", "bgh00001"]]);
+});
+
 test("list(): every profile's sessions in one map, entries whose process is gone are left out, and a failing read throws instead of caching 'nothing'", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-list-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));

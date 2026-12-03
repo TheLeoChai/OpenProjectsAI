@@ -29,6 +29,15 @@ if (args[0] === "--version") {
     process.stdout.write("note: session 7a6db765 is already running in the background, so this started a copy as 3077957d.\n");
   } else {
     process.stdout.write(`backgrounded · ${state.short ?? "abcd1234"}\n`);
+    // state.transcript: the resumed session takes the prompt into its transcript and, with state.reply, answers and ends the turn.
+    if (state.transcript) {
+      const lines = [{ type: "user", message: { role: "user", content: args.at(-1) } }];
+      if (state.reply !== undefined) {
+        lines.push({ type: "assistant", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: state.reply }] } });
+        lines.push({ type: "system", subtype: "turn_duration" });
+      }
+      fs.appendFileSync(state.transcript, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    }
   }
 } else if (args[0] === "stop") {
   process.stdout.write(`stopped ${args[1]}\n`);
