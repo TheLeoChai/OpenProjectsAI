@@ -40,6 +40,7 @@ import {
 } from "./structured.js";
 import {
   ASKING_MODES,
+  askPermissionModeFor,
   assessEnforcement,
   needsAskingMode,
   type ToolKind,
@@ -391,6 +392,7 @@ export class AgentRun {
             );
           }
 
+          if (this.permissionMode === "ask") await this.enterAskingMode(session);
           if (this.tools) await this.gateTools(this.tools);
 
           this.state = "idle";
@@ -438,6 +440,34 @@ export class AgentRun {
       return ((await ctx.request(AGENT_METHODS.session_load, params as never)) ?? {}) as Record<string, any>;
     }
     throw new Error(`provider "${this.provider}" supports neither session/resume nor session/load`);
+  }
+
+  /**
+   * `permission_mode: "ask"` parks the requests the adapter sends, so the adapter must send them: put this session (only
+   * this one, not the profile) in a mode where it asks the client instead of approving by itself (Claude's `auto` or a
+   * profile `defaultMode`, Codex's auto-review `agent`). Through the `mode` config option, else ACP `session/set_mode`.
+   * An adapter that offers neither (agy, which asks by default) is left alone.
+   */
+  private async enterAskingMode(session: Record<string, any>): Promise<void> {
+    const option = this.findConfigOption("mode");
+    if (option) {
+      const offered = (option.options ?? []).flatMap((o: any) => (Array.isArray(o?.options) ? o.options : [o])).map((o: any) => String(o?.value));
+      const value = askPermissionModeFor(offered, option.currentValue === undefined ? undefined : String(option.currentValue));
+      if (!value) return;
+      await this.setConfigOption(option.id, value).catch((e) =>
+        this.push("config_failed", `${option.id}: ${e instanceof Error ? e.message : String(e)}`),
+      );
+      return;
+    }
+    const modes = session?.modes as { availableModes?: { id: string }[]; currentModeId?: string } | undefined;
+    const value = askPermissionModeFor((modes?.availableModes ?? []).map((m) => m.id), modes?.currentModeId);
+    if (!value || !this.ctx) return;
+    try {
+      await this.ctx.request("session/set_mode", { sessionId: this.sessionId, modeId: value } as never);
+      this.push("config_changed", `mode=${value}`);
+    } catch (e) {
+      this.push("config_failed", `mode: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /**

@@ -769,6 +769,13 @@ starting → idle → running → awaiting_permission → completed | failed | s
   its `cwd`.
 - `deny` (default for `agent_ask`) — refuse every tool call. Correct for debate.
 - `ask` — park the request; `agent_status` surfaces it, `agent_permission` answers it.
+  The hub can only park a request the adapter sends, and some adapters approve by themselves: Claude's adapter
+  starts in `auto` mode (or the profile's `defaultMode`), and Codex's starts in `agent`, whose reviewer answers
+  for you. So under `ask` the hub switches that session, and only that session, to a mode that asks the client:
+  `default` for Claude (asks before edits and commands) and `workspace-write` for Codex (asks before writing
+  outside the workspace or using the network). The user profile is not changed. Antigravity asks by default
+  and is left alone. Allow rules in a Claude profile's `permissions.allow` still apply, so a command they allow
+  is not asked about.
 
 ### Nested orchestration
 
