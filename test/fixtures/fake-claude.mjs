@@ -11,7 +11,9 @@ fs.appendFileSync(
   JSON.stringify({ args, cwd: process.cwd(), configDir: process.env.CLAUDE_CONFIG_DIR ?? null }) + "\n",
 );
 
-if (args[0] === "agents") {
+if (args[0] === "--version") {
+  if (state.version) process.stdout.write(`${state.version} (Claude Code)\n`);
+} else if (args[0] === "agents") {
   // A per-profile listing: state.listings[configDir] when present, else state.listing.
   const key = process.env.CLAUDE_CONFIG_DIR ?? "";
   const entries = state.listings?.[key] ?? state.listing ?? [];

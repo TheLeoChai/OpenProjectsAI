@@ -7,7 +7,8 @@
  *
  * Claude Code: every profile found (~/.claude, ~/.claude-example...) gets the hub's MCP entry; with --claude-hooks it also gets the
  * agent-hub SessionStart, Stop and Notification hooks (hooks/claude/*), which do nothing unless the daemon runs with AGENT_HUB_COMMS=1.
- * Other flags: --claude-profile <dir> (repeatable), --daemon-url, --token-file, --home <dir> (a sandbox home).
+ * --claude-hooks --uninstall removes only the hooks this script wrote (their command carries --agent-hub-hook); add
+ * --restore-backup to put back the newest settings.json backup that predates them instead. Other flags: --claude-profile <dir> (repeatable), --daemon-url, --token-file, --home <dir> (a sandbox home).
  *
  * Always creates a timestamped backup (<file>.bak-<ts>) before modifying any existing file.
  */
@@ -68,6 +69,12 @@ const CLAUDE_HOOKS = [
   ["Notification", "notification.mjs"],
 ];
 
+/**
+ * What marks a hook command as one this script wrote: an argument no one else's command carries. A user's own
+ * hook that merely mentions the same script path is not ours and is never changed or removed.
+ */
+export const HUB_HOOK_MARKER = "--agent-hub-hook";
+
 function claudeHookCommand(file, { daemonUrl, tokenFile }) {
   const fwd = (x) => x.replace(/\\/g, "/");
   return [
@@ -75,27 +82,35 @@ function claudeHookCommand(file, { daemonUrl, tokenFile }) {
     `"${fwd(path.join(repoRoot, "hooks", "claude", file))}"`,
     daemonUrl ? `--url "${daemonUrl}"` : "",
     tokenFile ? `--token-file "${fwd(tokenFile)}"` : "",
+    HUB_HOOK_MARKER,
   ]
     .filter(Boolean)
     .join(" ");
 }
 
+/** A hook this script wrote: carries the marker and runs one of the three hook scripts. */
+function isHubHook(h, file) {
+  if (typeof h?.command !== "string") return false;
+  const cmd = h.command.replace(/\\/g, "/");
+  const tokens = cmd.split(/\s+/);
+  return tokens.includes(HUB_HOOK_MARKER) && (file ? cmd.includes(`hooks/claude/${file}`) : CLAUDE_HOOKS.some(([, f]) => cmd.includes(`hooks/claude/${f}`)));
+}
+
 /**
  * Put the three agent-hub hooks into a Claude settings object, leaving every other hook alone. A hook of
- * ours that is already there unchanged stays where it is; one with a stale command is replaced.
+ * ours (marked) that is already there unchanged stays where it is; one with a stale command is replaced.
  */
 export function installClaudeHooks(settings, opts = {}) {
   const next = structuredClone(settings);
   next.hooks = next.hooks ?? {};
   for (const [event, file] of CLAUDE_HOOKS) {
-    const marker = `hooks/claude/${file}`;
     const wanted = claudeHookCommand(file, opts);
     const groups = Array.isArray(next.hooks[event]) ? next.hooks[event] : [];
     let present = false;
     const kept = [];
     for (const group of groups) {
       const hooks = (group.hooks ?? []).filter((h) => {
-        if (typeof h.command !== "string" || !h.command.replace(/\\/g, "/").includes(marker)) return true;
+        if (!isHubHook(h, file)) return true;
         if (h.command === wanted && !present) {
           present = true;
           return true;
@@ -110,6 +125,50 @@ export function installClaudeHooks(settings, opts = {}) {
   return next;
 }
 
+/** Take the hub's hooks out of a Claude settings object and nothing else; empty groups, events and `hooks` go too. */
+export function removeClaudeHooks(settings) {
+  const next = structuredClone(settings);
+  if (!next.hooks || typeof next.hooks !== "object") return next;
+  for (const [event, groups] of Object.entries(next.hooks)) {
+    if (!Array.isArray(groups)) continue;
+    const kept = [];
+    for (const group of groups) {
+      if (!Array.isArray(group.hooks)) {
+        kept.push(group);
+        continue;
+      }
+      const hooks = group.hooks.filter((h) => !isHubHook(h));
+      if (hooks.length) kept.push({ ...group, hooks });
+      else if (hooks.length === group.hooks.length) kept.push(group); // an empty group that was never ours
+    }
+    if (kept.length) next.hooks[event] = kept;
+    else delete next.hooks[event];
+  }
+  if (Object.keys(next.hooks).length === 0) delete next.hooks;
+  return next;
+}
+
+/** The newest `<file>.bak-*` that has none of the hub's hooks in it: the state before they were installed. */
+function newestCleanBackup(file) {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  const candidates = fs
+    .readdirSync(dir)
+    .filter((n) => n.startsWith(`${base}.bak-`))
+    .map((n) => path.join(dir, n))
+    .sort()
+    .reverse();
+  for (const c of candidates) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(c, "utf8") || "{}");
+      if (JSON.stringify(removeClaudeHooks(parsed)) === JSON.stringify(parsed)) return c;
+    } catch {
+      // An unreadable backup is not a candidate.
+    }
+  }
+  return null;
+}
+
 export function syncCliConfigs({
   home = os.homedir(),
   apply = false,
@@ -119,6 +178,10 @@ export function syncCliConfigs({
   claudeProfiles = null,
   /** Install the SessionStart, Stop and Notification hooks (hooks/claude) into each Claude profile. Off unless asked. */
   claudeHooks = false,
+  /** With claudeHooks: remove the hub's hooks instead of installing them (only marked entries). */
+  uninstall = false,
+  /** With uninstall: put back the newest backup of settings.json taken before the hooks were installed, instead of editing it. */
+  restoreBackup = false,
   /** Where the hooks find the daemon when it is not the default. */
   daemonUrl = null,
   tokenFile = null,
@@ -148,36 +211,61 @@ export function syncCliConfigs({
       const account = isMain ? "main" : path.basename(dir).replace(/^\.claude-?/, "") || path.basename(dir);
       const label = isMain ? "claude-code" : `claude-code:${account}`;
       const file = isMain ? path.join(home, ".claude.json") : path.join(dir, ".claude.json");
-      if (fs.existsSync(file)) {
-        const data = JSON.parse(fs.readFileSync(file, "utf8"));
-        data.mcpServers = data.mcpServers ?? {};
-        const prev = data.mcpServers["agent-hub"] ?? {};
-        const next = {
-          type: "stdio",
-          command: prev.command ?? "node",
-          args: prev.args ?? [hubEntryForward],
-          env: { ...(prev.env ?? {}), AGENT_HUB_CLIENT_CLI: "claude-code" },
-        };
-        const changed = JSON.stringify(prev) !== JSON.stringify(next);
-        data.mcpServers["agent-hub"] = next;
-        const backup = changed ? backupAndWrite(file, JSON.stringify(data, null, 2) + "\n", apply) : null;
-        results.push({ target: label, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
-      } else {
-        results.push({ target: label, file, status: "not_installed" });
+      // A profile whose JSON cannot be read is reported and skipped; the others are still done and nothing of it is overwritten.
+      const skip = (target, f, e) => results.push({ target, file: f, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
+
+      if (!(claudeHooks && uninstall)) {
+        try {
+          if (fs.existsSync(file)) {
+            const data = JSON.parse(fs.readFileSync(file, "utf8"));
+            data.mcpServers = data.mcpServers ?? {};
+            const prev = data.mcpServers["agent-hub"] ?? {};
+            const next = {
+              type: "stdio",
+              command: prev.command ?? "node",
+              args: prev.args ?? [hubEntryForward],
+              env: { ...(prev.env ?? {}), AGENT_HUB_CLIENT_CLI: "claude-code" },
+            };
+            const changed = JSON.stringify(prev) !== JSON.stringify(next);
+            data.mcpServers["agent-hub"] = next;
+            const backup = changed ? backupAndWrite(file, JSON.stringify(data, null, 2) + "\n", apply) : null;
+            results.push({ target: label, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+          } else {
+            results.push({ target: label, file, status: "not_installed" });
+          }
+        } catch (e) {
+          skip(label, file, e);
+        }
       }
 
       if (claudeHooks) {
         const settingsFile = path.join(dir, "settings.json");
+        const target = `${label}-hooks`;
         if (!fs.existsSync(dir)) {
-          results.push({ target: `${label}-hooks`, file: settingsFile, status: "not_installed" });
+          results.push({ target, file: settingsFile, status: "not_installed" });
           continue;
         }
-        const text = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile, "utf8").trim() : "";
-        const existing = text ? JSON.parse(text) : {};
-        const next = installClaudeHooks(existing, { daemonUrl, tokenFile });
-        const changed = JSON.stringify(existing) !== JSON.stringify(next);
-        const backup = changed ? backupAndWrite(settingsFile, JSON.stringify(next, null, 2) + "\n", apply) : null;
-        results.push({ target: `${label}-hooks`, file: settingsFile, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+        try {
+          if (uninstall && restoreBackup) {
+            const backupFile = fs.existsSync(settingsFile) ? newestCleanBackup(settingsFile) : null;
+            if (!backupFile) {
+              results.push({ target, file: settingsFile, status: "no_clean_backup" });
+              continue;
+            }
+            const current = fs.readFileSync(settingsFile, "utf8");
+            const backup = backupAndWrite(settingsFile, fs.readFileSync(backupFile, "utf8"), apply);
+            results.push({ target, file: settingsFile, status: apply ? "restored" : "would_restore", restoredFrom: backupFile, backup, replaced: current.length });
+            continue;
+          }
+          const text = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile, "utf8").trim() : "";
+          const existing = text ? JSON.parse(text) : {};
+          const next = uninstall ? removeClaudeHooks(existing) : installClaudeHooks(existing, { daemonUrl, tokenFile });
+          const changed = JSON.stringify(existing) !== JSON.stringify(next);
+          const backup = changed ? backupAndWrite(settingsFile, JSON.stringify(next, null, 2) + "\n", apply) : null;
+          results.push({ target, file: settingsFile, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+        } catch (e) {
+          skip(target, settingsFile, e);
+        }
       }
     }
   }
@@ -298,6 +386,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   const out = syncCliConfigs({
     apply,
     claudeHooks: process.argv.includes("--claude-hooks"),
+    uninstall: process.argv.includes("--uninstall"),
+    restoreBackup: process.argv.includes("--restore-backup"),
     claudeProfiles: profiles.length ? profiles : null,
     daemonUrl: flag("--daemon-url"),
     tokenFile: flag("--token-file"),

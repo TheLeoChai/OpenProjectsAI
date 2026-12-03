@@ -151,6 +151,8 @@ export function registrationBody(input, extra = {}) {
             socket,
             token: process.env.CLAUDE_CODE_MESSAGING_TOKEN || undefined,
             config_dir: configDir,
+            // The channel confirms a delivery by finding the message in this file (the socket sends no receipt).
+            transcript_path: typeof input.transcript_path === "string" ? input.transcript_path : undefined,
             pid,
             entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT || undefined,
             ...(extra.permission_mode ? { permission_mode: extra.permission_mode } : {}),

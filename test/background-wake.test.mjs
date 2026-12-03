@@ -150,3 +150,100 @@ test("the tap rewrites async_task_* lines in place, even split across chunks, an
   assert.deepEqual(rewritten.map((u) => [signalOfUpdate(u).kind, signalOfUpdate(u).id]), [["spawned", "t1"], ["state", "t1"]]);
   assert.equal(asyncTaskSignal({ sessionUpdate: "agent_message_chunk" }), null);
 });
+
+test("a terminal state published again, or a stop after a completion, is the same task: one wake", async () => {
+  const { run, ends, done } = await started({ backgroundWake: { graceMs: 50 } });
+  try {
+    run.startTurn("start the build REPEAT BGTASK:200:the build");
+    await until(() => ends.length === 2);
+    await new Promise((r) => setTimeout(r, 700)); // past the grace period and every republished state
+    assert.equal(run.turns.length, 2, "one wake, not three");
+    assert.match(run.turns[1].prompt, /"the build" completed/, "named by what it is, not by its bare id");
+    assert.equal(run.events.filter((e) => e.kind === "background_wake").length, 1);
+  } finally {
+    await done();
+  }
+});
+
+test("BackgroundTasks: a repeated or corrected terminal state is ignored once the task has been reported", () => {
+  const t = new BackgroundTasks();
+  t.apply({ kind: "spawned", id: "a", description: "build" }, true);
+  assert.ok(t.apply({ kind: "state", id: "a", state: "completed" }, true));
+  assert.equal(t.apply({ kind: "state", id: "a", state: "completed" }, true), null);
+  assert.equal(t.apply({ kind: "state", id: "a", state: "stopped" }, true), null);
+  assert.equal(t.takePrompt().done.length, 1);
+  // Reported inside a turn, repeated while idle: still not a wake.
+  t.apply({ kind: "spawned", id: "b", description: "lint" }, true);
+  t.apply({ kind: "state", id: "b", state: "completed" }, false);
+  assert.equal(t.apply({ kind: "state", id: "b", state: "completed" }, true), null);
+  assert.equal(t.hasPending(), false);
+});
+
+test("wake turns in a row are capped, and a turn from an orchestrator starts the count again", async () => {
+  const { run, dir, ends, done } = await started({ backgroundWake: { graceMs: 30, maxChain: 2 } });
+  try {
+    // Every wake prompt makes this agent start another background task, as an agent that always has more work does.
+    run.startTurn("go CHAIN BGTASK:100:more work");
+    await until(() => run.events.some((e) => e.kind === "background_wake_capped"));
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(run.turns.length, 3, "the original turn and two wakes, then it stops prompting");
+    assert.equal(run.events.filter((e) => e.kind === "background_wake").length, 2);
+
+    run.startTurn("an orchestrator turn BGTASK:100:poke");
+    await until(() => run.events.filter((e) => e.kind === "background_wake_capped").length === 2, 15000);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(run.turns.length, 6, "the orchestrator's turn plus two wakes more");
+    const prompts = fs.readFileSync(path.join(dir, "state.json.prompts"), "utf8").trim().split(/\r?\n/);
+    assert.equal(prompts.length, 6);
+    void ends;
+  } finally {
+    await done();
+  }
+});
+
+test("a wake the hub could not send is tried again later, then given up on, not left to wait for a turn end that may never come", async () => {
+  const { run, ends, done } = await started({ backgroundWake: { graceMs: 30, retryMs: 80 } });
+  try {
+    run.startTurn("first BGTASK:300:slow job");
+    await until(() => ends.length === 1);
+    let failures = 1;
+    run.gate = {
+      acquire: () => {
+        if (failures-- > 0) throw new Error("claim held by another hub");
+        return run.totalTurns;
+      },
+      settle: () => undefined,
+    };
+    await until(() => ends.length === 2, 8000);
+    assert.ok(run.events.some((e) => e.kind === "background_wake_failed" && /claim held by another hub; trying again/.test(e.text)));
+    assert.match(run.turns[1].prompt, /"slow job" completed/, "the result survived the failed attempt");
+
+  } finally {
+    await done();
+  }
+});
+
+test("a monitor that stops is woken for like any task, and named as a monitor", async () => {
+  const { run, ends, done } = await started({ backgroundWake: { graceMs: 50 } });
+  try {
+    run.startTurn("watch MONITOR BGTASK:150:the build log");
+    await until(() => ends.length === 2);
+    assert.match(run.turns[1].prompt, /monitor "the build log" completed/);
+  } finally {
+    await done();
+  }
+});
+
+test("a wake that can never be sent is given up on after three tries, and the event says so", async () => {
+  const { run, ends, done } = await started({ backgroundWake: { graceMs: 20, retryMs: 20 } });
+  try {
+    run.startTurn("first BGTASK:300:doomed job");
+    await until(() => ends.length === 1);
+    run.gate = { acquire: () => { throw new Error("always held"); }, settle: () => undefined };
+    await until(() => run.events.some((e) => e.kind === "background_wake_failed" && /gave up after 3 tries/.test(e.text)), 8000);
+    assert.equal(run.events.filter((e) => e.kind === "background_wake_failed").length, 4, "three retries announced, then the give-up");
+    assert.equal(run.turns.length, 1);
+  } finally {
+    await done();
+  }
+});

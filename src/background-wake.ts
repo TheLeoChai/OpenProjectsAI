@@ -132,6 +132,8 @@ export function tapAsyncTaskUpdates(source: ReadableStream<Uint8Array>): Readabl
 interface TaskRecord {
   id: string;
   label: string;
+  /** `shell`, `agent`, `monitor`...: what the adapter says the task is. */
+  taskType?: string;
   outputFilePath?: string;
 }
 
@@ -144,6 +146,11 @@ export interface FinishedTask extends TaskRecord {
 export class BackgroundTasks {
   private readonly running = new Map<string, TaskRecord>();
   private pending: FinishedTask[] = [];
+  /**
+   * Tasks already reported as stopped. The adapter republishes a corrected terminal state on purpose, and a
+   * task that stopped inside a turn can be repeated while the agent is idle: neither is a second wake.
+   */
+  private readonly finished = new Set<string>();
 
   /** Whether any task is still running. */
   get active(): number {
@@ -165,6 +172,7 @@ export class BackgroundTasks {
       this.running.set(signal.id, {
         id: signal.id,
         label: signal.description ?? signal.name ?? signal.id,
+        taskType: signal.taskType,
         outputFilePath: signal.outputFilePath,
       });
       return null;
@@ -174,10 +182,14 @@ export class BackgroundTasks {
       if (!known) this.running.set(signal.id, { id: signal.id, label: signal.id, outputFilePath: signal.outputFilePath });
       return null;
     }
+    if (this.finished.has(signal.id)) return null;
+    this.finished.add(signal.id);
+    if (this.finished.size > 1000) this.finished.delete(this.finished.values().next().value as string);
     this.running.delete(signal.id);
     const finished: FinishedTask = {
       id: signal.id,
       label: known?.label ?? signal.id,
+      taskType: known?.taskType,
       outputFilePath: signal.outputFilePath ?? known?.outputFilePath,
       state: signal.state,
       summary: signal.summary,
@@ -197,7 +209,7 @@ export class BackgroundTasks {
         : `[agent-hub] ${done.length} background tasks of yours finished while you were idle.`,
     ];
     for (const t of done) {
-      lines.push(`- "${t.label}" ${t.state}${t.summary ? `: ${t.summary}` : ""}${t.outputFilePath ? ` (output: ${t.outputFilePath})` : ""}`);
+      lines.push(`- ${t.taskType === "monitor" ? "monitor " : ""}"${t.label}" ${t.state}${t.summary ? `: ${t.summary}` : ""}${t.outputFilePath ? ` (output: ${t.outputFilePath})` : ""}`);
     }
     lines.push(this.running.size ? `${this.running.size} more still running.` : "", "Continue with what you were waiting for.");
     return { text: lines.filter(Boolean).join("\n"), done };

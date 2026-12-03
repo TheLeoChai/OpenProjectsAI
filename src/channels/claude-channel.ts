@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
-import { sendToInbox } from "./claude-socket.js";
+import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
+import { appearsInTranscript, sizeOf, transcriptPathOf } from "./claude-transcript.js";
 import {
   accountOfConfigDir,
   defaultClaudeCommand,
@@ -31,9 +32,48 @@ export interface ClaudeChannelOptions {
   liveHintMs?: number;
   /** How long to look for the new process's pid in the listing after `claude --bg` returns. */
   pidWaitMs?: number;
-  /** A resume or start prompt is a command-line argument; past this size the message is refused with a reason. */
+  /** A resume or start prompt is a command-line argument; past this size the rest goes to a file and the prompt points at it. */
   maxPromptChars?: number;
+  /** The same for a message sent to the inbox socket (Claude Code drops a connection whose line is over 1,048,576 characters). */
+  socketMaxChars?: number;
+  /** Where the full text of a message that did not fit is written. Default `~/.agent-hub/messages`. */
+  spillDir?: string;
+  /**
+   * How long to wait, after writing to the socket, for the message to show up in the session's transcript. The socket
+   * gives no receipt, so this is the only evidence of delivery; without it the attempt is reported as ambiguous.
+   */
+  confirmMs?: number;
+  /** The Claude Code versions whose socket wire format this channel was written against. A newer one is refused into the fallback. */
+  wireRange?: WireRange;
   home?: string;
+}
+
+/** Socket support: from `min` (cross-session messaging on native Windows, v2.1.234) up to the last major.minor whose line format was checked. */
+export interface WireRange {
+  min: [number, number, number];
+  maxMinor: [number, number];
+  /** The newest version actually exercised live (documentation; shown in refusals). */
+  tested: string;
+}
+
+export const WIRE_RANGE: WireRange = { min: [2, 1, 234], maxMinor: [2, 1], tested: "2.1.335" };
+
+export function parseClaudeVersion(text: string): [number, number, number] | null {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(text);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/** Why a Claude Code version is outside the range whose socket format is known, or null when it is inside. */
+export function wireRefusal(version: [number, number, number], range: WireRange = WIRE_RANGE): string | null {
+  const v = version.join(".");
+  const [maj, min, patch] = version;
+  if (maj < range.min[0] || (maj === range.min[0] && (min < range.min[1] || (min === range.min[1] && patch < range.min[2])))) {
+    return `Claude Code ${v} is older than ${range.min.join(".")}, which introduced the inbox socket`;
+  }
+  if (maj > range.maxMinor[0] || (maj === range.maxMinor[0] && min > range.maxMinor[1])) {
+    return `Claude Code ${v} is newer than ${range.maxMinor.join(".")}.x, the line format this channel was verified on (last exercised on ${range.tested}); the format may have changed`;
+  }
+  return null;
 }
 
 /** A session this channel has just resumed or started: live, whatever the listing says yet. */
@@ -81,10 +121,35 @@ function configDirOf(s: SessionRecord, profiles: ClaudeProfile[]): string | null
 export function createClaudeChannels(options: ClaudeChannelOptions = {}): ProviderChannels {
   const cmd = options.command ?? defaultClaudeCommand();
   const home = options.home ?? os.homedir();
-  const liveHintMs = options.liveHintMs ?? 120_000;
+  const liveHintMs = options.liveHintMs ?? 30_000;
   const pidWaitMs = options.pidWaitMs ?? 3000;
-  const maxPrompt = options.maxPromptChars ?? 24_000;
+  const maxPrompt = options.maxPromptChars ?? 8000;
+  const socketMax = options.socketMaxChars ?? MAX_SOCKET_ENVELOPE_CHARS;
+  const spillDir = options.spillDir ?? path.join(home, ".agent-hub", "messages");
+  const confirmMs = options.confirmMs ?? 10_000;
+  const wireRange = options.wireRange ?? WIRE_RANGE;
   const hints = new Map<string, LiveHint>();
+  /** Sessions this channel resumed whose process never showed up in the listing and is not known to be alive: not loaded. */
+  const released = new Set<string>();
+  /** Profiles of sessions this channel touched, scanned even when discovery would not find them: a session must be looked for where it was resumed. */
+  const extraProfiles = new Map<string, ClaudeProfile>();
+  const markLive = (id: string, hint: LiveHint) => {
+    hints.set(id, hint);
+    released.delete(id);
+    if (hint.configDir) extraProfiles.set(hint.configDir.toLowerCase(), { account: accountOfConfigDir(hint.configDir, home), configDir: hint.configDir });
+  };
+
+  let versionCache: { at: number; refusal: string | null } | null = null;
+  /** Whether the installed Claude Code is one whose socket line format is known. An unreadable version is not a refusal: the transcript check still guards. */
+  async function socketRefusal(): Promise<string | null> {
+    if (versionCache && Date.now() - versionCache.at < 10 * 60_000) return versionCache.refusal;
+    let refusal: string | null = null;
+    const r = await runClaude(cmd, ["--version"], { env: profileEnv(null), timeoutMs: 10_000 });
+    const v = r.code === 0 ? parseClaudeVersion(r.stdout) : null;
+    if (v) refusal = wireRefusal(v, wireRange);
+    versionCache = { at: Date.now(), refusal };
+    return refusal;
+  }
 
   let cachedProfiles: { at: number; list: ClaudeProfile[] } | null = null;
   const profiles = (): ClaudeProfile[] => {
@@ -95,10 +160,16 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     return cachedProfiles.list;
   };
 
-  /** Every live session of every profile, keyed by Claude's session id. A session that is absent is unknown, not "not loaded". */
+  /**
+   * Every live session of every profile, keyed by Claude's session id. A session that is absent is unknown, not
+   * "not loaded", with one exception: a session this channel resumed whose process never appeared and is not
+   * known to be alive is reported `notLoaded`, so the next message resumes it instead of waiting forever.
+   */
   async function list(): Promise<Map<string, ListingReport>> {
     const out = new Map<string, ListingReport>();
-    const results = await Promise.allSettled(profiles().map((p) => listAgents(cmd, p.configDir)));
+    const scan = new Map<string, ClaudeProfile>();
+    for (const p of [...profiles(), ...extraProfiles.values()]) scan.set((p.configDir ?? "").toLowerCase(), p);
+    const results = await Promise.allSettled([...scan.values()].map((p) => listAgents(cmd, p.configDir)));
     const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
     if (failures.length === results.length && results.length > 0) throw failures[0].reason;
     for (const r of results) {
@@ -107,6 +178,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         // A listed entry whose process is gone is a leftover, not a session that can take a message.
         if (e.pid > 0 && !pidAlive(e.pid)) continue;
         out.set(e.sessionId, toReport(e));
+        released.delete(e.sessionId);
       }
     }
     const now = Date.now();
@@ -117,14 +189,21 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         if (listed.pid && (!hint.pid || listed.pid === hint.pid || !pidAlive(hint.pid))) hints.delete(id);
         continue;
       }
-      const alive = hint.pid ? pidAlive(hint.pid) : now - hint.at < liveHintMs;
-      if (!alive || now - hint.at >= liveHintMs * 5) {
+      if (hint.pid) {
+        // A known process: live while it runs. When it is gone the engine reads the dead pid as stopped.
+        if (!pidAlive(hint.pid) || now - hint.at >= liveHintMs * 5) hints.delete(id);
+        else out.set(id, { state: "busy", pid: hint.pid });
+      } else if (now - hint.at < liveHintMs) {
+        // Resumed a moment ago and not listed yet: it is running the prompt it was resumed with.
+        out.set(id, { state: "busy" });
+      } else {
+        // No process was ever seen and the window is over: it did not come up, or it died. Release it.
         hints.delete(id);
-        continue;
+        released.add(id);
       }
-      // Resumed a moment ago and not listed yet: it is running the prompt it was resumed with.
-      out.set(id, { state: "busy", ...(hint.pid ? { pid: hint.pid } : {}) });
     }
+    for (const id of released) if (!out.has(id)) out.set(id, { state: "notLoaded" });
+    if (released.size > 1000) released.delete(released.values().next().value as string);
     return out;
   }
 
@@ -145,9 +224,32 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       if (req.session.channel_endpoint?.permission_mode === BYPASS && !req.session.human_attended) {
         return { ok: false, detail: "the session bypasses permission prompts, so Claude Code would hold a socket message for approval; left for its Stop hook" };
       }
-      const r = await sendToInbox({ socket, token: endpointString(req.session, "token") }, req.envelope);
+      const refusal = await socketRefusal();
+      if (refusal) return { ok: false, detail: `not using the inbox socket: ${refusal}; left for the Stop-hook drain` };
+
+      const fit = fitEnvelope(req.envelope, socketMax, req.message.msg_id, spillDir);
+      const transcript = transcriptPathOf(req.session, home);
+      const from = transcript ? sizeOf(transcript) : 0;
+      const sent = await sendToInbox({ socket, token: endpointString(req.session, "token") }, fit.text);
+      if (!sent.ok) return { ok: false, detail: sent.detail };
+      // The socket sends no receipt. Delivered means the message is in the session's own transcript.
+      if (!transcript) {
+        return { ok: false, ambiguous: true, detail: "written to the inbox socket, but the session's transcript is unknown, so there is no evidence it was received" };
+      }
+      const seen = await appearsInTranscript(transcript, from, `msg_id=${req.message.msg_id}`, confirmMs);
+      if (!seen) {
+        return {
+          ok: false,
+          ambiguous: true,
+          detail: `written to the inbox socket, but the message did not appear in the session's transcript within ${Math.round(confirmMs / 1000)} s (a changed wire format, a session that does not accept cross-session messages, or a message held for approval); it stays queued for the Stop-hook drain`,
+        };
+      }
       // The socket splices into a running turn at the next tool call; for an idle session it starts one.
-      return r.ok ? { ok: true, detail: r.detail, mode: verb === "wake" ? "queue" : req.mode } : { ok: false, detail: r.detail };
+      return {
+        ok: true,
+        detail: `seen in the session's transcript${fit.spilled ? `; ${req.envelope.length} characters, the rest is in ${fit.spilled}` : ""}`,
+        mode: verb === "wake" ? "queue" : req.mode,
+      };
     },
   });
 
@@ -173,9 +275,9 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     run: async (req): Promise<ChannelOutcome> => {
       const sid = claudeSessionId(req.session);
       if (!sid) return { ok: false, detail: "the session has no Claude session id to resume" };
-      if (req.envelope.length > maxPrompt) return { ok: false, detail: `message of ${req.envelope.length} characters is too long for a command line` };
+      const prompt = fitEnvelope(req.envelope, maxPrompt, req.message.msg_id, spillDir).text;
       const configDir = configDirOf(req.session, profiles());
-      const r = await runClaude(cmd, ["--bg", "--resume", sid, req.envelope], {
+      const r = await runClaude(cmd, ["--bg", "--resume", sid, prompt], {
         cwd: req.session.cwd ?? undefined,
         env: profileEnv(configDir),
         timeoutMs: 60_000,
@@ -185,7 +287,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       if (out.copyId) {
         // The session was running after all: `--bg --resume` started a copy. Stop it; the session itself is live.
         await runClaude(cmd, ["stop", out.copyId], { env: profileEnv(configDir), timeoutMs: 15_000 });
-        hints.set(sid, { at: Date.now(), configDir });
+        markLive(sid, { at: Date.now(), configDir });
         return { ok: false, detail: `the session was already running; the copy claude started (${out.copyId}) was stopped and the message was not delivered by this attempt` };
       }
       if (r.timedOut && !out.shortId) {
@@ -197,9 +299,10 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       }
       // The process exists now. Record it as live before looking for its pid, so a message that arrives
       // while the listing catches up is delivered to it instead of resuming a second copy.
-      hints.set(sid, { at: Date.now(), configDir });
+      markLive(sid, { at: Date.now(), configDir });
       const started = await findStarted(configDir, (e) => e.sessionId === sid || e.id === out.shortId);
-      if (started) hints.set(sid, { at: Date.now(), configDir, pid: started.pid > 0 ? started.pid : undefined });
+      // The window for a process that never shows up starts now, after the look for its pid, not when claude exited.
+      markLive(sid, { at: Date.now(), configDir, pid: started && started.pid > 0 ? started.pid : undefined });
       return {
         ok: true,
         detail: `resumed in the background as ${out.shortId}`,
@@ -219,9 +322,9 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     mechanism: "claude --bg",
     verified: "confirmed",
     run: async (req): Promise<ChannelOutcome> => {
-      if (req.envelope.length > maxPrompt) return { ok: false, detail: `prompt of ${req.envelope.length} characters is too long for a command line` };
+      const prompt = fitEnvelope(req.envelope, maxPrompt, req.message.msg_id, spillDir).text;
       const configDir = configDirOf(req.session, profiles());
-      const r = await runClaude(cmd, ["--bg", ...(req.session.name ? ["--name", req.session.name] : []), req.envelope], {
+      const r = await runClaude(cmd, ["--bg", ...(req.session.name ? ["--name", req.session.name] : []), prompt], {
         cwd: req.session.cwd ?? undefined,
         env: profileEnv(configDir),
         timeoutMs: 60_000,
@@ -233,7 +336,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         return { ok: false, detail: `claude --bg refused: ${(r.stderr || r.stdout).trim().replace(/\s+/g, " ").slice(0, 240) || `exit ${r.code}`}` };
       }
       const started = await findStarted(configDir, (e) => e.id === out.shortId);
-      if (started) hints.set(started.sessionId, { at: Date.now(), configDir, pid: started.pid > 0 ? started.pid : undefined });
+      if (started) markLive(started.sessionId, { at: Date.now(), configDir, pid: started.pid > 0 ? started.pid : undefined });
       return {
         ok: true,
         detail: `started in the background as ${out.shortId}`,

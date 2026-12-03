@@ -103,9 +103,11 @@ export interface StartOptions {
   /**
    * Wake the agent with the result when its own background task finishes while it is idle
    * (src/background-wake.ts). Defaults to on when the communication contract is on (AGENT_HUB_COMMS=1).
-   * `graceMs` is how long to wait for the adapter to start a turn of its own before the hub does.
+   * `graceMs` is how long to wait for the adapter to start a turn of its own before the hub does; `maxChain` (default 3)
+   * caps wake turns in a row without a turn from an orchestrator, so an agent that always starts more background work
+   * cannot loop; `retryMs` is the first delay before a wake the hub could not send is tried again (three tries, tripling).
    */
-  backgroundWake?: boolean | { graceMs?: number };
+  backgroundWake?: boolean | { graceMs?: number; maxChain?: number; retryMs?: number };
 }
 
 export interface SessionConfigOptionInfo {
@@ -178,7 +180,11 @@ export class AgentRun {
   private activeTurn: Turn | null = null;
   private priorTurns: number;
   private readonly stopTimeoutMs: number;
-  private readonly bgWake: { graceMs: number } | null;
+  private readonly bgWake: { graceMs: number; maxChain: number; retryMs: number } | null;
+  /** Wake turns in a row (the hub's re-prompts and the adapter's own) with no turn from an orchestrator between them. */
+  private wakeChain = 0;
+  private wakeRetries = 0;
+  private firingWake = false;
   private readonly background = new BackgroundTasks();
   private bgTimer: NodeJS.Timeout | null = null;
   /** The turn the adapter started on its own and has not yet reported finished. */
@@ -189,7 +195,8 @@ export class AgentRun {
     this.priorTurns = opts.priorTurns ?? 0;
     this.stopTimeoutMs = opts.stopTimeoutMs ?? 500;
     const bg = opts.backgroundWake ?? process.env.AGENT_HUB_COMMS === "1";
-    this.bgWake = bg ? { graceMs: typeof bg === "object" ? (bg.graceMs ?? 3000) : 3000 } : null;
+    const o = typeof bg === "object" ? bg : {};
+    this.bgWake = bg ? { graceMs: o.graceMs ?? 3000, maxChain: o.maxChain ?? 3, retryMs: o.retryMs ?? 5000 } : null;
     this.provider = opts.provider;
     this.cwd = opts.cwd;
     this.model = opts.model;
@@ -528,6 +535,7 @@ export class AgentRun {
    */
   startTurn(text: string, structured?: StructuredRequest, resources?: unknown[], expect?: TurnExpectation): Turn {
     if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
+    if (!this.firingWake) this.wakeChain = 0;
     if (this.state === "running" || this.state === "awaiting_permission") {
       throw new TurnRefused("busy", `agent ${this.id} is mid-turn (${this.state}); use mode "steer" or "interrupt"`);
     }
@@ -851,6 +859,7 @@ export class AgentRun {
     this.activeTurn = turn;
     this.selfTurn = turn;
     this.state = "running";
+    this.wakeChain++;
     this.background.clearPending();
     this.push("self_started_turn", turn.prompt);
   }
@@ -877,17 +886,40 @@ export class AgentRun {
   }
 
   private fireBackgroundWake() {
-    if (this.state === "stopped" || this.state === "failed") return;
+    if (!this.bgWake || this.state === "stopped" || this.state === "failed") return;
     // Mid-turn: the turn end schedules this again.
     if (this.state !== "idle" || this.activeTurn) return;
+    if (this.wakeChain >= this.bgWake.maxChain) {
+      const dropped = this.background.takePrompt();
+      if (dropped) this.push("background_wake_capped", `${this.wakeChain} wake turns in a row without a turn from an orchestrator; not prompting again for: ${dropped.text.split("\n").slice(1, 4).join(" ")}`);
+      return;
+    }
     const wake = this.background.takePrompt();
     if (!wake) return;
+    this.firingWake = true;
     try {
       this.startTurn(wake.text);
+      this.wakeChain++;
+      this.wakeRetries = 0;
       this.push("background_wake", wake.text);
     } catch (e) {
       this.background.restore(wake.done);
-      this.push("background_wake_failed", e instanceof Error ? e.message : String(e));
+      const why = e instanceof Error ? e.message : String(e);
+      if (this.wakeRetries < 3) {
+        const delay = this.bgWake.retryMs * 3 ** this.wakeRetries++;
+        this.push("background_wake_failed", `${why}; trying again in ${delay} ms`);
+        this.bgTimer = setTimeout(() => {
+          this.bgTimer = null;
+          this.fireBackgroundWake();
+        }, delay);
+        this.bgTimer.unref();
+      } else {
+        this.background.clearPending();
+        this.wakeRetries = 0;
+        this.push("background_wake_failed", `${why}; gave up after 3 tries`);
+      }
+    } finally {
+      this.firingWake = false;
     }
   }
 
