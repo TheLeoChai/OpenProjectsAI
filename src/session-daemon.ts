@@ -65,7 +65,7 @@ interface ReplyWaiter {
 type Caller = { admin: true } | { admin: false; session_id: string };
 const ADMIN: Caller = { admin: true };
 /** Prefixes of the msg_ids the daemon gives its own notices (receipts, event notices, chain and cap notices). */
-const RESERVED_MSG_ID = /^(notice|evt|chainlimit|suppressed|wait-summary|paircap|sys):/i;
+const RESERVED_MSG_ID = /^(notice|evt|chainlimit|suppressed|wait-summary|paircap|sys|relay):/i;
 
 interface WsSub {
   /** The daemon token. Anything else sees only frames addressed to its own session. */
@@ -217,6 +217,10 @@ export class SessionDaemon {
         pairRate: opts.pairRate,
         retention: opts.retention,
         log: (m) => console.error(`[session-daemon] ${m}`),
+        onMessage: (msg) => {
+          if (msg.reply_to_msg_id) this.resolveReplyWaiters(msg.reply_to_msg_id, msg);
+          if (this.db.getSession(msg.to_session_id)?.channel_type !== "ws_monitor") this.broadcast(msg.to_session_id, { type: "session_message", message: msg });
+        },
       });
       // Its own wake-target file: the hub's standalone bus keeps `wake-targets.json`, and two buses
       // draining one file would deliver every wake twice.

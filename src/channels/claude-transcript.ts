@@ -68,6 +68,59 @@ export function transcriptShows(file: string, msgId: string): boolean {
 }
 
 /**
+ * The final reply of the turn message `msgId` started: the text of the `end_turn` assistant entries after the entry that
+ * carries the message, read once Claude Code writes the turn's `system`/`turn_duration` entry (measured on 2.1.335: it
+ * closes every turn). Reads only what was written after `fromOffset`, a second at a time, for at most `timeoutMs`; at the
+ * deadline the text seen so far, or null. Never rejects.
+ */
+export async function finalReply(file: string, fromOffset: number, msgId: string, timeoutMs: number, pollMs = 1000): Promise<string | null> {
+  const deadline = Date.now() + timeoutMs;
+  let from = fromOffset;
+  let partial = "";
+  let seen = false;
+  const texts: string[] = [];
+  for (;;) {
+    try {
+      const size = sizeOf(file);
+      if (size < from) from = 0; // compacted: read the new file from its start
+      if (size > from) {
+        const fd = fs.openSync(file, "r");
+        try {
+          const buf = Buffer.alloc(Math.min(size - from, 8 * 1024 * 1024));
+          fs.readSync(fd, buf, 0, buf.length, from);
+          from += buf.length;
+          const lines = (partial + buf.toString("utf8")).split("\n");
+          partial = lines.pop() ?? "";
+          for (const line of lines) {
+            if (!seen) {
+              seen = messageIdPresent(line, msgId);
+              continue;
+            }
+            let e: { type?: string; subtype?: string; message?: { stop_reason?: string; content?: unknown } };
+            try {
+              e = JSON.parse(line);
+            } catch {
+              continue;
+            }
+            if (e.type === "system" && e.subtype === "turn_duration") return texts.join("\n").trim() || null;
+            if (e.type === "assistant" && e.message?.stop_reason === "end_turn" && Array.isArray(e.message.content)) {
+              for (const b of e.message.content as { type?: string; text?: string }[]) if (b?.type === "text" && b.text) texts.push(b.text);
+            }
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    } catch {
+      // Mid-write or locked: the next read picks it up.
+    }
+    if (Date.now() >= deadline) return texts.join("\n").trim() || null;
+    // Waiting for a reply must not keep a stopping daemon alive.
+    await new Promise((r) => setTimeout(r, pollMs).unref());
+  }
+}
+
+/**
  * Whether message `msgId` shows up in the transcript after byte `fromOffset`, waiting up to `timeoutMs`. Only the
  * bytes written since the send are read, so a long transcript costs nothing. If the file gets shorter than the
  * offset (Claude Code compacted or rotated it) the offset means nothing any more: the file is read again from

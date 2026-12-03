@@ -346,6 +346,32 @@ test("re-audit 2b F2: a resumed background session that never registers a socket
   assert.equal(fake.callsOf("--bg").length, 3);
 });
 
+test("re-audit 2b F3: the reply of a turn `claude --bg --resume` started is read from the transcript and sent back to the sender", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-home-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { client, fake, daemon, dir } = await start(t, { channelOptions: { home, resumeConfirmMs: 2000 } });
+  const transcript = path.join(dir, "sess-reply.jsonl");
+  fs.writeFileSync(transcript, "");
+  await reg(client, "sender");
+  await reg(client, "w1", { provider_session_id: "sess-reply-00001", status: "stopped", cwd: os.tmpdir(), channel_endpoint: { transcript_path: transcript, tools: ["peer_send"] } });
+  fake.set({ listing: [], short: "rp000001", transcript, reply: "PINEAPPLE" });
+  const m1 = await send(client, "sender", "w1", "What was the secret word?");
+  assert.equal(m1.delivered, true);
+  assert.match(fake.callsOf("--bg")[0].args[3], /sent back to sender automatically/);
+  for (let i = 0; i < 100 && !daemon.db.getMessage(`relay:${m1.message.msg_id}`); i++) await new Promise((r) => setTimeout(r, 50));
+  const reply = daemon.db.getMessage(`relay:${m1.message.msg_id}`);
+  assert.equal(reply?.body, "PINEAPPLE");
+  assert.equal(reply.kind, "reply");
+  assert.equal(reply.from_session_id, "w1");
+
+  // The second message, by another resume of the idle background session, is relayed the same way.
+  fake.set({ listing: [entry("sess-reply-00001", "idle", { pid: 0, kind: "background", id: "rp000001" })], short: "rp000002", reply: "SECOND" });
+  const m2 = await send(client, "sender", "w1", "Reply with SECOND");
+  assert.equal(m2.delivered, true, m2.detail);
+  for (let i = 0; i < 100 && !daemon.db.getMessage(`relay:${m2.message.msg_id}`); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(daemon.db.getMessage(`relay:${m2.message.msg_id}`)?.body, "SECOND");
+});
+
 test("re-audit 2b F2: with the SessionStart hook installed the resumed session gets a bounded wait to register, then is resumed again; a busy one is never stopped", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-home-"));
   fs.mkdirSync(path.join(home, ".claude"));

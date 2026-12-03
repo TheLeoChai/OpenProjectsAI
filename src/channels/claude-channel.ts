@@ -4,7 +4,7 @@ import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
-import { appearsInTranscript, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
+import { appearsInTranscript, finalReply, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
   accountOfConfigDir,
   defaultClaudeCommand,
@@ -57,6 +57,8 @@ export interface ClaudeChannelOptions {
   registerWaitMs?: number;
   /** How long such a second resume has to show the message in the session's transcript before it is reported ambiguous. Default 30 s. */
   resumeConfirmMs?: number;
+  /** How long the reply of a turn a resume started is waited for in the transcript before it is given up. Default 30 min. */
+  replyWaitMs?: number;
   home?: string;
 }
 
@@ -170,6 +172,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
   const recheckMs = options.recheckMs ?? 1500;
   const registerWaitMs = options.registerWaitMs ?? 15_000;
   const resumeConfirmMs = options.resumeConfirmMs ?? 30_000;
+  const replyWaitMs = options.replyWaitMs ?? 30 * 60_000;
   /** Whether a profile's settings install the hub's SessionStart hook: only then can a resumed session register a socket. */
   const hasSessionStartHook = (configDir: string | null): boolean => {
     try {
@@ -347,6 +350,8 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         ok: true,
         detail: `seen in the session's transcript${fit.spilled ? `; ${req.envelope.length} characters, the rest is in ${fit.spilled}` : ""}`,
         mode,
+        // A session the channel resumed was told its final reply goes back to the sender (it has no hub tools).
+        ...(req.session.channel_endpoint?.reply_relay === true ? { reply: finalReply(transcript, from, msgId, replyWaitMs) } : {}),
       };
     },
   });
@@ -370,6 +375,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     supported: true,
     mechanism: "claude --bg --resume",
     verified: "confirmed",
+    relaysReply: true,
     run: (req) => runResume(req),
   };
 
@@ -380,6 +386,8 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       if (!sid) return { ok: false, detail: "the session has no Claude session id to resume" };
       const prompt = fitEnvelope(req.envelope, maxPrompt, req.message.msg_id, spillDir).text;
       const configDir = configDirOf(req.session, profiles());
+      const before = transcriptPathOf(req.session, home);
+      const from = before ? sizeOf(before) : 0;
       const r = await runClaude(cmd, ["--bg", "--resume", sid, prompt], {
         cwd: req.session.cwd ?? undefined,
         env: profileEnv(configDir),
@@ -406,8 +414,11 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const started = await findStarted(configDir, (e) => e.sessionId === sid || e.id === out.shortId);
       // The window for a process that never shows up starts now, after the look for its pid, not when claude exited.
       markLive(sid, { at: Date.now(), configDir, pid: started && started.pid > 0 ? started.pid : undefined });
+      // The resumed process has no agent-hub tools: its final reply is what goes back to the sender.
+      const transcript = before ?? transcriptPathOf({ ...req.session, channel_endpoint: { ...(req.session.channel_endpoint ?? {}), config_dir: configDir } }, home);
       return {
         ok: true,
+        reply: transcript ? finalReply(transcript, before ? from : 0, req.message.msg_id, replyWaitMs) : Promise.resolve(null),
         detail: `resumed in the background as ${out.shortId}`,
         session: {
           ...(started && started.pid > 0 ? { pid: started.pid } : {}),
@@ -415,7 +426,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
           channel_type: "claude_socket",
           // The old process's socket and token are gone; the resumed session's SessionStart hook registers new ones.
           // When it was resumed, so a message to it can tell how long it has had to register a socket.
-          channel_endpoint: { config_dir: configDir, short_id: out.shortId, socket: null, token: null, resumed_at: new Date().toISOString() },
+          channel_endpoint: { config_dir: configDir, short_id: out.shortId, socket: null, token: null, resumed_at: new Date().toISOString(), reply_relay: true },
         },
       };
     }

@@ -118,6 +118,12 @@ export interface ChannelOutcome {
    * the sender's later messages are not held behind it.
    */
   permanent?: boolean;
+  /**
+   * The final reply of the turn this delivery started, for a channel whose recipient has no agent-hub tools (a session the
+   * provider resumed in a process of its own). The engine sends it back to the sender as a reply. Never rejects; null when
+   * the turn ended without text or could not be read.
+   */
+  reply?: Promise<string | null>;
   /** pid, handle and channel of the session after the op (required in practice for resume and start). */
   session?: SessionHandle;
 }
@@ -130,6 +136,8 @@ export type Op<R> =
       /** Longer (or shorter) than the engine's default per-op timeout, for an op that legitimately takes a while (a resume that spawns a CLI). */
       timeoutMs?: number;
       verified?: "confirmed" | "unverified";
+      /** The op hands the turn's final reply back (ChannelOutcome.reply), so the envelope tells the agent to answer in its reply. */
+      relaysReply?: boolean;
     }
   | { supported: false; fallback: LadderOpName | "none"; reason: string };
 

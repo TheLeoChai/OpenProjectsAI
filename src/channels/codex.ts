@@ -479,6 +479,10 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
     let buf = "";
     let startedThread: string | undefined;
     let stderr = "";
+    // The resumed process has no agent-hub tools, so the turn's last agent message is handed back as the reply.
+    let lastText: string | null = null;
+    let endReply: (t: string | null) => void = () => undefined;
+    const reply = new Promise<string | null>((r) => (endReply = r));
     const done = (o: ChannelOutcome) => {
       if (settled) return;
       settled = true;
@@ -499,8 +503,11 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
         buf = buf.slice(nl + 1);
         if (!line.startsWith("{")) continue;
         try {
-          const ev = JSON.parse(line) as { type?: string; thread_id?: string };
+          const ev = JSON.parse(line) as { type?: string; thread_id?: string; item?: { type?: string; text?: string } };
           if (ev.type === "thread.started") startedThread = ev.thread_id;
+          if (ev.type === "item.completed" && (ev.item?.type === "agent_message" || ev.item?.type === "assistant_message") && ev.item.text) lastText = ev.item.text;
+          if (ev.type === "turn.completed") endReply(lastText);
+          if (ev.type === "turn.failed" || ev.type === "error") endReply(null);
           if (ev.type !== "turn.started") continue;
           if (resumeId && startedThread && startedThread !== resumeId) {
             // A different thread id means the resume did not continue this thread: do not call it delivered.
@@ -511,11 +518,13 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
               ok: true,
               mode: "queue",
               detail: `${what} (pid ${child.pid})`,
+              ...(resumeId ? { reply } : {}),
               session: {
                 pid: child.pid,
                 provider_session_id: thread,
                 channel_type: "codex_queue",
-                channel_endpoint: { thread_id: thread, pid: child.pid },
+                // exec_pid: the thread runs in an exec the hub started, not a TUI; reply_relay: its reply is handed back.
+                channel_endpoint: { thread_id: thread, pid: child.pid, exec_pid: child.pid, ...(resumeId ? { reply_relay: true } : {}) },
               },
             });
           }
@@ -526,7 +535,7 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
     });
     child.stderr.on("data", (d) => (stderr += d));
     child.on("error", (e) => done({ ok: false, detail: `could not start codex: ${e.message}` }));
-    child.on("close", (code) => done({ ok: false, detail: `${what} exited ${code} before a turn started: ${stderr.trim().slice(-300)}` }));
+    child.on("close", (code) => (endReply(lastText), done({ ok: false, detail: `${what} exited ${code} before a turn started: ${stderr.trim().slice(-300)}` })));
     child.stdin.on("error", () => undefined);
     child.stdin.end(prompt);
     if (child.pid) opts.onResumeSpawn?.(child.pid, session);
@@ -693,6 +702,7 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): CodexChanne
   const resume: ChannelOp = {
     supported: true,
     mechanism: "codex exec resume <id> -",
+    relaysReply: true,
     verified: "confirmed",
     run: (req) => codexExecResume(opts, req.session, text(req), signalOf(req)),
   };
