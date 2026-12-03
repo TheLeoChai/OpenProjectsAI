@@ -228,6 +228,46 @@ test("F1-a a finally failed message leaves its sender one notice: the unread int
   assert.match(left[0].body, /FAILED/);
 });
 
+/** A hub session H (nothing resumes it) on a live hub, a stopped example worker, and replies from the worker queued to H unread. */
+async function hubWithUnreadReplies(t, options) {
+  const fake = claudeLike();
+  const { d, c } = await start(t, { channels: [fake.channel], unresumableMs: 300, ...options });
+  const hub = await fakeHub(t);
+  await reg(c, "H", { cli_type: "mcp-client", provider: "mystery", status: "active", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL } });
+  await reg(c, "w1", { cli_type: "acp-claude", provider: "example", account: "example", provider_session_id: "claude-sess-f1b", status: "stopped", channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL, tools: ["peer_send", "parent_message"] } });
+  const replies = [];
+  for (const body of ["one", "two", "three"]) replies.push((await c.sendMessage({ from_session_id: "w1", to_session_id: "H", kind: "reply", body, notify: [] })).message.msg_id);
+  // The live hub cannot be reached: the replies are retried, then parked, still queued.
+  await until(() => replies.every((id) => d.db.getMessage(id).delivery_status === "queued" && d.db.getMessage(id).next_attempt_at === null), 5000);
+  await new Promise((r) => setTimeout(r, 350)); // past the unresumable bound: once H is stopped they fail at once
+  return { d, c, fake, hub, replies };
+}
+async function assertSettled(d, fake, replies) {
+  await until(() => replies.every((id) => d.db.getMessage(id).delivery_status === "failed"));
+  for (const id of replies) assert.match(d.db.getMessage(id).delivery_detail, /no resume channel.*will not be retried/);
+  await new Promise((r) => setTimeout(r, 200));
+  for (const id of replies) {
+    const notices = toSession(d, "w1").filter((m) => m.msg_id.startsWith(`notice:${id}:`));
+    assert.deepEqual(notices.map((n) => [n.msg_id.split(":").pop(), n.delivery_status]), [["undeliverable", "queued"]], `one notice for ${id}, parked`);
+  }
+  assert.deepEqual(fake.calls.filter((x) => x.startsWith("resume:")), [], "nothing was resumed");
+}
+
+test("F1-b replies queued to a hub the sweep finds dead are failed, one notice each, and the stopped worker is not resumed", async (t) => {
+  const { d, c, fake, hub, replies } = await hubWithUnreadReplies(t, { hubSweepMs: 0 });
+  await hub.kill();
+  await reg(c, "H2", { cli_type: "mcp-client", provider: "mystery", status: "active", hub_pid: process.pid, host: os.hostname() }); // a new hub registers: the sweep runs
+  await until(() => d.db.getSession("H").status === "stopped");
+  await assertSettled(d, fake, replies);
+});
+
+test("F1-b a hub killed without a word is found by the timed sweep, and its queued messages settle", async (t) => {
+  const { d, fake, hub, replies } = await hubWithUnreadReplies(t, { hubSweepMs: 100 });
+  await hub.kill();
+  await until(() => d.db.getSession("H").status === "stopped", 3000);
+  await assertSettled(d, fake, replies);
+});
+
 test("F1-a an interim notice the sender already read stays, and promised the final one", async (t) => {
   const { d, c } = await start(t, { channels: [], unresumableMs: 1500 });
   const hook = await webhook(t);

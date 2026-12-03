@@ -93,6 +93,8 @@ export interface SessionDaemonOptions {
   retry?: Partial<RetryPolicy>;
   resumeSettleMs?: number;
   unresumableMs?: number;
+  /** How often hub pids are checked for a hub killed without a word (see EngineOptions). */
+  hubSweepMs?: number;
   /** How long one channel op may run before the engine abandons it (see EngineOptions). */
   opTimeoutMs?: number;
   /** Timeout for resume and start ops (see EngineOptions). */
@@ -204,6 +206,7 @@ export class SessionDaemon {
         retry: opts.retry,
         resumeSettleMs: opts.resumeSettleMs,
         unresumableMs: opts.unresumableMs,
+        hubSweepMs: opts.hubSweepMs,
         opTimeoutMs: opts.opTimeoutMs,
         resumeTimeoutMs: opts.resumeTimeoutMs,
         identityTimeoutMs: opts.identityTimeoutMs,

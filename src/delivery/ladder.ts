@@ -97,6 +97,8 @@ export interface EngineOptions {
    * hub that is starting again to register the agent, short enough not to hold a sender's queue for good.
    */
   unresumableMs?: number;
+  /** How often the daemon checks whether each registered hub's pid is still alive. Default 30 s; 0 turns the timer off. */
+  hubSweepMs?: number;
   /** How long an earlier resume that ended without an answer blocks another one. Default 30 s. */
   resumeSettleMs?: number;
   /**
@@ -249,6 +251,7 @@ export class DeliveryEngine {
   private readonly inflight = new Set<string>();
   private readonly last = new Map<string, AttemptResult>();
   private stopped = false;
+  private hubSweepTimer: NodeJS.Timeout | null = null;
   private readonly noticeLog = new Map<string, number[]>();
   /** Resumes this daemon carried out, until a provider listing shows the session loaded or its process ends. */
   private readonly resumed = new Map<string, { pid: number; identity?: string }>();
@@ -419,6 +422,7 @@ export class DeliveryEngine {
     this.opts.db.clearLeases();
     this.pruneNow();
     await this.sweepDeadHubs().catch((e) => this.log(`hub sweep: ${String(e)}`));
+    this.startHubSweep();
     // Messages whose outcome was unknown when the last daemon went away keep their deadline.
     for (const m of this.opts.db.allPending()) {
       const since = Date.parse(m.pending_since ?? "") || Date.now();
@@ -511,7 +515,7 @@ export class DeliveryEngine {
   /** The state and evidence `GET /v1/sessions/:id/status` reports. */
   async probe(session: SessionRecord): Promise<{ state: LiveState; evidence: Evidence[] }> {
     const live = await probeLiveness(session, this.livenessDeps(session));
-    if (live.hubGone) this.reapGhost(session);
+    if (live.hubGone && this.reapGhost(session)) this.onLivenessChange(session.session_id);
     return live;
   }
 
@@ -540,7 +544,7 @@ export class DeliveryEngine {
   /**
    * A hub registered (or re-registered): note its start-time identity so a reused pid is told from it
    * later, and look for hubs that died since. Called on registration, at daemon start and on a status
-   * probe: events, not a timer.
+   * probe; a pid-only sweep also runs on a timer (`startHubSweep`).
    */
   async noteHubRegistered(session: SessionRecord): Promise<void> {
     const probe = this.opts.liveness?.pidIdentity;
@@ -556,7 +560,7 @@ export class DeliveryEngine {
   }
 
   /** Mark every session whose hub is gone as detached (stopped) and tell the ones watching it. */
-  async sweepDeadHubs(): Promise<number> {
+  async sweepDeadHubs(opts: { pidOnly?: boolean } = {}): Promise<number> {
     if (this.stopped) return 0;
     let n = 0;
     const verdict = new Map<number, boolean>();
@@ -564,12 +568,37 @@ export class DeliveryEngine {
       if (this.stopped) break;
       let gone = verdict.get(s.hub_pid!);
       if (gone === undefined) {
-        gone = await this.hubGone(s);
+        gone = opts.pidOnly ? this.hubPidDead(s) : await this.hubGone(s);
         verdict.set(s.hub_pid!, gone);
       }
-      if (gone && this.reapGhost(s)) n++;
+      if (gone && this.reapGhost(s)) {
+        n++;
+        // What was queued to it (replies relayed to a hub that never read them) is settled now as for any stopped
+        // session: resumed if its provider can, else failed after the usual bound. Without this it sat queued for good.
+        this.onLivenessChange(s.session_id);
+      }
     }
     return n;
+  }
+
+  /** The cheap half of `hubGone`: only whether the pid is dead (no identity probe, which costs a process spawn on Windows). */
+  private hubPidDead(s: SessionRecord): boolean {
+    if (!s.hub_pid || s.hub_pid === process.pid) return false;
+    if (s.host && s.host !== os.hostname()) return false;
+    return !(this.opts.liveness?.pidAlive ?? pidAlive)(s.hub_pid);
+  }
+
+  /**
+   * A hub killed hard registers nothing and is probed by nobody, so without a timer it stays "active" until the next
+   * registration. The timer only asks whether each hub pid is alive; a reused pid is left to the event-driven sweeps.
+   */
+  private startHubSweep(): void {
+    const every = this.opts.hubSweepMs ?? 30_000;
+    if (this.stopped || every <= 0 || this.hubSweepTimer) return;
+    this.hubSweepTimer = setInterval(() => {
+      void this.sweepDeadHubs({ pidOnly: true }).catch((e) => this.log(`hub sweep: ${String(e)}`));
+    }, every);
+    this.hubSweepTimer.unref();
   }
 
   /**
@@ -666,6 +695,8 @@ export class DeliveryEngine {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    if (this.hubSweepTimer) clearInterval(this.hubSweepTimer);
+    this.hubSweepTimer = null;
     for (const t of this.timers.values()) clearTimeout(t.timer);
     this.timers.clear();
     for (const t of this.confirmTimers.values()) clearTimeout(t);
