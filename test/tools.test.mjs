@@ -104,6 +104,15 @@ test("permission_mode ask puts the session in a mode where the adapter asks the 
   assert.ok(!calls(askingDir).some((c) => c.method === "session/set_config_option"), "a session already asking is left alone");
 });
 
+test("every adapter the hub spawns carries AGENT_HUB_OWNED_SESSION=1, so the vendor's hooks leave it to the hub", async (t) => {
+  const dir = tempDir(t);
+  const registry = new AgentRegistry(hubConfig(dir, { FAKE_ACP_ENV_OUT: path.join(dir, "env.json") }));
+  t.after(() => registry.shutdown());
+  await registry.spawn({});
+  const env = JSON.parse(fs.readFileSync(path.join(dir, "env.json"), "utf8"));
+  assert.equal(env.AGENT_HUB_OWNED_SESSION, "1");
+});
+
 test("enforcement is full only when every excluded kind is one the adapter must ask for", async (t) => {
   const dir = tempDir(t);
   const withModes = new AgentRegistry(hubConfig(dir, { FAKE_ACP_MODES: "default,acceptEdits" }));

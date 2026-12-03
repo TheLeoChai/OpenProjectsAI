@@ -495,7 +495,10 @@ test("notify op: reports which hooks a profile lacks and the command that instal
 
 function runHook(file, input, env, args = []) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [path.join(hooksDir, file), ...args], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+    // The hub's ownership marker is never inherited from whoever runs the tests (a hub agent, say); a test sets it itself.
+    const base = { ...process.env };
+    delete base.AGENT_HUB_OWNED_SESSION;
+    const child = spawn(process.execPath, [path.join(hooksDir, file), ...args], { env: { ...base, ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
@@ -555,10 +558,16 @@ test("SessionStart hook: registers the session with its socket, token, pid, acco
   assert.equal(daemon.db.getSession("cc-cc-sess-0001").channel_endpoint.socket, "\\\\.\\pipe\\LOCAL\\cc-msg-new");
 });
 
-test("hooks do nothing for a hub-run (Agent SDK) session, with the switch off, or with no daemon", async (t) => {
+test("hooks do nothing for a hub-run session (the hub's AGENT_HUB_OWNED_SESSION marker), with the switch off, or with no daemon", async (t) => {
   const on = await hookEnv(t);
-  await runHook("session-start.mjs", { session_id: "sdk-1", cwd: os.tmpdir() }, { ...on.env, CLAUDE_CODE_ENTRYPOINT: "sdk-ts" });
+  await runHook("session-start.mjs", { session_id: "sdk-1", cwd: os.tmpdir() }, { ...on.env, CLAUDE_CODE_ENTRYPOINT: "sdk-ts", AGENT_HUB_OWNED_SESSION: "1" });
   assert.equal(on.daemon.db.getSession("cc-sdk-1"), null, "the hub registers its own agents");
+  const stop = await runHook("stop.mjs", { session_id: "sdk-1", cwd: os.tmpdir() }, { ...on.env, AGENT_HUB_OWNED_SESSION: "1" });
+  assert.equal(stop.stdout, "", "nor does its Stop hook drain anything");
+
+  // A hand-started `claude -p` has CLAUDE_CODE_ENTRYPOINT=sdk-ts too (seen live), and no marker: it is registered.
+  await runHook("session-start.mjs", { session_id: "print-1", cwd: os.tmpdir() }, { ...on.env, CLAUDE_CODE_ENTRYPOINT: "sdk-ts" });
+  assert.ok(on.daemon.db.getSession("cc-print-1"), "a hand-started claude -p is registered");
 
   const off = await hookEnv(t, { comms: false });
   const r = await runHook("session-start.mjs", { session_id: "off-1", cwd: os.tmpdir() }, off.env);

@@ -89,6 +89,8 @@ export function profileEnv(configDir: string | null, base: NodeJS.ProcessEnv = p
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_CODE_SESSION_ATTENDED",
+    // A session this channel starts or resumes is reported by its hooks, even when the daemon itself runs under a hub agent.
+    "AGENT_HUB_OWNED_SESSION",
   ]) {
     delete env[k];
   }

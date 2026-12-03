@@ -98,6 +98,8 @@ if (isGrandchild) {
   if (crashAfter > 0) setTimeout(() => process.exit(7), crashAfter).unref();
 }
 
+// FAKE_ACP_ENV_OUT=<file>: write the environment this adapter was started with, for tests of what the hub passes down.
+if (process.env.FAKE_ACP_ENV_OUT) fs.writeFileSync(process.env.FAKE_ACP_ENV_OUT, JSON.stringify(process.env));
 const stateFile = process.env.FAKE_ACP_STATE;
 
 // Every fake sharing a state file does load → change → save, and rename makes each write whole

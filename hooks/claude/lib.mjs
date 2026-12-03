@@ -109,8 +109,12 @@ export function accountOf(configDir) {
 /** The daemon-side id of a Claude session: stable, so registering again (a resume, a clear) updates the same row. */
 export const daemonSessionId = (claudeSessionId) => `cc-${claudeSessionId}`;
 
-/** Sessions run by the hub's own ACP adapter (the Agent SDK) are registered and reported by the hub, not by hooks. */
-export const hubOwned = () => process.env.CLAUDE_CODE_ENTRYPOINT === "sdk-ts";
+/**
+ * Sessions run by the hub's own ACP adapter are registered and reported by the hub, not by hooks. The hub marks every
+ * adapter it spawns with AGENT_HUB_OWNED_SESSION=1 (src/agent-run.ts). CLAUDE_CODE_ENTRYPOINT is no test: it is "sdk-ts"
+ * in a hand-started `claude -p` too, which must be registered.
+ */
+export const hubOwned = () => process.env.AGENT_HUB_OWNED_SESSION === "1";
 
 /** The session's name as `claude agents --json` shows it; null when it cannot be read quickly. */
 function listedName(claudeSessionId) {

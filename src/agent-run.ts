@@ -63,8 +63,14 @@ function needsCmd(command: string): boolean {
 function buildEnv(cfg: ProviderConfig): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(cfg.env ?? {}) };
   for (const key of cfg.unsetEnv ?? []) delete env[key];
+  // The hub reports this agent's turns itself, so the vendor's own hooks (which inherit this environment) must not
+  // register it a second time. An explicit marker: the vendor's entrypoint name is the same for a hand-started `claude -p`.
+  env[HUB_OWNED_ENV] = "1";
   return env;
 }
+
+/** Set on every adapter the hub spawns; hooks/claude/lib.mjs skips a session that carries it. */
+export const HUB_OWNED_ENV = "AGENT_HUB_OWNED_SESSION";
 
 /** A running turn with no adapter output for this long is reported as stalled. */
 const DEFAULT_STALL_AFTER_MS = 120_000;
