@@ -346,6 +346,28 @@ test("re-audit 2b F2: a resumed background session that never registers a socket
   assert.equal(fake.callsOf("--bg").length, 3);
 });
 
+test("F1: a notice never stops and resumes an idle background session that has no socket; it stays queued and no turn is spent", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "f1-home-")); // no SessionStart hook in this profile
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { client, fake, daemon, dir } = await start(t, { channelOptions: { home, resumeConfirmMs: 2000 } });
+  const transcript = path.join(dir, "sess-f1.jsonl");
+  fs.writeFileSync(transcript, "");
+  await reg(client, "sender");
+  await reg(client, "w1", { provider_session_id: "sess-f1-0000001", status: "stopped", cwd: os.tmpdir(), channel_endpoint: { transcript_path: transcript } });
+  fake.set({ listing: [], short: "bgf10001", transcript });
+  const m1 = await send(client, "sender", "w1", "first");
+  assert.equal(m1.delivered, true);
+  assert.equal(fake.callsOf("--bg").length, 1);
+
+  fake.set({ listing: [entry("sess-f1-0000001", "idle", { pid: 0, kind: "background", id: "bgf10001" })], short: "bgf10002" });
+  daemon.db.enqueueIdempotent({ msg_id: "notice:f1-test:failed", from_session_id: "agent-hub", to_session_id: "w1", kind: "blocker", body: "your reply failed", metadata: { system: true, notice: "failed" } });
+  await daemon.engine.drain("w1");
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(fake.callsOf("stop").length, 0, "the session was not stopped for a notice");
+  assert.equal(fake.callsOf("--bg").length, 1, "and not resumed for it");
+  assert.equal(daemon.db.getMessage("notice:f1-test:failed").delivery_status, "queued");
+});
+
 test("re-audit 2b F3: the reply of a turn `claude --bg --resume` started is read from the transcript and sent back to the sender", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-home-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));

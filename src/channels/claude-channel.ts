@@ -441,6 +441,8 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
    */
   async function reResume(req: ChannelRequest): Promise<ChannelOutcome | null> {
     const s = req.session;
+    // Stopping and resuming the session is a real model turn; a notice is not worth one and waits for the next real message.
+    if (req.message.system === true) return { ok: false, detail: "the background session has no inbox socket, and a notice never resumes a session; it waits for the next real message" };
     const shortId = endpointString(s, "short_id");
     const sid = claudeSessionId(s);
     if (!shortId || !sid || s.channel_type !== "claude_socket") return null;

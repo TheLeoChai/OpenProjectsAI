@@ -85,7 +85,8 @@ export type LadderOpName = DeliveryOpName | ControlOpName;
 
 export interface ChannelRequest {
   session: SessionRecord;
-  message: { msg_id: string; kind: string; body: string; from_session_id: string };
+  /** `system`: a notice or receipt the daemon wrote, which must never start a session that is not running. */
+  message: { msg_id: string; kind: string; body: string; from_session_id: string; system?: boolean };
   /** The provider-neutral envelope the receiving model sees (comms-contract.md 1.3, rule 4). */
   envelope: string;
   mode: "steer" | "queue";

@@ -45,8 +45,12 @@ export const DAEMON_SENDER = "agent-hub";
 
 /** The delivery lane of every notice (the daemon's own and system messages); other messages are lanes by sender. */
 const NOTICE_LANE = "\u0000notice";
+/** A notice or receipt the daemon wrote itself: it carries no work of its own. */
+export function isNotice(m: SessionMessage): boolean {
+  return m.metadata?.system === true || m.from_session_id === DAEMON_SENDER;
+}
 function laneOf(m: SessionMessage): string {
-  return m.metadata?.system === true || m.from_session_id === DAEMON_SENDER ? NOTICE_LANE : m.from_session_id;
+  return isNotice(m) ? NOTICE_LANE : m.from_session_id;
 }
 
 export type Rung = "steer" | "interrupt" | "queue" | "wake" | "resume" | "cloud_push" | "inbox" | "none";
@@ -808,7 +812,7 @@ export class DeliveryEngine {
     if (waitEndsAt !== null && Date.now() >= waitEndsAt) {
       const why = `${r.detail}; it was not delivered and will not be retried`;
       if (db.markUndeliverable(m.msg_id, why)) {
-        this.tellFinalFailure(m, `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} FAILED: ${why}. Send it again once the agent is running (agent_resume brings back an agent this hub started).`);
+        this.tellFinalFailure(m, `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} FAILED: ${why}. ${this.resendAdvice(m.from_session_id)}`);
       }
       return false;
     }
@@ -926,6 +930,17 @@ export class DeliveryEngine {
       },
       (e) => this.log(`reply relay ${m.msg_id}: ${String(e)}`),
     );
+  }
+
+  /**
+   * What the sender of a failed message can do about it. Only a session that has agent_resume is told to use it: a process
+   * its vendor resumed has no agent-hub tools at all, and a dispatched worker has only its messaging tools.
+   */
+  private resendAdvice(senderId: string): string {
+    const ep = this.opts.db.getSession(senderId)?.channel_endpoint;
+    const tools = ep?.tools;
+    if (ep?.reply_relay === true || (Array.isArray(tools) && !tools.includes("agent_resume"))) return "Send it again once the agent is running.";
+    return "Send it again once the agent is running (agent_resume brings back an agent this hub started).";
   }
 
   /** The sender's last word about a message that will never be delivered. Sent whether or not it asked for notices, and once. */
@@ -1352,7 +1367,7 @@ export class DeliveryEngine {
         (signal) =>
         op.run({
           session: ctx.session,
-          message: { msg_id: m.msg_id, kind: m.kind, body: m.body, from_session_id: m.from_session_id },
+          message: { msg_id: m.msg_id, kind: m.kind, body: m.body, from_session_id: m.from_session_id, system: isNotice(m) },
           envelope: renderEnvelope(m, this.opts.db.getSession(m.from_session_id), ctx.session, relay),
           mode,
           signal,
@@ -1541,6 +1556,14 @@ export class DeliveryEngine {
       return this.result("inbox", {
         ...base,
         detail: "the session is attended by a human and not running, so it is not resumed; the message waits for its Stop hook or for it to start again",
+      });
+    }
+    if (isNotice(m)) {
+      // A resume is a real model turn in a process nobody is watching; a notice is not worth one. It is parked (no
+      // timer) and goes out with the session's next real delivery, or ages out with the retention bounds.
+      return this.result("inbox", {
+        ...base,
+        detail: "the session is stopped, and a notice never resumes a session; it waits until the session runs again",
       });
     }
     const op = ctx.ops.resume;

@@ -162,3 +162,35 @@ test("N1 a message no provider can resume is failed after a bounded wait, the se
   assert.equal(m3.delivered, true);
   assert.ok(hook.bodies.some((b) => /third/.test(b.envelope ?? "")));
 });
+
+test("F1 a stopped worker is never resumed to deliver a notice; the notices wait for its next real delivery", async (t) => {
+  const fake = claudeLike();
+  const { d, c } = await start(t, { channels: [fake.channel], unresumableMs: 300 });
+  const hub = await fakeHub(t);
+  // The hub's own session (nothing can resume it) and a example worker it started, both held by the same hub.
+  await reg(c, "H", { cli_type: "mcp-client", provider: "mystery", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL } });
+  await reg(c, "w1", { cli_type: "acp-claude", provider: "example", account: "example", provider_session_id: "claude-sess-f1", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL, tools: ["peer_send", "parent_message"] }, parent_session_id: "H" });
+  await hub.kill();
+
+  // The worker's reply reaches a hub that has exited: it fails, and the worker is owed a notice.
+  const reply = await c.sendMessage({ from_session_id: "w1", to_session_id: "H", kind: "reply", body: "the answer", notify: ["failed"] });
+  await until(() => d.db.getMessage(reply.message.msg_id).delivery_status === "failed");
+  const notices = () => toSession(d, "w1").filter((m) => m.msg_id.startsWith(`notice:${reply.message.msg_id}:`));
+  await until(() => notices().length >= 1);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.deepEqual(fake.calls.filter((x) => x.startsWith("resume:")), [], "no resume was run for a notice");
+  for (const n of notices()) assert.equal(n.delivery_status, "queued", `${n.msg_id} stays queued`);
+  const final = notices().find((n) => n.msg_id.endsWith(":undeliverable"));
+  assert.ok(final);
+  assert.doesNotMatch(final.body, /agent_resume/, "a worker without agent_resume is not told to run it");
+
+  // A real message does resume the worker, once.
+  const real = await c.sendMessage({ from_session_id: "A0", to_session_id: "w1", kind: "question", body: "real work" }).catch(() => null);
+  if (!real) {
+    await reg(c, "A0");
+    await c.sendMessage({ from_session_id: "A0", to_session_id: "w1", kind: "question", body: "real work" });
+  }
+  await until(() => fake.calls.some((x) => x.startsWith("resume:")));
+  assert.equal(fake.calls.filter((x) => x.startsWith("resume:")).length, 1);
+  assert.ok(!fake.calls.some((x) => x.startsWith("resume:") && x.includes("notice:")), "the resume carried the real message");
+});
