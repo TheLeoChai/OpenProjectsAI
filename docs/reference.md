@@ -937,7 +937,7 @@ For a worker you started with `agent_dispatch`, `agent_wait` and `agent_send` al
 
 ### Delivery daemon (communication contract, off by default)
 
-**Status: built in the daemon, not yet wired into the hub's tools.** The daemon side of the communication contract (work package 2 in `docs/design/comms-contract.md`) is in place and tested with fake providers. The provider channels that actually wake a Claude, Codex or Antigravity session (work packages 3 and 4), and the hub tools that use the addressing below (work package 6), are not built yet, so today the daemon's ladder only has the channels it provides itself (websocket, OpenCode HTTP, webhook) and the inbox. Nothing changes unless you start the daemon with `AGENT_HUB_COMMS=1`; with it unset the daemon behaves as described above, byte for byte.
+**Status: built in the daemon, not yet wired into the hub's tools.** The daemon side of the communication contract (work package 2 in `docs/design/comms-contract.md`) is in place and tested with fake providers. The Claude channel (work package 3, below) is built and was run live on the example account (`~/.claude-example`); the main account (`~/.claude`) is covered by the installer and the hook tests, not run live; the Codex and Antigravity channels (work package 4) and the hub tools that use the addressing below (work package 6) are not built yet, so for those providers the ladder only has the channels the daemon provides itself (websocket, OpenCode HTTP, webhook) and the inbox. Nothing changes unless you start the daemon with `AGENT_HUB_COMMS=1`; with it unset the daemon behaves as described above, byte for byte.
 
 With `AGENT_HUB_COMMS=1` the daemon:
 
@@ -982,6 +982,49 @@ AGENT_HUB_COMMS=1 AGENT_HUB_DAEMON_PORT=18786 AGENT_HUB_SESSIONS_DB=/tmp/sandbox
   AGENT_HUB_DAEMON_TOKEN_FILE=/tmp/sandbox/daemon.token AGENT_HUB_STATE_DIR=/tmp/sandbox/runs \
   node dist/daemon-entry.js
 ```
+
+
+#### Claude channel and hooks (both accounts)
+
+Everything here is off unless the daemon runs with `AGENT_HUB_COMMS=1`: the channel is only loaded then, and the hooks do nothing unless the daemon they reach answers `/v1/health` with `comms: true`.
+
+**What it does for a Claude session** (work package 3 of `docs/design/comms-contract.md`):
+
+| Recipient state | Mechanism |
+|---|---|
+| `idle`, `running`, `waiting_input` | The session's **inbox socket** (a named pipe on Windows, a Unix socket elsewhere), the one Claude Code exports as `CLAUDE_CODE_MESSAGING_SOCKET` with `CLAUDE_CODE_MESSAGING_TOKEN`. The daemon writes the auth line and one `{"type":"user","message":{"role":"user","content":"<envelope>"}}` line. An idle session starts a turn with it; a busy one reads it between tool calls. No polling. |
+| `stopped` | `claude --bg --resume <session id> "<envelope>"` in the session's own directory, under the account's `CLAUDE_CONFIG_DIR`: the same session id continues with its history. Only for a session the ladder proved stopped; if `claude` says the session was already running (it would have started a copy) the copy is stopped and the message is retried. A resumed session counts as live from the moment its process exists, whatever `claude agents --json` lists yet, so a second message cannot resume it again. |
+| any, when the socket cannot be used | The inbox plus the session's Stop hook (below). A session in bypass-permissions mode with no human at it is not sent socket messages, because Claude Code would hold them for approval and drop them after five minutes. |
+
+Status comes from `claude agents --json`, one call per account for every session at once (`status` busy, idle, waiting; a background session that is `blocked` on a human reads as waiting). A listed entry whose process is gone is ignored. The channel also declares `start` (`claude --bg`), `stop` (`claude stop`), `cloud_push` (`claude -p --cloud`, not yet run live) and `notify` (checks the profile's hooks are installed). `steer` is a `deliver` with mode steer: the socket splices into the running turn.
+
+**Hooks** (`hooks/claude/`, plain Node, no build needed):
+
+- `session-start.mjs` registers the session (id `cc-<claude session id>`, cwd, pid, socket, token, account from `CLAUDE_CONFIG_DIR`: `~/.claude` is `main`, `~/.claude-example` is `example`; whether a human attends it; its name from `claude agents --json`). Registering again after a resume updates the same row with the new socket.
+- `stop.mjs` drains messages no live channel carried and returns them as `{"decision":"block","reason":"<envelope>"}` (then acks them); with nothing queued, or when `stop_hook_active` is set, it reports the turn end to `POST /v1/notify`, which notifies subscribers and sends anything waiting.
+- `notification.mjs` reports `waiting_input` for a permission prompt or a question (an idle prompt is not a block).
+- Sessions run by the hub's own ACP adapter (`CLAUDE_CODE_ENTRYPOINT=sdk-ts`) are skipped: the hub registers and reports those itself. A hook never fails a session: errors are swallowed and it exits 0. Set `AGENT_HUB_HOOK_LOG=<file>` to see what a hook did.
+
+**Install** (nothing is installed unless you ask, and every changed file is backed up first):
+
+```
+node scripts/sync-cli-configs.mjs --claude-hooks            # dry run: shows what would change in every profile
+node scripts/sync-cli-configs.mjs --claude-hooks --apply
+```
+
+It finds `~/.claude`, every `CLAUDE_CONFIG_DIR` a provider in `~/.agent-hub/config.json` uses (`example` is `~/.claude-example`) and any `~/.claude-*` directory, adds the three hooks to each `settings.json` (your own hooks are kept; a hook of ours with a stale path is replaced), and, as before, the hub's MCP entry to each profile's `.claude.json`. `--claude-profile <dir>` (repeatable) limits it to given profiles, `--daemon-url` and `--token-file` bake a non-default daemon into the hook commands, and `--home <dir>` points it at a sandbox home. Without `--claude-hooks` no hook is installed.
+
+**Waking a hub-run agent that is waiting for its own background task.** An agent run through the hub (ACP) that ends its turn saying it will continue when a background task finishes used to look dead: the adapter starts a turn on its own when the task stops, but the hub never recorded it or told the orchestrator, and an adapter that does not start one left it asleep. With `AGENT_HUB_COMMS=1` in the hub's environment (or `backgroundWake` in `StartOptions`), the hub advertises the adapter's `asyncTasks` capability, reads its `async_task_*` updates (the hub's SDK rejects them, so `src/background-wake.ts` rewrites them in order), records a turn the adapter starts by itself as a turn of the agent (`selfStarted: true`, so its end fires the orchestrator's turn-end wake like any other), and, if a task stops while the agent is idle and no turn follows within 3 s, prompts it with the result. Needs `claude-agent-acp` 0.114.0 or later. A task that stops while a turn is running is not woken: the adapter tells the model inside that turn. Tasks that only emit events (a `Monitor` event stream without stopping) are not yet covered.
+
+**Testing it.** `npm test` runs the channel and hook tests (a stand-in `claude` and a stand-in inbox socket; nothing starts a session). The live tests start real background Claude sessions on a sandbox copy of the example profile and spend tokens, so they only run when asked:
+
+```
+AGENT_HUB_LIVE_CLAUDE=1 node --test --test-timeout=300000 test/claude-channel.live.test.mjs
+```
+
+They never touch the live hub, `~/.agent-hub`, ports 8786-8788 or any real settings: the profile is a temporary directory (named `.claude-example`) with the credentials copied in and no MCP servers, the hooks are installed into that copy only, and the daemon runs in the test process on a free port.
+
+`AGENT_HUB_CLAUDE_BIN` (and `AGENT_HUB_CLAUDE_BIN_ARGS`, a JSON array) point the channel and the hooks at a different `claude` command; `AGENT_HUB_HOME` moves the directory the hooks read the daemon port and token from.
 
 ---
 
@@ -1272,7 +1315,11 @@ Session daemon and archive settings (each also readable from `config.json` as `d
 | `AGENT_HUB_DAEMON_URL`, `AGENT_HUB_DAEMON_TOKEN` | Join an already-running daemon instead of starting one. Set by a parent hub for its sub-orchestrators. |
 | `AGENT_HUB_DAEMON_TOKEN_FILE` | Where the daemon's bearer token lives. Default `~/.agent-hub/daemon.token`. |
 | `AGENT_HUB_SESSIONS_DB` | SQLite file for the registry. Default `~/.agent-hub/sessions.db`. |
-| `AGENT_HUB_COMMS` | `1` starts the daemon with the communication contract: delivery ladder, liveness, idempotent and ordered delivery, sender notices, and the event bus on the daemon's port. Off by default. Read by the daemon process (`dist/daemon-entry.js`), so set it where the daemon is started. See [Delivery daemon](#delivery-daemon-communication-contract-off-by-default). |
+| `AGENT_HUB_COMMS` | `1` starts the daemon with the communication contract: delivery ladder, liveness, idempotent and ordered delivery, sender notices, and the event bus on the daemon's port. Off by default. Read by the daemon process (`dist/daemon-entry.js`), so set it where the daemon is started. See [Delivery daemon](#delivery-daemon-communication-contract-off-by-default). In the hub's own environment it also turns on the wake of a hub-run agent whose background task finished while it was idle ([Claude channel and hooks](#claude-channel-and-hooks-both-accounts)). |
+| `AGENT_HUB_CLAUDE_BIN`, `AGENT_HUB_CLAUDE_BIN_ARGS` | The `claude` command the Claude channel and the Claude hooks run (default `claude`), and a JSON array of arguments placed before theirs. For tests. |
+| `AGENT_HUB_HOME` | Where the Claude hooks look for `config.json` (the daemon port) and `daemon.token` (default `~/.agent-hub`). `AGENT_HUB_DAEMON_URL`, `AGENT_HUB_DAEMON_TOKEN` and `AGENT_HUB_DAEMON_TOKEN_FILE` override them. |
+| `AGENT_HUB_HOOK_LOG` | A file the Claude hooks append one line per step to, for finding out why a hook did nothing. Off unless set. |
+| `AGENT_HUB_LIVE_CLAUDE` | `1` runs `test/claude-channel.live.test.mjs`, which starts real background Claude sessions on a sandbox copy of the example profile and spends tokens. |
 | `AGENT_HUB_CLIENT_CLI` | Which CLI this hub serves (`claude-code`, `codex`, `antigravity`, `cursor`, `opencode`). |
 | `AGENT_HUB_SELF_SESSION_ID`, `AGENT_HUB_PARENT_SESSION_ID` | This hub's session id and its parent's. Set by a parent hub; do not set by hand. |
 | `AGENT_HUB_ARCHIVE_DIR` | Archive location for finished runs and worktrees. |

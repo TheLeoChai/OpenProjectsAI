@@ -82,7 +82,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
   const cmd = options.command ?? defaultClaudeCommand();
   const home = options.home ?? os.homedir();
   const liveHintMs = options.liveHintMs ?? 120_000;
-  const pidWaitMs = options.pidWaitMs ?? 8000;
+  const pidWaitMs = options.pidWaitMs ?? 3000;
   const maxPrompt = options.maxPromptChars ?? 24_000;
   const hints = new Map<string, LiveHint>();
 

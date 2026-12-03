@@ -241,7 +241,7 @@ test("a lagging listing right after a resume does not cause a second resume: the
   // The resumed session's SessionStart hook registers its socket: the waiting messages are delivered, in order, still without a resume.
   fake.set({ listing: [entry("sess-lag-000001", "busy")] });
   await client.updateSession("sleeper", { channel_endpoint: { socket: inbox.socket, token: "tok2", config_dir: null }, status: "idle" });
-  await new Promise((r) => setTimeout(r, 400));
+  for (let i = 0; i < 100 && inbox.received.length < 2; i++) await new Promise((r) => setTimeout(r, 50));
   assert.equal(fake.callsOf("--bg").length, 1);
   const bodies = inbox.received.map(([, m]) => m.message.content);
   assert.equal(bodies.length, 2);
@@ -255,7 +255,10 @@ test("a listing that comes and goes while the resumed process is alive still rea
   await reg(client, "sleeper", { provider_session_id: "sess-flap-000001", status: "stopped", cwd: os.tmpdir() });
   fake.set({ listing: [], short: "flap0001" });
   // The listing shows the process once (so the channel learns its pid), then stops showing it.
-  const live = new Promise((r) => setTimeout(r, 120)).then(() => fake.set({ listing: [entry("sess-flap-000001", "busy")] }));
+  const live = (async () => {
+    while (fake.callsOf("--bg").length === 0) await new Promise((r) => setTimeout(r, 10));
+    fake.set({ listing: [entry("sess-flap-000001", "busy")] }); // it shows up once the process has been started
+  })();
   const first = await send(client, "sender", "sleeper", "first");
   await live;
   assert.equal(first.rung, "resume");
@@ -310,13 +313,27 @@ test("list(): every profile's sessions in one map, entries whose process is gone
   assert.equal(all.get("example-session-001").state, "waiting");
   assert.equal(all.has("ghost-session-001"), false);
   assert.deepEqual(
-    cli.callsOf("agents").map((c) => c.configDir),
-    [null, example],
+    cli.callsOf("agents").map((c) => c.configDir).sort((x, y) => String(x).localeCompare(String(y))),
+    [null, example].sort((x, y) => String(x).localeCompare(String(y))),
     "each profile is read under its own CLAUDE_CONFIG_DIR, and the default one under none",
   );
 
   const broken = createClaudeChannels({ command: { command: process.execPath, args: ["-e", "process.exit(3)"] }, profiles: () => [{ account: "main", configDir: null }] });
   await assert.rejects(() => broken.list(), /exited 3/);
+});
+
+test("a background session that is blocked on a human reads as waiting, not idle", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-blocked-"));
+  try {
+    const cli = fakeCli(dir, { listing: [entry("blocked-session-01", "idle", { state: "blocked" }), entry("done-session-0001", "idle", { state: "done" }), entry("working-session-01", "busy", { state: "working" })] });
+    const all = await createClaudeChannels({ command: cli.command, profiles: () => [{ account: "main", configDir: null }] }).list();
+    assert.equal(all.get("blocked-session-01").state, "waiting");
+    assert.equal(all.get("blocked-session-01").waitingFor, "blocked");
+    assert.equal(all.get("done-session-0001").state, "idle");
+    assert.equal(all.get("working-session-01").state, "busy");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
 
 test("the descriptor: every op the contract names for Claude is declared, and the status read is the batch list", async (t) => {

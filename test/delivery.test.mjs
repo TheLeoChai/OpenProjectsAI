@@ -907,10 +907,11 @@ test("v2: stop is an op: the engine records the session as stopped and forgets i
   assert.equal(row.adapter_pid, null);
 });
 
-test("v2: loadChannels reports a missing channels module and returns none", async () => {
+test("v2: loadChannels loads the installed provider channels from src/channels/index.ts, quietly", async () => {
   const { loadChannels } = await import("../dist/delivery/channels.js");
   const logs = [];
   const channels = await loadChannels((m) => logs.push(m));
-  assert.deepEqual(channels, []);
-  assert.match(logs[0], /no provider channels installed/);
+  // One entry per provider work package; Claude (WP3) is the first. Each must have a key and a status read.
+  assert.ok(channels.some((c) => c.key === "claude"), "the Claude channel is installed");
+  assert.deepEqual(logs, [], "nothing to report when the module loads");
 });

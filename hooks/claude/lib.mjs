@@ -7,6 +7,17 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
+/** Opt-in trace for finding out why a hook did nothing: AGENT_HUB_HOOK_LOG=<file> appends one line per step. */
+export function trace(hook, message) {
+  const file = process.env.AGENT_HUB_HOOK_LOG;
+  if (!file) return;
+  try {
+    fs.appendFileSync(file, `${new Date().toISOString()} ${hook} pid=${process.pid} ${message}\n`);
+  } catch {
+    // Tracing must never matter.
+  }
+}
+
 export function arg(name) {
   const i = process.argv.indexOf(name);
   return i > 0 ? process.argv[i + 1] : undefined;
@@ -50,8 +61,10 @@ export async function call(target, method, pathname, body, timeoutMs = 2500) {
     } catch {
       // No body.
     }
+    trace("call", `${method} ${pathname} -> ${res.status}`);
     return { status: res.status, json };
-  } catch {
+  } catch (e) {
+    trace("call", `${method} ${pathname} failed: ${e instanceof Error ? e.message : String(e)}`);
     return null;
   }
 }
@@ -60,8 +73,11 @@ export async function call(target, method, pathname, body, timeoutMs = 2500) {
 export async function commsOn(target) {
   try {
     const res = await fetch(`${target.url}/v1/health`, { headers: { connection: "close" }, signal: AbortSignal.timeout(1500) });
-    return (await res.json()).comms === true;
-  } catch {
+    const on = (await res.json()).comms === true;
+    trace("health", `comms=${on}`);
+    return on;
+  } catch (e) {
+    trace("health", `unreachable: ${e instanceof Error ? e.message : String(e)}`);
     return false;
   }
 }

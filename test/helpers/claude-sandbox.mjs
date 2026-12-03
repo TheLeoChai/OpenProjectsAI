@@ -25,7 +25,8 @@ export function liveClaudeSkipReason() {
  */
 export function makeClaudeSandbox(opts = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `wp3-${opts.name ?? "claude"}-`));
-  const configDir = path.join(root, "profile");
+  // `.claude-example` makes the hooks label the account "example", as for the real second profile.
+  const configDir = path.join(root, opts.profileDirName ?? "profile");
   const cwd = path.join(root, "work");
   fs.mkdirSync(configDir, { recursive: true });
   fs.mkdirSync(cwd, { recursive: true });

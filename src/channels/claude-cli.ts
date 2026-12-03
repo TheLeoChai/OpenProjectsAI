@@ -151,7 +151,9 @@ export interface AgentEntry {
   kind?: string;
   name?: string;
   status?: string;
+  /** `working`, `blocked` (waiting for a human: a permission, a question) or `done`. */
   state?: string;
+  waitingFor?: string;
 }
 
 /** `claude agents --json` for one profile. Throws when the command fails, so a failed read is never cached as "nothing is running". */
@@ -181,10 +183,16 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-/** `busy`, `waiting`, `idle` as `claude agents --json` writes them. */
+/**
+ * `claude agents --json` writes a `status` (busy, idle, waiting) and, for background sessions, a `state`
+ * (working, blocked, done). A session that is `blocked` is waiting for a human even though its status
+ * reads idle: measured on 2.1.335, a foreground Bash call that needed approval showed `idle`/`blocked`.
+ */
 export function toReport(e: AgentEntry): ListingReport {
-  const state = e.status === "busy" ? "busy" : e.status === "waiting" ? "waiting" : "idle";
-  return { state, ...(e.pid > 0 ? { pid: e.pid } : {}) };
+  const waiting = e.status === "waiting" || e.state === "blocked";
+  const state = e.status === "busy" && !waiting ? "busy" : waiting ? "waiting" : "idle";
+  const waitingFor = e.waitingFor ?? (e.state === "blocked" ? "blocked" : undefined);
+  return { state, ...(e.pid > 0 ? { pid: e.pid } : {}), ...(waiting && waitingFor ? { waitingFor } : {}) };
 }
 
 /** What `claude --bg ...` prints: `backgrounded · <short id>`, or a `note:` that it started a copy. */
