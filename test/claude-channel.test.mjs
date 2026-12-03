@@ -658,9 +658,9 @@ test("sync-cli-configs: hooks are installed only when asked, into every profile,
   for (const dir of [main, example]) {
     const s = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8"));
     for (const [event, file] of [["SessionStart", "session-start.mjs"], ["Stop", "stop.mjs"], ["Notification", "notification.mjs"]]) {
-      const ours = s.hooks[event].flatMap((g) => g.hooks).filter((h) => h.command.includes(`hooks/claude/${file}`));
+      const ours = s.hooks[event].flatMap((g) => g.hooks).filter((h) => hookLine(h).includes(`hooks/claude/${file}`));
       assert.equal(ours.length, 1, `${event} in ${dir}`);
-      assert.match(ours[0].command, /--url "http:\/\/127\.0\.0\.1:19999"/);
+      assert.deepEqual(ours[0].args.slice(1, 3), ["--url", "http://127.0.0.1:19999"]);
     }
   }
   const mainSettings = JSON.parse(fs.readFileSync(path.join(main, "settings.json"), "utf8"));
@@ -674,9 +674,42 @@ test("sync-cli-configs: hooks are installed only when asked, into every profile,
   fs.writeFileSync(path.join(example, "settings.json"), JSON.stringify(stale));
   syncCliConfigs(opts);
   const fixed = JSON.parse(fs.readFileSync(path.join(example, "settings.json"), "utf8"));
-  const stops = fixed.hooks.Stop.flatMap((g) => g.hooks).filter((h) => h.command.includes("hooks/claude/stop.mjs"));
+  const stops = fixed.hooks.Stop.flatMap((g) => g.hooks).filter((h) => hookLine(h).includes("hooks/claude/stop.mjs"));
   assert.equal(stops.length, 1);
-  assert.ok(!stops[0].command.includes("old-place"));
+  assert.ok(!hookLine(stops[0]).includes("old-place"));
+});
+
+// -------------------------------------------------------------- installer: hook commands every shell can run
+
+/** A hook as one line: Claude's exec form keeps the program in `command` and its arguments in `args`. */
+function hookLine(h) {
+  return [h.command, ...(h.args ?? [])].join(" ");
+}
+
+test("installer: the Claude hooks use the exec form (program in command, arguments in args), which runs under bash and PowerShell alike", () => {
+  const s = installClaudeHooks({}, { daemonUrl: "http://127.0.0.1:19999", tokenFile: "C:\\x y\\t.token" });
+  for (const [event, file] of [["SessionStart", "session-start.mjs"], ["Stop", "stop.mjs"], ["Notification", "notification.mjs"]]) {
+    const [h] = s.hooks[event].flatMap((g) => g.hooks);
+    // A command line that starts with a quoted path is a PowerShell parse error, and Claude uses PowerShell when it
+    // finds no Git Bash: the hook then never runs (seen live). In the exec form no shell parses anything.
+    assert.equal(h.command, process.execPath.replaceAll("\\", "/"), `${event}: command is the bare program`);
+    assert.ok(!h.command.includes('"'));
+    assert.deepEqual(h.args, [path.join(repoRoot, "hooks", "claude", file).replaceAll("\\", "/"), "--url", "http://127.0.0.1:19999", "--token-file", "C:/x y/t.token", "--agent-hub-hook"]);
+  }
+  // Installing again over the exec form changes nothing; an older marked command line of ours is replaced by it.
+  assert.deepEqual(installClaudeHooks(s, { daemonUrl: "http://127.0.0.1:19999", tokenFile: "C:\\x y\\t.token" }), s);
+  const old = { hooks: { Stop: [{ hooks: [{ type: "command", command: `"${process.execPath}" "${path.join(repoRoot, "hooks", "claude", "stop.mjs")}" --agent-hub-hook`, timeout: 10 }] }] } };
+  const replaced = installClaudeHooks(old, {}).hooks.Stop.flatMap((g) => g.hooks);
+  assert.equal(replaced.length, 1);
+  assert.ok(Array.isArray(replaced[0].args));
+  assert.deepEqual(removeClaudeHooks(installClaudeHooks({}, {})), {}, "uninstall recognises the exec form");
+});
+
+test("installer: the Codex and Antigravity hook commands start with a bare program name, valid in bash, PowerShell and cmd", () => {
+  for (const provider of ["codex", "antigravity"]) {
+    const t = JSON.parse(fs.readFileSync(path.join(repoRoot, "hooks", provider, "hooks.json"), "utf8"));
+    for (const h of Object.values(t.hooks).flat().flatMap((g) => g.hooks)) assert.match(h.command, /^node "[^"]+" \w+$/, `${provider}: ${h.command}`);
+  }
 });
 
 // -------------------------------------------------------------- installer: ownership, uninstall, bad JSON
@@ -703,10 +736,10 @@ test("installer: a user's own hook that merely names our script is never changed
   const stop = read(main).hooks.Stop.flatMap((g) => g.hooks);
   assert.ok(stop.some((h) => h.command === mine.command), "kept");
   assert.ok(stop.some((h) => h.command === echo.command));
-  assert.equal(stop.filter((h) => h.command.includes("--agent-hub-hook")).length, 1, "ours is there once");
+  assert.equal(stop.filter((h) => hookLine(h).includes("--agent-hub-hook")).length, 1, "ours is there once");
 
   const marked = installClaudeHooks({}, {});
-  assert.ok(Object.values(marked.hooks).every((g) => g[0].hooks[0].command.includes("--agent-hub-hook")));
+  assert.ok(Object.values(marked.hooks).every((g) => hookLine(g[0].hooks[0]).includes("--agent-hub-hook")));
 });
 
 test("installer --uninstall: removes only the hub's hooks, prunes what it leaves empty, is idempotent and honours a dry run", (t) => {
@@ -1149,7 +1182,7 @@ test("installer: the unmarked hooks an earlier version of this script wrote are 
   fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [legacy, legacyBare, otherRepo, extraArg, unquoted] }] } }));
   const opts = { home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main] };
   syncCliConfigs(opts);
-  const commands = read(main).hooks.Stop.flatMap((g) => g.hooks).map((h) => h.command);
+  const commands = read(main).hooks.Stop.flatMap((g) => g.hooks).map(hookLine);
   assert.ok(!commands.includes(legacy.command) && !commands.includes(legacyBare.command), "both old forms are gone");
   for (const mine of [otherRepo, extraArg, unquoted]) assert.ok(commands.includes(mine.command), `kept: ${mine.command}`);
   assert.equal(commands.filter((c) => c.includes("--agent-hub-hook")).length, 1, "one hook of ours, no duplicate");

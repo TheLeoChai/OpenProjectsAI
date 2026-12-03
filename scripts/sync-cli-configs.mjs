@@ -130,18 +130,27 @@ const CLAUDE_HOOKS = [
  */
 export const HUB_HOOK_MARKER = "--agent-hub-hook";
 
-function claudeHookCommand(file, { daemonUrl, tokenFile }) {
+/**
+ * The hook in Claude's exec form: the program in `command`, its arguments in `args`, so no shell parses it. A command
+ * line that starts with a quoted path is a parse error in PowerShell, which Claude runs hooks in whenever it cannot find
+ * Git Bash (seen live: the hook never ran); the exec form runs the same under bash and PowerShell.
+ */
+function claudeHookEntry(file, { daemonUrl, tokenFile }) {
   const fwd = (x) => x.replace(/\\/g, "/");
-  return [
-    `"${fwd(process.execPath)}"`,
-    `"${fwd(path.join(repoRoot, "hooks", "claude", file))}"`,
-    daemonUrl ? `--url "${daemonUrl}"` : "",
-    tokenFile ? `--token-file "${fwd(tokenFile)}"` : "",
-    HUB_HOOK_MARKER,
-  ]
-    .filter(Boolean)
-    .join(" ");
+  return {
+    type: "command",
+    command: fwd(process.execPath),
+    args: [
+      fwd(path.join(repoRoot, "hooks", "claude", file)),
+      ...(daemonUrl ? ["--url", daemonUrl] : []),
+      ...(tokenFile ? ["--token-file", fwd(tokenFile)] : []),
+      HUB_HOOK_MARKER,
+    ],
+    timeout: 10,
+  };
 }
+
+const sameHook = (a, b) => a.command === b.command && JSON.stringify(a.args ?? null) === JSON.stringify(b.args ?? null);
 
 /**
  * The unmarked command an earlier version of this script wrote: the node binary, this checkout's hook script, and at most
@@ -157,11 +166,15 @@ function isLegacyHubHook(cmd, file) {
   });
 }
 
-/** A hook this script wrote: carries the marker and runs one of the three hook scripts, or is exactly the old unmarked form of ours. */
+/**
+ * A hook this script wrote: carries the marker and runs one of the three hook scripts (in the exec form, or the
+ * command line form earlier versions wrote), or is exactly the old unmarked form of ours.
+ */
 function isHubHook(h, file) {
   if (typeof h?.command !== "string") return false;
-  const cmd = h.command.replace(/\\/g, "/");
-  const tokens = cmd.split(/\s+/);
+  const parts = Array.isArray(h.args) ? [h.command, ...h.args.map(String)] : [h.command];
+  const cmd = parts.join(" ").replace(/\\/g, "/");
+  const tokens = Array.isArray(h.args) ? parts : cmd.split(/\s+/);
   if (tokens.includes(HUB_HOOK_MARKER)) {
     return file ? cmd.includes(`hooks/claude/${file}`) : CLAUDE_HOOKS.some(([, f]) => cmd.includes(`hooks/claude/${f}`));
   }
@@ -176,14 +189,14 @@ export function installClaudeHooks(settings, opts = {}) {
   const next = structuredClone(settings);
   next.hooks = next.hooks ?? {};
   for (const [event, file] of CLAUDE_HOOKS) {
-    const wanted = claudeHookCommand(file, opts);
+    const wanted = claudeHookEntry(file, opts);
     const groups = Array.isArray(next.hooks[event]) ? next.hooks[event] : [];
     let present = false;
     const kept = [];
     for (const group of groups) {
       const hooks = (group.hooks ?? []).filter((h) => {
         if (!isHubHook(h, file)) return true;
-        if (h.command === wanted && !present) {
+        if (sameHook(h, wanted) && !present) {
           present = true;
           return true;
         }
@@ -191,7 +204,7 @@ export function installClaudeHooks(settings, opts = {}) {
       });
       if (hooks.length) kept.push({ ...group, hooks });
     }
-    if (!present) kept.push({ hooks: [{ type: "command", command: wanted, timeout: 10 }] });
+    if (!present) kept.push({ hooks: [wanted] });
     next.hooks[event] = kept;
   }
   return next;
