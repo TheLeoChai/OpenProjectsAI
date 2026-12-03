@@ -13,6 +13,8 @@ export interface RunResult {
   timedOut: boolean;
   /** The executable was not found on PATH (nothing was started). */
   notFound: boolean;
+  /** PTY runner only: stopped because the terminal went quiet (the program is waiting for something, usually a person). */
+  idle?: boolean;
 }
 
 export interface RunOptions {
@@ -23,6 +25,8 @@ export interface RunOptions {
   unsetEnv?: string[];
   /** PTY runner only: end the run, successfully, as soon as the terminal output matches this regular expression. */
   stopOnMatch?: string;
+  /** PTY runner only: stop, with `idle: true`, once the terminal has shown nothing new for this many seconds. */
+  idleSec?: number;
   /** PTY runner only: text to type into the program once, `sendAfterSec` seconds after it starts. */
   send?: string;
   sendAfterSec?: number;
@@ -140,17 +144,20 @@ export const runInPty: CliRunner = async (command, args, opts = {}) => {
       fs.writeFileSync(argvFile, JSON.stringify([command, ...args]));
       const psArgs = ["-NoProfile", "-File", CONPTY_SCRIPT, "-OutFile", outFile, "-ArgvFile", argvFile, "-TimeoutSec", String(Math.ceil(timeoutMs / 1000))];
       if (opts.stopOnMatch) psArgs.push("-StopOnMatch", opts.stopOnMatch);
+      if (opts.idleSec) psArgs.push("-IdleSec", String(opts.idleSec));
       if (opts.send) psArgs.push("-Send", opts.send, "-SendAfterSec", String(opts.sendAfterSec ?? 3));
       const r = await runCli(shell, psArgs, { ...opts, timeoutMs: timeoutMs + 30_000 });
       if (r.notFound) return r;
-      const text = fs.existsSync(outFile) ? stripTerminal(fs.readFileSync(outFile, "utf8")) : "";
-      // 125: stopped on a match (success). 124: the helper's own timeout. 127: the program was not found.
+      const text = fs.existsSync(outFile) ? renderScreen(fs.readFileSync(outFile, "utf8")) : "";
+      // 125: stopped on a match (success). 124: the helper's own timeout. 123: the terminal went quiet.
+      // 127: the program was not found. 126: it could not be supervised.
       return {
         code: r.code === 125 ? 0 : r.code,
         stdout: text,
         stderr: r.code === 127 ? `${command} was not found on PATH` : r.stderr,
         timedOut: r.code === 124 || r.timedOut,
         notFound: r.code === 127,
+        idle: r.code === 123,
       };
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -161,6 +168,121 @@ export const runInPty: CliRunner = async (command, args, opts = {}) => {
   const r = await runCli("script", invocation, { ...opts, timeoutMs });
   return { ...r, stdout: stripTerminal(r.stdout) };
 };
+
+/**
+ * What a terminal would be showing after `raw` was written to it: a small virtual screen that follows cursor
+ * movement and erasing, so text a full screen program paints piece by piece reads as the words a person would
+ * see (stripTerminal cannot do that: it garbles anything drawn with cursor addressing). Colours, modes and
+ * titles are ignored. Lines that scrolled off are kept above the visible rows.
+ */
+export function renderScreen(raw: string, cols = 200, rows = 50): string {
+  const lines: string[][] = [[]];
+  let top = 0;
+  let r = 0;
+  let c = 0;
+  const truncate = (line: string[], at: number) => {
+    const n = Number.isFinite(at) ? Math.max(0, Math.floor(at)) : 0;
+    if (n < line.length) line.length = n;
+  };
+  const ensure = (abs: number) => {
+    while (lines.length <= abs) lines.push([]);
+  };
+  const down = () => {
+    if (r < rows - 1) r++;
+    else top++;
+    ensure(top + r);
+  };
+  const put = (ch: string) => {
+    if (c >= cols) {
+      c = 0;
+      down();
+    }
+    ensure(top + r);
+    const line = lines[top + r];
+    while (line.length < c) line.push(" ");
+    line[c] = ch;
+    c++;
+  };
+  const chars = Array.from(raw);
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (ch === "\x1b") {
+      const next = chars[i + 1];
+      if (next === "[") {
+        let j = i + 2;
+        let params = "";
+        while (j < chars.length && /[0-9;:?<=>]/.test(chars[j])) params += chars[j++];
+        while (j < chars.length && /[ -/]/.test(chars[j])) j++;
+        const final = chars[j] ?? "";
+        i = j;
+        if (params.startsWith("?")) continue;
+        // A cursor value is clamped to the screen: an escape sequence from a program must not be able to size an array.
+        const n = params.split(";").map((x) => (x === "" || !/^[0-9]+$/.test(x) ? NaN : Math.min(Number(x), 10_000)));
+        // A missing parameter takes its default (a bare e[H is row 1, column 1), never NaN.
+        const arg = (i: number, d: number) => (Number.isFinite(n[i]) ? n[i] : d);
+        const a = arg(0, 1);
+        switch (final) {
+          case "H":
+          case "f":
+            r = Math.min(rows - 1, Math.max(0, arg(0, 1) - 1));
+            c = Math.min(cols * 2, Math.max(0, arg(1, 1) - 1));
+            ensure(top + r);
+            break;
+          case "A": r = Math.max(0, r - a); break;
+          case "B": r = Math.min(rows - 1, r + a); ensure(top + r); break;
+          case "C": c = Math.min(cols * 2, c + a); break;
+          case "D": c = Math.max(0, c - a); break;
+          case "G": c = Math.max(0, a - 1); break;
+          case "d": r = Math.min(rows - 1, Math.max(0, a - 1)); ensure(top + r); break;
+          case "K": {
+            const mode = Number.isNaN(n[0]) ? 0 : n[0];
+            ensure(top + r);
+            const line = lines[top + r];
+            if (mode === 0) truncate(line, c);
+            else if (mode === 1) for (let k = 0; k <= c && k < line.length; k++) line[k] = " ";
+            else lines[top + r] = [];
+            break;
+          }
+          case "J": {
+            const mode = Number.isNaN(n[0]) ? 0 : n[0];
+            if (mode === 2 || mode === 3) {
+              for (let k = 0; k < rows; k++) if (lines[top + k]) lines[top + k] = [];
+            } else if (mode === 0) {
+              ensure(top + r);
+              truncate(lines[top + r], c);
+              for (let k = r + 1; k < rows; k++) if (lines[top + k]) lines[top + k] = [];
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      } else if (next === "]") {
+        let j = i + 2;
+        while (j < chars.length && chars[j] !== "\x07" && !(chars[j] === "\x1b" && chars[j + 1] === "\\")) j++;
+        i = chars[j] === "\x07" ? j : j + 1;
+      } else {
+        i += 1; // ESC plus one character (character set selection and the like)
+      }
+      continue;
+    }
+    if (ch === "\r") c = 0;
+    else if (ch === "\n") down();
+    else if (ch === "\b") c = Math.max(0, c - 1);
+    else if (ch === "\t") c = (Math.floor(c / 8) + 1) * 8;
+    else if (ch < " " || ch === "\x7f") continue;
+    else put(ch);
+  }
+  const out = lines.map((l) => l.join("").replace(/\s+$/, ""));
+  while (out.length && out[out.length - 1] === "") out.pop();
+  return out.join("\n");
+}
+
+/** The last few non-empty lines of a screen, for an error that says what the program was showing. */
+export function screenTail(screen: string, count = 8, max = 600): string {
+  const lines = screen.split("\n").map((l) => l.trim()).filter(Boolean);
+  return lines.slice(-count).join(" | ").slice(-max);
+}
 
 /** The last JSON object found on a line of the output, for CLIs that print progress and then one result line. */
 export function lastJson(output: string): Record<string, unknown> | null {

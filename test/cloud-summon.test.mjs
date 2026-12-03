@@ -12,11 +12,12 @@ import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 import { createGateway } from "../dist/remote/gateway.js";
 import { buildLanePrompt, cloudChannels, cloudProviders, startCloudLane, withCloudPush } from "../dist/cloud/index.js";
-import { accountIdForDir, claudeAccountDirs, claudeEnvToScrub, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
+import { accountIdForDir, claudeAccountDirs, claudeEnvToScrub, claudeFolderTrust, claudeStateFile, claudeTrustCommand, classifyClaudeScreen, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
+import { CODEX_ENV_KEY, loadCloudSettings } from "../dist/cloud/config.js";
 import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-cloud.js";
-import { parseAntigravityOutput } from "../dist/cloud/antigravity-remote.js";
+import { antigravityDeliverArgs, antigravityStartArgs, parseAntigravityOutput } from "../dist/cloud/antigravity-remote.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
-import { runCli, runInPty, stripTerminal } from "../dist/cloud/exec.js";
+import { renderScreen, runCli, runInPty, stripTerminal } from "../dist/cloud/exec.js";
 
 const DAEMON_TOKEN = "daemon-token-for-cloud-tests-123456";
 
@@ -24,7 +25,7 @@ const DAEMON_TOKEN = "daemon-token-for-cloud-tests-123456";
 function recorder(replies = {}) {
   const calls = [];
   const run = async (command, args, opts = {}) => {
-    calls.push({ command, args, env: opts.env, cwd: opts.cwd, unsetEnv: opts.unsetEnv, stopOnMatch: opts.stopOnMatch });
+    calls.push({ command, args, env: opts.env, cwd: opts.cwd, unsetEnv: opts.unsetEnv, stopOnMatch: opts.stopOnMatch, idleSec: opts.idleSec, send: opts.send });
     const r = replies[path.basename(command).replace(/.(exe|cmd)$/i, "")];
     const out = typeof r === "function" ? r(args) : r;
     return { code: 0, stdout: "", stderr: "", timedOut: false, notFound: false, ...out };
@@ -48,6 +49,7 @@ test("Claude: summon runs `claude --cloud <envelope>` under a pseudo-terminal, s
   assert.equal(calls[0].args.length, 2, "no --output-format: the TUI form prints text, not JSON");
   assert.equal(path.basename(calls[0].env.CLAUDE_CONFIG_DIR), ".claude", "main is explicit even if this process runs on the other account");
   assert.ok(calls[0].stopOnMatch.includes("claude"), "the run ends as soon as the session URL appears");
+  assert.equal(calls[0].idleSec, 25, "and a program that is waiting for a person is given up on after 25 quiet seconds, not the full timeout");
   assert.equal(calls[0].unsetEnv.includes("CLAUDE_CONFIG_DIR"), false, "the account directory is never scrubbed");
   assert.equal(claudeEnvToScrub({ CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "x", CLAUDE_CONFIG_DIR: "d", ANTHROPIC_API_KEY: "k", PATH: "p" }).sort().join(), "ANTHROPIC_API_KEY,CLAUDECODE,CLAUDE_CODE_ENTRYPOINT");
 
@@ -63,15 +65,136 @@ test("Claude: summon runs `claude --cloud <envelope>` under a pseudo-terminal, s
 
 const noPty = async () => ({ code: null, stdout: "", stderr: "no pseudo-terminal helper", timedOut: false, notFound: true });
 
-test("Claude: an untrusted folder is reported with what to do, and the hub never answers the trust dialog", async () => {
+test("Claude: a trust dialog on the screen is named with the exact command that fixes it, and the hub never answers it", async () => {
   const dialog = "Accessing workspace:\nC:\\x\nQuick safety check: Is this a project you created or one you trust?\n❯ No, exit\nYes, I trust this folder\n";
-  const rec = recorder({ claude: { stdout: dialog, code: 1 } });
+  const rec = recorder({ claude: { stdout: dialog, code: 123, idle: true } });
   const r = await startCloudLane({ providers: cloudProviders(rec.run) }, { provider: "claude", task: "t", cwd: process.cwd() });
   assert.equal(r.ok, false);
   assert.match(r.error, /does not trust/);
-  assert.match(r.error, /never answers that for you/);
+  assert.match(r.error, /The hub never answers that dialog for you/);
+  assert.match(r.error, /Run this once, choose "Yes, I trust this folder"/);
+  assert.ok(r.error.includes(claudeTrustCommand("main", claudeAccountDirs().main, process.cwd())), "it carries the exact command");
   assert.equal(rec.calls.length, 1, "no keystrokes were sent and nothing was retried");
   assert.equal(rec.calls[0].send, undefined);
+});
+
+test("Claude: a folder the account's state file does not list as trusted fails at once, before anything is started", async () => {
+  const rec = recorder({ claude: { stdout: "should never run" } });
+  const untrusted = cloudProviders(rec.run, undefined, () => "untrusted");
+  const r = await startCloudLane({ providers: untrusted }, { provider: "claude", task: "t", cwd: process.cwd() });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /does not trust/);
+  assert.equal(rec.calls.length, 0, "no process was started");
+  const acct = claudeAccountDirs();
+  const other = Object.keys(acct).find((k) => k !== "main");
+  if (other) {
+    const cmd = claudeTrustCommand(other, acct[other], process.cwd());
+    assert.match(cmd, /CLAUDE_CONFIG_DIR/, "a non default account's command selects the account");
+  }
+  assert.doesNotMatch(claudeTrustCommand("main", claudeAccountDirs().main, process.cwd()), /CLAUDE_CONFIG_DIR/, "the default account's command is plain");
+});
+
+test("Claude: the trust check reads the account's state file, exact folder only, and never writes it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trust-"));
+  try {
+    const file = path.join(dir, ".claude.json");
+    const trustedDir = path.join(dir, "trusted");
+    fs.writeFileSync(file, JSON.stringify({ projects: { [trustedDir.replace(/\\/g, "/")]: { hasTrustDialogAccepted: true }, [path.join(dir, "declined").replace(/\\/g, "/")]: { hasTrustDialogAccepted: false } } }));
+    const before = fs.readFileSync(file, "utf8");
+    assert.equal(claudeFolderTrust(file, trustedDir), "trusted");
+    assert.equal(claudeFolderTrust(file, path.join(trustedDir, "sub")), "untrusted", "a trusted parent does not make a subfolder trusted");
+    assert.equal(claudeFolderTrust(file, path.join(dir, "declined")), "untrusted");
+    assert.equal(claudeFolderTrust(file, path.join(dir, "never-seen")), "untrusted");
+    assert.equal(claudeFolderTrust(path.join(dir, "missing.json"), trustedDir), "unknown", "an unreadable file is unknown, not untrusted");
+    fs.writeFileSync(path.join(dir, "bad.json"), "{ nope");
+    assert.equal(claudeFolderTrust(path.join(dir, "bad.json"), trustedDir), "unknown");
+    assert.equal(fs.readFileSync(file, "utf8"), before, "the state file was not modified");
+    assert.equal(claudeStateFile(path.join(os.homedir(), ".claude")), path.join(os.homedir(), ".claude.json"), "the default account's state is ~/.claude.json");
+    assert.equal(claudeStateFile(path.join(dir, ".claude-work")), path.join(dir, ".claude-work", ".claude.json"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Claude: every other screen it can stop at is named too, and an unknown one is quoted rather than reduced to its banner", () => {
+  const ctx = { account: "work", configDir: path.join(os.homedir(), ".claude-work"), cwd: process.cwd() };
+  const mcp = classifyClaudeScreen("New MCP server found in .mcp.json\n❯ 1. Use this and all future MCP servers in this project\n  2. Use this MCP server", ctx);
+  assert.equal(mcp.blocker, true);
+  assert.match(mcp.message, /MCP servers in .*\.mcp\.json/);
+  assert.match(mcp.message, /CLAUDE_CONFIG_DIR/);
+  const login = classifyClaudeScreen("Select login method:\n❯ 1. Claude account with subscription", ctx);
+  assert.equal(login.blocker, true);
+  assert.match(login.message, /not signed in/);
+  const banner = "Welcome to Claude Code v2.1.335\n" + Array.from({ length: 20 }, (_, i) => `line ${i}`).join("\n") + "\nWaiting for the thing that is the real reason";
+  const unknown = classifyClaudeScreen(banner, ctx);
+  assert.equal(unknown.blocker, false);
+  assert.match(unknown.message, /real reason/, "the end of the screen is quoted, not the banner at its top");
+  assert.doesNotMatch(unknown.message, /Welcome to Claude Code/);
+});
+
+test("a program that goes quiet while waiting for a person is stopped as idle within seconds, not at the timeout (Windows ConPTY)", { skip: process.platform !== "win32" && "Windows ConPTY only" }, async () => {
+  const code = "console.log('Choose a thing:'); console.log('> 1. yes'); setInterval(()=>{}, 1000)";
+  const t0 = Date.now();
+  const r = await runInPty(process.execPath, ["-e", code], { timeoutMs: 60_000, idleSec: 3 });
+  const took = Date.now() - t0;
+  assert.equal(r.idle, true);
+  assert.equal(r.timedOut, false);
+  assert.match(r.stdout, /Choose a thing:\n> 1\. yes/, "and what it was showing comes back, readable");
+  assert.ok(took < 30_000, `gave up in ${took} ms, long before the 60 s timeout`);
+});
+
+test("renderScreen turns cursor addressed painting into the words a person would read", () => {
+  assert.equal(renderScreen("\u001b[2J\u001b[Habc\r\ndef"), "abc\ndef", "a bare home, with no column, keeps the text");
+  assert.equal(renderScreen("\u001b[3;5HX"), "\n\n    X");
+  assert.equal(renderScreen("hello\u001b[5D\u001b[2Cj"), "hejlo");
+  assert.equal(renderScreen("old text\u001b[1G\u001b[2Knew"), "new");
+  assert.equal(renderScreen("\u001b[1;1HQ\u001b[1;2Hu\u001b[1;3Hi\u001b[1;4Hc\u001b[1;5Hk"), "Quick", "text drawn one character at a time reads as one word");
+  assert.equal(renderScreen("a\u001b]0;title\u0007b\u001b[31mc\u001b[0m"), "abc", "titles and colours are dropped");
+  assert.doesNotThrow(() => renderScreen("\u001b[99999999C\u001b[999999999;999999999Hx\u001b[K\u001b[?25l\u001b[:::m"), "hostile sequences cannot size an array");
+});
+
+test("Codex: a missing environment id is a configuration error that names the config key, before any lane is registered", async () => {
+  const rec = recorder({ codex: { stdout: "should never run" } });
+  const r = await startCloudLane({ providers: cloudProviders(rec.run), settings: {}, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
+  assert.equal(r.ok, false);
+  assert.ok(r.error.includes(CODEX_ENV_KEY), "the error names the key");
+  assert.equal(CODEX_ENV_KEY, "cloud.codex.environment_id");
+  assert.match(r.error, /AGENT_HUB_CODEX_CLOUD_ENV/);
+  assert.match(r.error, /--env/);
+  assert.match(r.error, /chatgpt\.com\/codex\/settings\/environments/);
+  assert.equal(rec.calls.length, 0);
+  assert.equal(r.session_id, undefined, "no lane row was registered for a configuration error");
+});
+
+test("Codex: the environment id comes from the config file or the variable, and --env wins over both", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloudcfg-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "config.json");
+  fs.writeFileSync(file, JSON.stringify({ cloud: { codex: { environment_id: "env_from_file" }, antigravity: { project: "proj_file" } } }));
+  assert.equal(loadCloudSettings(file, {}).codexEnvironmentId, "env_from_file");
+  assert.equal(loadCloudSettings(file, { AGENT_HUB_CODEX_CLOUD_ENV: "env_from_var" }).codexEnvironmentId, "env_from_var", "the variable beats the file");
+  assert.equal(loadCloudSettings(path.join(dir, "none.json"), {}).codexEnvironmentId, undefined);
+  assert.equal(loadCloudSettings(file, {}).antigravityProject, "proj_file");
+
+  const rec = recorder({ codex: { stdout: "Submitted https://chatgpt.com/codex/tasks/task_e_1" } });
+  const settings = loadCloudSettings(file, {});
+  const fromFile = await startCloudLane({ providers: cloudProviders(rec.run), settings, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
+  assert.equal(fromFile.ok, true);
+  assert.equal(rec.calls[0].args[3], "env_from_file");
+  const explicit = await startCloudLane({ providers: cloudProviders(rec.run), settings, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p", environmentId: "env_flag" });
+  assert.equal(explicit.ok, true);
+  assert.equal(rec.calls[1].args[3], "env_flag");
+});
+
+test("Antigravity: the command line never combines --remote-agent with --print or --output-format", async () => {
+  for (const args of [antigravityStartArgs("do it"), antigravityStartArgs("do it", "my-project"), antigravityDeliverArgs("c-1", "hi")]) {
+    assert.ok(args.includes("--remote-agent"));
+    assert.equal(args.includes("-p") || args.includes("--print") || args.includes("--prompt"), false, "agy rejects --print with --remote-agent");
+    assert.equal(args.includes("--output-format"), false, "--output-format belongs to print mode");
+    assert.ok(args.includes("-i"), "the interactive prompt flag carries the prompt");
+  }
+  assert.deepEqual(antigravityStartArgs("do it", "my-project"), ["--remote-agent", "--project", "my-project", "-i", "do it"]);
+  assert.deepEqual(antigravityDeliverArgs("c-1", "hi"), ["--remote-agent", "--conversation=c-1", "-i", "hi"]);
 });
 
 test("Claude: the interactive-terminal refusal is reported with the way out when no pseudo-terminal helper exists, and a dry run prints the envelope without running anything", async () => {
@@ -109,7 +232,7 @@ test("Claude: an unknown account is refused before any command runs", async () =
 test("Codex: summon needs an environment id and runs `codex cloud exec --env <id> [--branch b] -- <envelope>`", async () => {
   const { run, calls } = recorder({ codex: { stdout: "Submitted https://chatgpt.com/codex/tasks/task_e_0123abcd\n" } });
   const providers = cloudProviders(run);
-  const noEnv = await startCloudLane({ providers }, { provider: "codex", task: "t", cwd: process.cwd() });
+  const noEnv = await startCloudLane({ providers, settings: {} }, { provider: "codex", task: "t", cwd: process.cwd() });
   assert.equal(noEnv.ok, false);
   assert.match(noEnv.error, /environment id/);
   assert.equal(calls.length, 0, "nothing is submitted without an environment");
@@ -134,29 +257,34 @@ test("Codex: pushing a message into a running task is declared unsupported with 
   assert.ok(ch.ops.cloud_push.reason);
 });
 
-test("Antigravity: summon runs `agy --remote-agent --output-format json -p <envelope>` (flags read from agy 1.5.22 --help); a missing or signed-out agy is reported, not thrown", async () => {
-  const { run, calls } = recorder({ agy: { stdout: "remote conversation 3f2b8c1e-1111-4222-8333-444455556666 started" } });
-  const providers = cloudProviders(run);
-  const r = await startCloudLane({ providers }, { provider: "antigravity", task: "t", cwd: process.cwd() });
+test("Antigravity: summon runs `agy --remote-agent -i <envelope>` under a pseudo terminal; a missing, signed-out or silent agy is reported, not thrown or guessed at", async () => {
+  const { run, calls } = recorder({ agy: { stdout: "Remote agent started. Conversation 3f2b8c1e-1111-4222-8333-444455556666" } });
+  const r = await startCloudLane({ providers: cloudProviders(run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
   assert.equal(r.ok, true);
   assert.equal(r.cloud_session_id, "3f2b8c1e-1111-4222-8333-444455556666");
   assert.equal(path.basename(calls[0].command).replace(/\.(exe|cmd)$/i, ""), "agy");
-  assert.deepEqual(calls[0].args.slice(0, 3), ["--remote-agent", "--output-format", "json"]);
-  assert.equal(calls[0].args[3], "-p");
-  assert.match(calls[0].args[4], /^\[agent-hub\] lane=/);
-  const withProject = recorder({ agy: { stdout: '{"conversation_id":"c-1"}' } });
+  assert.deepEqual(calls[0].args.slice(0, 2), ["--remote-agent", "-i"]);
+  assert.match(calls[0].args[2], /^\[agent-hub\] lane=/);
+  assert.equal(calls[0].idleSec, 30, "a signed-out or waiting agy is given up on quickly");
+  assert.equal(r.verified, "unverified", "the live run is blocked on sign in, so this stays unverified");
+
+  const withProject = recorder({ agy: { stdout: "conversation 3f2b8c1e-1111-4222-8333-444455556666" } });
   const p2 = await startCloudLane({ providers: cloudProviders(withProject.run) }, { provider: "antigravity", task: "t", cwd: process.cwd(), environmentId: "my-remote-project" });
-  assert.equal(p2.cloud_session_id, "c-1");
+  assert.equal(p2.ok, true);
   assert.deepEqual(withProject.calls[0].args.slice(0, 3), ["--remote-agent", "--project", "my-remote-project"]);
   const push = cloudChannels(cloudProviders(withProject.run)).find((c) => c.key === "antigravity");
   await push.ops.cloud_push.run({ session: { session_id: "x", provider_session_id: "c-1", account: "main" }, envelope: "[agent-hub] hi", message: {}, mode: "queue" });
-  assert.deepEqual(withProject.calls[1].args.slice(0, 2), ["--remote-agent", "--conversation=c-1"]);
+  assert.deepEqual(withProject.calls[1].args.slice(0, 3), ["--remote-agent", "--conversation=c-1", "-i"]);
 
-  const signedOut = recorder({ agy: { code: 1, stderr: "Error: Please sign in. Launch the CLI without arguments to sign in." } });
+  const signedOut = recorder({ agy: { code: 123, idle: true, stdout: "Authentication required. Please sign in to continue." } });
   const so = await startCloudLane({ providers: cloudProviders(signedOut.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
   assert.equal(so.ok, false);
   assert.match(so.error, /not signed in/);
-  assert.equal(parseAntigravityOutput('{"id":"abc"}').cloudSessionId, "abc");
+
+  const silent = recorder({ agy: { code: 123, idle: true, stdout: "agy\nsome unexpected screen\nthat names no conversation" } });
+  const sl = await startCloudLane({ providers: cloudProviders(silent.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
+  assert.equal(sl.ok, false, "no conversation id on the screen is a failure, not a guess");
+  assert.match(sl.error, /unexpected screen/);
 
   const gone = recorder({ agy: { code: null, notFound: true, stderr: "agy was not found on PATH" } });
   const miss = await startCloudLane({ providers: cloudProviders(gone.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
@@ -324,4 +452,17 @@ test("runInPty gives a program a real terminal even though this test's own stdou
   const gone = await runInPty("definitely-not-a-real-binary-xyz", [], { timeoutMs: 20_000 });
   assert.equal(gone.notFound, true);
   assert.equal(stripTerminal("\x1b[31mred\x1b[0m\x1b[3Cgap\r"), "red gap\n");
+});
+
+test("the pseudo terminal helper runs a .cmd shim (how npm installs codex) through cmd.exe and still gives it a terminal (Windows)", { skip: process.platform !== "win32" && "Windows only" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shim-"));
+  try {
+    const shim = path.join(dir, "fake-codex.cmd");
+    fs.writeFileSync(shim, `@echo off\r\necho SHIM-OK args=%*\r\n`);
+    const r = await runInPty(shim, ["cloud", "--flag"], { timeoutMs: 40_000, stopOnMatch: "SHIM-OK" });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    assert.match(r.stdout, /SHIM-OK args=cloud --flag/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });

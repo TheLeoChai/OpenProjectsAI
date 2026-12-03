@@ -1,5 +1,6 @@
 import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActive, loadRemoteConfig } from "../remote/callers.js";
 import { agyCommand } from "./antigravity-remote.js";
+import { CODEX_ENV_KEY, CODEX_ENV_VAR, loadCloudSettings } from "./config.js";
 import { resolveOnPath } from "./exec.js";
 
 export interface DoctorLine {
@@ -47,6 +48,12 @@ export async function cloudDoctor(env: NodeJS.ProcessEnv = process.env): Promise
     const found = resolveOnPath(bin === "agy" ? agyCommand() : bin);
     out.push({ status: found ? "ok" : "WARN", name: bin, detail: found ? (bin === "agy" ? `found at ${found}` : "on PATH") : `not found (needed for ${why})` });
   }
+
+  out.push(
+    loadCloudSettings(defaultConfigPath(env), env).codexEnvironmentId
+      ? { status: "ok", name: "codex environment", detail: `${CODEX_ENV_KEY} is set` }
+      : { status: "WARN", name: "codex environment", detail: `not set: Codex lanes cannot start. Set "${CODEX_ENV_KEY}" in the config file or ${CODEX_ENV_VAR}` },
+  );
 
   const publicUrl = env.AGENT_HUB_PUBLIC_URL?.replace(/\/$/, "");
   if (!publicUrl) {

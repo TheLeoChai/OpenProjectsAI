@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defaultConfigPath } from "../remote/callers.js";
-import { brief, lastJson, runCli, runInPty, type CliRunner } from "./exec.js";
+import { brief, lastJson, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
 /**
@@ -82,9 +82,83 @@ export function claudeEnvToScrub(env: NodeJS.ProcessEnv = process.env): string[]
 
 /** What `claude --cloud` prints once the session exists (the URL), and the dialog it stops at in an untrusted folder. */
 export const CLAUDE_CLOUD_CREATED = /claude\.ai\/code\/(?:session|cse)_[A-Za-z0-9]+/;
-const TRUST_PROMPT = /Quick safety check|Accessing workspace/i;
 
-export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: CliRunner = runInPty): CloudProvider {
+/**
+ * Where an account keeps its own state (trust decisions, onboarding): the default account, `~/.claude`, keeps it in
+ * `~/.claude.json`; any other account keeps it in `.claude.json` inside its config folder. (Checked on a real machine:
+ * a folder trusted in `~/.claude.json` is trusted with CLAUDE_CONFIG_DIR set to `~/.claude` too.)
+ */
+export function claudeStateFile(configDir: string): string {
+  const same = path.resolve(configDir).toLowerCase() === path.resolve(path.join(home(), ".claude")).toLowerCase();
+  return same ? path.join(home(), ".claude.json") : path.join(configDir, ".claude.json");
+}
+
+const folderKey = (p: string) => {
+  const k = path.resolve(p).replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? k.toLowerCase() : k;
+};
+
+/**
+ * Whether Claude has been told to trust `cwd`, read (never written) from the account's state file. Trust belongs to
+ * the exact folder: a trusted parent does not make a subfolder trusted (seen on a real machine). `unknown` means the
+ * file could not be read, and the caller should just try and read the screen instead.
+ */
+export function claudeFolderTrust(stateFile: string, cwd: string): "trusted" | "untrusted" | "unknown" {
+  let projects: Record<string, { hasTrustDialogAccepted?: boolean }> | undefined;
+  try {
+    projects = (JSON.parse(fs.readFileSync(stateFile, "utf8")) as { projects?: typeof projects }).projects;
+  } catch {
+    return "unknown";
+  }
+  const want = folderKey(cwd);
+  for (const [key, value] of Object.entries(projects ?? {})) {
+    if (folderKey(key) === want && value?.hasTrustDialogAccepted === true) return "trusted";
+  }
+  return "untrusted";
+}
+
+/** The exact commands that fix an untrusted folder, for the shell in use. The hub never answers the dialog itself. */
+export function claudeTrustCommand(account: string, configDir: string, cwd: string): string {
+  const isDefault = path.resolve(configDir).toLowerCase() === path.resolve(path.join(home(), ".claude")).toLowerCase();
+  if (process.platform === "win32") {
+    return `cd "${cwd}"; ${isDefault ? "" : `$env:CLAUDE_CONFIG_DIR = "${configDir}"; `}claude`;
+  }
+  return `cd "${cwd}" && ${isDefault ? "" : `CLAUDE_CONFIG_DIR="${configDir}" `}claude`;
+}
+
+function trustMessage(account: string, configDir: string, cwd: string): string {
+  return (
+    `Claude account "${account}" does not trust ${cwd}. Trust is a one-time decision that only you make, and it is per folder (a trusted parent does not count). ` +
+    `Run this once, choose "Yes, I trust this folder", then exit with /exit: ${claudeTrustCommand(account, configDir, cwd)}. ` +
+    "Then summon again. The hub never answers that dialog for you."
+  );
+}
+
+/** What a stopped `claude --cloud` screen is asking for, in words that say what to do, or the last lines of the screen if it is none of the known ones. */
+export function classifyClaudeScreen(screen: string, ctx: { account: string; configDir: string; cwd: string }): { message: string; blocker: boolean } {
+  if (/Quick safety check|Accessing workspace/i.test(screen)) return { message: trustMessage(ctx.account, ctx.configDir, ctx.cwd), blocker: true };
+  if (/MCP server|\.mcp\.json/i.test(screen) && /(approve|trust|enable|use this|allow)/i.test(screen)) {
+    return {
+      message:
+        `Claude is asking whether to use the MCP servers in ${ctx.cwd}\\.mcp.json (a one-time, per folder choice). Run this once, answer the question, then exit with /exit: ${claudeTrustCommand(ctx.account, ctx.configDir, ctx.cwd)}. Then summon again.`,
+      blocker: true,
+    };
+  }
+  if (/Select login method|Paste code here|Browser didn't open|Please run \/login|Not logged in|Invalid API key|Choose the text style|Let's get started/i.test(screen)) {
+    return {
+      message: `Claude account "${ctx.account}" (${ctx.configDir}) is not signed in or has not finished first-run setup. Run claude with that account once and finish it: ${claudeTrustCommand(ctx.account, ctx.configDir, ctx.cwd)}.`,
+      blocker: true,
+    };
+  }
+  return { message: `Claude stopped without creating a session. Its screen ended with: ${screenTail(screen)}`, blocker: false };
+}
+
+/** Decides whether a folder is trusted for an account; the default reads the account's state file. */
+export type ClaudeTrustCheck = (account: string, configDir: string, cwd: string) => "trusted" | "untrusted" | "unknown";
+
+const readTrust: ClaudeTrustCheck = (_account, configDir, cwd) => claudeFolderTrust(claudeStateFile(configDir), cwd);
+
+export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: CliRunner = runInPty, trust: ClaudeTrustCheck = readTrust): CloudProvider {
   return {
     key: "claude",
     accounts: () => Object.keys(claudeAccountDirs(configPath)),
@@ -96,11 +170,19 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
       run: async (spec) => {
         const args = ["--cloud", spec.prompt];
         if (spec.environmentId) args.push("--environment", spec.environmentId);
+        const configDir = claudeAccountDirs(configPath)[spec.account];
+        const refuse = (detail: string): CloudStarted => ({ ok: false, cloudSessionId: null, url: null, unavailable: true, detail });
+        // Fail at once, without starting anything, when the account's own state says the folder is not trusted.
+        if (configDir && trust(spec.account, configDir, spec.cwd) === "untrusted") {
+          return refuse(trustMessage(spec.account, configDir, spec.cwd));
+        }
         const opts = {
           env: claudeEnvFor(spec.account, configPath),
           unsetEnv: claudeEnvToScrub(),
           cwd: spec.cwd,
           timeoutMs: 120_000,
+          // A program waiting for a person shows a screen and then nothing: give up after 25 quiet seconds, not 120.
+          idleSec: 25,
           stopOnMatch: CLAUDE_CLOUD_CREATED.source,
         };
         const viaPty = await pty("claude", args, opts);
@@ -108,16 +190,9 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
           const text = viaPty.stdout + viaPty.stderr;
           const parsed = parseClaudeCloudOutput(text);
           if (parsed.cloudSessionId) return { ok: true, ...parsed, detail: "created under a pseudo-terminal" };
-          const untrusted = TRUST_PROMPT.test(text);
-          return {
-            ok: false,
-            cloudSessionId: null,
-            url: null,
-            unavailable: untrusted,
-            detail: untrusted
-              ? `Claude does not trust ${spec.cwd}: run \`claude\` once there and choose "Yes, I trust this folder" (the hub never answers that for you), then summon again`
-              : brief({ ...viaPty, stdout: text }),
-          };
+          if (viaPty.code === 126) return refuse(brief({ ...viaPty, stdout: text }));
+          const why = classifyClaudeScreen(text, { account: spec.account, configDir: configDir ?? "", cwd: spec.cwd });
+          return { ok: false, cloudSessionId: null, url: null, unavailable: why.blocker, detail: why.message };
         }
         // No pseudo-terminal helper on this machine: try the plain run, which says exactly why it cannot work.
         const r = await run("claude", args, { env: opts.env, unsetEnv: opts.unsetEnv, cwd: spec.cwd, timeoutMs: 90_000 });

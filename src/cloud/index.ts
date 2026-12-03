@@ -5,8 +5,9 @@ import { normalizeRepoId, repoIdentityOf } from "../remote/repo.js";
 import type { SessionClient } from "../session-client.js";
 import type { ProviderChannels } from "../wake.js";
 import { antigravityRemote } from "./antigravity-remote.js";
-import { claudeCloud } from "./claude-cloud.js";
+import { claudeCloud, type ClaudeTrustCheck } from "./claude-cloud.js";
 import { codexCloud } from "./codex-cloud.js";
+import { CODEX_ENV_MISSING, configuredEnvironment, loadCloudSettings, type CloudSettings } from "./config.js";
 import { runCli, runInPty, type CliRunner } from "./exec.js";
 import type { CallbackKind, CloudProvider } from "./types.js";
 
@@ -14,8 +15,13 @@ export { claudeCloud, codexCloud, antigravityRemote };
 export type { CloudProvider } from "./types.js";
 
 /** Providers with a declared answer to `start_cloud`. Gemini and the rest declare none and fall back to nothing. */
-export function cloudProviders(run: CliRunner = runCli, pty: CliRunner = run === runCli ? runInPty : run): Record<string, CloudProvider> {
-  return { claude: claudeCloud(run, undefined, pty), codex: codexCloud(run), antigravity: antigravityRemote(run) };
+export function cloudProviders(
+  run: CliRunner = runCli,
+  pty: CliRunner = run === runCli ? runInPty : run,
+  // A test double for the runner also gets "unknown" for trust, so tests never read a real account's state file.
+  trust?: ClaudeTrustCheck,
+): Record<string, CloudProvider> {
+  return { claude: claudeCloud(run, undefined, pty, trust ?? (run === runCli ? undefined : () => "unknown")), codex: codexCloud(run), antigravity: antigravityRemote(run, undefined, pty) };
 }
 
 export interface LaneSpec {
@@ -111,7 +117,7 @@ export function buildLanePrompt(o: {
  * marked crashed if the launch failed. Without a client (no daemon) it only launches.
  */
 export async function startCloudLane(
-  deps: { client?: SessionClient; providers?: Record<string, CloudProvider>; killed?: () => boolean },
+  deps: { client?: SessionClient; providers?: Record<string, CloudProvider>; killed?: () => boolean; settings?: CloudSettings },
   spec: LaneSpec,
 ): Promise<LaneResult> {
   const providers = deps.providers ?? cloudProviders();
@@ -133,6 +139,10 @@ export async function startCloudLane(
   }
   const op = provider.start_cloud;
   if (!op.supported) return { ok: false, provider: spec.provider, account, unsupported: { fallback: op.fallback, reason: op.reason } };
+
+  // A required setting that is missing is a configuration error: say so before any lane is registered or anything runs.
+  const environmentId = spec.environmentId ?? configuredEnvironment(spec.provider, deps.settings ?? loadCloudSettings());
+  if (spec.provider === "codex" && !environmentId) return { ok: false, provider: spec.provider, account, error: CODEX_ENV_MISSING };
 
   const agentId = randomBytes(4).toString("hex");
   const laneKey = randomBytes(16).toString("hex");
@@ -171,7 +181,7 @@ export async function startCloudLane(
 
   let started;
   try {
-    started = await op.run({ prompt, account, cwd: spec.cwd, branch: spec.branch, environmentId: spec.environmentId });
+    started = await op.run({ prompt, account, cwd: spec.cwd, branch: spec.branch, environmentId });
   } catch (e) {
     started = { ok: false, cloudSessionId: null, url: null, detail: e instanceof Error ? e.message : String(e) };
   }

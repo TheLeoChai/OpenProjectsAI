@@ -10,13 +10,17 @@
 # terminal bytes decoded as UTF-8, escape sequences included; the caller strips them. -StopOnMatch ends the
 # run as soon as the output matches (the child is then killed), because an interactive CLI may stay open after
 # it has done what we wanted. -Send writes text to the child's input once, -SendAfterSec (default 3) seconds after start (for a one-key prompt).
-# Exit code: the child's, 124 on timeout, 125 when stopped by -StopOnMatch, 127 when the program is not found.
+# -IdleSec ends the run, exit code 123, when the terminal has shown nothing new for that many seconds: the program is
+# waiting for something (a dialog, a login), and the caller wants the screen and an answer instead of the full timeout.
+# Exit code: the child's, 123 when idle, 124 on timeout, 125 when stopped by -StopOnMatch, 126 when the program cannot be
+# supervised, 127 when the program is not found.
 param(
   [Parameter(Mandatory)][string]$OutFile,
   [int]$TimeoutSec = 90,
   [string]$StopOnMatch = '',
   [string]$Send = '',
   [int]$SendAfterSec = 3,
+  [int]$IdleSec = 0,
   [Parameter(Mandatory)][string]$ArgvFile
 )
 $ErrorActionPreference = 'Stop'
@@ -60,7 +64,7 @@ public static class ConPtyRun {
   [DllImport("kernel32.dll")] static extern bool TerminateJobObject(IntPtr job, uint code);
   [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
 
-  public static int Run(string exe, string commandLine, string outFile, int timeoutSec, string stopRegex, string send, int sendAfter) {
+  public static int Run(string exe, string commandLine, string outFile, int timeoutSec, string stopRegex, string send, int sendAfter, int idleSec) {
     IntPtr inRead, inWrite, outRead, outWrite;
     CreatePipe(out inRead, out inWrite, IntPtr.Zero, 0);
     CreatePipe(out outRead, out outWrite, IntPtr.Zero, 0);
@@ -111,14 +115,20 @@ public static class ConPtyRun {
     var input = new FileStream(new SafeFileHandle(inWrite, false), FileAccess.Write, 1, false);
     var rx = string.IsNullOrEmpty(stopRegex) ? null : new System.Text.RegularExpressions.Regex(stopRegex);
     var start = DateTime.UtcNow; bool sent = false; int code = 124;
+    int lastLen = 0; var lastChange = DateTime.UtcNow;
     while (true) {
       if (WaitForSingleObject(pi.hProcess, 200) == 0) { uint c; GetExitCodeProcess(pi.hProcess, out c); code = (int)c; break; }
       var age = (DateTime.UtcNow - start).TotalSeconds;
       if (!sent && !string.IsNullOrEmpty(send) && age > sendAfter) { var b = Encoding.UTF8.GetBytes(send); input.Write(b, 0, b.Length); input.Flush(); sent = true; }
       if (rx != null) { string snap; lock (lockObj) snap = StripAnsi(text.ToString()); if (rx.IsMatch(snap)) { code = 125; break; } }
+      if (idleSec > 0) {
+        int len; lock (lockObj) len = text.Length;
+        if (len != lastLen) { lastLen = len; lastChange = DateTime.UtcNow; }
+        else if ((DateTime.UtcNow - lastChange).TotalSeconds > idleSec) { code = 123; break; }
+      }
       if (age > timeoutSec) { code = 124; break; }
     }
-    if (code == 124 || code == 125) TerminateProcess(pi.hProcess, 1);
+    if (code == 123 || code == 124 || code == 125) TerminateProcess(pi.hProcess, 1);
     TerminateJobObject(job, 1); // and anything the child started that is still running
     Thread.Sleep(300);
     ClosePseudoConsole(hpc);
@@ -144,4 +154,11 @@ $prog = Get-Command $Cmd[0] -CommandType Application -ErrorAction SilentlyContin
 if (-not $prog) { [Console]::Error.WriteLine("program not found: $($Cmd[0])"); exit 127 }
 $line = (@($prog.Source) + $Cmd[1..($Cmd.Count - 1)] | ForEach-Object { Quote $_ }) -join ' '
 if ($Cmd.Count -eq 1) { $line = Quote $prog.Source }
-exit ([ConPtyRun]::Run($prog.Source, $line, $OutFile, $TimeoutSec, $StopOnMatch, $Send, $SendAfterSec))
+# A .cmd or .bat shim (npm installs codex that way) cannot be started directly: it goes through cmd.exe, which keeps the
+# pseudo console, so the terminal the program sees is still real.
+$exe = $prog.Source
+if ($exe -match '\.(cmd|bat)$') {
+  $exe = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+  $line = '"' + $exe + '" /d /s /c "' + $line + '"'
+}
+exit ([ConPtyRun]::Run($exe, $line, $OutFile, $TimeoutSec, $StopOnMatch, $Send, $SendAfterSec, $IdleSec))
