@@ -20,11 +20,12 @@ import type { CloudProvider, CloudStarted } from "./types.js";
  * PRECONDITION: before anything starts, `agy usage` (a read-only quota listing that needs a sign-in and starts no
  * session) must answer with quotas; a signed-out agy answers "Please sign in" and the summon stops there.
  *
- * NOT RUN LIVE: a real remote start was never run (it creates a remote agent on someone's account), so what the
- * interactive remote run prints, how a conversation id shows on the screen, whether the account has Remote Agents, and
- * whether closing the local terminal leaves the remote agent running are UNVERIFIED. The command line is tested as
- * built; the parser looks for a conversation UUID on the screen, and a screen that names none is reported with its
- * last lines rather than guessed at.
+ * FINDING (one real summon, 3 Dec 2026, agy 1.5.23): a first interactive run shows a "Choose your color scheme"
+ * onboarding picker over everything else, yet agy has already created the remote conversation and sent the prompt
+ * behind it; no conversation id reaches the screen. agy's own log does name it ("Created conversation <id>
+ * (backend=BACKEND_TYPE_REMOTE_AICODE)", then "Sending user message to conversation <id>"), and `--log-file` puts that
+ * log where the hub can read it, so the id comes from the log first and the screen second.
+ * Still UNVERIFIED: whether the remote agent keeps running after the local terminal is closed, and what it replies.
  * Reports come back through the GitHub relay unless a Remote Agent turns out to honour MCP headers.
  */
 
@@ -46,8 +47,19 @@ export function parseAntigravityOutput(screen: string): { cloudSessionId: string
 }
 
 /** The arguments of a remote agent start: the interactive prompt flag, never `--print` (agy rejects it with `--remote-agent`). */
-export function antigravityStartArgs(prompt: string, project?: string): string[] {
-  return ["--remote-agent", ...(project ? ["--project", project] : []), "-i", prompt];
+export function antigravityStartArgs(prompt: string, project?: string, logFile?: string): string[] {
+  return ["--remote-agent", ...(project ? ["--project", project] : []), ...(logFile ? ["--log-file", logFile] : []), "-i", prompt];
+}
+
+/**
+ * The remote conversation agy's log says it created and sent the prompt to. Both lines are required: a conversation
+ * created but never sent the prompt has no task. A local (non remote) backend is not a remote agent.
+ */
+export function parseAntigravityLog(log: string): { cloudSessionId: string | null; createdOnly: boolean } {
+  const created = new RegExp(`Created conversation (${UUID.source}) \\(backend=BACKEND_TYPE_REMOTE_[A-Z_]+\\)`, "i").exec(log)?.[1] ?? null;
+  if (!created) return { cloudSessionId: null, createdOnly: false };
+  const sent = log.includes(`Sending user message to conversation ${created}`);
+  return sent ? { cloudSessionId: created, createdOnly: false } : { cloudSessionId: null, createdOnly: true };
 }
 
 /** The arguments of a message into an existing remote conversation. */
@@ -87,14 +99,31 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
         // The precondition, checked before anything starts on the provider's side.
         const auth = await agySignInCheck(run, cmd());
         if (!auth.ok) return { ok: false, cloudSessionId: null, url: null, detail: auth.detail, unavailable: true };
-        // `environmentId` carries the remote project id or name here (agy has no environment concept).
-        const r = await term(cmd(), antigravityStartArgs(spec.prompt, spec.environmentId), {
-          cwd: spec.cwd,
-          timeoutMs: 180_000,
-          idleSec: 30,
-          stopOnMatch: UUID.source,
-        });
+        // agy's log is the reliable witness: a first-run picker can cover the screen while the remote start goes ahead.
+        const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-"));
+        const logFile = path.join(logDir, "agy.log");
+        let r;
+        let fromLog: ReturnType<typeof parseAntigravityLog>;
+        try {
+          // `environmentId` carries the remote project id or name here (agy has no environment concept).
+          r = await term(cmd(), antigravityStartArgs(spec.prompt, spec.environmentId, logFile), {
+            cwd: spec.cwd,
+            timeoutMs: 180_000,
+            idleSec: 30,
+            stopOnMatch: UUID.source,
+          });
+          fromLog = parseAntigravityLog(fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "");
+        } finally {
+          fs.rmSync(logDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        }
         const screen = r.stdout + r.stderr;
+        if (fromLog.cloudSessionId) {
+          const url = parseAntigravityOutput(screen).url;
+          return { ok: true, cloudSessionId: fromLog.cloudSessionId, url, detail: "started under a pseudo terminal (conversation id from agy's log)" };
+        }
+        if (fromLog.createdOnly) {
+          return { ok: false, cloudSessionId: null, url: null, detail: `agy created a remote conversation but its log shows no prompt sent to it. Its screen ended with: ${screenTail(screen)}`, unavailable: false };
+        }
         const signedOut = NOT_SIGNED_IN.test(screen) && !UUID.test(screen);
         const out: CloudStarted = {
           ok: false,
