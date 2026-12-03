@@ -18,6 +18,7 @@ import {
   type UpdateSessionPatch,
 } from "./session-db.js";
 import { SessionClient } from "./session-client.js";
+import type { DaemonExtension, DaemonExtensionFactory } from "./remote/http.js";
 import { ClaimStore } from "./claims.js";
 import { EventBus } from "./events.js";
 import { DAEMON_SENDER, DeliveryEngine, type DeliveryOps, type RetryPolicy } from "./delivery/ladder.js";
@@ -86,6 +87,12 @@ export interface SessionDaemonOptions {
   statusTtlMs?: number;
   noticeRate?: { max: number; windowMs: number };
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
+  /**
+   * Remote access (cloud lanes, the GitHub relay): a module mounted in front of the daemon's own routes.
+   * Off by default; the daemon process builds it only when `AGENT_HUB_REMOTE=1` or `remoteMcp.enabled`
+   * says so (see daemon-entry.ts and src/remote/gateway.ts). Without one the daemon is unchanged.
+   */
+  extension?: DaemonExtensionFactory;
 }
 
 /** Read an existing bearer token or create a fresh 256-bit random token on disk. */
@@ -128,6 +135,7 @@ export class SessionDaemon {
   private readonly host: string;
   private readonly token: string;
   private readonly comms: boolean;
+  private readonly extension: DaemonExtension | null = null;
 
   constructor(opts: SessionDaemonOptions) {
     this.boundPort = opts.port;
@@ -135,6 +143,13 @@ export class SessionDaemon {
     this.token = opts.token;
     this.comms = opts.comms === true;
     this.db = new SessionDb(opts.dbPath);
+    if (opts.extension) {
+      this.extension = opts.extension({
+        db: this.db,
+        client: () => new SessionClient(this.address, this.token),
+        stateDir: opts.stateDir ?? path.dirname(opts.dbPath),
+      });
+    }
     if (this.comms) {
       const stateDir = opts.stateDir ?? path.dirname(opts.dbPath);
       const channels = Array.isArray(opts.channels)
@@ -757,6 +772,16 @@ export class SessionDaemon {
         comms: this.comms,
       });
       return;
+    }
+
+    if (this.extension) {
+      try {
+        if (await this.extension.handle(req, res, url, this.authorized(req))) return;
+      } catch (e) {
+        console.error("[session-daemon] remote extension failed:", e instanceof Error ? e.message : e);
+        if (!res.headersSent) this.sendJson(res, 500, { error: "internal error" });
+        return;
+      }
     }
 
     if (!this.authorized(req)) {

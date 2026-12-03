@@ -1,18 +1,85 @@
 # Exposing the hub to cloud agents with Cloudflare Tunnel
 
-Status: in progress. The Cloudflare side (steps 1 to 5) can be done today by anyone with a Cloudflare account. The hub side (steps 6 to 8) depends on work package WP5 in [docs/design/comms-contract.md](design/comms-contract.md); where a command or config key does not exist yet it is marked **(WP5)**, and the manual stand-in is given.
+Status: the hub side (WP5 of [docs/design/comms-contract.md](design/comms-contract.md)) is built and tested on loopback, with the same bearer and signature checks the tunnel will use. **Everything that involves Cloudflare itself (steps 3 to 7 and 9) is written from Cloudflare's documentation and has not been run end to end yet**; each such step says what to look for. The cloud providers' summon commands were each tried once; section 10 reports exactly what happened.
 
-What this gives you: a cloud agent (a Claude Code cloud session, later a Codex Cloud task or an Antigravity Remote Agent) can call the hub's MCP on your machine, so it can message the session that dispatched it and be messaged back, without your machine accepting any inbound connection. `cloudflared` opens an outbound connection to Cloudflare; Cloudflare Access checks a service token on every request; the hub checks its own bearer token inside.
+What this gives you: a cloud agent (a Claude Code cloud session, a Codex Cloud task, an Antigravity Remote Agent) can call the hub's MCP on your machine, so it can message the session that dispatched it and be messaged back, without your machine accepting any inbound connection. `cloudflared` opens an outbound connection to Cloudflare; Cloudflare Access checks a service token on every request; the hub checks its own bearer token inside. Providers that cannot load the MCP report back through a GitHub webhook instead, on its own signed path.
 
-Placeholders used below: `example.com` is a zone on your Cloudflare account, `hub.example.com` is the hostname the tunnel publishes, `agent-hub` is the tunnel name.
+Placeholders used below: `example.com` is a zone on your Cloudflare account, `hub.example.com` is the hostname the tunnel publishes, `agent-hub` is the tunnel name. Nothing here needs a value from anyone else; every id and secret is one you create.
+
+Everything remote is **off by default**. With the switch off the daemon serves no remote route at all (`/mcp` and the webhook path answer like any unknown path) and summoning refuses to run.
 
 ## 1. Prerequisites
 
 - A Cloudflare account with one zone (domain) whose DNS is on Cloudflare. The Zero Trust free plan is enough for one user and a handful of service tokens; check [Cloudflare's current pricing](https://www.cloudflare.com/plans/zero-trust-services/) before relying on that.
-- The hub installed and its daemon reachable at `http://127.0.0.1:8786/v1/health` (start any CLI with the hub registered; the first hub starts the daemon).
+- The hub built (`npm ci && npm run build`) and its daemon reachable at `http://127.0.0.1:8786/v1/health` (start any CLI with the hub registered; the first hub starts the daemon).
 - Windows: PowerShell 7 as Administrator for the service install. Linux and macOS: `sudo` for the same step.
 
-## 2. Install cloudflared
+## 2. Hub side first: switch, tokens, secrets
+
+Do this before anything is public, so the hub is already refusing strangers when the hostname appears.
+
+**Turn the switch on** in `~/.agent-hub/config.json` (or run the daemon with `AGENT_HUB_REMOTE=1`; `AGENT_HUB_REMOTE=0` forces it off whatever the file says), and restart the daemon so it mounts the remote routes:
+
+```json
+{ "remoteMcp": { "enabled": true } }
+```
+
+Also run the daemon with `AGENT_HUB_COMMS=1` (the delivery ladder); remote callbacks work without it but are then plain inbox rows with no retry.
+
+**One token per remote caller.** A caller is a group of lanes that share an environment, for example "Claude cloud lanes, second account":
+
+```powershell
+node scripts/remote-caller.mjs add claude-cloud --tools parent_message,parent_inbox,session_whoami,agent_send,agent_status --projects mcp-agent-hub --expires 90d --label "Claude cloud lanes, example"
+```
+
+It prints the token **once** on standard output (`ahr_` and 64 hex characters) and writes only its SHA-256 to `~/.agent-hub/config.json`:
+
+```json
+{
+  "remote_callers": [
+    {
+      "id": "claude-cloud",
+      "label": "Claude cloud lanes, example",
+      "token_sha256": "<hash>",
+      "tools": ["parent_message", "parent_inbox", "session_whoami", "agent_send", "agent_status"],
+      "projects": ["mcp-agent-hub"],
+      "rate_limit_per_min": 60,
+      "expires_at": "2027-03-03T00:00:00.000Z"
+    }
+  ]
+}
+```
+
+Keep the token for step 7 (it goes into the cloud environment's secrets). `node scripts/remote-caller.mjs list` shows callers without hashes; `revoke <id>` removes one and the daemon stops accepting it on the next request, no restart. Rules the daemon enforces: every token expires; a project is named, never `*`; `agent_dispatch` and `agent_ask` are not available remotely in this build and a config that lists them is refused at startup.
+
+**What a "project" is.** The allowlist matches a project name. A lane created by `summon` carries the project you give it (default: the checkout's directory name). For other sessions the project is the name of the session's working directory, so an interactive session in `C:\git\mcp-agent-hub` belongs to project `mcp-agent-hub`. A session in a worktree directory named by an id belongs to no project and cannot be reached remotely.
+
+**Lanes name themselves.** A token covers all of a caller's lanes, and each tool call passes `lane`, the id from the dispatch prompt. The daemon accepts a lane only if it is a cloud lane in one of the token's projects. So one token cannot act outside its projects, but two lanes sharing a token and a project could name each other's id; use separate callers for lanes that must not see each other.
+
+**The webhook secret** (only for the GitHub relay, step 8): generate one and give it to the daemon through its environment, not the repository:
+
+```powershell
+$secret = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLower()
+[Environment]::SetEnvironmentVariable("AGENT_HUB_GITHUB_WEBHOOK_SECRET", $secret, "User")   # then restart the daemon
+$secret    # paste this into the GitHub webhook form in step 8
+```
+
+(`github_webhook_secret` in the config file is also read, for a machine where an environment variable is awkward; the variable wins.)
+
+**Kill switch.** Create `~/.agent-hub/remote.off` and the daemon answers 503 to every remote request (MCP, webhook, and `POST /v1/cloud/start`) until the file is removed. Rotating the Access service token (step 4) has the same effect at the edge.
+
+**Check it locally, without Cloudflare.** On a spare port with a throwaway state directory (never the daemon you work with):
+
+```powershell
+$env:AGENT_HUB_DAEMON_PORT = "18786"; $env:AGENT_HUB_SESSIONS_DB = "$env:TEMP\hub-try.db"; $env:AGENT_HUB_STATE_DIR = "$env:TEMP\hub-try"; $env:AGENT_HUB_REMOTE = "1"
+node dist/daemon-entry.js          # leave running in another terminal
+curl -s -o NUL -w "%{http_code}`n" -X POST http://127.0.0.1:18786/mcp                                   # 401: no token
+curl -s -o NUL -w "%{http_code}`n" -X POST http://127.0.0.1:18786/mcp -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d "{}"   # not 401 or 503
+```
+
+`npm test` runs the same checks automatically (`test/remote-mcp.test.mjs`, `test/github-relay.test.mjs`, `test/cloud-summon.test.mjs`).
+
+## 3. Install cloudflared and create the named tunnel
 
 Windows:
 
@@ -22,8 +89,6 @@ cloudflared --version
 ```
 
 macOS: `brew install cloudflared`. Linux: the package for your distribution from [the cloudflared downloads page](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/).
-
-## 3. Create the named tunnel
 
 ```powershell
 cloudflared tunnel login            # opens a browser; pick the zone
@@ -40,41 +105,16 @@ tunnel: <UUID>
 credentials-file: C:\Users\<you>\.cloudflared\<UUID>.json
 ingress:
   - hostname: hub.example.com
+    path: ^/(mcp|v1/health|v1/webhooks/github)$
     service: http://127.0.0.1:8786
-    originRequest:
-      noTLSVerify: true
   - service: http_status:404
 ```
 
-Everything on `hub.example.com` goes to the daemon. The daemon's own paths are `/v1/*` (registry, notify) and `/mcp` **(WP5)**; the catch-all 404 stops anything else.
+The `path` line publishes only the three routes that are meant to be remote: the MCP endpoint, health, and the signed webhook. Everything else, including the daemon's registry and message API, gets the catch-all 404 at the tunnel. The daemon repeats the rule itself: a request that carries Cloudflare's headers (`CF-Ray`, `CF-Connecting-IP`) may reach only those three paths, even with the daemon's token. The origin is plain `http://` on loopback, so no TLS option is needed.
 
-## 4. Publish the hostname
+Nothing is public yet: the tunnel exists but has no DNS name and is not running.
 
-```powershell
-cloudflared tunnel route dns agent-hub hub.example.com
-```
-
-This creates a proxied CNAME `hub.example.com` pointing at `<UUID>.cfargotunnel.com`. Confirm in the Cloudflare dashboard under DNS, or with `nslookup hub.example.com`.
-
-Run it once in the foreground to check:
-
-```powershell
-cloudflared tunnel run agent-hub
-```
-
-From another machine or your phone, `https://hub.example.com/v1/health` should return the daemon's JSON (`{"ok":true,...}`). At this point the hostname is public and only the daemon's bearer token protects the rest of it, so go straight to step 5.
-
-Install it as a service so it survives logouts and reboots:
-
-```powershell
-# Administrator PowerShell
-cloudflared service install
-Get-Service cloudflared
-```
-
-On Linux and macOS: `sudo cloudflared service install`. The service reads the same `config.yml`.
-
-## 5. Put Cloudflare Access in front of it
+## 4. Put Cloudflare Access in front, before anything runs
 
 Zero Trust dashboard ([one.dash.cloudflare.com](https://one.dash.cloudflare.com)):
 
@@ -96,47 +136,44 @@ CF-Access-Client-Secret: <client secret>
 
 Source for the header names and the Service Auth requirement: [Cloudflare service tokens](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/): "add the following to the headers of any HTTP request" and "Make sure to set the policy action to Service Auth".
 
-Check it:
+Because the application exists before the hostname does, there is no moment when the hub is reachable without Access in front of it.
+
+## 5. Publish the hostname and run the tunnel
 
 ```powershell
-curl -s -o NUL -w "%{http_code}`n" https://hub.example.com/v1/health              # expect 403 (Access block page)
+cloudflared tunnel route dns agent-hub hub.example.com
+```
+
+This creates a proxied CNAME `hub.example.com` pointing at `<UUID>.cfargotunnel.com`. Run it once in the foreground:
+
+```powershell
+cloudflared tunnel run agent-hub
+```
+
+Check it from another machine or your phone:
+
+```powershell
+curl -s -o NUL -w "%{http_code}`n" https://hub.example.com/v1/health                     # expect 403 (Access block page)
 curl -s https://hub.example.com/v1/health -H "CF-Access-Client-Id: <id>" -H "CF-Access-Client-Secret: <secret>"   # expect the daemon JSON
 ```
 
-Two limits worth knowing from the verification notes: Cloudflare's proxy read timeout is 125 s, so the hub keeps every tunnelled exchange short and heartbeats any stream under 100 s **(WP5)**; and a client that can only do OAuth (ChatGPT custom connectors, possibly Jules) cannot send service-token headers and would need Cloudflare's MCP portal with managed OAuth in front of the same tunnel instead. Not built; only needed if a ChatGPT-side agent is wanted.
+Install it as a service so it survives logouts and reboots:
 
-## 6. Hub side: a token per remote caller
-
-The daemon trusts Cloudflare to prove the request came through Access, and its own bearer token to say which lane it is.
-
-**(WP5)** `node scripts/remote-caller.mjs add claude-cloud --tools parent_message,parent_inbox,session_whoami,agent_send --projects mcp-agent-hub --expires 90d` prints a token and writes a `remote_callers` entry to `~/.agent-hub/config.json`:
-
-```json
-{
-  "remoteMcp": { "enabled": true, "path": "/mcp" },
-  "remote_callers": [
-    {
-      "id": "claude-cloud",
-      "label": "Claude cloud lanes, example",
-      "token_sha256": "<hash>",
-      "tools": ["parent_message", "parent_inbox", "session_whoami", "agent_send"],
-      "projects": ["mcp-agent-hub"],
-      "rate_limit_per_min": 60,
-      "expires_at": "2027-03-02T00:00:00Z"
-    }
-  ]
-}
+```powershell
+# Administrator PowerShell
+cloudflared service install
+Get-Service cloudflared
 ```
 
-Until WP5 lands, generate a token by hand (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`) and keep the entry above ready; the daemon ignores unknown keys today.
+On Linux and macOS: `sudo cloudflared service install`. The service reads the same `config.yml`.
 
-Kill switch: create the file `~/.agent-hub/remote.off` and the daemon refuses every remote request until it is removed **(WP5)**. Rotating the service token in step 5 has the same effect at the edge and works today.
+Two limits worth knowing: Cloudflare's proxy read timeout is 125 s, which is why the hub's remote endpoint answers each request in one short response and never holds a stream open (nothing to heartbeat); and a client that can only do OAuth (ChatGPT custom connectors, possibly Jules) cannot send service-token headers and would need Cloudflare's MCP portal with managed OAuth in front of the same tunnel. Not built; only needed if a ChatGPT-side agent is wanted.
 
-## 7. How cloud lanes get the hub MCP
+## 6. How cloud lanes get the hub MCP
 
-### Claude Code cloud sessions (verified path)
+### Claude Code cloud sessions
 
-A cloud session loads the repository's committed `.mcp.json` when the session has one repository (not inside a claude.ai "project" thread). Commit this file to every repository cloud lanes work in, from [templates/mcp.json](../templates/mcp.json) **(WP5; copy the block below until then)**:
+A cloud session loads the repository's committed `.mcp.json` when the session has one repository (not inside a claude.ai "project" thread). Commit this file to every repository cloud lanes work in, from [templates/mcp.json](../templates/mcp.json), changing the hostname:
 
 ```json
 {
@@ -158,49 +195,95 @@ The values never go in the repository. In the cloud environment ([claude.ai/code
 
 1. **Network access**: Limited, and add `hub.example.com` to **Allowed domains**. A `.mcp.json` server is not a connector, so it does not bypass the allowlist.
 2. **Secrets**: prefer **network secrets**, which Anthropic's proxy attaches to requests for the listed host so the values never sit in the VM. Whether one secret can carry both `CF-Access-*` rows is unverified; if not, use two secrets, or set `AGENT_HUB_CF_ID`, `AGENT_HUB_CF_SECRET` and `AGENT_HUB_REMOTE_TOKEN` as environment variables (readable by anyone using the environment; acceptable for a personal account).
-3. Note the environment id; the hub passes it with `claude --cloud --environment <id>` **(WP5)**.
 
-The dispatch prompt's first line tells the lane to run `session_whoami` and stop if it cannot reach the hub.
+The dispatch prompt (built by `summon`) tells the lane to call `session_whoami` with its lane id first and to stop if the hub is unreachable.
 
 Sources: [Cloud environments](https://code.claude.com/docs/en/cloud-environments) ("Your repo's `.mcp.json` MCP servers | Yes, in a session with one repository"; allowed domains; network secrets) and [MCP](https://code.claude.com/docs/en/mcp) (`.mcp.json` `headers` with `${VAR}` expansion).
 
 ### Codex Cloud tasks (relay path)
 
-MCP inside Codex Cloud tasks is undocumented and a community report says a configured server was not exposed, so Codex lanes report back through GitHub instead **(WP5)**: add a webhook on each repository (Settings → Webhooks) with payload URL `https://hub.example.com/v1/notify`, content type `application/json`, a secret you also put in `~/.agent-hub/config.json` as `github_webhook_secret`, events `Pull requests`, `Issue comments`, `Check runs`. The webhook must carry the Access headers; GitHub cannot add custom headers, so for the relay either add a second Access policy on the path `/v1/notify` that allows GitHub's published IP ranges with **Bypass**, or use a Cloudflare Worker in front that adds the headers. The daemon checks `X-Hub-Signature-256` either way.
-
-If you try MCP in a Codex Cloud environment anyway: allow `hub.example.com` in the environment's internet allowlist with all methods (a GET/HEAD/OPTIONS-only allowlist blocks MCP's POSTs) and record the result in the capability matrix.
+MCP inside Codex Cloud tasks is undocumented and a community report says a configured server was not exposed, so Codex lanes report back through GitHub instead (step 8). If you try MCP in a Codex Cloud environment anyway: allow `hub.example.com` in the environment's internet allowlist with all methods (a GET/HEAD/OPTIONS-only allowlist blocks MCP's POSTs) and record the result in the capability matrix.
 
 ### Antigravity Remote Agents (test first)
 
-Antigravity's MCP config supports remote Streamable HTTP servers with `headers`. Whether that applies on the Remote Agents surface is unverified; test with the same `.mcp.json`-style entry in the Antigravity MCP config and a prompt that calls `session_whoami`. If it fails, Antigravity lanes use the GitHub relay above.
+Antigravity's MCP config supports remote Streamable HTTP servers with `headers`. Whether that applies on the Remote Agents surface is unverified; test with the same `.mcp.json`-style entry in the Antigravity MCP config and a prompt that calls `session_whoami`. If it fails, Antigravity lanes use the GitHub relay.
 
-## 8. Verification, end to end
+## 7. Summon a lane
 
-Run in order; each step names what it proves.
+`summon` builds the dispatch envelope, registers the lane in the daemon (so a callback that arrives early finds it), runs the provider's command, and records the provider's session id and URL on the lane.
+
+```powershell
+# from a checkout of the repository the lane works in, on a pushed branch
+$env:AGENT_HUB_DAEMON_URL = "http://127.0.0.1:8786"; $env:AGENT_HUB_DAEMON_TOKEN = (Get-Content ~/.agent-hub/daemon.token)
+node dist/cloud/cli.js summon --provider claude --account example --task "<what to do>" --parent <your session id> --project mcp-agent-hub
+node dist/cloud/cli.js summon --provider codex --env <ENV_ID> --task "<what to do>" --parent <your session id> --project mcp-agent-hub
+node dist/cloud/cli.js summon --provider antigravity --task "<what to do>" --parent <your session id> --project mcp-agent-hub
+node dist/cloud/cli.js doctor
+```
+
+The same operation is `POST /v1/cloud/start` on the daemon (daemon bearer token, local only; refused through the tunnel and while the kill switch file exists), for the hub tools to call later. Without `AGENT_HUB_REMOTE=1` or the config switch, `summon` refuses.
+
+| Provider | Command run | Declared fallback | Callback |
+|---|---|---|---|
+| Claude (`--account main` or `example`, set through `CLAUDE_CONFIG_DIR`) | `claude --cloud "<envelope>" --output-format json` (+ `--environment <id>`); message in: `claude -p "<msg>" --cloud <session id>` | none needed for push; summon needs a terminal, see below | hub MCP through the tunnel |
+| Codex | `codex cloud exec --env <ENV_ID> [--branch b] -- "<envelope>"`; no push into a running task | push: `unsupported`, fallback `start_cloud` (a new task) | GitHub relay |
+| Antigravity | `agy --remote-agent -p "<envelope>"`; message in: `agy --remote-agent --conversation=<id> -p "<msg>"` (UNVERIFIED) | none declared | GitHub relay (MCP on Remote Agents UNVERIFIED) |
+| Gemini and others | none | `unsupported`, fallback `none` (the result says so) | none |
+
+**Claude needs a terminal.** On Claude Code 2.1.335 `claude --cloud "<prompt>"` refuses to create a session when its output is piped: "`--cloud requires an interactive terminal. Non-interactive runs ... would silently ignore --cloud`". So a daemon-started summon fails with that message. Until a pseudo-terminal route is added, run `node dist/cloud/cli.js summon --provider claude --dry-run --task "..."`, which prints the envelope and branch without registering or running anything, and paste the envelope into `claude --cloud "<envelope>"` yourself in a terminal; then register the lane (`POST /v1/sessions/register` with `session_id: "cloud-<agent id>"`, the printed `agent_id`, `parent_session_id`, `status: "cloud"`, `channel_type: "mcp_poll"`, `channel_endpoint: {"cloud": true, "project": "<project>"}`) so callbacks find it. `claude --environment <id>` takes a self-hosted environment (`ccpool_...`) according to the CLI's own help, which is narrower than the design document assumed.
+
+**Branch and marker.** A lane is told to work on `agent-hub/<agent id>-<words>` and to put `[agent-hub:<agent id>]` in its PR title. The relay maps a PR by either, because Codex and Claude cloud sessions pick their own branch names.
+
+## 8. The GitHub webhook relay (Codex, Antigravity, and Claude when MCP is down)
+
+The webhook has its own path, `POST /v1/webhooks/github`, separate from the bearer-token API. It accepts a request only if the `X-Hub-Signature-256` HMAC-SHA256 over the exact body matches the shared secret (compared in constant time), the `X-GitHub-Delivery` id has not been accepted before, and the event is not older than seven days. Nothing else on the daemon opens by signature: `/v1/notify` stays bearer-only.
+
+1. In each repository (or once for an organization): **Settings → Webhooks → Add webhook**.
+   - Payload URL `https://hub.example.com/v1/webhooks/github`, content type `application/json`.
+   - Secret: the value from step 2.
+   - Events: **Pull requests** and **Check runs**. (`issue_comment` payloads carry no branch, so the relay cannot map them and ignores them; do not subscribe.)
+2. GitHub cannot send Access headers. Add a second Access application for the path `hub.example.com/v1/webhooks/github` with a **Bypass** policy that includes GitHub's hook IP ranges (the `hooks` list at `https://api.github.com/meta`), or put a Worker in front that adds the headers. The path-specific application should take precedence over the hostname-wide one (UNVERIFIED; the check in step 9.5 settles it). The HMAC check, replay protection (delivery ids kept on disk across restarts), a 5 MB body limit and a failed-signature throttle (20 per minute per address) are what protect this path.
+3. What the lane's parent receives: one message per relayed event, from the lane, kind `result` (PR opened, merged, closed), `progress` (new commits, ready for review) or `blocker` (a failed check). The text is a single line with the PR title cut to 160 characters and marked as data from GitHub, not an instruction. These messages are notices: they subscribe nobody and ask for no notice about themselves, so a relayed event cannot start a notice loop. Remote callbacks (`parent_message`, `agent_send`) are sent the same way.
+4. A lane with neither MCP nor a PR can be checked once with `codex cloud status <task>`; the contract allows one bounded check per wake and nothing more.
+
+## 9. Verification, end to end
+
+Run in order; each step names what it proves. Steps marked **(local)** are covered by `npm test` and need no Cloudflare; the rest are **untested** until run through a real tunnel.
 
 1. `cloudflared tunnel info agent-hub` shows a connected connector: the tunnel is up.
 2. `curl https://hub.example.com/v1/health` without headers is 403; with the two Access headers it returns the daemon JSON: Access and the tunnel work.
-3. `curl -X POST https://hub.example.com/v1/sessions/register -H <Access headers> -H "Authorization: Bearer <wrong>"` is 401: the daemon's own check holds behind Access.
-4. **(WP5)** With a real remote token, an MCP `initialize` against `https://hub.example.com/mcp` lists only the remote tool set.
-5. From a pushed branch of a repository with the `.mcp.json`: `claude --cloud "Call session_whoami and reply with the JSON it returns, then stop."` on the account whose environment has the secrets. In the local daemon, `session_inbox` (or `sqlite3 ~/.agent-hub/sessions.db "select * from messages order by created_at desc limit 1"`) shows the lane's message: cloud to local works.
-6. **(WP5)** `agent_send(to: "<lane name>", message: "reply DONE")` from a local session, then the lane's transcript at claude.ai/code shows the message: local to cloud works.
-7. Create `~/.agent-hub/remote.off`, repeat step 2 with headers: 503 **(WP5)**. Remove the file.
+3. With the Access headers: `curl https://hub.example.com/v1/sessions -H "Authorization: Bearer <daemon token>"` is 404 from the tunnel's path filter (or 403 from the daemon): the registry is not reachable remotely. **(local)** for the daemon's 403.
+4. With the Access headers and a real remote token, an MCP client against `https://hub.example.com/mcp` lists only that caller's tools; with a wrong token the answer is 401. **(local)** against `http://127.0.0.1:8786/mcp`.
+5. `curl -X POST https://hub.example.com/v1/webhooks/github` without a signature is 401 (reaching the daemon proves the Bypass rule), then use GitHub's **Recent Deliveries → Redeliver** on a real delivery: first time 200, redelivering the same one is 409. **(local)** for both statuses.
+6. From a pushed branch of a repository with the `.mcp.json`, summon a Claude lane (section 7) whose task is "Call session_whoami and reply with the JSON it returns, then stop." In the local daemon, `agent_status` or `sqlite3 ~/.agent-hub/sessions.db "select * from messages order by created_at desc limit 1"` shows the lane's message: cloud to local works.
+7. `agent_send(to: "<lane name>", message: "reply DONE")` from a local session, then the lane's transcript at claude.ai/code shows the message: local to cloud works (uses `claude -p ... --cloud <id>`).
+8. Create `~/.agent-hub/remote.off`, repeat step 2 with headers (still 200 for health, which is the daemon's own) and step 4: 503. Remove the file. **(local)**
+9. `node dist/cloud/cli.js doctor` with `AGENT_HUB_PUBLIC_URL`, `AGENT_HUB_CF_ID` and `AGENT_HUB_CF_SECRET` set in the shell prints ok for "access (no token)" and "access (service token)".
 
-## 9. Teardown
+## 10. What was tried for real (3 December 2026)
+
+Each provider's summon was tried once with a trivial prompt, from this machine, Windows 11, Node 24.11.1.
+
+- **Claude, account `main`** (signed in, checked with `claude auth status`): `node dist/cloud/cli.js summon --provider claude --account main --callback none --task "Reply with the single word PONG. ..."`. Result: refused by the CLI, no session created: `Error: --cloud requires an interactive terminal. Non-interactive runs (piped stdout, --init-only, --sdk-url) run locally and would silently ignore --cloud.` The `example` path was not run: it is the same command with a different `CLAUDE_CONFIG_DIR`, covered by a unit test of the arguments and environment only. UNVERIFIED headless; verified refusal. To settle: run the printed envelope in a terminal.
+- **Codex**: `codex login status` says logged in with ChatGPT, but `codex cloud list --json` returns no tasks and no environment id, and `codex cloud exec` requires `--env <ENV_ID>`. Not run (guessing an id could hit the wrong environment). UNVERIFIED. To settle: create a Codex Cloud environment at chatgpt.com/codex, then `node dist/cloud/cli.js summon --provider codex --env <ENV_ID> --task "print hello"` followed by `codex cloud status <task>`.
+- **Antigravity**: `agy` is not installed on this machine (not on PATH, no install directory). Not run. UNVERIFIED. To settle: after install and sign-in, `agy --remote-agent -p "print hello"`.
+
+## 11. Teardown
 
 In this order, so nothing is left reachable:
 
-1. Remove the Access application and the service token (Zero Trust → Access → Applications; Service Auth → Service Tokens).
+1. Remove the Access applications and the service token (Zero Trust → Access → Applications; Service Auth → Service Tokens).
 2. `cloudflared service uninstall` (Administrator), then delete `~/.cloudflared/config.yml` and `<UUID>.json`.
 3. `cloudflared tunnel delete agent-hub` (fails while the service still runs; stop it first).
 4. Delete the `hub` CNAME in the zone's DNS.
-5. Remove `remote_callers`, `remoteMcp` and `github_webhook_secret` from `~/.agent-hub/config.json`; delete the GitHub webhooks.
+5. `node scripts/remote-caller.mjs revoke <id>` for each caller; remove `remoteMcp` from `~/.agent-hub/config.json`; clear `AGENT_HUB_GITHUB_WEBHOOK_SECRET`; delete the GitHub webhooks.
 6. Remove the cloud environment's allowed domain and secrets, and the `.mcp.json` from the repositories (or leave it; without the secrets it fails to connect and the lane reports that and stops).
 
 ## Security notes
 
 - Nothing listens on the public internet from your machine; `cloudflared` only connects out.
-- Two independent checks, Access service token at the edge and the hub token inside; either alone is not enough, since a leaked service token would otherwise reach the daemon's registry.
-- Remote callers get the narrow tool set only; `agent_dispatch` and `agent_ask` are not offered remotely unless a caller's row allows them, and then only with `permission_mode: ask`. Every remote call is logged with caller, tool and project.
-- Rotate the service token and the remote tokens together; both have an expiry.
+- Layers, outermost first: the tunnel's path filter (three paths), Cloudflare Access (service token), the daemon's own path guard for requests carrying Cloudflare headers, then the hub's check: a per-caller bearer token (only its SHA-256 is stored, compared in constant time, every token expires, throttled after repeated failures) or, on the webhook path alone, an HMAC signature with replay protection. A leaked service token alone reaches only the same three paths and still needs a bearer token or a signature.
+- Remote callers get the narrow tool set only. `agent_dispatch` and `agent_ask` are not offered remotely; a caller reaches only sessions in its allowlisted projects, and an unknown address and a forbidden one read the same. Every remote call is logged to `~/.agent-hub/remote-audit.jsonl` with caller, tool, project and outcome, and never a token or a message body.
+- Messages from lanes and from GitHub are untrusted text. They arrive wrapped in the hub's envelope and are not instructions to the receiving session.
+- Rotate the service token, the remote tokens and the webhook secret together; each has an expiry or can be replaced.
 - The hub's `/v1/health` is unauthenticated by design (it is behind Access) and reveals only the pid and the session count.

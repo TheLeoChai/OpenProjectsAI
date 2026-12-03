@@ -1,0 +1,273 @@
+import http from "node:http";
+import path from "node:path";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+import { HUB_VERSION } from "../build-info.js";
+import type { SessionRecord } from "../session-db.js";
+import { BodyTooLargeError, clientKey, readRawBody, sendJson, type ExtensionContext } from "./http.js";
+import { RateLimiter, bearerFrom, verifyBearer, type RemoteCaller, type RemoteConfig } from "./callers.js";
+import type { AuditLog } from "./audit.js";
+
+/**
+ * The hub MCP for cloud lanes: Streamable HTTP, stateless, JSON responses. Every request is one
+ * short request and response (Cloudflare's proxy gives up at 125 s), so no stream is ever held
+ * open and there is nothing to heartbeat. Each request builds a server holding only the tools
+ * its caller was granted; a tool that is not granted does not exist for that caller.
+ */
+
+export const MCP_PATH = "/mcp";
+const MAX_BODY_BYTES = 1024 * 1024;
+const FAILED_AUTH_PER_MIN = 20;
+
+export interface RemoteMcpOptions {
+  config: () => RemoteConfig;
+  killSwitch: () => boolean;
+  audit: AuditLog;
+}
+
+/** The project a session belongs to for the allowlist: what it declared, else its directory's name. Unknown = no project = never allowed. */
+export function projectOf(s: SessionRecord): string | null {
+  const declared = s.channel_endpoint?.project;
+  if (typeof declared === "string" && declared) return declared;
+  return s.cwd ? path.basename(s.cwd.replace(/[\\/]+$/, "")) || null : null;
+}
+
+const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
+const fail = (message: string) => ({ isError: true, content: [{ type: "text" as const, text: message }] });
+/** One answer for "no such lane" and "not your lane": a caller learns nothing about sessions outside its allowlist. */
+const NO_LANE = "no such cloud lane for this token; pass the lane id from your dispatch prompt";
+const NOT_ALLOWED = "that address is unknown or outside this token's project allowlist";
+
+export class RemoteMcp {
+  private readonly rates = new RateLimiter();
+  private readonly authFailures = new RateLimiter();
+
+  constructor(
+    private readonly ctx: ExtensionContext,
+    private readonly opts: RemoteMcpOptions,
+  ) {}
+
+  async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const who = clientKey(req);
+    const refuse = (status: number, error: string, headers: Record<string, string> = {}, caller?: string) => {
+      this.opts.audit.write({ caller: caller ?? "unauthenticated", tool: "mcp", project: null, outcome: "denied", detail: `${status} ${error}` });
+      sendJson(res, status, { error }, headers);
+    };
+
+    if (this.opts.killSwitch()) return refuse(503, "remote access is switched off");
+
+    const throttled = this.authFailures.blocked(who, FAILED_AUTH_PER_MIN);
+    if (throttled.blocked) return refuse(429, "too many failed attempts", { "retry-after": String(throttled.retryAfterS) });
+
+    const cfg = this.opts.config();
+    const token = bearerFrom(req.headers.authorization);
+    const verdict = token ? verifyBearer(token, cfg.callers) : ({ error: "invalid" } as const);
+    if ("error" in verdict) {
+      this.authFailures.record(who);
+      return refuse(401, verdict.error === "expired" ? "token expired" : "unauthorized", { "www-authenticate": 'Bearer realm="agent-hub"' });
+    }
+    const caller = verdict.caller;
+
+    const rate = this.rates.take(caller.id, caller.rate_limit_per_min);
+    if (!rate.ok) return refuse(429, "rate limit exceeded", { "retry-after": String(rate.retryAfterS) }, caller.id);
+
+    if (req.method !== "POST") return refuse(405, "stateless endpoint: POST only", { allow: "POST" }, caller.id);
+
+    let parsed: unknown;
+    try {
+      const raw = await readRawBody(req, MAX_BODY_BYTES);
+      parsed = JSON.parse(raw.toString("utf8"));
+    } catch (e) {
+      if (e instanceof BodyTooLargeError) return refuse(413, "request too large", {}, caller.id);
+      return refuse(400, "body is not JSON", {}, caller.id);
+    }
+
+    const server = this.buildServer(caller);
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.on("close", () => {
+      void transport.close();
+      void server.close();
+    });
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, parsed);
+    } catch (e) {
+      this.opts.audit.write({ caller: caller.id, tool: "mcp", project: null, outcome: "error", detail: e instanceof Error ? e.message.slice(0, 120) : "transport error" });
+      sendJson(res, 500, { error: "internal error" });
+    }
+  }
+
+  /** The lane a caller names, if it is a cloud lane in one of the caller's projects. */
+  private lane(caller: RemoteCaller, address: string | undefined): SessionRecord | null {
+    if (!address) return null;
+    const found = this.ctx.db.resolveAddress(address).session;
+    if (!found || found.channel_endpoint?.cloud !== true) return null;
+    const project = projectOf(found);
+    return project && caller.projects.includes(project) ? found : null;
+  }
+
+  private buildServer(caller: RemoteCaller): McpServer {
+    const server = new McpServer({ name: "agent-hub-remote", version: HUB_VERSION });
+    const allowed = new Set<string>(caller.tools);
+    const laneArg = z.string().min(1).max(200).describe("Your lane id, from the first line of your dispatch prompt.");
+
+    /** Run one tool call with its audit line, whatever it returns. */
+    const run = async (tool: string, lane: SessionRecord | null, body: () => Promise<ReturnType<typeof text>>) => {
+      const project = lane ? projectOf(lane) : null;
+      try {
+        const out = await body();
+        const denied = "isError" in out && out.isError === true;
+        this.opts.audit.write({ caller: caller.id, tool, project, lane: lane?.session_id ?? null, outcome: denied ? "denied" : "ok" });
+        return out;
+      } catch (e) {
+        this.opts.audit.write({ caller: caller.id, tool, project, lane: lane?.session_id ?? null, outcome: "error", detail: e instanceof Error ? e.message.slice(0, 120) : "failed" });
+        return fail("the hub could not complete that call");
+      }
+    };
+
+    if (allowed.has("session_whoami")) {
+      server.registerTool(
+        "session_whoami",
+        {
+          title: "Who am I",
+          description: "Returns this token's identity and, when you pass your lane id, your lane's place in the hub. Call it first; stop if it fails.",
+          inputSchema: { lane: laneArg.optional() },
+        },
+        async (args) =>
+          run("session_whoami", this.lane(caller, args.lane), async () => {
+            const lane = this.lane(caller, args.lane);
+            if (args.lane && !lane) return fail(NO_LANE);
+            return text({
+              connected: true,
+              caller: { id: caller.id, label: caller.label, tools: caller.tools, projects: caller.projects },
+              lane: lane && {
+                session_id: lane.session_id,
+                agent_id: lane.agent_id,
+                name: lane.name,
+                provider: lane.provider,
+                project: projectOf(lane),
+                parent_session_id: lane.parent_session_id,
+                status: lane.status,
+              },
+            });
+          }),
+      );
+    }
+
+    if (allowed.has("parent_message")) {
+      server.registerTool(
+        "parent_message",
+        {
+          title: "Message your parent session",
+          description:
+            "Send an update, question, blocker or final result to the session that dispatched you. It returns at once; read replies with parent_inbox.",
+          inputSchema: {
+            lane: laneArg,
+            kind: z.enum(["progress", "question", "blocker", "result"]).default("progress"),
+            message: z.string().min(1).max(20_000),
+          },
+        },
+        async (args) =>
+          run("parent_message", this.lane(caller, args.lane), async () => {
+            const lane = this.lane(caller, args.lane);
+            if (!lane) return fail(NO_LANE);
+            if (!lane.parent_session_id) return fail("this lane has no parent session to message");
+            // notify: [] on purpose. A callback must never subscribe the lane to the parent's turn ends: the
+            // notice would wake the lane, whose next message would notify again.
+            const sent = await this.ctx.client().sendMessage({
+              from_session_id: lane.session_id,
+              to_session_id: lane.parent_session_id,
+              kind: args.kind,
+              body: args.message,
+              metadata: { remote_caller: caller.id },
+              notify: [],
+            });
+            return text({ ok: true, msg_id: sent.message.msg_id, delivered: sent.delivered, detail: sent.detail });
+          }),
+      );
+    }
+
+    if (allowed.has("parent_inbox")) {
+      server.registerTool(
+        "parent_inbox",
+        {
+          title: "Read messages sent to your lane",
+          description: "Messages your parent or a sibling sent to this lane. Set ack to mark the returned ones read.",
+          inputSchema: { lane: laneArg, unread_only: z.boolean().default(true), ack: z.boolean().default(false) },
+        },
+        async (args) =>
+          run("parent_inbox", this.lane(caller, args.lane), async () => {
+            const lane = this.lane(caller, args.lane);
+            if (!lane) return fail(NO_LANE);
+            const messages = this.ctx.db.getInbox(lane.session_id, { unreadOnly: args.unread_only, limit: 50 });
+            if (args.ack) for (const m of messages) this.ctx.db.markMessageStatus(m.msg_id, "acked");
+            return text({
+              lane: lane.session_id,
+              messages: messages.map((m) => ({ msg_id: m.msg_id, from: m.from_session_id, kind: m.kind, body: m.body, created_at: m.created_at })),
+            });
+          }),
+      );
+    }
+
+    if (allowed.has("agent_send")) {
+      server.registerTool(
+        "agent_send",
+        {
+          title: "Send a message to a session in an allowed project",
+          description: "Send to a session by name or id. Only sessions in this token's projects can be reached.",
+          inputSchema: {
+            lane: laneArg,
+            to: z.string().min(1).max(200),
+            message: z.string().min(1).max(20_000),
+            kind: z.enum(["progress", "question", "blocker", "result", "reply"]).default("progress"),
+          },
+        },
+        async (args) =>
+          run("agent_send", this.lane(caller, args.lane), async () => {
+            const lane = this.lane(caller, args.lane);
+            if (!lane) return fail(NO_LANE);
+            const target = this.ctx.db.resolveAddress(args.to).session;
+            const project = target ? projectOf(target) : null;
+            if (!target || !project || !caller.projects.includes(project)) return fail(NOT_ALLOWED);
+            // notify: [] as for parent_message: a remote send never opens a notice loop.
+            const sent = await this.ctx.client().sendMessage({
+              from_session_id: lane.session_id,
+              to_session_id: target.session_id,
+              kind: args.kind,
+              body: args.message,
+              metadata: { remote_caller: caller.id },
+              notify: [],
+            });
+            return text({ ok: true, msg_id: sent.message.msg_id, to: target.session_id, delivered: sent.delivered, detail: sent.detail });
+          }),
+      );
+    }
+
+    if (allowed.has("agent_status")) {
+      server.registerTool(
+        "agent_status",
+        {
+          title: "Status of your own lane",
+          description: "State of this lane and how many messages wait for it. Other sessions are not visible.",
+          inputSchema: { lane: laneArg },
+        },
+        async (args) =>
+          run("agent_status", this.lane(caller, args.lane), async () => {
+            const lane = this.lane(caller, args.lane);
+            if (!lane) return fail(NO_LANE);
+            return text({
+              session_id: lane.session_id,
+              name: lane.name,
+              provider: lane.provider,
+              status: lane.status,
+              cloud_url: lane.channel_endpoint?.url ?? null,
+              waiting_messages: this.ctx.db.queuedFor(lane.session_id).length,
+            });
+          }),
+      );
+    }
+
+    return server;
+  }
+}

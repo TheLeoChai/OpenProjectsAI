@@ -1,0 +1,56 @@
+import type { CliRunner } from "./exec.js";
+
+/**
+ * The shapes of comms-contract.md 1.3 and 1.8, for the cloud operations. A provider either
+ * implements an operation (with the mechanism and whether it has been seen working) or declares
+ * it unsupported and names the operation to use instead. The provider descriptors (WP1) wrap these.
+ */
+export type CloudOp<S, R> =
+  | { supported: true; mechanism: string; verified: "confirmed" | "unverified"; run: (s: S) => Promise<R> }
+  | { supported: false; fallback: "start_local" | "start_cloud" | "none"; reason: string };
+
+export type CallbackKind = "mcp_over_tunnel" | "provider_push" | "webhook_relay" | "status_poll_bounded";
+
+export interface StartCloudSpec {
+  /** The finished prompt, envelope included (`buildLanePrompt`). Must begin with `[agent-hub]`. */
+  prompt: string;
+  account: string;
+  /** A checkout of the repository the lane works in. */
+  cwd: string;
+  branch?: string;
+  /** Provider's environment id: Codex Cloud `ENV_ID`, Claude self-hosted `ccpool_...`. */
+  environmentId?: string;
+}
+
+export interface CloudStarted {
+  ok: boolean;
+  cloudSessionId: string | null;
+  url: string | null;
+  /** What the CLI printed, trimmed, so a surprise in its output format is visible rather than swallowed. */
+  detail: string;
+  /** The launch could not be attempted (CLI missing, not signed in): nothing was created on the provider. */
+  unavailable?: boolean;
+}
+
+export interface CloudDeliverSpec {
+  account: string;
+  cloudSessionId: string;
+  /** The envelope the lane should see. */
+  message: string;
+}
+
+export interface CloudProvider {
+  key: string;
+  /** Accounts this provider can start sessions under, as the contract's account ids. */
+  accounts: () => string[];
+  start_cloud: CloudOp<StartCloudSpec, CloudStarted>;
+  /** Push a message into a running cloud session (the ladder's `cloud_push`). */
+  cloud_deliver: CloudOp<CloudDeliverSpec, { ok: boolean; detail: string }>;
+  callback: CallbackKind;
+  /** What a human must set up, shown by `doctor`. */
+  needs: string[];
+}
+
+export interface CloudDeps {
+  run: CliRunner;
+}

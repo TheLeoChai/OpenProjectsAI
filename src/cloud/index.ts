@@ -1,0 +1,227 @@
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+import type { SessionClient } from "../session-client.js";
+import type { ProviderChannels } from "../wake.js";
+import { antigravityRemote } from "./antigravity-remote.js";
+import { claudeCloud } from "./claude-cloud.js";
+import { codexCloud } from "./codex-cloud.js";
+import { runCli, type CliRunner } from "./exec.js";
+import type { CallbackKind, CloudProvider } from "./types.js";
+
+export { claudeCloud, codexCloud, antigravityRemote };
+export type { CloudProvider } from "./types.js";
+
+/** Providers with a declared answer to `start_cloud`. Gemini and the rest declare none and fall back to nothing. */
+export function cloudProviders(run: CliRunner = runCli): Record<string, CloudProvider> {
+  return { claude: claudeCloud(run), codex: codexCloud(run), antigravity: antigravityRemote(run) };
+}
+
+export interface LaneSpec {
+  provider: string;
+  account?: string;
+  /** What the lane should do. */
+  task: string;
+  /** A checkout of the repository the lane works in. */
+  cwd: string;
+  /** Short words for the branch and the lane's name. */
+  slug?: string;
+  /** The project name the remote allowlist is matched against. Defaults to the checkout's directory name. */
+  project?: string;
+  parentSessionId?: string;
+  environmentId?: string;
+  branch?: string;
+  /** How the lane is told to report: the hub MCP, the PR (relay), or not at all (a bare smoke test). */
+  callback?: "mcp" | "relay" | "none";
+  /** Build the envelope and branch and return them without registering a lane or running anything. */
+  dryRun?: boolean;
+  /** The remote caller id whose token this lane's environment holds. Recorded, never the token. */
+  remoteCaller?: string;
+}
+
+export interface LaneResult {
+  ok: boolean;
+  agent_id?: string;
+  session_id?: string;
+  provider: string;
+  account?: string;
+  cloud_session_id?: string | null;
+  url?: string | null;
+  branch?: string;
+  mechanism?: string;
+  verified?: "confirmed" | "unverified";
+  /** Set when the provider cannot do this: the operation to use instead, from its declaration. */
+  unsupported?: { fallback: string; reason: string };
+  /** The launch was not attempted or failed; what the CLI said. */
+  error?: string;
+  /** Set by a dry run: the exact envelope to give the provider. */
+  prompt?: string;
+  /** The launch worked but the CLI's output carried no session id (so messages cannot be pushed in). */
+  note?: string;
+}
+
+const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "lane";
+
+/**
+ * The envelope a lane starts with (comms-contract.md 3.6). It always begins `[agent-hub]`, which
+ * also keeps a prompt from being read as a command-line option. The lane id is the handle it
+ * passes to every remote tool.
+ */
+export function buildLanePrompt(o: {
+  agentId: string;
+  provider: string;
+  account: string;
+  branch: string;
+  task: string;
+  callback: "mcp" | "relay" | "none";
+}): string {
+  const head = `[agent-hub] lane=${o.agentId} provider=${o.provider} account=${o.account}`;
+  const steps: string[] = [];
+  if (o.callback === "mcp") {
+    steps.push(
+      `First call the agent-hub MCP tool session_whoami with lane "${o.agentId}". If it fails, stop and say the hub was unreachable.`,
+      `Report with parent_message(lane: "${o.agentId}", kind: "progress" | "question" | "blocker" | "result", message: ...). Read replies with parent_inbox(lane: "${o.agentId}").`,
+    );
+  }
+  if (o.callback !== "none") {
+    steps.push(
+      `Work on branch ${o.branch} and push it. Put [agent-hub:${o.agentId}] in the title of any pull request you open; the hub tells your parent when it appears.`,
+    );
+  }
+  return [head, ...steps.map((s, i) => `${i + 1}. ${s}`), "", "Task:", o.task].join("\n");
+}
+
+/**
+ * `start_cloud` through the same operation for every provider. The lane gets a session row
+ * (status `cloud`, a parent, a project) before the CLI runs, so a callback that arrives before
+ * the CLI returns still finds it; the row is updated with the provider's session id afterwards, or
+ * marked crashed if the launch failed. Without a client (no daemon) it only launches.
+ */
+export async function startCloudLane(
+  deps: { client?: SessionClient; providers?: Record<string, CloudProvider> },
+  spec: LaneSpec,
+): Promise<LaneResult> {
+  const providers = deps.providers ?? cloudProviders();
+  const provider = providers[spec.provider];
+  const account = spec.account ?? "main";
+  if (!provider) {
+    return {
+      ok: false,
+      provider: spec.provider,
+      unsupported: { fallback: "none", reason: `${spec.provider} has no cloud sessions; known cloud providers: ${Object.keys(providers).join(", ")}` },
+    };
+  }
+  if (!provider.accounts().includes(account)) {
+    return { ok: false, provider: spec.provider, account, error: `unknown ${spec.provider} account "${account}"; known: ${provider.accounts().join(", ")}` };
+  }
+  const op = provider.start_cloud;
+  if (!op.supported) return { ok: false, provider: spec.provider, account, unsupported: { fallback: op.fallback, reason: op.reason } };
+
+  const agentId = randomBytes(4).toString("hex");
+  const sessionId = `cloud-${agentId}`;
+  const branch = spec.branch ?? `agent-hub/${agentId}-${slugify(spec.slug ?? spec.task)}`;
+  const callback = spec.callback ?? (provider.callback === "mcp_over_tunnel" ? "mcp" : "relay");
+  const project = spec.project ?? path.basename(path.resolve(spec.cwd));
+  const prompt = buildLanePrompt({ agentId, provider: spec.provider, account, branch, task: spec.task, callback });
+
+  if (spec.dryRun) {
+    return { ok: true, agent_id: agentId, provider: spec.provider, account, branch, mechanism: op.mechanism, verified: op.verified, prompt, note: "dry run: nothing was registered or started" };
+  }
+
+  const endpoint = { cloud: true, provider: spec.provider, project, branch, ...(spec.remoteCaller ? { remote_caller: spec.remoteCaller } : {}) };
+  if (deps.client) {
+    await deps.client.registerSession({
+      session_id: sessionId,
+      parent_session_id: spec.parentSessionId ?? null,
+      cli_type: spec.provider,
+      provider: spec.provider,
+      account,
+      agent_id: agentId,
+      name: `${spec.provider}-cloud-${agentId}`,
+      cwd: spec.cwd,
+      status: "starting",
+      channel_type: "mcp_poll",
+      channel_endpoint: endpoint,
+    });
+  }
+
+  let started;
+  try {
+    started = await op.run({ prompt, account, cwd: spec.cwd, branch: spec.branch, environmentId: spec.environmentId });
+  } catch (e) {
+    started = { ok: false, cloudSessionId: null, url: null, detail: e instanceof Error ? e.message : String(e) };
+  }
+
+  if (deps.client) {
+    await deps.client
+      .updateSession(
+        sessionId,
+        started.ok
+          ? {
+              status: "cloud",
+              provider_session_id: started.cloudSessionId,
+              channel_endpoint: { ...endpoint, url: started.url, cloud_session_id: started.cloudSessionId },
+            }
+          : { status: "crashed", ended_at: new Date().toISOString() },
+      )
+      .catch((e) => console.error(`[cloud] could not update lane ${sessionId}:`, e instanceof Error ? e.message : e));
+  }
+
+  if (!started.ok) {
+    return { ok: false, agent_id: agentId, session_id: deps.client ? sessionId : undefined, provider: spec.provider, account, branch, error: started.detail };
+  }
+  return {
+    ok: true,
+    agent_id: agentId,
+    session_id: deps.client ? sessionId : undefined,
+    provider: spec.provider,
+    account,
+    cloud_session_id: started.cloudSessionId,
+    url: started.url,
+    branch,
+    mechanism: op.mechanism,
+    verified: op.verified,
+    ...(started.cloudSessionId ? {} : { note: "the CLI printed no session id; messages cannot be pushed into this lane" }),
+  };
+}
+
+/**
+ * Add the cloud rung to the provider modules that were loaded. The registry (channel interface v2)
+ * keeps one entry per provider key, so a second entry for `claude` would replace the first; this
+ * merges instead, and a `cloud_push` the provider module already declares is kept.
+ */
+export function withCloudPush(loaded: ProviderChannels[], cloud: ProviderChannels[]): ProviderChannels[] {
+  const merged = loaded.map((p) => {
+    const extra = cloud.find((c) => c.key.toLowerCase() === p.key.toLowerCase());
+    return extra ? { ...p, ops: { ...extra.ops, ...p.ops } } : p;
+  });
+  for (const c of cloud) if (!merged.some((p) => p.key.toLowerCase() === c.key.toLowerCase())) merged.push(c);
+  return merged;
+}
+
+/**
+ * The providers' `cloud_push` rung for the delivery ladder: a message to a lane whose state is
+ * `cloud` goes to the provider, or is declared unreachable with the provider's own reason.
+ */
+export function cloudChannels(providers: Record<string, CloudProvider> = cloudProviders()): ProviderChannels[] {
+  return Object.values(providers).map((p) => ({
+    key: p.key,
+    ops: {
+      cloud_push: p.cloud_deliver.supported
+        ? {
+            supported: true as const,
+            mechanism: p.cloud_deliver.mechanism,
+            verified: p.cloud_deliver.verified,
+            run: async (req) => {
+              const id = req.session.provider_session_id;
+              if (!id) return { ok: false, detail: "the lane has no provider session id yet" };
+              const op = p.cloud_deliver;
+              if (!op.supported) return { ok: false, detail: "unsupported" };
+              return op.run({ account: req.session.account ?? "main", cloudSessionId: id, message: req.envelope });
+            },
+          }
+        : { supported: false as const, fallback: "none" as const, reason: p.cloud_deliver.reason },
+    },
+  }));
+}
+
+export type { CallbackKind };
