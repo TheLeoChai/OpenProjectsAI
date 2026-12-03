@@ -13,7 +13,10 @@ import { lastAssistantText, parseSession, ShapeError } from "../dist/cloud/claud
 
 const TOKEN = "cloud-poller-daemon-token-123456";
 const CLOUD = "session_01EXAMPLE";
-const ENDED_AT = 1796331385269;
+// Anchored to the real clock, not a fixed instant: the daemon stamps a lane's `created_at` with the real time, and the
+// poller counts a lane's quiet time from it (with the injected `now`). A fixed ENDED_AT put the fake clock behind the
+// daemon's once the real time passed it, so a lane never looked idle and the idle-interval test failed from then on.
+const ENDED_AT = Date.now() - 5_000;
 
 /** Claude's session API, as seen for real (audit cloud-verify), with whatever `state` says right now. */
 async function fakeApi(t) {
@@ -113,7 +116,7 @@ async function setup(t, { token = "good-token" } = {}) {
       .all()
       .map((m) => ({ notice: JSON.parse(m.metadata ?? "{}").notice ?? null, body: m.body }));
   const advance = (ms) => (now += ms);
-  return { d, c, api, poller, warnings, notices, advance, writeToken, acct, lane: () => c.getSession("cloud-lane1") };
+  return { d, c, api, poller, warnings, notices, advance, clock: () => now, writeToken, acct, lane: () => c.getSession("cloud-lane1") };
 }
 
 test("a completed turn reaches the parent once as the turn_end notice (what `done` watches) with the reply, and the lane stays cloud", async (t) => {
@@ -293,6 +296,8 @@ test("malformed JSON or an unexpected shape is one warning and a 'reply path una
 
 test("a lane idle for more than an hour is read every 60 s, not every 15 s", async (t) => {
   const s = await setup(t);
+  // The poller measures quiet time from the lane's created_at, which the daemon stamps with the real clock.
+  assert.ok(Date.parse((await s.lane()).created_at) <= s.clock() + 60_000, "the fake clock is not behind the daemon's");
   s.advance(2 * 3_600_000);
   await s.poller.tick();
   const hits = s.api.state.hits.length;
