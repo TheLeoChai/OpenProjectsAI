@@ -309,6 +309,22 @@ test("an error that merely echoes limit wording keeps its claim", async (t) => {
   assert.equal(readClaims(hub)[0]?.status, "unknown");
 });
 
+test("a malformed-request error on a correction turn keeps the claim when the first turn replied", async (t) => {
+  const hub = await startHub(t);
+  await reviewer(hub);
+  const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] };
+  await hub.call("agent_send", {
+    agent_id: "rev",
+    mode: "turn",
+    message: `go ERRAFTER:-32602:Invalid params\nREPLIES:${JSON.stringify(["no json here"])}`,
+    output_schema: schema,
+    wait: true,
+  });
+  const turns = (await hub.call("agent_transcript", { agent_id: "rev", mode: "turns" })).turns;
+  assert.match(turns.at(-1).prompt, /did not end with JSON matching/, "the correction turn ran");
+  assert.equal(readClaims(hub)[0]?.status, "unknown", "the first turn replied, so the claim stays");
+});
+
 test("a malformed-request error after the turn produced output keeps its claim", async (t) => {
   const hub = await startHub(t);
   await reviewer(hub);

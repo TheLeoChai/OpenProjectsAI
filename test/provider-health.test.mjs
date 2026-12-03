@@ -271,7 +271,12 @@ const RULE_CASES = [
   ["sas signature", "GET /blob?sv=2020&sig=abcDEF%2Bghi123&se=x", ["abcDEF%2Bghi123"]],
   ["bare sig", "sig=abcDEF%2Bghi", ["abcDEF%2Bghi"]],
   ["azure account key", "AccountKey=abcdefg+hij/klm==;EndpointSuffix=x", ["abcdefg+hij"]],
-  ["session id", "sessionid=abcdef0123456789", ["abcdef0123456789"]],
+  ["url password with an empty user", "redis://:pw0rdSecret@cache.internal:6379/0", ["pw0rdSecret"]],
+  ["gitlab runner token", "glrt-abcdefghij1234567890", ["abcdefghij1234567890"]],
+  ["gitlab ci build token", "glcbt-abcdefghij1234567890", ["abcdefghij1234567890"]],
+  ["slack app-level token", "xapp-1-A0123BCDEFG-1234567890123-abcdef0123456789", ["A0123BCDEFG", "abcdef0123456789"]],
+  ["stripe webhook secret", "whsec_abcdefghijklmnop1234", ["abcdefghijklmnop"]],
+  ["twilio api key", "SK0123456789abcdef0123456789abcdef", ["0123456789abcdef0123456789abcdef"]],
   ["anthropic", "sk-ant-api03-AbCdEf-ghIJ_kl", ["AbCdEf"]],
   ["openai project", "key sk-proj-abcDEF123_456-ghiJKL789", ["abcDEF123"]],
   ["stripe live", "sk_live_abcdefghijklmnop1234", ["abcdefghijklmnop"]],
@@ -309,9 +314,40 @@ test("ordinary log text is left alone", () => {
     "see /usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/dist/acp-agent.js:3199",
     "token budget exceeded; session started at 2026-12-03T04:12:07Z",
     "exit code=1 signal=SIGTERM",
+    "session_id: 3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+    "sessionId=3f2504e0-4f89-11d3-9a0c-0305e82c3301 resumed",
+    '{"session id": "3f2504e0-4f89-11d3-9a0c-0305e82c3301"}',
   ]) {
     assert.equal(redactSecrets(text), text);
   }
+});
+
+test("redaction is linear: 1 MB of adversarial input takes under 200 ms, and cut input is marked", () => {
+  const inputs = {
+    dashes: "-".repeat(1 << 20),
+    "dashes and a name": "-".repeat(1 << 20) + "token",
+    "name affixes": "a-token-".repeat(1 << 17),
+    "url starts": "://x:".repeat(1 << 18),
+    "ampersand names": "&a-key".repeat(1 << 17),
+    "key prefixes": "-----BEGIN A-----".repeat(1 << 16),
+    spaces: "secret" + " ".repeat(1 << 20),
+  };
+  for (const [what, text] of Object.entries(inputs)) {
+    const started = performance.now();
+    const out = redactSecrets(text);
+    const ms = performance.now() - started;
+    assert.ok(ms < 200, `${what}: ${ms.toFixed(0)} ms`);
+    assert.match(out, /\[\d+ more characters not shown\]$/, what);
+  }
+  const started = performance.now();
+  redactedTail("-".repeat(1 << 20), 800);
+  assert.ok(performance.now() - started < 200, "redactedTail too");
+});
+
+test("a secret inside the first 16 KB of a long message is still masked, and nothing past it is shown", () => {
+  const out = redactSecrets(`password=hunter2 ${"x".repeat(40_000)} ghp_abcdefghijklmnopqrstuvwxyz0123`);
+  assert.doesNotMatch(out, /hunter2|ghp_/);
+  assert.ok(out.length < 17_000);
 });
 
 test("a stderr tail cut anywhere inside a private key shows none of its body", () => {

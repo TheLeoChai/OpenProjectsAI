@@ -11,11 +11,21 @@ function entropy(s: string): number {
 
 /**
  * Words that mark the value next to them as a secret. `sig` and `auth` are left out on purpose:
- * as substrings they match design, signal, author and the like.
+ * as substrings they match design, signal, author and the like. Session ids are left out too: they
+ * are identifiers the hub prints on purpose, and masking them would make a log unusable.
  */
 const SECRET_NAME =
   "(?:api[\\s_-]?key|access[\\s_-]?key|secret[\\s_-]?key|private[\\s_-]?key|account[\\s_-]?key|" +
-  "shared[\\s_-]?access[\\s_-]?key|token|secret|passw(?:or)?d|pwd|credentials?|session[\\s_-]?id)";
+  "shared[\\s_-]?access[\\s_-]?key|token|secret|passw(?:or)?d|pwd|credentials?)";
+
+/**
+ * Longest stretch of name characters allowed on either side of a secret word. Unbounded, `[\w.-]*`
+ * retried from every start position is quadratic on a long run of dashes.
+ */
+const AFFIX = "{0,64}";
+
+/** The most characters one call looks at. The rules are linear in their input once their affixes are bounded, but only a bounded input has a bounded cost. */
+const MAX_INPUT = 16 * 1024;
 
 /**
  * Rules in the manner of gitleaks' common rules (private keys, provider token prefixes, generic
@@ -38,27 +48,31 @@ const RULES: [RegExp, string | ((...m: string[]) => string)][] = [
   // NAME=value, "name": "value", name: value, where the name says it is a secret.
   [
     new RegExp(
-      `(["']?[\\w.-]*${SECRET_NAME}[\\w.-]*["']?\\s*[:=]\\s*)("[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s,;&}]+)`,
+      `(["']?[\\w.-]${AFFIX}${SECRET_NAME}[\\w.-]${AFFIX}["']?\\s*[:=]\\s*)("[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s,;&}]+)`,
       "gi",
     ),
     `$1${MASK}`,
   ],
   // Credentials in a URL's query string: ?key=..., &access_token=..., &sig=...
   [
-    /([?&;](?:[\w-]*(?:key|token|secret|signature|password|passwd|credential|auth)[\w-]*|sig|code)=)[^&\s"'#]+/gi,
+    /([?&;](?:[\w-]{0,64}(?:key|token|secret|signature|password|passwd|credential|auth)[\w-]{0,64}|sig|code)=)[^&\s"'#]+/gi,
     `$1${MASK}`,
   ],
   [/\b(sig|signature)=[A-Za-z0-9%+/_-]{8,}/gi, `$1=${MASK}`],
   [/\bbearer\s+[\w.~+/=-]{6,}/gi, `Bearer ${MASK}`],
-  // scheme://user:password@host, where the password may itself contain a slash.
-  [/(:\/\/[^\s/@:]+:)[^\s@]+@/g, `$1${MASK}@`],
+  // scheme://user:password@host, where the user may be empty (redis://:pw@host) and the password
+  // may itself contain a slash. The password is bounded so a run of `://x:` stays linear.
+  [/(:\/\/[^\s/@:]{0,256}:)[^\s@]{1,1024}@/g, `$1${MASK}@`],
   // Provider token formats.
   [/\bsk-ant-[\w-]{6,}/g, MASK], // Anthropic
   [/\bsk-[A-Za-z0-9_-]{6,}/g, MASK], // OpenAI and compatible
   [/\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}/g, MASK], // Stripe
   [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, MASK], // GitHub
   [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, MASK],
-  [/\bglpat-[\w-]{16,}/g, MASK], // GitLab
+  [/\bgl(?:pat|rt|cbt|ptt|dt|ft|imt|agent|soat|oas|wt|ffct)-[\w-]{16,}/g, MASK], // GitLab
+  [/\bwhsec_[A-Za-z0-9]{16,}/g, MASK], // Stripe webhook signing secret
+  [/\bSK[0-9a-fA-F]{32}\b/g, MASK], // Twilio API key
+  [/\bxapp-\d-[A-Za-z0-9-]{8,}/g, MASK], // Slack app-level token
   [/\bhf_[A-Za-z0-9]{20,}/g, MASK], // Hugging Face
   [/\bnpm_[A-Za-z0-9]{20,}/g, MASK], // npm
   [/\bpypi-[A-Za-z0-9_-]{30,}/g, MASK], // PyPI
@@ -75,7 +89,7 @@ const RULES: [RegExp, string | ((...m: string[]) => string)][] = [
   // ("secret wJalr...", `Token "dGhp..."`). Entropy keeps ordinary words and paths out.
   [
     new RegExp(
-      `(\\b[\\w.-]*(?:${SECRET_NAME}|key|bearer|signature)[\\w.-]*["']?[\\s:=,]{1,4}["']?)([A-Za-z0-9+/_=.~%-]{20,})`,
+      `(\\b[\\w.-]${AFFIX}(?:${SECRET_NAME}|key|bearer|signature)[\\w.-]${AFFIX}["']?[\\s:=,]{1,4}["']?)([A-Za-z0-9+/_=.~%-]{20,})`,
       "gi",
     ),
     (whole: string, lead: string, candidate: string) =>
@@ -83,11 +97,19 @@ const RULES: [RegExp, string | ((...m: string[]) => string)][] = [
   ],
 ];
 
-/** `text` with credentials masked. Idempotent, so applying it twice is harmless. */
+/**
+ * `text` with credentials masked. Idempotent for input within the cap, so applying it twice is
+ * harmless. Input past `MAX_INPUT` is cut there and says so; what was cut is never shown.
+ */
 export function redactSecrets(text: string): string {
   let out = text;
+  let cut = 0;
+  if (out.length > MAX_INPUT) {
+    cut = out.length - MAX_INPUT;
+    out = out.slice(0, MAX_INPUT);
+  }
   for (const [pattern, replacement] of RULES) out = out.replace(pattern, replacement as never);
-  return out;
+  return cut ? `${out}\n[${cut} more characters not shown]` : out;
 }
 
 /**
@@ -95,8 +117,11 @@ export function redactSecrets(text: string): string {
  * and a token cut in half no longer matches any rule, so the partial first line is dropped.
  */
 export function redactedTail(text: string, max: number): string {
-  const redacted = redactSecrets(text);
-  if (redacted.length <= max) return redacted.trim();
+  // The end is what matters, so cap from the start of the text, not from its end. Anything cut
+  // leaves a partial first line, which is dropped below like any other.
+  const capped = text.length > MAX_INPUT;
+  const redacted = redactSecrets(capped ? text.slice(-MAX_INPUT) : text);
+  if (redacted.length <= max && !capped) return redacted.trim();
   const cut = redacted.slice(-max);
   const nl = cut.indexOf("\n");
   return (nl === -1 ? "" : cut.slice(nl + 1)).trim();

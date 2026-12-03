@@ -257,7 +257,11 @@ rl?.on("line", async (line) => {
       const s = state.sessions[params.sessionId];
       s.history.push(text);
       const errdata = /ERRDATA:(\{[^}]*\})/.exec(text);
-      const errcode = /ERRCODE:(-?\d+):(.*)$/m.exec(text);
+      // `ERRAFTER:<code>:<message>` in an earlier prompt of the session fails only the structured-output
+      // correction turn that follows it, after the first turn replied.
+      const errcode =
+        /ERRCODE:(-?\d+):(.*)$/m.exec(text) ??
+        (text.startsWith("Your reply did not end with JSON") ? /ERRAFTER:(-?\d+):(.*)$/m.exec(s.history.join("\n")) : null);
       if (errcode) {
         if (text.includes("PARTIAL:")) {
           send({

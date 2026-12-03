@@ -185,7 +185,7 @@ export class AgentRun {
   private stderrTail = "";
   /** How a failed turn ended: whether it provably never ran (see `refusedBeforeRun`), and what the error reads as. */
   private readonly failedTurns = new WeakMap<Turn, { neverRan: boolean; kind: ProviderErrorKind }>();
-  /** Session updates and permission requests seen since the current turn's prompt was sent. */
+  /** Session updates and permission requests seen since the current claim's first prompt was sent (correction turns share it). */
   private turnActivity = 0;
 
   constructor(opts: StartOptions) {
@@ -570,7 +570,8 @@ export class AgentRun {
       resources.length ? { resources } : undefined,
     );
 
-    this.turnActivity = 0;
+    // A correction turn runs under the first turn's claim, so what that turn did still counts.
+    if (correctionOf === undefined) this.turnActivity = 0;
     void this.ctx!
       .request(AGENT_METHODS.session_prompt, {
         sessionId: this.sessionId,
