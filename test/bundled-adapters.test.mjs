@@ -32,11 +32,8 @@ function engineOf(specifier) {
 
 /** The adapters config.ts resolves out of our own dependency tree. */
 const BUNDLED = [
-  { name: "@agentclientprotocol/codex-acp", entry: "@agentclientprotocol/codex-acp/dist/index.js" },
-  {
-    name: "@agentclientprotocol/claude-agent-acp",
-    entry: "@agentclientprotocol/claude-agent-acp/dist/index.js",
-  },
+  { name: "@agentclientprotocol/codex-acp" },
+  { name: "@agentclientprotocol/claude-agent-acp" },
 ];
 
 describe("advertised Node support", () => {
@@ -106,11 +103,14 @@ describe("advertised Node support", () => {
  * to parse its own syntax or dies on a missing built-in, and either way never answers.
  */
 describe("bundled adapters start on this runtime", () => {
-  for (const { name, entry } of BUNDLED) {
+  for (const { name } of BUNDLED) {
     test(`${name} answers initialize`, async (t) => {
       let resolved;
       try {
-        resolved = require_.resolve(entry);
+        // Same route config.ts takes: the manifest's bin, since deep imports are not exported.
+        const manifest = require_.resolve(`${name}/package.json`);
+        const { bin } = JSON.parse(fs.readFileSync(manifest, "utf8"));
+        resolved = path.resolve(path.dirname(manifest), typeof bin === "string" ? bin : Object.values(bin)[0]);
       } catch {
         t.skip(`${name} is not installed in this tree`);
         return;
