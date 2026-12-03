@@ -47,6 +47,11 @@ export interface CloudProvider {
   /** Push a message into a running cloud session (the ladder's `cloud_push`). */
   cloud_deliver: CloudOp<CloudDeliverSpec, { ok: boolean; detail: string }>;
   callback: CallbackKind;
+  /**
+   * Set when the hub has no way to read the lane's replies without a tunnel (AGENT_HUB_PUBLIC_URL): the words the summon
+   * result, the lane's `channel_endpoint.reply_path_note` and `doctor` show.
+   */
+  noReplyPathWithoutTunnel?: string;
   /** What a human must set up, shown by `doctor`. */
   needs: string[];
 }

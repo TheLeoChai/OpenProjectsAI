@@ -290,3 +290,56 @@ test("hub_version and agent_status report the build, and a build replaced on dis
   assert.match(stale.stale_reasons[0], /dist\/ now holds a newer build \(fffffff/);
   assert.match(stale.action, /Reconnect/);
 });
+
+// Regression (audit cloud-verify, "Side effect seen"): mcpSmokeCheck removed its scratch folder (%TEMP%\agent-hub-check-*)
+// with a bare rmSync right after killing the staged hub. The folder is that process's working directory, so on Windows
+// the removal failed with EPERM, the error escaped from an event handler as an uncaught exception and crashed the MCP
+// server on every start, leaving one folder behind each time. Cleanup now waits for the exit and never throws.
+test("a scratch folder still held when the smoke check ends never throws or crashes the hub", async (t) => {
+  const { mcpSmokeCheck, removeQuietly } = await import("../dist/self-update.js");
+  const eperm = () => {
+    throw Object.assign(new Error("EPERM: operation not permitted, rmdir"), { code: "EPERM" });
+  };
+  assert.equal(removeQuietly("C:/nowhere/agent-hub-check-x", eperm), false, "a failed removal is reported, not thrown");
+  let opts;
+  assert.equal(removeQuietly("C:/nowhere/agent-hub-check-x", (_d, o) => (opts = o)), true);
+  assert.equal(opts.force, true);
+  assert.ok(opts.maxRetries > 0, "Node retries EPERM/EBUSY itself first");
+
+  // A staged "build" that answers the check and leaves a grandchild running in the scratch folder (its cwd), so the
+  // folder is still held when the check finishes and kills the build.
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-selfupdate-eperm-"));
+  const pidFile = path.join(outDir, "holder.pid");
+  fs.writeFileSync(
+    path.join(outDir, "index.js"),
+    `const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const h = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { cwd: process.cwd(), detached: true, stdio: "ignore", windowsHide: true });
+h.unref();
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(h.pid));
+require("node:readline").createInterface({ input: process.stdin }).on("line", (l) => {
+  const m = JSON.parse(l);
+  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }) + "\\n");
+  if (m.id === 1) reply({ protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "fake", version: "0" } });
+  if (m.id === 2) setTimeout(() => reply({ tools: [{ name: "agent_status" }] }), 300);
+});
+`,
+  );
+  fs.writeFileSync(path.join(outDir, "package.json"), '{"type":"commonjs"}');
+  const crashes = [];
+  const onCrash = (e) => crashes.push(e);
+  process.on("uncaughtException", onCrash);
+  t.after(() => {
+    process.off("uncaughtException", onCrash);
+    try {
+      process.kill(Number(fs.readFileSync(pidFile, "utf8")));
+    } catch {
+      // Already gone.
+    }
+    fs.rmSync(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  await mcpSmokeCheck(outDir, 20_000);
+  // Give the exit handler (where the removal now happens) time to run and fail on the held folder.
+  await new Promise((r) => setTimeout(r, 2000));
+  assert.deepEqual(crashes.map(String), [], "no uncaught exception from the cleanup");
+});

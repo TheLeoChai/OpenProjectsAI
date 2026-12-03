@@ -186,6 +186,8 @@ export async function startCloudLane(
     started = { ok: false, cloudSessionId: null, url: null, detail: e instanceof Error ? e.message : String(e) };
   }
 
+  // No tunnel and no way to read the lane's replies: the lane stays `cloud`, and says so plainly.
+  const noReplyPath = provider.noReplyPathWithoutTunnel && !process.env.AGENT_HUB_PUBLIC_URL ? provider.noReplyPathWithoutTunnel : null;
   if (deps.client) {
     await deps.client
       .updateSession(
@@ -194,7 +196,7 @@ export async function startCloudLane(
           ? {
               status: "cloud",
               provider_session_id: started.cloudSessionId,
-              channel_endpoint: { ...endpoint, url: started.url, cloud_session_id: started.cloudSessionId },
+              channel_endpoint: { ...endpoint, url: started.url, cloud_session_id: started.cloudSessionId, ...(noReplyPath ? { reply_path_note: noReplyPath } : {}) },
             }
           : { status: "crashed", ended_at: new Date().toISOString() },
       )
@@ -204,6 +206,7 @@ export async function startCloudLane(
   if (!started.ok) {
     return { ok: false, agent_id: agentId, session_id: deps.client ? sessionId : undefined, provider: spec.provider, account, branch, error: redactKey(started.detail, laneKey) };
   }
+  const notes = [...(noReplyPath ? [noReplyPath] : []), ...(started.cloudSessionId ? [] : ["the CLI printed no session id; messages cannot be pushed into this lane"])];
   return {
     ok: true,
     agent_id: agentId,
@@ -215,7 +218,7 @@ export async function startCloudLane(
     branch,
     mechanism: op.mechanism,
     verified: op.verified,
-    ...(started.cloudSessionId ? {} : { note: "the CLI printed no session id; messages cannot be pushed into this lane" }),
+    ...(notes.length ? { note: notes.join("; ") } : {}),
   };
 }
 

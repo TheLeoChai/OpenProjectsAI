@@ -69,6 +69,19 @@ export function parseAntigravityLog(log: string, prompt = ""): { cloudSessionId:
   return sent ? { cloudSessionId: created, createdOnly: false } : { cloudSessionId: null, createdOnly: true };
 }
 
+/**
+ * Remove the folder agy's log was written to, and never throw. On Windows agy (or a scanner) can still hold the log
+ * for a moment after the terminal run ends, and `rmSync` then fails with EPERM or EBUSY; a leftover log folder must
+ * not turn a started remote agent into a failed summon.
+ */
+export function removeLogDir(dir: string, rm: typeof fs.rmSync = fs.rmSync): void {
+  try {
+    rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch {
+    // Left for the OS temp cleaner.
+  }
+}
+
 /** The arguments of a message into an existing remote conversation. */
 export function antigravityDeliverArgs(conversationId: string, message: string): string[] {
   return ["--remote-agent", `--conversation=${conversationId}`, "-i", message];
@@ -90,6 +103,12 @@ export async function agySignInCheck(run: CliRunner = runCli, command: string = 
   if (!v.signedIn) return { ok: false, notFound: false, detail: `agy is not signed in (agy usage: ${v.detail.slice(0, 120)}): ${AGY_SIGN_IN_ADVICE}, then summon again` };
   return { ok: true, notFound: false, detail: `signed in (agy usage lists ${text.split(/\r?\n/).filter((l) => l.trim()).length} quota lines)` };
 }
+
+/**
+ * agy has no way to read a remote conversation (audit `cloud-verify`, step 2): `--remote-agent --conversation <id>`
+ * streams nothing for it, ACP `session/load` answers "Session not found" and `session/list` lists local sessions only.
+ */
+export const AGY_NO_REPLY_PATH = "reply path: none without a tunnel; agy cannot read remote conversations yet";
 
 export function antigravityRemote(run: CliRunner = runCli, command: string | (() => string) = agyCommand, pty: CliRunner = runInPty): CloudProvider {
   const cmd = () => (typeof command === "function" ? command() : command);
@@ -121,14 +140,16 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
           });
           fromLog = parseAntigravityLog(fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "", spec.prompt);
         } finally {
-          fs.rmSync(logDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+          removeLogDir(logDir);
         }
         const screen = r.stdout + r.stderr;
         const parsed = parseAntigravityOutput(screen, spec.prompt);
         if (fromLog.cloudSessionId) {
           return { ok: true, cloudSessionId: fromLog.cloudSessionId, url: parsed.url, detail: "started under a pseudo terminal (conversation id from agy's log)" };
         }
-        if (fromLog.createdOnly) {
+        // A conversation id on the screen wins over a log that shows the conversation created but no prompt sent yet:
+        // agy stopped (idle limit, timeout) between the two log lines still showed the start on its screen.
+        if (fromLog.createdOnly && !parsed.cloudSessionId) {
           return { ok: false, cloudSessionId: null, url: null, detail: `agy created a remote conversation but its log shows no prompt sent to it. Its screen ended with: ${screenTail(screen)}`, unavailable: false };
         }
         const signedOut = NOT_SIGNED_IN.test(screen) && !parsed.cloudSessionId;
@@ -162,6 +183,7 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
       },
     },
     callback: "webhook_relay",
+    noReplyPathWithoutTunnel: AGY_NO_REPLY_PATH,
     needs: ["agy installed and signed in (`agy acp --login`)", "a Remote Agents test session to learn whether MCP headers and egress are honoured"],
   };
 }

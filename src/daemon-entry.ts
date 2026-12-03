@@ -1,6 +1,8 @@
 import os from "node:os";
 import path from "node:path";
 import { cloudChannels, withCloudPush } from "./cloud/index.js";
+import { CloudPoller, cloudPollEnabled } from "./cloud/poller.js";
+import { SessionClient } from "./session-client.js";
 import { remoteEnabled } from "./remote/callers.js";
 import { createGateway } from "./remote/gateway.js";
 import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./session-daemon.js";
@@ -52,18 +54,26 @@ const daemon = new SessionDaemon({
   webhookAllow,
 });
 
+let poller: CloudPoller | null = null;
 const stop = () => {
-  void daemon.stop().finally(() => process.exit(0));
+  void (poller?.stop() ?? Promise.resolve()).finally(() => void daemon.stop().finally(() => process.exit(0)));
 };
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
 if (process.platform === "win32") process.on("SIGBREAK", stop);
 
-daemon.start().catch((e) => {
-  if ((e as NodeJS.ErrnoException)?.code === "EADDRINUSE") {
-    // Another hub won the race to start the singleton daemon.
-    process.exit(0);
-  }
-  console.error("[session-daemon] fatal:", e);
-  process.exit(1);
-});
+daemon
+  .start()
+  .then(() => {
+    // The no-tunnel reply path for Claude cloud lanes (src/cloud/poller.ts). It also runs with a tunnel: lanes a webhook
+    // already ended are not polled, and a turn is delivered once (channel_endpoint.last_turn_ended_at).
+    if (cloudPollEnabled(remote, comms)) poller = new CloudPoller({ client: new SessionClient(daemon.address, token) }).start();
+  })
+  .catch((e) => {
+    if ((e as NodeJS.ErrnoException)?.code === "EADDRINUSE") {
+      // Another hub won the race to start the singleton daemon.
+      process.exit(0);
+    }
+    console.error("[session-daemon] fatal:", e);
+    process.exit(1);
+  });

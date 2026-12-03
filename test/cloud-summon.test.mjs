@@ -17,7 +17,7 @@ import { buildLanePrompt, cloudChannels, cloudProviders, startCloudLane, withClo
 import { accountIdForDir, claudeAccountDirs, claudeEnvToScrub, claudeFolderTrust, claudeStateFile, claudeTrustCommand, classifyClaudeScreen, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
 import { CODEX_ENV_KEY, codexEnvMissing, loadCloudSettings } from "../dist/cloud/config.js";
 import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-cloud.js";
-import { agySignInCheck, antigravityDeliverArgs, antigravityStartArgs, parseAntigravityLog, parseAntigravityOutput } from "../dist/cloud/antigravity-remote.js";
+import { AGY_NO_REPLY_PATH, agySignInCheck, antigravityDeliverArgs, antigravityStartArgs, parseAntigravityLog, parseAntigravityOutput, removeLogDir } from "../dist/cloud/antigravity-remote.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
 import { renderScreen, runCli, runInPty, stripTerminal } from "../dist/cloud/exec.js";
 
@@ -659,6 +659,8 @@ test("doctor reports the switch, callers, relay secret and what it cannot check 
     assert.equal(by("agy sign-in").status, "WARN");
     assert.match(by("agy sign-in").detail, /not signed in/);
     assert.equal(by("agy remote agents").status, "UNVERIFIED");
+    assert.equal(by("agy reply path").status, "WARN", "no tunnel configured here");
+    assert.equal(by("agy reply path").detail, AGY_NO_REPLY_PATH);
   }
   assert.equal(by("remote callers").status, "FAIL", "on, with no valid caller: the lane could never authenticate");
   assert.equal(by("github relay secret").status, "WARN");
@@ -717,4 +719,95 @@ test("the agy sign-in check says signed out only when agy usage asks for a sign-
   const ok = await check({ stdout: "Gemini 4 Argon: 100% remaining\nFlash: 100% remaining\n" });
   assert.equal(ok.ok, true);
   assert.match(ok.detail, /signed in \(agy usage lists 2 quota lines\)/);
+});
+
+// Audit 8, C1: agy stopped (idle limit) after logging "Created conversation" but before "Sending user message". The
+// log alone said "created, no prompt sent", and that check ran before the screen was read, so a start the screen
+// named was reported failed and the lane marked crashed. A conversation id on the screen now wins.
+test("Antigravity: a conversation the screen names wins over a log that shows it created but no prompt sent yet", async () => {
+  const usage = { stdout: "Gemini Models\tWeekly Limit Remaining\t99%" };
+  const writeLog = (args, lines) => fs.writeFileSync(args[args.indexOf("--log-file") + 1], lines.join("\n"));
+  const id = "example-1dbc-41dd-98ab-084b004cde5a";
+  const named = recorder({ agy: (args) => (args[0] === "usage" ? usage : (writeLog(args, REAL_LOG_LINES.slice(0, 3)), { code: 123, idle: true, stdout: `Remote conversation ${id} started` })) });
+  const r = await startCloudLane({ providers: cloudProviders(named.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: process.cwd(), callback: "none" });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.cloud_session_id, id);
+
+  // With nothing on the screen, created-but-not-sent is still a failure.
+  const hidden = recorder({ agy: (args) => (args[0] === "usage" ? usage : (writeLog(args, REAL_LOG_LINES.slice(0, 3)), { code: 123, idle: true, stdout: REAL_PICKER_SCREEN })) });
+  const h = await startCloudLane({ providers: cloudProviders(hidden.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: process.cwd(), callback: "none" });
+  assert.equal(h.ok, false);
+  assert.match(h.error, /no prompt sent/);
+});
+
+// Audit 8, C2: removing agy's log folder in `finally` threw on Windows (EPERM while agy or a scanner still held the
+// log), which turned a started remote agent into a thrown summon. Cleanup now never throws.
+test("Antigravity: a log folder that cannot be removed (EPERM) never throws or fails the summon", async () => {
+  const eperm = () => {
+    throw Object.assign(new Error("EPERM: operation not permitted, rmdir"), { code: "EPERM" });
+  };
+  assert.doesNotThrow(() => removeLogDir("C:/nowhere/agent-hub-agy-x", eperm));
+  let seen;
+  const spy = (dir, opts) => (seen = opts);
+  removeLogDir("C:/nowhere/agent-hub-agy-x", spy);
+  assert.equal(seen.force, true);
+  assert.ok(seen.maxRetries > 0, "Node retries EPERM/EBUSY itself first");
+
+  // End to end on this OS: agy still holds its log open when the run returns (a stream left open), and the summon
+  // still reports the started agent.
+  const usage = { stdout: "Gemini Models\tWeekly Limit Remaining\t99%" };
+  let held;
+  const holding = recorder({
+    agy: (args) => {
+      if (args[0] === "usage") return usage;
+      const log = args[args.indexOf("--log-file") + 1];
+      fs.writeFileSync(log, REAL_LOG_LINES.join("\n"));
+      held = fs.openSync(log, "r");
+      return { code: 123, idle: true, stdout: REAL_PICKER_SCREEN };
+    },
+  });
+  try {
+    const r = await startCloudLane({ providers: cloudProviders(holding.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: process.cwd(), callback: "none" });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.cloud_session_id, "example-1dbc-41dd-98ab-084b004cde5a");
+  } finally {
+    if (held !== undefined) fs.closeSync(held);
+  }
+});
+
+test("Antigravity: with no tunnel the summon result and the lane say plainly there is no reply path; the lane stays cloud", async (t) => {
+  const saved = process.env.AGENT_HUB_PUBLIC_URL;
+  delete process.env.AGENT_HUB_PUBLIC_URL;
+  t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_PUBLIC_URL : (process.env.AGENT_HUB_PUBLIC_URL = saved)));
+  assert.equal(AGY_NO_REPLY_PATH, "reply path: none without a tunnel; agy cannot read remote conversations yet");
+  const usage = { stdout: "Gemini Models\tWeekly Limit Remaining\t99%" };
+  const writeLog = (args, lines) => fs.writeFileSync(args[args.indexOf("--log-file") + 1], lines.join("\n"));
+  const agy = recorder({ agy: (args) => (args[0] === "usage" ? usage : (writeLog(args, REAL_LOG_LINES), { code: 123, idle: true, stdout: REAL_PICKER_SCREEN })) });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-cloud-agy-reply-"));
+  const daemon = new SessionDaemon({ port: 0, dbPath: path.join(dir, "s.db"), token: DAEMON_TOKEN, stateDir: dir });
+  await daemon.start();
+  const client = new SessionClient(daemon.address, DAEMON_TOKEN);
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const r = await startCloudLane({ client, providers: cloudProviders(agy.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: dir, callback: "none" });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.note, AGY_NO_REPLY_PATH);
+  const row = await client.getSession(r.session_id);
+  assert.equal(row.status, "cloud");
+  assert.equal(row.channel_endpoint.reply_path_note, AGY_NO_REPLY_PATH);
+
+  // With a tunnel the relay can carry replies: no such note.
+  process.env.AGENT_HUB_PUBLIC_URL = "https://hub.example";
+  const tunneled = await startCloudLane({ providers: cloudProviders(agy.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: dir, callback: "none" });
+  assert.equal(tunneled.ok, true);
+  assert.equal(tunneled.note, undefined);
+
+  // Claude has a reply path (the poller), so its summon carries no such note.
+  delete process.env.AGENT_HUB_PUBLIC_URL;
+  const real = "Created cloud session: x\nView: https://claude.ai/code/session_01ABC?from=cli\nResume with: claude --teleport session_01ABC\n";
+  const claude = await startCloudLane({ providers: cloudProviders(recorder({ claude: { stdout: real } }).run) }, { provider: "claude", account: "main", task: "t", cwd: process.cwd() });
+  assert.equal(claude.ok, true);
+  assert.equal(claude.note, undefined);
 });
