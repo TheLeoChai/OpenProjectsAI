@@ -1600,8 +1600,9 @@ server.registerTool(
     description:
       "A turn whose outcome is unknown — the provider errored mid-turn, the adapter died, or the hub " +
       "exited during it — leaves its provider session claimed, and every new turn on that session is " +
-      "refused with claim_pending so nothing is sent twice by accident. Once you have checked what the " +
-      "provider actually did, release the claim with the claim_id shown as pending_claim in " +
+      "refused with claim_pending so nothing is sent twice by accident; the refusal carries the likely " +
+      "cause (a usage limit, an authentication failure) and the exact call to make. Once you have checked " +
+      "what the provider actually did, release the claim with the claim_id shown as pending_claim in " +
       "agent_status. Nothing is sent. The unknown turn still counts toward expected_completed_turns.",
     inputSchema: {
       agent_id: z.string().describe("Agent id or name."),

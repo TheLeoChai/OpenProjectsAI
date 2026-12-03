@@ -1,35 +1,92 @@
 const MASK = "[redacted]";
 
+/** Shannon entropy in bits per character. Random tokens sit near 4-6, prose and paths well below. */
+function entropy(s: string): number {
+  const counts = new Map<string, number>();
+  for (const ch of s) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let bits = 0;
+  for (const n of counts.values()) bits -= (n / s.length) * Math.log2(n / s.length);
+  return bits;
+}
+
 /**
- * Each rule keeps what identifies the line (a header or variable name) and masks the value.
- * Adapter stderr is untrusted text that routinely echoes request headers and environment, so
- * anything that leaves the hub passes through here first.
+ * Words that mark the value next to them as a secret. `sig` and `auth` are left out on purpose:
+ * as substrings they match design, signal, author and the like.
  */
-const RULES: [RegExp, string][] = [
+const SECRET_NAME =
+  "(?:api[\\s_-]?key|access[\\s_-]?key|secret[\\s_-]?key|private[\\s_-]?key|account[\\s_-]?key|" +
+  "shared[\\s_-]?access[\\s_-]?key|token|secret|passw(?:or)?d|pwd|credentials?|session[\\s_-]?id)";
+
+/**
+ * Rules in the manner of gitleaks' common rules (private keys, provider token prefixes, generic
+ * secret assignments), applied in order. Each keeps what identifies the line, a header or a
+ * variable name, and masks the value. They are tested one by one in test/provider-health.test.mjs;
+ * they were written from the published token formats and not diffed against gitleaks' current
+ * rule file, so a new provider format needs a new line here.
+ */
+const RULES: [RegExp, string | ((...m: string[]) => string)][] = [
+  // Private keys and certificates: the whole block, in any layout. `[\s\S]` crosses real newlines,
+  // spaces from a joined line, and the two characters `\` `n` of a JSON-escaped one.
+  [/-----BEGIN ([A-Z0-9][A-Z0-9 ]*)-----[\s\S]*?-----END \1-----/g, MASK],
+  // A block whose end was cut off, or whose beginning was (an output buffer keeps only the tail).
+  [/-----BEGIN [A-Z0-9][A-Z0-9 ]*-----[\s\S]*$/, MASK],
+  [/^[\s\S]*?-----END [A-Z0-9][A-Z0-9 ]*-----/, MASK],
+  // Body lines of a key whose BEGIN line is gone: a base64 line this long is never prose.
+  [/^[A-Za-z0-9+/]{60,}={0,2}[ \t]*$/gm, MASK],
   // Header lines whose whole value is a credential: the rest of the line goes.
   [/\b((?:proxy-)?authorization|set-cookie|cookie|x-api-key)(["']?\s*[:=]\s*)[^\r\n]*/gi, `$1$2${MASK}`],
-  // NAME=value / "name": "value" where the name says it is a secret.
+  // NAME=value, "name": "value", name: value, where the name says it is a secret.
   [
-    /(["']?[\w.-]*(?:api[_-]?key|token|secret|passw(?:or)?d|credential|private[_-]?key)[\w.-]*["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&}]+)/gi,
+    new RegExp(
+      `(["']?[\\w.-]*${SECRET_NAME}[\\w.-]*["']?\\s*[:=]\\s*)("[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s,;&}]+)`,
+      "gi",
+    ),
     `$1${MASK}`,
   ],
+  // Credentials in a URL's query string: ?key=..., &access_token=..., &sig=...
+  [
+    /([?&;](?:[\w-]*(?:key|token|secret|signature|password|passwd|credential|auth)[\w-]*|sig|code)=)[^&\s"'#]+/gi,
+    `$1${MASK}`,
+  ],
+  [/\b(sig|signature)=[A-Za-z0-9%+/_-]{8,}/gi, `$1=${MASK}`],
   [/\bbearer\s+[\w.~+/=-]{6,}/gi, `Bearer ${MASK}`],
-  // Credentials in a URL: scheme://user:password@host.
-  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, `$1${MASK}@`],
-  // Well-known token shapes, wherever they appear.
-  [/\bsk-[A-Za-z0-9_-]{6,}/g, MASK],
-  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, MASK],
+  // scheme://user:password@host, where the password may itself contain a slash.
+  [/(:\/\/[^\s/@:]+:)[^\s@]+@/g, `$1${MASK}@`],
+  // Provider token formats.
+  [/\bsk-ant-[\w-]{6,}/g, MASK], // Anthropic
+  [/\bsk-[A-Za-z0-9_-]{6,}/g, MASK], // OpenAI and compatible
+  [/\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}/g, MASK], // Stripe
+  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, MASK], // GitHub
   [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, MASK],
-  [/\bxox[abposr]-[A-Za-z0-9-]{8,}/g, MASK],
-  [/\bAKIA[0-9A-Z]{12,}/g, MASK],
-  [/\bAIza[0-9A-Za-z_-]{20,}/g, MASK],
-  [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g, MASK],
+  [/\bglpat-[\w-]{16,}/g, MASK], // GitLab
+  [/\bhf_[A-Za-z0-9]{20,}/g, MASK], // Hugging Face
+  [/\bnpm_[A-Za-z0-9]{20,}/g, MASK], // npm
+  [/\bpypi-[A-Za-z0-9_-]{30,}/g, MASK], // PyPI
+  [/\bxox[abposr]-[A-Za-z0-9-]{8,}/g, MASK], // Slack
+  [/\bhooks\.slack\.com\/services\/[A-Z0-9/]+[A-Za-z0-9]+/g, MASK],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{12,}/g, MASK], // AWS
+  [/\bAIza[0-9A-Za-z_-]{20,}/g, MASK], // Google API key
+  [/\bya29\.[\w-]{20,}/g, MASK], // Google OAuth access token
+  [/\bSG\.[\w-]{16,}\.[\w-]{16,}/g, MASK], // SendGrid
+  [/\bdop_v1_[a-f0-9]{32,}/g, MASK], // DigitalOcean
+  [/\bshp(?:at|ca|pa|ss)_[a-f0-9]{24,}/g, MASK], // Shopify
+  [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g, MASK], // JWT
+  // A long, high-entropy token right after a key-like word, with no `=` or `:` between them
+  // ("secret wJalr...", `Token "dGhp..."`). Entropy keeps ordinary words and paths out.
+  [
+    new RegExp(
+      `(\\b[\\w.-]*(?:${SECRET_NAME}|key|bearer|signature)[\\w.-]*["']?[\\s:=,]{1,4}["']?)([A-Za-z0-9+/_=.~%-]{20,})`,
+      "gi",
+    ),
+    (whole: string, lead: string, candidate: string) =>
+      /\d/.test(candidate) && /[A-Za-z]/.test(candidate) && entropy(candidate) >= 3.3 ? `${lead}${MASK}` : whole,
+  ],
 ];
 
 /** `text` with credentials masked. Idempotent, so applying it twice is harmless. */
 export function redactSecrets(text: string): string {
   let out = text;
-  for (const [pattern, replacement] of RULES) out = out.replace(pattern, replacement);
+  for (const [pattern, replacement] of RULES) out = out.replace(pattern, replacement as never);
   return out;
 }
 

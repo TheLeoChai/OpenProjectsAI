@@ -138,36 +138,6 @@ test("adapter stderr is redacted before it leaves the hub, and absent from agent
   }
 });
 
-test("redactSecrets masks credentials by header, variable name and token shape, and nothing else", () => {
-  const cases = [
-    "Authorization: Bearer sk-ant-api03-abcdefghijkl",
-    "authorization=Basic dXNlcjpwYXNz",
-    "ANTHROPIC_API_KEY=sk-ant-oat01-abcdefghijkl",
-    "OPENAI_API_KEY='sk-proj-abcdefghijkl'",
-    '{"access_token": "abc123def456", "ok": true}',
-    "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123",
-    "MY_SECRET=hunter2hunter2",
-    "DB_PASSWORD: correct-horse",
-    "slack xoxb-1234567890-abcdefghij failed",
-    "Cookie: session=abc; csrf=def",
-    "Set-Cookie: sid=abc123; HttpOnly",
-    "retry via https://user:p4ssw0rd@proxy.example:8080/",
-    "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
-    "key AKIAABCDEFGHIJKLMNOP",
-    "bearer abcdefghijklmnop",
-  ];
-  const leaked =
-    /sk-ant|sk-proj|ghp_|hunter2|correct-horse|xoxb|p4ssw0rd|AKIAABC|eyJ|abc123def456|dXNlcjpwYXNz|session=abc|sid=abc123|abcdefghijklmnop/;
-  for (const text of cases) {
-    const out = redactSecrets(text);
-    assert.match(out, /\[redacted\]/, text);
-    assert.doesNotMatch(out, leaked, out);
-  }
-  assert.equal(redactSecrets(redactSecrets(cases[0])), redactSecrets(cases[0]), "idempotent");
-  const benign = "getaddrinfo ENOTFOUND api.anthropic.com (attempt 5 of 10)";
-  assert.equal(redactSecrets(benign), benign);
-});
-
 test("a stderr tail cut mid-token does not leak the rest of the token", () => {
   const text = "x".repeat(50) + "\nAuthorization: Bearer sk-ant-api03-SECRETSECRETSECRETSECRET\nlast line";
   // Every cut point: the half-token that survives a naive slice must not show.
@@ -189,15 +159,27 @@ test("provider errors are classified from their text, not their JSON-RPC code", 
     ["429 Too Many Requests", "rate_limited"],
     ["quota exceeded for this plan", "rate_limited"],
     ["usage limit reached for your account; sign in with another account", "rate_limited"],
+    ["invalid x-api-key", "auth_required"],
+    ["Please run /login", "auth_required"],
+    ["Credit balance is too low", "rate_limited"],
+    ["You've hit your limit · resets 3am", "rate_limited"],
     ["internal hiccup", "turn_failed"],
     ["context window exceeded: max tokens", "turn_failed"],
+    ["Request failed: context limit exceeded", "turn_failed"],
+    ["network error ECONNRESET", "turn_failed"],
   ];
   for (const [message, kind] of cases) assert.equal(classifyProviderError(message), kind, message);
   assert.equal(classifyProviderError("failed", { reason: "rate_limit" }), "rate_limited", "data counts too");
-  assert.equal(refusedBeforeRun("rate_limited", -32000, false), true);
-  assert.equal(refusedBeforeRun("rate_limited", -32000, true), false, "after output it is a mid-turn failure");
-  assert.equal(refusedBeforeRun("turn_failed", -32602, false), true, "invalid params is answered before the run");
-  assert.equal(refusedBeforeRun("turn_failed", -32603, false), false);
+  // Whether a turn provably never ran is decided by structure, never by the message.
+  assert.equal(refusedBeforeRun(-32602, undefined, false), true, "invalid params, before any activity");
+  assert.equal(refusedBeforeRun(-32600, undefined, false), true, "invalid request, before any activity");
+  assert.equal(refusedBeforeRun(-32602, undefined, true), false, "after activity it proves nothing");
+  assert.equal(refusedBeforeRun(-32000, { reason: "claude_subscription_not_supported" }, false), true);
+  assert.equal(refusedBeforeRun(-32000, { reason: "claude_subscription_not_supported" }, true), false);
+  assert.equal(refusedBeforeRun(-32000, { reason: "unknown" }, false), false, "only documented reasons count");
+  assert.equal(refusedBeforeRun(-32000, undefined, false), false, "a plain authRequired is also raised mid-turn");
+  assert.equal(refusedBeforeRun(-32603, undefined, false), false);
+  assert.equal(refusedBeforeRun(undefined, undefined, false), false);
 });
 
 test("a -32000 error is labelled by what it says: rate limit, auth, or neither", async (t) => {
@@ -245,4 +227,137 @@ test("a cancelled wait stops waiting and frees its waiter and timer", async () =
   assert.equal(run.waiters.length, 0, "the waiter is dropped");
   assert.equal(await run.wait(3600 * 1000, abort.signal), null, "an already-cancelled call does not wait at all");
   assert.equal(run.waiters.length, 0);
+});
+
+/** [rule, text, fragments that must not survive]: one row per redaction rule, as gitleaks tests its rules. */
+const PEM_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\nabcdEFGHijklMNOPqrstUVWXyz0123456789";
+const B64 = "dGhpcyBpcyBhIHZlcnkgbG9uZyBiYXNlNjQgc2VjcmV0IHZhbHVlIHRoYXQgc2hvdWxkIG5vdCBsZWFr";
+const RULE_CASES = [
+  ["pem multi-line", `-----BEGIN PRIVATE KEY-----\n${PEM_BODY}\n-----END PRIVATE KEY-----`, ["MIIEvQ", "abcdEFGH"]],
+  ["pem joined on one line", `-----BEGIN PRIVATE KEY----- ${PEM_BODY.replace("\n", " ")} -----END PRIVATE KEY-----`, ["MIIEvQ", "abcdEFGH"]],
+  ["pem rsa", `-----BEGIN RSA PRIVATE KEY-----\n${PEM_BODY}\n-----END RSA PRIVATE KEY-----`, ["MIIEvQ"]],
+  ["pem openssh", `-----BEGIN OPENSSH PRIVATE KEY-----\n${PEM_BODY}\n-----END OPENSSH PRIVATE KEY-----`, ["MIIEvQ"]],
+  ["pem certificate", `-----BEGIN CERTIFICATE-----\n${PEM_BODY}\n-----END CERTIFICATE-----`, ["MIIEvQ"]],
+  ["pem in gcp json, escaped newlines", `{"private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEvQ\\nabcdEFGH\\n-----END PRIVATE KEY-----\\n"}`, ["MIIEvQ", "abcdEFGH"]],
+  ["pem with no end (cut off)", `before\n-----BEGIN PRIVATE KEY-----\n${PEM_BODY}`, ["MIIEvQ", "abcdEFGH"]],
+  ["pem with no begin (tail of a buffer)", `${PEM_BODY}\n-----END PRIVATE KEY-----\nafter`, ["MIIEvQ", "abcdEFGH"]],
+  ["pem body lines alone", `${"A1b2C3d4E5f6G7h8".repeat(4)}\n${"Z9y8X7w6V5u4T3s2".repeat(4)}`, ["A1b2C3d4E5f6G7h8A1b2"]],
+  ["authorization header", "Authorization: Bearer sk-ant-api03-abcdefghijkl", ["sk-ant", "abcdefghijkl"]],
+  ["authorization basic", "authorization=Basic dXNlcjpwYXNz", ["dXNlcjpwYXNz"]],
+  ["authorization in json", '{"headers":{"authorization":"Bearer abcdef123456"},"x":1}', ["abcdef123456"]],
+  ["authorization with a space before the colon", "Authorization : Bearer abc123def", ["abc123def"]],
+  ["x-api-key header", "headers: {x-api-key: abc123SECRETxyz, other: 1}", ["abc123SECRETxyz"]],
+  ["cookie", "Cookie: sid=abc; other=2\nnext line", ["sid=abc"]],
+  ["set-cookie", "Set-Cookie: sid=abc123; HttpOnly", ["abc123"]],
+  ["env api key", "ANTHROPIC_API_KEY=sk-ant-oat01-abcdefghijkl", ["sk-ant", "abcdefghijkl"]],
+  ["quoted env api key with a space", 'OPENAI_API_KEY = "sk_thing with space"', ["sk_thing", "with space"]],
+  ["json api_key", '{"api_key":"abc123SECRETxyz"}', ["abc123SECRETxyz"]],
+  ["json apiKey", '{"apiKey": "abc123SECRETxyz"}', ["abc123SECRETxyz"]],
+  ["json access_token", '{"access_token": "abc123def456", "ok": true}', ["abc123def456"]],
+  ["refresh token", 'refresh_token":"1//0gabcdef"', ["0gabcdef"]],
+  ["spaced name", "API KEY: abc123xyz", ["abc123xyz"]],
+  ["aws secret assignment", "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", ["wJalrXUtnFEMI"]],
+  ["bare secret then base64", "secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", ["wJalrXUtnFEMI"]],
+  ["Token then quoted base64", `Token "${B64}"`, [B64.slice(0, 30)]],
+  ["token=base64", `token=${B64}==`, [B64.slice(0, 30)]],
+  ["password", "password=hunter2 user=bob", ["hunter2"]],
+  ["quoted password with a space", 'password="hun ter2" x', ["hun ter2"]],
+  ["url password", "postgres://u:p%40ss@host/db", ["p%40ss"]],
+  ["url password containing a slash", "postgres://u:p/ss@host/db", ["p/ss"]],
+  ["url password with a colon in the user part", "https://user:p4ssw0rd@proxy.example:8080/", ["p4ssw0rd"]],
+  ["query api_key", "GET /v1?api_key=abc123&x=1", ["abc123"]],
+  ["query access_token", "GET /v1?access_token=abc123&x=1", ["abc123"]],
+  ["query key", "GET /v1?key=AbCdEf123456&x=1", ["AbCdEf123456"]],
+  ["sas signature", "GET /blob?sv=2020&sig=abcDEF%2Bghi123&se=x", ["abcDEF%2Bghi123"]],
+  ["bare sig", "sig=abcDEF%2Bghi", ["abcDEF%2Bghi"]],
+  ["azure account key", "AccountKey=abcdefg+hij/klm==;EndpointSuffix=x", ["abcdefg+hij"]],
+  ["session id", "sessionid=abcdef0123456789", ["abcdef0123456789"]],
+  ["anthropic", "sk-ant-api03-AbCdEf-ghIJ_kl", ["AbCdEf"]],
+  ["openai project", "key sk-proj-abcDEF123_456-ghiJKL789", ["abcDEF123"]],
+  ["stripe live", "sk_live_abcdefghijklmnop1234", ["abcdefghijklmnop"]],
+  ["stripe restricted", "rk_live_abcdefghijklmnop1234", ["abcdefghijklmnop"]],
+  ["github pat", "ghp_abcdefghijklmnopqrstuvwxyz0123", ["abcdefghijklmnop"]],
+  ["github fine-grained", "github_pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz", ["abcdefghijkl"]],
+  ["gitlab", "glpat-abcdefghij1234567890", ["abcdefghij1234567890"]],
+  ["hugging face", "hf_abcdefghijklmnopqrstuvwxyz0123", ["abcdefghijklmnop"]],
+  ["npm", "npm_abcdefghijklmnopqrstuvwxyz0123456789", ["abcdefghijklmnop"]],
+  ["pypi", `pypi-AgEIcHlwaS5vcmc${"abcdEFGH0123".repeat(5)}`, ["abcdEFGH0123"]],
+  ["slack bot", "slack xoxb-1234567890-abcdefghij failed", ["1234567890-abcdefghij"]],
+  ["slack webhook", "https://hooks.slack.com/services/T0123ABCD/B0123ABCD/abcdefGHIJKLmnop", ["abcdefGHIJKLmnop"]],
+  ["aws access key id", "id AKIAIOSFODNN7EXAMPLE", ["AKIAIOSFODNN7EXAMPLE"]],
+  ["google api key", "AIzaSyA-1234567890abcdefghijklmnopqrstuv", ["1234567890abcdef"]],
+  ["google oauth token", "ya29.a0AfH6SMBabcdefghijklmnop12345", ["a0AfH6SMB"]],
+  ["sendgrid", "SG.abcdefghijklmnop1234.abcdefghijklmnop1234567", ["abcdefghijklmnop"]],
+  ["jwt", "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop", ["eyJhbGci", "abcdefghijklmnop"]],
+  ["bare bearer", "retry with bearer abcdefghijklmnop", ["abcdefghijklmnop"]],
+];
+
+test("every redaction rule masks its sample, and masking is idempotent", () => {
+  for (const [rule, text, forbidden] of RULE_CASES) {
+    const out = redactSecrets(text);
+    assert.notEqual(out, text, `${rule}: unchanged`);
+    for (const f of forbidden) assert.ok(!out.includes(f), `${rule}: "${f}" survived in ${JSON.stringify(out)}`);
+    assert.equal(redactSecrets(out), out, `${rule}: not idempotent`);
+  }
+});
+
+test("ordinary log text is left alone", () => {
+  for (const text of [
+    "getaddrinfo ENOTFOUND api.anthropic.com (attempt 5 of 10)",
+    "request failed with status 502 after 3 retries",
+    "design signal author monkey keyboard",
+    "see /usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/dist/acp-agent.js:3199",
+    "token budget exceeded; session started at 2026-12-03T04:12:07Z",
+    "exit code=1 signal=SIGTERM",
+  ]) {
+    assert.equal(redactSecrets(text), text);
+  }
+});
+
+test("a stderr tail cut anywhere inside a private key shows none of its body", () => {
+  const pem = `-----BEGIN PRIVATE KEY-----\n${PEM_BODY}\n-----END PRIVATE KEY-----`;
+  const text = `earlier line\n${pem}\nlater line`;
+  for (let from = 0; from < pem.length + 12; from++) {
+    // What a rolling buffer holds once its start has moved `from` characters into the key.
+    for (const max of [30, 80, 600]) {
+      const out = redactedTail(text.slice(from), max);
+      assert.doesNotMatch(out, /MIIEvQ|abcdEFGH|ijklMNOP|qrstUVWX|0123456789/, `from=${from} max=${max}: ${out}`);
+    }
+  }
+});
+
+test("a private key in adapter stderr never reaches agent_status or agent_wait", async (t) => {
+  process.env.AGENT_HUB_STALL_AFTER_MS = "300";
+  t.after(() => delete process.env.AGENT_HUB_STALL_AFTER_MS);
+  const hub = await startHub(t);
+  await dispatch(hub, "keyed", "PEM: SLEEP:20000 loading");
+  await new Promise((r) => setTimeout(r, 800));
+  const status = await hub.call("agent_status", { agent_id: "keyed" });
+  const asked = await hub.call("agent_wait", { agent_id: "keyed", timeout_s: 1, include_adapter_stderr: true });
+  assert.match(status.adapter_stderr, /key loaded/, "the useful lines are kept");
+  for (const text of [JSON.stringify(status), JSON.stringify(asked)]) {
+    assert.doesNotMatch(text, /PEMBODY|GCPBODY|MIIEvQ|BEGIN PRIVATE/);
+  }
+});
+
+test("a later successful turn clears last_error and the stderr kept for it", async (t) => {
+  const hub = await startHub(t);
+  await dispatch(hub, "mends", "hello");
+  await hub.call("agent_wait", { agent_id: "mends" });
+  const failed = await hub.call("agent_send", {
+    agent_id: "mends",
+    mode: "turn",
+    message: "STDERR: ERRCODE:-32602:Invalid params",
+    wait: true,
+  });
+  assert.ok(failed.error || failed.last_turn?.stop_reason === "failed");
+  const bad = await hub.call("agent_status", { agent_id: "mends" });
+  assert.equal(bad.last_error.kind, "turn_failed");
+  assert.match(bad.adapter_stderr, /ENOTFOUND/);
+
+  const ok = await hub.call("agent_ask", { agent: "mends", message: "fine now" });
+  assert.equal(ok.error, undefined, ok.error);
+  const good = await hub.call("agent_status", { agent_id: "mends" });
+  assert.equal(good.last_error, undefined);
+  assert.equal(good.adapter_stderr, undefined);
 });

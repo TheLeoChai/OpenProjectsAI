@@ -215,27 +215,115 @@ test("a second gate on the same session is refused while the first holds it, the
   }
 });
 
-test("a refusal that never reached the model releases the claim, so the follow-up send goes through", async (t) => {
+test("a malformed-request refusal before any activity proves the turn never ran, so the claim is released", async (t) => {
   const hub = await startHub(t);
   await reviewer(hub);
-  for (const [i, refusal] of [
-    "ERRCODE:-32000:You've hit your usage limit. Try again at 5 pm.",
-    "ERRCODE:-32602:Invalid params: prompt",
-  ].entries()) {
-    const refused = await hub.call("agent_send", { agent_id: "rev", mode: "turn", message: refusal, wait: true });
-    assert.match(refused.error ?? refused.last_turn?.stop_reason ?? "", /failed|limit|credentials|Invalid/, `refusal ${i}`);
-    assert.deepEqual(claimFiles(hub), [], `refusal ${i} left a claim behind`);
-    // The adapter is intact, so the agent takes the next turn in the same hub.
-    assert.equal((await hub.call("agent_status", { agent_id: "rev" })).state, "idle", `refusal ${i}`);
-    const retry = await hub.call("agent_ask", { agent: "rev", message: `retry ${i}` });
-    assert.equal(retry.error, undefined, `refusal ${i}: ${retry.error}`);
-    assert.match(retry.reply, new RegExp(`retry ${i}`));
-  }
+  const refused = await hub.call("agent_send", {
+    agent_id: "rev",
+    mode: "turn",
+    message: "ERRCODE:-32602:Invalid params: prompt",
+    wait: true,
+  });
+  assert.match(refused.error ?? refused.last_turn?.stop_reason ?? "", /failed|Invalid/);
+  assert.deepEqual(claimFiles(hub), [], "nothing ran, so no claim is left behind");
+  assert.equal((await hub.call("agent_status", { agent_id: "rev" })).state, "idle");
+  const retry = await hub.call("agent_ask", { agent: "rev", message: "retry" });
+  assert.equal(retry.error, undefined, retry.error);
+  assert.match(retry.reply, /retry/);
 });
 
-test("a credentials refusal releases the claim too, so a resumed agent is not blocked", async (t) => {
+test("an adapter's documented pre-turn refusal (data.reason) is released; the same code without it is not", async (t) => {
+  const hub = await startHub(t);
+  await reviewer(hub);
+  await hub.call("agent_send", {
+    agent_id: "rev",
+    mode: "turn",
+    message: 'ERRDATA:{"reason":"claude_subscription_not_supported"} ERRCODE:-32000:This integration does not support subscriptions.',
+    wait: true,
+  });
+  assert.deepEqual(claimFiles(hub), [], "a documented reason proves the refusal came before the turn");
+
+  await hub.call("agent_ask", { agent: "rev", message: "fine" });
+  await hub.call("agent_send", {
+    agent_id: "rev",
+    mode: "turn",
+    message: 'ERRDATA:{"reason":"something_else"} ERRCODE:-32000:blocked',
+    wait: true,
+  });
+  assert.equal(readClaims(hub)[0]?.status, "unknown", "an undocumented reason proves nothing");
+});
+
+test("a usage-limit error is never released by its text, however immediate; the refusal says why and how to release", async (t) => {
+  const hub = await startHub(t);
+  const d = await reviewer(hub);
+  await hub.call("agent_send", {
+    agent_id: "rev",
+    mode: "turn",
+    message: "ERRCODE:-32000:You've hit your usage limit. Try again at 5 pm.",
+    wait: true,
+  });
+  const [claim] = readClaims(hub);
+  assert.equal(claim.status, "unknown");
+  assert.equal(claim.error_kind, "rate_limited");
+  // The limit left the adapter intact, so the agent is idle and the next send reaches the claim.
+  assert.equal((await hub.call("agent_status", { agent_id: "rev" })).state, "idle");
+
+  const refused = await hub.call("agent_send", { agent_id: "rev", mode: "turn", message: "again", wait: true });
+  assert.equal(code(refused), "claim_pending");
+  assert.match(refused.error, /usage or rate limit/);
+  const call = `agent_release_claim(${JSON.stringify({ agent_id: d.agent_id, claim_id: claim.claim_id })})`;
+  assert.ok(refused.error.includes(call), `the refusal carries the exact call ${call}\n${refused.error}`);
+  assert.equal(hub.prompts().length, 2, "nothing was sent after the limit error");
+
+  const released = await hub.call("agent_release_claim", { agent_id: d.agent_id, claim_id: claim.claim_id });
+  assert.equal(released.released.claim_id, claim.claim_id);
+  const next = await hub.call("agent_send", { agent_id: "rev", mode: "turn", message: "after the limit", wait: true });
+  assert.equal(next.error, undefined, next.error);
+  assert.match(next.reply, /after the limit/);
+});
+
+test("a turn that ran silently and then hit a limit error keeps its claim", async (t) => {
+  const hub = await startHub(t);
+  await reviewer(hub);
+  await hub.call("agent_send", {
+    agent_id: "rev",
+    mode: "turn",
+    message: "SLEEP:1500 ERRCODE:-32000:usage limit reached",
+    wait: true,
+  });
+  assert.equal(readClaims(hub)[0]?.status, "unknown", "no output is not evidence the model never ran");
+  const again = await hub.call("agent_send", { agent_id: "rev", mode: "turn", message: "resend", wait: true });
+  assert.equal(code(again), "claim_pending");
+  assert.equal(hub.prompts().length, 2, "the resend was not accepted");
+});
+
+test("an error that merely echoes limit wording keeps its claim", async (t) => {
+  const hub = await startHub(t);
+  await reviewer(hub);
+  await hub.call("agent_send", {
+    agent_id: "rev",
+    mode: "turn",
+    message: "ERRCODE:-32603:Internal error while handling your request about rate limit docs",
+    wait: true,
+  });
+  assert.equal(readClaims(hub)[0]?.status, "unknown");
+});
+
+test("a malformed-request error after the turn produced output keeps its claim", async (t) => {
+  const hub = await startHub(t);
+  await reviewer(hub);
+  await hub.call("agent_send", {
+    agent_id: "rev",
+    mode: "turn",
+    message: "PARTIAL: ERRCODE:-32602:Invalid params",
+    wait: true,
+  });
+  assert.equal(readClaims(hub)[0]?.status, "unknown", "half a reply was produced");
+});
+
+test("a credentials error is not released either; the refusal after a restart names it", async (t) => {
   const one = await startHub(t);
-  await reviewer(one);
+  const d = await reviewer(one);
   await one.call("agent_send", {
     agent_id: "rev",
     mode: "turn",
@@ -243,37 +331,23 @@ test("a credentials refusal releases the claim too, so a resumed agent is not bl
     wait: true,
   });
   assert.equal((await one.call("agent_status", { agent_id: "rev" })).state, "failed");
-  assert.deepEqual(claimFiles(one), []);
+  const [claim] = readClaims(one);
+  assert.equal(claim.status, "unknown");
+  assert.equal(claim.error_kind, "auth_required");
   await one.close();
 
   const two = await startHub(t, { dir: one.dir });
-  const retry = await two.call("agent_ask", { agent: "rev", message: "after sign-in" });
-  assert.equal(retry.error, undefined, retry.error);
-  assert.match(retry.reply, /after sign-in/);
+  const refused = await two.call("agent_ask", { agent: "rev", message: "after sign-in" });
+  assert.equal(code(refused), "claim_pending");
+  assert.match(refused.error, /authentication failure/);
+  assert.ok(refused.error.includes(`agent_release_claim(${JSON.stringify({ agent_id: d.agent_id, claim_id: claim.claim_id })})`));
 });
 
-test("a limit error after the turn produced output is a mid-turn failure and keeps the claim pending", async (t) => {
-  const hub = await startHub(t);
-  await reviewer(hub);
-  await hub.call("agent_send", {
-    agent_id: "rev",
-    mode: "turn",
-    message: "PARTIAL: ERRCODE:-32000:You've hit your usage limit.",
-    wait: true,
-  });
-  const [claim] = readClaims(hub);
-  assert.equal(claim.status, "unknown", "half a reply was produced, so the outcome is not known");
-  await hub.close();
-  const two = await startHub(t, { dir: hub.dir });
-  assert.equal(code(await two.call("agent_ask", { agent: "rev", message: "retry" })), "claim_pending");
-});
-
-test("a -32000 that is neither auth nor a limit stays an unknown claim", async (t) => {
+test("an unrelated -32000 stays an unknown claim with no guess about its cause", async (t) => {
   const hub = await startHub(t);
   await reviewer(hub);
   await hub.call("agent_send", { agent_id: "rev", mode: "turn", message: "ERRCODE:-32000:internal hiccup", wait: true });
-  assert.equal(readClaims(hub)[0]?.status, "unknown");
-  await hub.close();
-  const two = await startHub(t, { dir: hub.dir });
-  assert.equal(code(await two.call("agent_ask", { agent: "rev", message: "retry" })), "claim_pending");
+  const [claim] = readClaims(hub);
+  assert.equal(claim.status, "unknown");
+  assert.equal(claim.error_kind, undefined);
 });
