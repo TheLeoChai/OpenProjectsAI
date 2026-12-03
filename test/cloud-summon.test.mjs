@@ -493,6 +493,7 @@ test("the agy sign-in check says signed out only when agy usage asks for a sign-
   const out = await check({ code: 1, stdout: "Please sign in to view account usage. Launch the CLI without arguments to sign in." });
   assert.equal(out.ok, false);
   assert.match(out.detail, /^agy is not signed in/);
+  assert.match(out.detail, /agy acp --login/, "the same advice as the resume path");
   const ok = await check({ stdout: "Gemini 4 Argon: 100% remaining\nFlash: 100% remaining\n" });
   assert.equal(ok.ok, true);
   assert.match(ok.detail, /signed in \(agy usage lists 2 quota lines\)/);

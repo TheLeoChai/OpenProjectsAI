@@ -63,6 +63,12 @@ function agyEnv(opts: AntigravityChannelOptions): NodeJS.ProcessEnv {
   return { ...process.env, ...(opts.env ?? {}) };
 }
 
+/**
+ * The one piece of sign-in advice, for resume, summon, doctor and the docs. `agy acp --help` (1.5.23) lists `--login`, "Log
+ * in with Google interactively, then exit"; it also works without a browser (over SSH), which launching `agy` does not promise.
+ */
+export const AGY_SIGN_IN_ADVICE = "a person must run `agy acp --login` (Google sign-in in the terminal, then it exits)";
+
 /** What `agy usage` prints when it wants a sign-in ("Please sign in to use Antigravity CLI."). Not "signed in". */
 const ASKS_SIGN_IN = /\bsign in\b|not signed in|\blog ?in\b|authenticat/i;
 
@@ -127,7 +133,8 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
   // A check that did not answer is retried like any failed resume; only an answer that asks for a sign-in says so.
   if (!auth.checked) return { ok: false, detail: `could not check the agy sign-in (${auth.detail}); nothing was started` };
   if (!auth.signedIn) {
-    return { ok: false, detail: `agy is not signed in (${auth.detail}); a person must run \`agy acp --login\`` };
+    // Final, like Claude's "not signed in": no retry inside the unresumable bound signs agy in, so the sender is told at once.
+    return { ok: false, permanent: true, detail: `agy is not signed in (${auth.detail}); ${AGY_SIGN_IN_ADVICE}, then send again` };
   }
   const launch = opts.launch ?? resolveAgyLaunch();
   const waitMs = opts.resumeStartTimeoutMs ?? 60_000;

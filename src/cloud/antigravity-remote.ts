@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveAntigravityCommand } from "../config.js";
-import { agyUsageVerdict } from "../channels/antigravity.js";
+import { AGY_SIGN_IN_ADVICE, agyUsageVerdict } from "../channels/antigravity.js";
 import { brief, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
@@ -68,7 +68,7 @@ export async function agySignInCheck(run: CliRunner = runCli, command: string = 
   const text = r.stdout + r.stderr;
   const v = agyUsageVerdict(text, r.code);
   if (!v.checked) return { ok: false, notFound: false, detail: `could not check the agy sign-in (agy usage: ${v.detail.slice(0, 120)})` };
-  if (!v.signedIn) return { ok: false, notFound: false, detail: `agy is not signed in (agy usage: ${v.detail.slice(0, 120)}): run agy once without arguments and sign in, then summon again` };
+  if (!v.signedIn) return { ok: false, notFound: false, detail: `agy is not signed in (agy usage: ${v.detail.slice(0, 120)}): ${AGY_SIGN_IN_ADVICE}, then summon again` };
   return { ok: true, notFound: false, detail: `signed in (agy usage lists ${text.split(/\r?\n/).filter((l) => l.trim()).length} quota lines)` };
 }
 
@@ -101,7 +101,7 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
           cloudSessionId: null,
           url: null,
           detail: signedOut
-            ? "agy is not signed in: run agy once without arguments and sign in, then summon again"
+            ? `agy is not signed in: ${AGY_SIGN_IN_ADVICE}, then summon again`
             : r.notFound
               ? brief(r)
               : `agy stopped without naming a remote conversation. Its screen ended with: ${screenTail(screen)}`,
@@ -121,12 +121,12 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
         const r = await term(cmd(), antigravityDeliverArgs(spec.cloudSessionId, spec.message), { timeoutMs: 120_000, idleSec: 30 });
         const screen = r.stdout + r.stderr;
         if (r.notFound) return { ok: false, detail: brief(r) };
-        if (NOT_SIGNED_IN.test(screen)) return { ok: false, detail: "agy is not signed in: run agy once without arguments and sign in" };
+        if (NOT_SIGNED_IN.test(screen)) return { ok: false, detail: `agy is not signed in: ${AGY_SIGN_IN_ADVICE}` };
         // Whether this reached the remote conversation cannot be told from the screen alone, so it is reported as sent, not delivered.
         return { ok: r.code === 0 || r.idle === true, detail: "sent to the remote conversation (UNVERIFIED: no delivery confirmation exists)" };
       },
     },
     callback: "webhook_relay",
-    needs: ["agy installed and signed in (launch agy once and sign in)", "a Remote Agents test session to learn whether MCP headers and egress are honoured"],
+    needs: ["agy installed and signed in (`agy acp --login`)", "a Remote Agents test session to learn whether MCP headers and egress are honoured"],
   };
 }

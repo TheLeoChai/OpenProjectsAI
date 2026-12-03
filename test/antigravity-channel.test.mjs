@@ -282,14 +282,18 @@ test("an agy usage that does not answer is not reported as signed out, and nothi
   assert.equal(sb.runs().length, 0);
 });
 
-test("a stopped conversation stays queued, with the reason, while agy is not signed in", async (t) => {
+test("a message to a stopped conversation fails at once, with the sign-in advice, while agy is not signed in", async (t) => {
   const sb = sandbox(t, false);
-  const { client } = await startDaemon(t, [createAntigravityChannels(sb.opts)]);
+  // A minute-long bound: only a permanent outcome can fail the message inside this test.
+  const { daemon, client } = await startDaemon(t, [createAntigravityChannels(sb.opts)], { unresumableMs: 60_000 });
   await reg(client, "peer");
   await reg(client, "agy:c9", { cli_type: "antigravity", provider: "antigravity", provider_session_id: "c9", status: "stopped", cwd: sb.dir, human_attended: false });
   const sent = await client.sendMessage({ from_session_id: "peer", to_session_id: "agy:c9", kind: "question", body: "hi" });
   assert.equal(sent.delivered, false);
   assert.match(sent.detail, /not signed in/);
+  const row = daemon.db.getMessage(sent.message.msg_id);
+  assert.equal(row.delivery_status, "failed", "not retried for the 60 s bound");
+  assert.match(row.delivery_detail, /agy acp --login/);
   assert.equal(sb.runs().length, 0);
 });
 
