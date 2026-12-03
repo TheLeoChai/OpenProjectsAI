@@ -165,6 +165,7 @@ export function loadConfig(): HubConfig {
     eventsToken: process.env.AGENT_HUB_EVENTS_TOKEN,
     updateCheck: process.env.AGENT_HUB_UPDATE_CHECK !== "0",
     autoUpdate: process.env.AGENT_HUB_AUTO_UPDATE === "1",
+    comms: process.env.AGENT_HUB_COMMS === "1",
     hubDepth,
     maxNestingDepth: parseDepth(
       process.env.AGENT_HUB_MAX_NESTING_DEPTH,
@@ -205,6 +206,9 @@ export function loadConfig(): HubConfig {
     if (raw.eventsToken !== undefined) base.eventsToken = raw.eventsToken;
     if (raw.updateCheck !== undefined) base.updateCheck = raw.updateCheck;
     if (raw.autoUpdate !== undefined) base.autoUpdate = raw.autoUpdate;
+    if (raw.comms !== undefined && process.env.AGENT_HUB_COMMS === undefined) {
+      base.comms = raw.comms;
+    }
     if (raw.maxNestingDepth !== undefined) base.maxNestingDepth = raw.maxNestingDepth;
     if (raw.structuredRetries !== undefined && process.env.AGENT_HUB_STRUCTURED_RETRIES === undefined) {
       base.structuredRetries = raw.structuredRetries;

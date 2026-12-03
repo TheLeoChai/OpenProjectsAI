@@ -1220,6 +1220,7 @@ is worth keeping — in a decision doc you write deliberately.
   "eventsToken": null,
   "updateCheck": true,
   "autoUpdate": false,
+  "comms": false,
   "selfUpdate": true,
   "selfUpdateTimeoutMs": 20000,
   "maxEvents": 5000,
@@ -1241,10 +1242,18 @@ is worth keeping — in a decision doc you write deliberately.
 Providers you define are merged over the built-ins, so you can override one without redefining the
 rest.
 
+`comms` (off by default; in progress, with `AGENT_HUB_COMMS=1` the same switch as the delivery daemon's) turns on the provider capability descriptors of
+the [communication contract](design/comms-contract.md): one declaration per provider of what it can do
+for start, cloud start, resume, wake, deliver, send, notify, status and stop, and what stands in for
+what it cannot. A provider entry may carry its own `capabilities` block, so a new CLI that speaks ACP
+needs no code. The descriptors exist and are tested; no tool reports them yet, so turning the switch
+on changes nothing you can see until that lands.
+
 Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_DEFAULT_PROVIDER`,
 `AGENT_HUB_PERMISSION_MODE`, `AGENT_HUB_ON_TURN_END`, `AGENT_HUB_WEBHOOK_URL`,
 `AGENT_HUB_MAX_EVENTS`, `AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`, `AGENT_HUB_UPDATE_CHECK` (`0` disables),
-`AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_SELF_UPDATE` (`0` disables, `1` overrides
+`AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_COMMS` (`1` enables `comms`),
+`AGENT_HUB_SELF_UPDATE` (`0` disables, `1` overrides
 `"selfUpdate": false`), `AGENT_HUB_SELF_UPDATE_TIMEOUT_MS`, `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
 entirely), `AGENT_HUB_STRUCTURED_RETRIES` (correction turns for an `output_schema` reply that does
 not match; default `1`), `AGENT_HUB_STOP_TIMEOUT_MS` (`stopTimeoutMs`: how long stopping an agent
