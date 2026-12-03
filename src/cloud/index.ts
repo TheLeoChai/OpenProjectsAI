@@ -5,15 +5,15 @@ import type { ProviderChannels } from "../wake.js";
 import { antigravityRemote } from "./antigravity-remote.js";
 import { claudeCloud } from "./claude-cloud.js";
 import { codexCloud } from "./codex-cloud.js";
-import { runCli, type CliRunner } from "./exec.js";
+import { runCli, runInPty, type CliRunner } from "./exec.js";
 import type { CallbackKind, CloudProvider } from "./types.js";
 
 export { claudeCloud, codexCloud, antigravityRemote };
 export type { CloudProvider } from "./types.js";
 
 /** Providers with a declared answer to `start_cloud`. Gemini and the rest declare none and fall back to nothing. */
-export function cloudProviders(run: CliRunner = runCli): Record<string, CloudProvider> {
-  return { claude: claudeCloud(run), codex: codexCloud(run), antigravity: antigravityRemote(run) };
+export function cloudProviders(run: CliRunner = runCli, pty: CliRunner = run === runCli ? runInPty : run): Record<string, CloudProvider> {
+  return { claude: claudeCloud(run, undefined, pty), codex: codexCloud(run), antigravity: antigravityRemote(run) };
 }
 
 export interface LaneSpec {

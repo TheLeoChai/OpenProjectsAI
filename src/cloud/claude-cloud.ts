@@ -2,19 +2,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defaultConfigPath } from "../remote/callers.js";
-import { brief, lastJson, runCli, type CliRunner } from "./exec.js";
+import { brief, lastJson, runCli, runInPty, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
 /**
  * Claude Code cloud sessions, for either account (comms-contract.md 2.1, 4.2).
  *
  * Summon: `claude --cloud "<prompt>"` from a checkout. Push a message in: `claude -p "<msg>" --cloud <id>`.
- * FINDING (3 Dec 2026, Claude Code 2.1.335, run for real): `claude --cloud "<prompt>"` refuses to create a
- * session unless stdout is an interactive terminal ("--cloud requires an interactive terminal. Non-interactive
- * runs ... would silently ignore --cloud"), so a daemon cannot summon headlessly the way the contract assumed.
- * The adapter still tries (a terminal-backed host works) and reports that exact reason; `--dry-run` prints the
- * envelope and command for a human to run. Pushing into an existing session with `-p ... --cloud <id>` is a
- * different path and is not blocked by that check (UNVERIFIED: needs a session id).
+ * Creating a session is interactive only in Claude Code 2.1.335, proven by running every variant: piped, the
+ * CLI refuses ("--cloud requires an interactive terminal"), and `-p` with `--cloud` and no id is refused too
+ * ("--cloud cannot be combined with --print ... interactive only"). The way that works headlessly is to give the
+ * CLI a real terminal: a Windows pseudo-console (ConPTY, `conpty-run.ps1`), script(1) elsewhere. The CLI then
+ * creates the session, prints `Created cloud session`, the URL and `claude --teleport session_<id>`, and exits 0
+ * by itself. Two things a daemon must know: the CLI also refuses to start in a folder Claude has not been told
+ * to trust (its dialog defaults to "No, exit"), which the adapter detects and reports but never answers for
+ * you; and the Claude Code session markers in the environment (CLAUDECODE, CLAUDE_CODE_*) are removed from
+ * the child so it behaves as a fresh terminal session. `--dry-run` still prints the envelope and command.
+ * Pushing into an existing session is separate and works headlessly: `claude -p "<msg>" --cloud <id>`.
  *
  * An account is a Claude config directory (`CLAUDE_CONFIG_DIR`); the variable is always set
  * explicitly, because a hub started from a session on the second account inherits that account's
@@ -69,21 +73,54 @@ export function parseClaudeCloudOutput(stdout: string): { cloudSessionId: string
   return { cloudSessionId: id, url };
 }
 
-export function claudeCloud(run: CliRunner = runCli, configPath?: string): CloudProvider {
+/** Names to remove from the child's environment: Claude Code's own session markers and API settings, never the account directory. */
+export function claudeEnvToScrub(env: NodeJS.ProcessEnv = process.env): string[] {
+  return Object.keys(env).filter((k) => k !== "CLAUDE_CONFIG_DIR" && (/^(CLAUDE|ANTHROPIC)_/i.test(k) || k === "CLAUDECODE"));
+}
+
+/** What `claude --cloud` prints once the session exists (the URL), and the dialog it stops at in an untrusted folder. */
+export const CLAUDE_CLOUD_CREATED = /claude\.ai\/code\/(?:session|cse)_[A-Za-z0-9]+/;
+const TRUST_PROMPT = /Quick safety check|Accessing workspace/i;
+
+export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: CliRunner = runInPty): CloudProvider {
   return {
     key: "claude",
     accounts: () => Object.keys(claudeAccountDirs(configPath)),
     start_cloud: {
       supported: true,
-      mechanism: "claude --cloud <prompt> --output-format json",
-      // example's 18 Nov test (interactive) and the docs; the headless form was run for real and refused (see above).
-      verified: "unverified",
+      mechanism: "claude --cloud <prompt> under a pseudo-terminal (ConPTY on Windows; script(1) elsewhere, UNVERIFIED)",
+      // Run for real on 3 Dec 2026 (Windows, account example): created example5P3ueZamURBQvQ7Yi and returned its id.
+      verified: "confirmed",
       run: async (spec) => {
-        const args = ["--cloud", spec.prompt, "--output-format", "json"];
+        const args = ["--cloud", spec.prompt];
         if (spec.environmentId) args.push("--environment", spec.environmentId);
-        const r = await run("claude", args, { env: claudeEnvFor(spec.account, configPath), cwd: spec.cwd, timeoutMs: 90_000 });
+        const opts = {
+          env: claudeEnvFor(spec.account, configPath),
+          unsetEnv: claudeEnvToScrub(),
+          cwd: spec.cwd,
+          timeoutMs: 120_000,
+          stopOnMatch: CLAUDE_CLOUD_CREATED.source,
+        };
+        const viaPty = await pty("claude", args, opts);
+        if (!viaPty.notFound) {
+          const text = viaPty.stdout + viaPty.stderr;
+          const parsed = parseClaudeCloudOutput(text);
+          if (parsed.cloudSessionId) return { ok: true, ...parsed, detail: "created under a pseudo-terminal" };
+          const untrusted = TRUST_PROMPT.test(text);
+          return {
+            ok: false,
+            cloudSessionId: null,
+            url: null,
+            unavailable: untrusted,
+            detail: untrusted
+              ? `Claude does not trust ${spec.cwd}: run \`claude\` once there and choose "Yes, I trust this folder" (the hub never answers that for you), then summon again`
+              : brief({ ...viaPty, stdout: text }),
+          };
+        }
+        // No pseudo-terminal helper on this machine: try the plain run, which says exactly why it cannot work.
+        const r = await run("claude", args, { env: opts.env, unsetEnv: opts.unsetEnv, cwd: spec.cwd, timeoutMs: 90_000 });
         const needsTty = /requires an interactive terminal/i.test(r.stderr + r.stdout);
-        const way = ' (run `claude --cloud "<prompt>"` in a terminal; `node dist/cloud/cli.js summon --dry-run` prints it)';
+        const way = ' (no pseudo-terminal helper here; run `claude --cloud "<prompt>"` in a terminal: `node dist/cloud/cli.js summon --dry-run` prints it)';
         const out: CloudStarted = {
           ok: false,
           cloudSessionId: null,
@@ -99,10 +136,11 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string): Cloud
     cloud_deliver: {
       supported: true,
       mechanism: "claude -p <message> --cloud <session id>",
-      verified: "unverified", // docs and example's 18 Nov test; not run here (needs an existing cloud session id)
+      verified: "confirmed", // run for real on 3 Dec 2026 (example): {"ok":true,"session_id":...}; also example's 18 Nov test
       run: async (spec) => {
         const r = await run("claude", ["-p", spec.message, "--cloud", spec.cloudSessionId, "--output-format", "json"], {
           env: claudeEnvFor(spec.account, configPath),
+          unsetEnv: claudeEnvToScrub(),
           timeoutMs: 90_000,
         });
         return { ok: r.code === 0 && !r.notFound, detail: r.code === 0 ? "queued into the cloud session" : brief(r) };

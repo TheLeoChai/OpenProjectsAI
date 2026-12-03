@@ -1,4 +1,5 @@
 import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActive, loadRemoteConfig } from "../remote/callers.js";
+import { agyCommand } from "./antigravity-remote.js";
 import { resolveOnPath } from "./exec.js";
 
 export interface DoctorLine {
@@ -43,7 +44,8 @@ export async function cloudDoctor(env: NodeJS.ProcessEnv = process.env): Promise
   );
 
   for (const [bin, why] of [["claude", "Claude cloud"], ["codex", "Codex cloud"], ["agy", "Antigravity Remote Agents"], ["cloudflared", "the tunnel"]] as const) {
-    out.push({ status: resolveOnPath(bin) ? "ok" : "WARN", name: bin, detail: resolveOnPath(bin) ? "on PATH" : `not on PATH (needed for ${why})` });
+    const found = resolveOnPath(bin === "agy" ? agyCommand() : bin);
+    out.push({ status: found ? "ok" : "WARN", name: bin, detail: found ? (bin === "agy" ? `found at ${found}` : "on PATH") : `not found (needed for ${why})` });
   }
 
   const publicUrl = env.AGENT_HUB_PUBLIC_URL?.replace(/\/$/, "");

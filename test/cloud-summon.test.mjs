@@ -10,11 +10,11 @@ import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 import { createGateway } from "../dist/remote/gateway.js";
 import { buildLanePrompt, cloudChannels, cloudProviders, startCloudLane, withCloudPush } from "../dist/cloud/index.js";
-import { accountIdForDir, claudeAccountDirs, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
+import { accountIdForDir, claudeAccountDirs, claudeEnvToScrub, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
 import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-cloud.js";
 import { parseAntigravityOutput } from "../dist/cloud/antigravity-remote.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
-import { runCli } from "../dist/cloud/exec.js";
+import { runCli, runInPty, stripTerminal } from "../dist/cloud/exec.js";
 
 const DAEMON_TOKEN = "daemon-token-for-cloud-tests-123456";
 
@@ -22,7 +22,7 @@ const DAEMON_TOKEN = "daemon-token-for-cloud-tests-123456";
 function recorder(replies = {}) {
   const calls = [];
   const run = async (command, args, opts = {}) => {
-    calls.push({ command, args, env: opts.env, cwd: opts.cwd });
+    calls.push({ command, args, env: opts.env, cwd: opts.cwd, unsetEnv: opts.unsetEnv, stopOnMatch: opts.stopOnMatch });
     const r = replies[path.basename(command).replace(/.(exe|cmd)$/i, "")];
     const out = typeof r === "function" ? r(args) : r;
     return { code: 0, stdout: "", stderr: "", timedOut: false, notFound: false, ...out };
@@ -30,8 +30,10 @@ function recorder(replies = {}) {
   return { run, calls };
 }
 
-test("Claude: summon runs `claude --cloud <envelope> --output-format json` on the chosen account's config directory", async () => {
-  const { run, calls } = recorder({ claude: { stdout: '{"ok":true,"session_id":"session_01ABC","url":"https://claude.ai/code/session_01ABC"}\n' } });
+test("Claude: summon runs `claude --cloud <envelope>` under a pseudo-terminal, scrubbed of Claude Code's session markers, on the chosen account", async () => {
+  // The text a terminal shows after a real run on 3 Dec 2026 (example), escapes already stripped.
+  const real = "Created cloud session: Agent-hub smoke test\nView: https://claude.ai/code/session_01ABC?from=cli&m=0\nResume with: claude --teleport session_01ABC\n";
+  const { run, calls } = recorder({ claude: { stdout: real } });
   const providers = cloudProviders(run);
   const main = await startCloudLane({ providers }, { provider: "claude", account: "main", task: "say hello", cwd: process.cwd(), project: "p" });
   assert.equal(main.ok, true);
@@ -41,8 +43,11 @@ test("Claude: summon runs `claude --cloud <envelope> --output-format json` on th
   assert.equal(calls[0].command, "claude");
   assert.equal(calls[0].args[0], "--cloud");
   assert.match(calls[0].args[1], /^\[agent-hub\] lane=[0-9a-f]{8} provider=claude account=main/);
-  assert.deepEqual(calls[0].args.slice(2), ["--output-format", "json"]);
+  assert.equal(calls[0].args.length, 2, "no --output-format: the TUI form prints text, not JSON");
   assert.equal(path.basename(calls[0].env.CLAUDE_CONFIG_DIR), ".claude", "main is explicit even if this process runs on the other account");
+  assert.ok(calls[0].stopOnMatch.includes("claude"), "the run ends as soon as the session URL appears");
+  assert.equal(calls[0].unsetEnv.includes("CLAUDE_CONFIG_DIR"), false, "the account directory is never scrubbed");
+  assert.equal(claudeEnvToScrub({ CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "x", CLAUDE_CONFIG_DIR: "d", ANTHROPIC_API_KEY: "k", PATH: "p" }).sort().join(), "ANTHROPIC_API_KEY,CLAUDECODE,CLAUDE_CODE_ENTRYPOINT");
 
   if (providers.claude.accounts().includes("example")) {
     await startCloudLane({ providers }, { provider: "claude", account: "example", task: "t", cwd: process.cwd(), environmentId: "ccpool_x" });
@@ -54,13 +59,26 @@ test("Claude: summon runs `claude --cloud <envelope> --output-format json` on th
   assert.ok("main" in claudeAccountDirs());
 });
 
-test("Claude: the interactive-terminal refusal seen on the real CLI is reported with the way out, and a dry run prints the envelope without running anything", async () => {
+const noPty = async () => ({ code: null, stdout: "", stderr: "no pseudo-terminal helper", timedOut: false, notFound: true });
+
+test("Claude: an untrusted folder is reported with what to do, and the hub never answers the trust dialog", async () => {
+  const dialog = "Accessing workspace:\nC:\\x\nQuick safety check: Is this a project you created or one you trust?\n❯ No, exit\nYes, I trust this folder\n";
+  const rec = recorder({ claude: { stdout: dialog, code: 1 } });
+  const r = await startCloudLane({ providers: cloudProviders(rec.run) }, { provider: "claude", task: "t", cwd: process.cwd() });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /does not trust/);
+  assert.match(r.error, /never answers that for you/);
+  assert.equal(rec.calls.length, 1, "no keystrokes were sent and nothing was retried");
+  assert.equal(rec.calls[0].send, undefined);
+});
+
+test("Claude: the interactive-terminal refusal is reported with the way out when no pseudo-terminal helper exists, and a dry run prints the envelope without running anything", async () => {
   const refused = recorder({ claude: { code: 1, stderr: "Error: --cloud requires an interactive terminal. Non-interactive runs (piped stdout) run locally and would silently ignore --cloud." } });
-  const r = await startCloudLane({ providers: cloudProviders(refused.run) }, { provider: "claude", task: "t", cwd: process.cwd() });
+  const r = await startCloudLane({ providers: cloudProviders(refused.run, noPty) }, { provider: "claude", task: "t", cwd: process.cwd() });
   assert.equal(r.ok, false);
   assert.match(r.error, /requires an interactive terminal/);
   assert.match(r.error, /dry-run/);
-  assert.equal(cloudProviders(refused.run).claude.start_cloud.verified, "unverified");
+  assert.equal(cloudProviders(refused.run).claude.start_cloud.verified, "confirmed", "confirmed through the pseudo-terminal path");
 
   const idle = recorder();
   const dry = await startCloudLane({ providers: cloudProviders(idle.run) }, { provider: "claude", task: "t", cwd: process.cwd(), dryRun: true });
@@ -105,14 +123,29 @@ test("Codex: pushing a message into a running task is declared unsupported with 
   assert.ok(ch.ops.cloud_push.reason);
 });
 
-test("Antigravity: summon runs `agy --remote-agent -p <envelope>`; a missing agy is reported, not thrown", async () => {
+test("Antigravity: summon runs `agy --remote-agent --output-format json -p <envelope>` (flags read from agy 1.5.22 --help); a missing or signed-out agy is reported, not thrown", async () => {
   const { run, calls } = recorder({ agy: { stdout: "remote conversation 3f2b8c1e-1111-4222-8333-444455556666 started" } });
   const providers = cloudProviders(run);
   const r = await startCloudLane({ providers }, { provider: "antigravity", task: "t", cwd: process.cwd() });
   assert.equal(r.ok, true);
   assert.equal(r.cloud_session_id, "3f2b8c1e-1111-4222-8333-444455556666");
   assert.equal(path.basename(calls[0].command).replace(/\.(exe|cmd)$/i, ""), "agy");
-  assert.deepEqual(calls[0].args.slice(0, 2), ["--remote-agent", "-p"]);
+  assert.deepEqual(calls[0].args.slice(0, 3), ["--remote-agent", "--output-format", "json"]);
+  assert.equal(calls[0].args[3], "-p");
+  assert.match(calls[0].args[4], /^\[agent-hub\] lane=/);
+  const withProject = recorder({ agy: { stdout: '{"conversation_id":"c-1"}' } });
+  const p2 = await startCloudLane({ providers: cloudProviders(withProject.run) }, { provider: "antigravity", task: "t", cwd: process.cwd(), environmentId: "my-remote-project" });
+  assert.equal(p2.cloud_session_id, "c-1");
+  assert.deepEqual(withProject.calls[0].args.slice(0, 3), ["--remote-agent", "--project", "my-remote-project"]);
+  const push = cloudChannels(cloudProviders(withProject.run)).find((c) => c.key === "antigravity");
+  await push.ops.cloud_push.run({ session: { session_id: "x", provider_session_id: "c-1", account: "main" }, envelope: "[agent-hub] hi", message: {}, mode: "queue" });
+  assert.deepEqual(withProject.calls[1].args.slice(0, 2), ["--remote-agent", "--conversation=c-1"]);
+
+  const signedOut = recorder({ agy: { code: 1, stderr: "Error: Please sign in. Launch the CLI without arguments to sign in." } });
+  const so = await startCloudLane({ providers: cloudProviders(signedOut.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
+  assert.equal(so.ok, false);
+  assert.match(so.error, /not signed in/);
+  assert.equal(parseAntigravityOutput('{"id":"abc"}').cloudSessionId, "abc");
 
   const gone = recorder({ agy: { code: null, notFound: true, stderr: "agy was not found on PATH" } });
   const miss = await startCloudLane({ providers: cloudProviders(gone.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
@@ -266,4 +299,16 @@ test("doctor reports the switch, callers, relay secret and what it cannot check 
   assert.equal(by("tunnel").status, "UNVERIFIED");
   assert.equal(by("cloud environment secrets").status, "UNVERIFIED");
   assert.equal(by("kill switch").status, "ok");
+});
+
+test("runInPty gives a program a real terminal even though this test's own stdout is a pipe (Windows ConPTY; skipped elsewhere)", { skip: process.platform !== "win32" && "the script(1) path is UNVERIFIED and not run here" }, async () => {
+  const probe = "console.log('tty=' + process.stdout.isTTY + ' in=' + process.stdin.isTTY); console.log('DONE-MARKER')";
+  const r = await runInPty(process.execPath, ["-e", probe], { timeoutMs: 40_000, stopOnMatch: "DONE-MARKER" });
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, /tty=true in=true/);
+  const plain = await runCli(process.execPath, ["-e", probe]);
+  assert.match(plain.stdout, /tty=undefined/, "the same program piped sees no terminal: the pseudo-terminal is what makes the difference");
+  const gone = await runInPty("definitely-not-a-real-binary-xyz", [], { timeoutMs: 20_000 });
+  assert.equal(gone.notFound, true);
+  assert.equal(stripTerminal("\x1b[31mred\x1b[0m\x1b[3Cgap\r"), "red gap\n");
 });

@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { cmdInvocation, cmdLine } from "../win-cmd.js";
 
 export interface RunResult {
@@ -17,6 +19,13 @@ export interface RunOptions {
   env?: Record<string, string>;
   cwd?: string;
   timeoutMs?: number;
+  /** Environment variables to remove from the child's environment (after `env` is merged in). */
+  unsetEnv?: string[];
+  /** PTY runner only: end the run, successfully, as soon as the terminal output matches this regular expression. */
+  stopOnMatch?: string;
+  /** PTY runner only: text to type into the program once, `sendAfterSec` seconds after it starts. */
+  send?: string;
+  sendAfterSec?: number;
 }
 
 /** How a cloud adapter runs a CLI. Tests substitute a fake; production uses `runCli`. */
@@ -63,7 +72,7 @@ export const runCli: CliRunner = (command, args, opts = {}) =>
     const inv = shim ? cmdInvocation(cmdLine(file, args)) : null;
     const child = spawn(inv ? inv.command : file, inv ? inv.args : args, {
       cwd: opts.cwd,
-      env: { ...process.env, ...opts.env },
+      env: childEnv(opts),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       ...(inv ? inv.options : {}),
@@ -87,6 +96,71 @@ export const runCli: CliRunner = (command, args, opts = {}) =>
       resolve({ code, stdout, stderr, timedOut, notFound: false });
     });
   });
+
+function childEnv(opts: RunOptions): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...opts.env };
+  for (const name of opts.unsetEnv ?? []) delete env[name];
+  return env;
+}
+
+/** Terminal output as text: cursor-forward becomes a space, cursor moves a newline, every other escape sequence is dropped. */
+export function stripTerminal(raw: string): string {
+  return raw
+    .replace(/\x1b\[\d*C/g, " ")
+    .replace(/\x1b\[[\d;]*[Hd]/g, "\n")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\r/g, "\n");
+}
+
+const CONPTY_SCRIPT = fileURLToPath(new URL("../../src/cloud/conpty-run.ps1", import.meta.url));
+
+function shellQuote(s: string): string {
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * Run a program with a real terminal on its stdout, for the CLIs that refuse to do their job when piped
+ * (`claude --cloud "<prompt>"`: "--cloud requires an interactive terminal"). Windows: a ConPTY pseudo-console
+ * through `conpty-run.ps1` (PowerShell 7 or Windows PowerShell; nothing to install). Linux and macOS: script(1)
+ * (UNVERIFIED: not run on this machine). The returned stdout is the screen text with escapes removed. A
+ * `stopOnMatch` hit counts as success: an interactive program may stay open after doing what was asked.
+ * `notFound` means no PTY helper exists here, so the caller can fall back.
+ */
+export const runInPty: CliRunner = async (command, args, opts = {}) => {
+  const timeoutMs = opts.timeoutMs ?? 120_000;
+  if (WINDOWS) {
+    const shell = resolveOnPath("pwsh") ? "pwsh" : resolveOnPath("powershell") ? "powershell" : null;
+    if (!shell) return { code: null, stdout: "", stderr: "no PowerShell found for the pseudo-terminal helper", timedOut: false, notFound: true };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-pty-"));
+    const tag = randomBytes(4).toString("hex");
+    const argvFile = path.join(dir, `argv-${tag}.json`);
+    const outFile = path.join(dir, `out-${tag}.txt`);
+    try {
+      fs.writeFileSync(argvFile, JSON.stringify([command, ...args]));
+      const psArgs = ["-NoProfile", "-File", CONPTY_SCRIPT, "-OutFile", outFile, "-ArgvFile", argvFile, "-TimeoutSec", String(Math.ceil(timeoutMs / 1000))];
+      if (opts.stopOnMatch) psArgs.push("-StopOnMatch", opts.stopOnMatch);
+      if (opts.send) psArgs.push("-Send", opts.send, "-SendAfterSec", String(opts.sendAfterSec ?? 3));
+      const r = await runCli(shell, psArgs, { ...opts, timeoutMs: timeoutMs + 30_000 });
+      if (r.notFound) return r;
+      const text = fs.existsSync(outFile) ? stripTerminal(fs.readFileSync(outFile, "utf8")) : "";
+      // 125: stopped on a match (success). 124: the helper's own timeout. 127: the program was not found.
+      return {
+        code: r.code === 125 ? 0 : r.code,
+        stdout: text,
+        stderr: r.code === 127 ? `${command} was not found on PATH` : r.stderr,
+        timedOut: r.code === 124 || r.timedOut,
+        notFound: r.code === 127,
+      };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  if (!resolveOnPath("script")) return { code: null, stdout: "", stderr: "script(1) was not found", timedOut: false, notFound: true };
+  const invocation = process.platform === "darwin" ? ["-q", "/dev/null", command, ...args] : ["-qec", [command, ...args].map(shellQuote).join(" "), "/dev/null"];
+  const r = await runCli("script", invocation, { ...opts, timeoutMs });
+  return { ...r, stdout: stripTerminal(r.stdout) };
+};
 
 /** The last JSON object found on a line of the output, for CLIs that print progress and then one result line. */
 export function lastJson(output: string): Record<string, unknown> | null {
