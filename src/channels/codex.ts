@@ -91,6 +91,90 @@ function threadIdOf(s: SessionRecord): string {
   return s.provider_session_id ?? s.session_id;
 }
 
+/** The engine's cancellation signal on a request, when the interface carries one (comms-wp2b adds it). */
+const signalOf = (req: object): AbortSignal | undefined => (req as { signal?: AbortSignal }).signal;
+
+/** Run `fn` if `signal` aborts; returns the function that stops listening. */
+function onAbort(signal: AbortSignal | undefined, fn: () => void): () => void {
+  if (!signal) return () => undefined;
+  if (signal.aborted) {
+    fn();
+    return () => undefined;
+  }
+  signal.addEventListener("abort", fn, { once: true });
+  return () => signal.removeEventListener("abort", fn);
+}
+
+/**
+ * A Codex session a person started by hand, with nothing the channel can reach: its hook registered
+ * it (channel `codex_queue`) without an app-server address. A plain `codex` TUI runs its app-server
+ * inside its own process, so there is nothing to `turn/start` into, and `codex queue` for it would
+ * report success and run nothing. Such a thread cannot be woken while it is idle; its messages wait
+ * for its next turn's Stop hook. Hub-started sessions never look like this: an ACP agent has another
+ * channel type, and a session launched attached (`codex --remote`) carries its app-server address.
+ */
+export function codexCapabilityGap(opts: CodexChannelOptions, s: SessionRecord): string | null {
+  if (s.channel_type !== "codex_queue" || appServerUrlOf(opts, s)) return null;
+  return (
+    "cannot wake an idle hand-started Codex TUI: its app-server is private to the TUI, so there is nothing to start a turn in. " +
+    "The message will be delivered on its next turn (its Stop hook hands it over). To make such a session wakeable, " +
+    "start it attached: `codex app-server --listen ws://127.0.0.1:<port>` with AGENT_HUB_CODEX_APP_SERVER set to that address, then `codex --remote ws://127.0.0.1:<port>`"
+  );
+}
+
+/** The rollout (transcript) file of a thread: the registered path, else found under CODEX_HOME/sessions. */
+function findRollout(opts: CodexChannelOptions, s: SessionRecord): string | undefined {
+  const registered = s.channel_endpoint?.transcript_path;
+  if (typeof registered === "string" && fs.existsSync(registered)) return registered;
+  const threadId = threadIdOf(s);
+  const walk = (dir: string, depth: number): string | undefined => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    // newest first: year/month/day directories sort by name
+    entries.sort((a, b) => (a.name < b.name ? 1 : -1));
+    for (const e of entries) {
+      if (e.isFile() && e.name.endsWith(".jsonl") && e.name.includes(threadId)) return path.join(dir, e.name);
+      if (e.isDirectory() && depth < 4) {
+        const hit = walk(path.join(dir, e.name), depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  };
+  return walk(path.join(codexHomeDir(opts), "sessions"), 0);
+}
+
+/** The envelope the model saw carries `msg_id=<id>`; match that token, not a prefix of a longer id. */
+function msgIdPattern(msgId: string): { needle: string; re: RegExp } {
+  const needle = `msg_id=${msgId}`;
+  return { needle, re: new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\w-])") };
+}
+
+/** Whether the file holds the message's `msg_id` token, reading it in chunks (a rollout can be large). */
+async function fileHasMsgId(file: string, msgId: string): Promise<boolean> {
+  const { needle, re } = msgIdPattern(msgId);
+  const handle = await fs.promises.open(file, "r");
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    let carry = "";
+    for (;;) {
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) return re.test(carry); // end of file: a token ending here is complete
+      const text = carry + buf.subarray(0, bytesRead).toString("utf8");
+      const m = re.exec(text);
+      // A match that ends the chunk may continue in the next one ("m-fou" then "nd"): keep it and read on.
+      if (m && m.index + m[0].length < text.length) return true;
+      carry = m ? text.slice(m.index) : text.slice(-needle.length);
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
 // ---------------------------------------------------------------- app-server client
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
@@ -260,7 +344,7 @@ interface RunResult {
   timedOut: boolean;
 }
 
-function runCodex(opts: CodexChannelOptions, args: string[], timeoutMs: number, stdin?: string): Promise<RunResult> {
+function runCodex(opts: CodexChannelOptions, args: string[], timeoutMs: number, stdin?: string, signal?: AbortSignal): Promise<RunResult> {
   const launch = opts.launch ?? resolveCodexLaunch();
   return new Promise((resolve) => {
     const child = spawn(launch.command, [...launch.args, ...args], { env: codexEnv(opts), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
@@ -273,12 +357,18 @@ function runCodex(opts: CodexChannelOptions, args: string[], timeoutMs: number, 
       timedOut = true;
       child.kill();
     }, timeoutMs);
+    const off = onAbort(signal, () => {
+      timedOut = true; // cancelled: the call may have gone through, so the caller treats it as ambiguous
+      child.kill();
+    });
     child.on("error", (e) => {
       clearTimeout(timer);
+      off();
       resolve({ code: null, stdout, stderr: stderr + String(e), timedOut });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      off();
       resolve({ code, stdout, stderr, timedOut });
     });
     child.stdin.on("error", () => undefined);
@@ -301,11 +391,14 @@ export function detach(child: ChildProcess): void {
  * it, so the turn list is read instead, a few times a second for at most `queueConfirmMs` (15 s).
  * Without a new turn in that time it is ambiguous: a turn still running may take the message later.
  */
-export async function codexQueue(opts: CodexChannelOptions, session: SessionRecord, text: string): Promise<ChannelOutcome> {
+export async function codexQueue(opts: CodexChannelOptions, session: SessionRecord, text: string, signal?: AbortSignal): Promise<ChannelOutcome> {
   const url = appServerUrlOf(opts, session);
   const threadId = threadIdOf(session);
   if (!url) {
-    return { ok: false, detail: "no app-server address for this thread, so it cannot be shown to be loaded; codex queue would be lost if nothing holds it" };
+    return {
+      ok: false,
+      detail: codexCapabilityGap(opts, session) ?? "no app-server address for this thread, so it cannot be shown to be loaded; codex queue would be lost if nothing holds it",
+    };
   }
   let client: CodexAppServer;
   try {
@@ -331,13 +424,14 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
     } catch (e) {
       return failed("reading the thread's turns", e, false);
     }
-    const r = await runCodex(opts, ["queue", "--thread", threadId, "--message", text], 30_000);
+    const offAbort = onAbort(signal, () => client.close());
+    const r = await runCodex(opts, ["queue", "--thread", threadId, "--message", text], 30_000, undefined, signal).finally(offAbort);
     if (r.code !== 0) {
       return { ok: false, detail: `codex queue exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`, ambiguous: r.timedOut };
     }
     const wait = opts.queueConfirmMs ?? 15_000;
     const deadline = Date.now() + wait;
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !signal?.aborted) {
       await new Promise((resolve) => setTimeout(resolve, 250));
       try {
         const now = await latestTurn();
@@ -366,7 +460,7 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
  * killed then (and when it started a different thread), so nothing is left running that nothing
  * tracks; the transcript keeps whatever it had done.
  */
-function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: string, resumeId?: string): Promise<ChannelOutcome> {
+function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: string, resumeId?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
   const launch = opts.launch ?? resolveCodexLaunch();
   const args = resumeId
     ? ["exec", "resume", "--json", "--skip-git-repo-check", resumeId, "-"]
@@ -389,12 +483,14 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      offAbort();
       if (o.ok) detach(child);
       // An outcome that is not a success must not leave the process running unowned.
       else void killTree(child, 500);
       resolve(o);
     };
     const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} showed no turn within ${waitMs} ms; killed pid ${child.pid}` }), waitMs);
+    const offAbort = onAbort(signal, () => done({ ok: false, ambiguous: true, detail: `${what} was cancelled; killed pid ${child.pid}` }));
     child.stdout.on("data", (d) => {
       buf += d;
       let nl: number;
@@ -437,9 +533,10 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
   });
 }
 
-export const codexExecResume = (opts: CodexChannelOptions, session: SessionRecord, envelope: string) =>
-  codexExec(opts, session, envelope, threadIdOf(session));
-export const codexExecStart = (opts: CodexChannelOptions, session: SessionRecord, prompt: string) => codexExec(opts, session, prompt);
+export const codexExecResume = (opts: CodexChannelOptions, session: SessionRecord, envelope: string, signal?: AbortSignal) =>
+  codexExec(opts, session, envelope, threadIdOf(session), signal);
+export const codexExecStart = (opts: CodexChannelOptions, session: SessionRecord, prompt: string, signal?: AbortSignal) =>
+  codexExec(opts, session, prompt, undefined, signal);
 
 /** Where Codex reads its config: the sandbox home when one is set, else the caller's own. */
 function codexHomeDir(opts: CodexChannelOptions): string {
@@ -470,7 +567,34 @@ export function checkCodexNotify(opts: CodexChannelOptions): ChannelOutcome {
 
 // ---------------------------------------------------------------- the channels
 
-export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderChannels {
+/**
+ * `ProviderChannels` plus the optional `confirm` of the ambiguous-delivery contract (comms-wp2b,
+ * PR #36): evidence that a message whose delivery was ambiguous reached the session. It is declared
+ * here so this module builds before and after that interface lands; the signature is the same.
+ */
+export type CodexChannels = ProviderChannels & {
+  confirm: (session: SessionRecord, message: { msg_id: string; body: string }) => Promise<boolean>;
+};
+
+/**
+ * Did this message reach the thread? True when the thread's transcript holds its `msg_id` (the
+ * envelope the model saw carries `msg_id=<id>`). The rollout file is read first (the path the hook
+ * registered, else CODEX_HOME/sessions); a thread an app-server holds can also answer from its turn
+ * list. False when there is no evidence, which is not proof it did not arrive.
+ */
+export async function codexConfirm(opts: CodexChannelOptions, session: SessionRecord, message: { msg_id: string }): Promise<boolean> {
+  const rollout = findRollout(opts, session);
+  if (rollout && (await fileHasMsgId(rollout, message.msg_id))) return true;
+  const url = appServerUrlOf(opts, session);
+  if (!url) return false;
+  const threadId = threadIdOf(session);
+  return withAppServer(url, opts, async (c) => {
+    const turns = await c.request<{ data?: unknown[] }>("thread/turns/list", { threadId, limit: 20, itemsView: "full" });
+    return msgIdPattern(message.msg_id).re.test(JSON.stringify(turns.data ?? []));
+  }).catch(() => false);
+}
+
+export function createCodexChannels(opts: CodexChannelOptions = {}): CodexChannels {
   const text = (req: ChannelRequest) => req.envelope;
 
   /**
@@ -483,9 +607,12 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderCha
     session: SessionRecord,
     wanted: ListingStatus[],
     fn: (c: CodexAppServer, state: CodexThreadState, threadId: string) => Promise<ChannelOutcome>,
+    signal?: AbortSignal,
   ): Promise<ChannelOutcome> {
     const url = appServerUrlOf(opts, session);
-    if (!url) return { ok: false, detail: `no app-server address for this thread, so ${what} cannot tell whether it is loaded; nothing was sent` };
+    if (!url) {
+      return { ok: false, detail: codexCapabilityGap(opts, session) ?? `no app-server address for this thread, so ${what} cannot tell whether it is loaded; nothing was sent` };
+    }
     const threadId = threadIdOf(session);
     let client: CodexAppServer;
     try {
@@ -494,6 +621,7 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderCha
     } catch (e) {
       return failed("connecting to the app-server", e, false);
     }
+    const offAbort = onAbort(signal, () => client.close());
     try {
       let state: CodexThreadState;
       try {
@@ -512,6 +640,7 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderCha
       }
       return await fn(client, state, threadId);
     } finally {
+      offAbort();
       client.close();
     }
   }
@@ -531,7 +660,7 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderCha
         } catch (e) {
           return failed("turn/start", e, true);
         }
-      }),
+      }, signalOf(req)),
   };
 
   // Splice into the running turn. A steer that was refused falls back to `deliver`; one whose
@@ -549,7 +678,7 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderCha
         } catch (e) {
           return failed("turn/steer", e, true);
         }
-      }),
+      }, signalOf(req)),
   };
 
   // Queue behind the running turn: only for a thread shown to be loaded, and believed only once the
@@ -558,21 +687,21 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderCha
     supported: true,
     mechanism: "codex queue (thread shown loaded; confirmed by the app-server)",
     verified: "confirmed",
-    run: (req) => codexQueue(opts, req.session, text(req)),
+    run: (req) => codexQueue(opts, req.session, text(req), signalOf(req)),
   };
 
   const resume: ChannelOp = {
     supported: true,
     mechanism: "codex exec resume <id> -",
     verified: "confirmed",
-    run: (req) => codexExecResume(opts, req.session, text(req)),
+    run: (req) => codexExecResume(opts, req.session, text(req), signalOf(req)),
   };
 
   const start: ChannelOp = {
     supported: true,
     mechanism: "codex exec -",
     verified: "confirmed",
-    run: (req) => codexExecStart(opts, req.session, text(req)),
+    run: (req) => codexExecStart(opts, req.session, text(req), signalOf(req)),
   };
 
   const stop: Op<ControlRequest> = {
@@ -606,6 +735,7 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderCha
 
   return {
     key: "codex",
+    confirm: (session, message) => codexConfirm(opts, session, message),
     ops: {
       start,
       wake,

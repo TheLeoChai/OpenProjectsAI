@@ -91,7 +91,17 @@ export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ sig
  * argument (agy's `-p` takes it as its value), so it is passed without a shell. Refuses, spawning
  * nothing, when agy is not signed in.
  */
-async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, prompt: string, conversation?: string): Promise<ChannelOutcome> {
+/** Run `fn` if `signal` aborts (the engine's cancellation, when the interface carries one); returns the function that stops listening. */
+function onAbortSignal(signal: AbortSignal, fn: () => void): () => void {
+  if (signal.aborted) {
+    fn();
+    return () => undefined;
+  }
+  signal.addEventListener("abort", fn, { once: true });
+  return () => signal.removeEventListener("abort", fn);
+}
+
+async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, prompt: string, conversation?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
   const auth = await agySignedIn(opts);
   if (!auth.signedIn) {
     return { ok: false, detail: `agy is not signed in (${auth.detail}); a person must run \`agy acp --login\`` };
@@ -114,11 +124,13 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      offAbort();
       if (o.ok) detach(child);
       // A failed or unknown outcome must not leave the process running unowned.
       else void killTree(child, 500);
       resolve(o);
     };
+    const offAbort = signal ? onAbortSignal(signal, () => done({ ok: false, ambiguous: true, detail: `${what} was cancelled; killed pid ${child.pid}` })) : () => undefined;
     const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} produced no output within ${waitMs} ms; killed pid ${child.pid}` }), waitMs);
     child.stdout.on("data", () =>
       done({
@@ -137,9 +149,12 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
   });
 }
 
-export const agyResume = (opts: AntigravityChannelOptions, session: SessionRecord, envelope: string) =>
-  agyRun(opts, session, envelope, session.provider_session_id ?? session.session_id);
-export const agyStart = (opts: AntigravityChannelOptions, session: SessionRecord, prompt: string) => agyRun(opts, session, prompt);
+export const agyResume = (opts: AntigravityChannelOptions, session: SessionRecord, envelope: string, signal?: AbortSignal) =>
+  agyRun(opts, session, envelope, session.provider_session_id ?? session.session_id, signal);
+export const agyStart = (opts: AntigravityChannelOptions, session: SessionRecord, prompt: string, signal?: AbortSignal) =>
+  agyRun(opts, session, prompt, undefined, signal);
+
+const signalOf = (req: object): AbortSignal | undefined => (req as { signal?: AbortSignal }).signal;
 
 /** Where agy reads user hooks. */
 function agyHooksFile(opts: AntigravityChannelOptions): string {
@@ -161,6 +176,12 @@ export function checkAgyNotify(opts: AntigravityChannelOptions): ChannelOutcome 
     : { ok: false, detail: `${file} does not run the hub's Stop hook; run scripts/sync-cli-configs.mjs --apply` };
 }
 
+/**
+ * No `confirm` here, deliberately: the optional ambiguous-delivery check (comms-wp2b) needs a readable
+ * transcript, and agy's was not inspectable (agy was not signed in, so no conversation exists to read, and
+ * `agy conversations list` shows none). An ambiguous agy message therefore settles at the deadline as
+ * unconfirmed. Add `confirm` once a signed-in agy shows where a conversation's turns can be read.
+ */
 export function createAntigravityChannels(opts: AntigravityChannelOptions = {}): ProviderChannels {
   const inboxOnly = (what: string): Op<ChannelRequest> => ({
     supported: false,
@@ -170,7 +191,7 @@ export function createAntigravityChannels(opts: AntigravityChannelOptions = {}):
   return {
     key: "antigravity",
     ops: {
-      start: { supported: true, mechanism: "agy -p", verified: "unverified", run: (req) => agyStart(opts, req.session, req.envelope) },
+      start: { supported: true, mechanism: "agy -p", verified: "unverified", run: (req) => agyStart(opts, req.session, req.envelope, signalOf(req)) },
       wake: inboxOnly("start a turn"),
       steer: inboxOnly("splice into a running turn (the ACP server advertises no steering)"),
       deliver: {
@@ -178,7 +199,7 @@ export function createAntigravityChannels(opts: AntigravityChannelOptions = {}):
         fallback: "none",
         reason: "agy has no queue; the message waits in the inbox for the Stop hook (decision continue)",
       },
-      resume: { supported: true, mechanism: "agy --conversation <id> -p", verified: "unverified", run: (req) => agyResume(opts, req.session, req.envelope) },
+      resume: { supported: true, mechanism: "agy --conversation <id> -p", verified: "unverified", run: (req) => agyResume(opts, req.session, req.envelope, signalOf(req)) },
       cloud_push: {
         supported: false,
         fallback: "none",

@@ -664,6 +664,184 @@ test("live-binary: notify and the Stop hook report to the daemon, and the Stop h
   assert.equal(notices.length, 1, `one turn_end notice per turn, got ${notices.length}`);
 });
 
+// ---------------------------------------------------------------- a hand-started TUI, confirm(), cancellation
+
+const handStarted = (over = {}) => ({
+  session_id: THREAD,
+  provider_session_id: THREAD,
+  cwd: os.tmpdir(),
+  channel_type: "codex_queue",
+  channel_endpoint: { thread_id: THREAD, pid: process.pid },
+  ...over,
+});
+
+test("a hand-started Codex TUI (a pid, no app-server) is reported as a capability gap, with what to do about it", async (t) => {
+  const spy = spyLog(t);
+  const ch = createCodexChannels({ launch: SPY });
+  for (const op of ["wake", "deliver", "steer"]) {
+    const r = await ch.ops[op].run(request(handStarted(), op === "steer" ? "steer" : "queue"));
+    assert.equal(r.ok, false, op);
+    assert.match(r.detail, /cannot wake an idle hand-started Codex TUI/, op);
+    assert.match(r.detail, /delivered on its next turn/, op);
+    assert.match(r.detail, /codex --remote ws:\/\/127\.0\.0\.1:<port>/, "it says how to make the session wakeable");
+  }
+  assert.equal(spy.calls().length, 0, "nothing was sent to a thread that cannot be woken");
+
+  // Not the gap: a session launched attached (it carries its app-server address), and a hub-held ACP agent.
+  const attached = await createCodexChannels({ launch: SPY, requestTimeoutMs: 300 }).ops.wake.run(request(handStarted({ channel_endpoint: { app_server: "ws://127.0.0.1:1" } })));
+  assert.doesNotMatch(attached.detail, /hand-started/);
+  for (const channel_type of ["acp_prompt", "acp_steer"]) {
+    const acp = await ch.ops.wake.run(request(handStarted({ channel_type })));
+    assert.doesNotMatch(acp.detail, /hand-started/, `${channel_type}: a hub-started agent is never reported as a hand-started TUI`);
+  }
+});
+
+test("through the daemon, the sender of a message to a hand-started TUI is told it will be delivered on the next turn", async (t) => {
+  spyLog(t);
+  const { client } = await startDaemon(t, [createCodexChannels({ launch: SPY })]);
+  await client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  await client.registerSession({
+    session_id: THREAD,
+    cli_type: "codex",
+    provider: "codex",
+    provider_session_id: THREAD,
+    name: "codex-tui",
+    status: "idle",
+    adapter_pid: process.pid, // alive: the hook recorded it
+    channel_type: "codex_queue",
+    channel_endpoint: { thread_id: THREAD, pid: process.pid },
+    human_attended: true,
+  });
+  const sent = await client.sendMessage({ from_session_id: "sender", to_session_id: "codex-tui", kind: "question", body: "are you there" });
+  assert.equal(sent.delivered, false);
+  assert.equal(sent.rung, "inbox");
+  assert.match(sent.detail, /cannot wake an idle hand-started Codex TUI/);
+  assert.match(sent.detail, /delivered on its next turn/);
+  const row = (await client.getInbox(THREAD, false)).messages.find((m) => m.msg_id === sent.message.msg_id);
+  assert.equal(row.delivery_status, "queued", "kept, not dropped: its Stop hook delivers it");
+  assert.match(row.delivery_detail, /next turn/);
+});
+
+test("confirm(): a message is delivered when the thread's rollout holds its msg_id, from the registered path or CODEX_HOME/sessions", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-confirm-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const ch = createCodexChannels({ codexHome: home });
+  assert.equal(typeof ch.confirm, "function");
+  const msg = (id) => ({ msg_id: id, body: "b" });
+
+  // the path the SessionStart hook registered (a large file: the id sits past the first chunk)
+  const registered = path.join(home, "registered.jsonl");
+  fs.writeFileSync(registered, `${"x".repeat(2_500_000)}\n{"text":"[agent-hub] message from a msg_id=m-found kind=question"}\n`);
+  const s1 = handStarted({ channel_endpoint: { transcript_path: registered } });
+  assert.equal(await ch.confirm(s1, msg("m-found")), true);
+  assert.equal(await ch.confirm(s1, msg("m-other")), false, "no evidence is false, never a guess");
+  assert.equal(await ch.confirm(s1, msg("m-fou")), false, "a prefix of an id is not the id");
+
+  // a token that straddles the 1 MiB read boundary is found whole, and a longer id is not a match
+  const split = path.join(home, "split.jsonl");
+  fs.writeFileSync(split, `${"x".repeat(1_048_576 - 5)}msg_id=m-split\nrest\n`);
+  const s2 = handStarted({ channel_endpoint: { transcript_path: split } });
+  assert.equal(await ch.confirm(s2, msg("m-split")), true);
+  assert.equal(await ch.confirm(s2, msg("m-spl")), false);
+
+  // found under CODEX_HOME/sessions by thread id
+  const day = path.join(home, "sessions", "2026", "12", "03");
+  fs.mkdirSync(day, { recursive: true });
+  fs.writeFileSync(path.join(day, `rollout-2026-12-03T01-02-03-${THREAD}.jsonl`), '{"text":"x msg_id=m-walk y"}\n');
+  assert.equal(await ch.confirm(handStarted(), msg("m-walk")), true);
+  assert.equal(await ch.confirm(handStarted({ session_id: "other", provider_session_id: "other" }), msg("m-walk")), false, "another thread's rollout does not count");
+  // nothing to read and no app-server: false, not a throw
+  assert.equal(await createCodexChannels({ codexHome: path.join(home, "none") }).confirm(handStarted(), msg("m1")), false);
+});
+
+test("confirm() through an app-server turn list when there is no rollout to read", async (t) => {
+  const app = await startFakeAppServer({
+    loaded: [THREAD],
+    turns: [{ id: "t1", items: [{ type: "userMessage", content: [{ type: "text", text: "[agent-hub] message msg_id=m-turn kind=question" }] }] }],
+  });
+  t.after(() => app.close());
+  const ch = createCodexChannels({ codexHome: path.join(os.tmpdir(), "agent-hub-no-home"), requestTimeoutMs: 1000 });
+  const s = handStarted({ channel_endpoint: { app_server: app.url } });
+  assert.equal(await ch.confirm(s, { msg_id: "m-turn", body: "" }), true);
+  assert.equal(await ch.confirm(s, { msg_id: "m-nope", body: "" }), false);
+});
+
+test("live-binary: confirm() reports a resumed message delivered once its turn is in the thread's rollout", { skip: NO_CODEX ?? false }, async (t) => {
+  const sb = await createSandbox();
+  t.after(() => sb.cleanup());
+  const app = await sb.startAppServer();
+  const thread = await app.newIdleThread("hello");
+  await app.close();
+  await new Promise((r) => setTimeout(r, 500));
+  const spawned = [];
+  t.after(() => spawned.forEach((pid) => killTree(pid)));
+  const channels = createCodexChannels({ codexHome: sb.home, onResumeSpawn: (pid) => spawned.push(pid) });
+  const { client } = await startDaemon(t, [channels]);
+  await client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  await client.registerSession({ session_id: thread, cli_type: "codex", provider: "codex", provider_session_id: thread, name: "codex-c", status: "stopped", cwd: sb.work, channel_type: "codex_queue", human_attended: false });
+  const sent = await client.sendMessage({ from_session_id: "sender", to_session_id: "codex-c", kind: "question", body: "confirm me" });
+  assert.equal(sent.delivered, true, sent.detail);
+  const session = await client.getSession(thread);
+  await until(() => channels.confirm(session, sent.message), 30_000, "the resumed message to appear in the rollout");
+  assert.equal(await channels.confirm(session, { msg_id: "never-sent", body: "" }), false);
+});
+
+test("an op cancelled by the engine's signal stops its work and reports ambiguous", async (t) => {
+  const spy = spyLog(t, "hang");
+  const app = await startFakeAppServer({ loaded: [THREAD], status: "idle", turnStart: "silent" });
+  t.after(() => app.close());
+  const ch = createCodexChannels({ launch: SPY, requestTimeoutMs: 30_000, resumeStartTimeoutMs: 60_000 });
+
+  // a turn/start that never answers is abandoned when the signal fires, long before its own timeout
+  const ctl = new AbortController();
+  setTimeout(() => ctl.abort(), 300);
+  const started = Date.now();
+  const wake = await ch.ops.wake.run({ ...request(sessionOf(app.url)), signal: ctl.signal });
+  assert.equal(wake.ok, false);
+  assert.equal(wake.ambiguous, true);
+  assert.ok(Date.now() - started < 5000, "it did not wait for the request timeout");
+
+  // a resume is killed, not left running
+  const pids = [];
+  const ch2 = createCodexChannels({ launch: SPY, resumeStartTimeoutMs: 60_000, onResumeSpawn: (pid) => pids.push(pid) });
+  const ctl2 = new AbortController();
+  setTimeout(() => ctl2.abort(), 400);
+  const resumed = await ch2.ops.resume.run({ ...request({ session_id: THREAD, provider_session_id: THREAD, cwd: os.tmpdir() }), signal: ctl2.signal });
+  assert.equal(resumed.ok, false);
+  assert.equal(resumed.ambiguous, true);
+  assert.match(resumed.detail, /cancelled/);
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  await until(() => !alive(pids[0]), 10_000, "the cancelled codex exec to be killed");
+  assert.equal(spy.calls().length, 1);
+});
+
+test("the hooks register the rollout path and, when set, the app-server address a `codex --remote` TUI is attached to", async (t) => {
+  const { daemon, client } = await startDaemon(t);
+  const thread = "019a0000-0000-7000-8000-0000000000bb";
+  const env = hookEnv(daemon, { AGENT_HUB_CODEX_APP_SERVER: "ws://127.0.0.1:18791" });
+  await runScript(hookScript, ["SessionStart"], JSON.stringify({ session_id: thread, cwd: os.tmpdir(), transcript_path: "C:/x/rollout-1.jsonl" }), env);
+  const s = await client.getSession(thread);
+  assert.equal(s.channel_endpoint.transcript_path, "C:/x/rollout-1.jsonl");
+  assert.equal(s.channel_endpoint.app_server, "ws://127.0.0.1:18791");
+
+  // notify.mjs registers a thread it has never seen the same way
+  const t2 = "019a0000-0000-7000-8000-0000000000cc";
+  await runScript(notifyScript, [JSON.stringify({ type: "agent-turn-complete", "thread-id": t2, "turn-id": "x", cwd: os.tmpdir() })], "", env);
+  assert.equal((await client.getSession(t2)).channel_endpoint.app_server, "ws://127.0.0.1:18791");
+
+  // and a plain TUI registers none, which is what makes it a capability gap
+  const t3 = "019a0000-0000-7000-8000-0000000000dd";
+  await runScript(hookScript, ["SessionStart"], JSON.stringify({ session_id: t3, cwd: os.tmpdir() }), hookEnv(daemon));
+  assert.equal((await client.getSession(t3)).channel_endpoint.app_server, undefined);
+});
+
 // ---------------------------------------------------------------- BLOCKED
 
 test("BLOCKED: a Codex turn on the real ChatGPT account (usage limit until 8 Dec 2026)", { skip: "BLOCKED (usage limit): the Codex/ChatGPT account refuses model turns until 8 Dec 2026. Not passed. To run it then: `codex exec --skip-git-repo-check \"say APPLE\"` in a throwaway dir must print thread.started and an agent_message, and the live-binary tests above re-run with the sandbox config pointing at the real provider (copy auth.json into a sandbox CODEX_HOME)." }, () => {});

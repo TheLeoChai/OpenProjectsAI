@@ -27,10 +27,22 @@ export const codexDescriptor: ProviderDescriptor = defineProvider({
         { mechanism: "codex fork <id> / codex exec fork", verified: "confirmed", evidence: "VR 3", scope: "any", note: "a new thread, not the same session" },
       ],
     }),
-    wake_idle: ok("app-server turn/start with threadId on a loaded thread (starts the turn at once); else codex queue --thread <uuid|name> --message \"<text>\"", "confirmed", {
-      evidence: "WP4 live tests, real codex 0.165.0 and app-server with a mock model (test/codex-channel.test.mjs): turn/start starts a turn at once; codex queue against an idle loaded thread also starts one, about 9 s later, and reports success even when no app-server holds the thread",
+    wake_idle: ok("app-server turn/start with threadId on a thread the app-server shows loaded and idle (starts the turn at once)", "confirmed", {
+      evidence:
+        "WP4 live tests, real codex 0.165.0 (test/codex-channel.test.mjs), and a pty run of the real TUI: a TUI launched with `codex --remote ws://127.0.0.1:<port>` against `codex app-server --listen ws://127.0.0.1:<port>` has its threads loaded in that app-server, and a turn/start sent over the same socket woke the idle TUI, which displayed the turn. SessionStart, Stop and notify all fired in that TUI",
+      scope: "hub_started",
+      elsewhere: {
+        fallback: "none",
+        reason:
+          "a plain hand-started `codex` TUI runs its app-server inside its own process, so there is nothing to start a turn in: it cannot be woken while idle. The channel reports 'cannot wake an idle hand-started Codex TUI', the message waits in the inbox and the thread's Stop hook delivers it on its next turn. Launch it attached (`codex --remote`, see docs/reference.md) to make it wakeable",
+      },
       alternatives: [
-        { mechanism: "codex queue --thread <uuid|name> --message \"<text>\" (the app-server picks it up on its own timer)", verified: "confirmed", evidence: "WP4 live test", scope: "any" },
+        {
+          mechanism: "codex queue --thread <uuid|name> --message \"<text>\" (the app-server picks it up on its own timer)",
+          verified: "confirmed",
+          evidence: "WP4 live test: starts a turn on an idle loaded thread about 9 s later, but exits 0 and runs nothing when no app-server holds the thread, so the channel does not use it to wake",
+          scope: "any",
+        },
         { mechanism: "ACP session/prompt", verified: "confirmed", evidence: "production use", scope: "hub_started" },
       ],
     }),

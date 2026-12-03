@@ -26,7 +26,7 @@ async function report(payload) {
       cwd: payload.cwd ?? null,
       status: "idle",
       channel_type: "codex_queue",
-      channel_endpoint: { thread_id: threadId },
+      channel_endpoint: { thread_id: threadId, ...(process.env.AGENT_HUB_CODEX_APP_SERVER ? { app_server: process.env.AGENT_HUB_CODEX_APP_SERVER } : {}) },
       human_attended: isAttended(),
     });
     if (reg) await daemonCall("POST", "/v1/notify", body);

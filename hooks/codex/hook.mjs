@@ -38,6 +38,8 @@ async function register(status) {
     channel_endpoint: {
       thread_id: threadId,
       pid: process.ppid,
+      // The thread's rollout, so the channel can read it to confirm a message that arrived (codexConfirm).
+      ...(typeof input.transcript_path === "string" ? { transcript_path: input.transcript_path } : {}),
       ...(process.env.AGENT_HUB_CODEX_APP_SERVER ? { app_server: process.env.AGENT_HUB_CODEX_APP_SERVER } : {}),
     },
     account: process.env.AGENT_HUB_CODEX_ACCOUNT ?? "main",
