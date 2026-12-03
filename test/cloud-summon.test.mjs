@@ -89,6 +89,15 @@ test("Claude: the interactive-terminal refusal is reported with the way out when
   assert.equal(idle.calls.length, 0);
 });
 
+test("a failed launch whose provider output echoes the prompt never shows the lane key", async () => {
+  const echo = recorder({ claude: (args) => ({ code: 1, stderr: "could not start with prompt: " + args[1] }) });
+  const r = await startCloudLane({ providers: cloudProviders(echo.run), killed: () => false }, { provider: "claude", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
+  assert.equal(r.ok, false);
+  const key = /lane "[0-9a-f]{8}\.([0-9a-f]{32})"/.exec(echo.calls[0].args[1])[1];
+  assert.equal(r.error.includes(key), false, "the key is not in the error");
+  assert.match(r.error, /\[redacted\]/);
+});
+
 test("Claude: an unknown account is refused before any command runs", async () => {
   const { run, calls } = recorder();
   const r = await startCloudLane({ providers: cloudProviders(run) }, { provider: "claude", account: "nope", task: "t", cwd: process.cwd() });
@@ -181,6 +190,8 @@ test("output parsers keep working on the shapes the CLIs are documented or seen 
   assert.deepEqual(parseClaudeCloudOutput('progress...\n{"ok":true,"session_id":"s1","url":"https://claude.ai/code/s1"}'), { cloudSessionId: "s1", url: "https://claude.ai/code/s1" });
   assert.deepEqual(parseClaudeCloudOutput("Created https://claude.ai/code/session_01XYZ"), { cloudSessionId: "session_01XYZ", url: "https://claude.ai/code/session_01XYZ" });
   assert.deepEqual(parseClaudeCloudOutput("nothing useful"), { cloudSessionId: null, url: null });
+  assert.equal(parseClaudeCloudOutput("call session_whoami with lane x").cloudSessionId, null, "a bare session_ word, such as an echoed tool name, is not a session id");
+  assert.equal(parseClaudeCloudOutput("Resume with: claude --teleport session_01ABC").cloudSessionId, "session_01ABC");
   assert.equal(parseCodexCloudOutput("task_abc123 queued").cloudSessionId, "task_abc123");
   assert.equal(parseCodexCloudOutput("ok").cloudSessionId, null);
   assert.equal(parseAntigravityOutput("none").cloudSessionId, null);

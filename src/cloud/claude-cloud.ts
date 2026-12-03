@@ -68,7 +68,9 @@ export function parseClaudeCloudOutput(stdout: string): { cloudSessionId: string
     fromJson("session_id") ??
     fromJson("sessionId") ??
     (url ? /\/(session_[A-Za-z0-9]+|[A-Za-z0-9_-]+)$/.exec(url)?.[1] ?? null : null) ??
-    /\bsession_[A-Za-z0-9]+\b/.exec(stdout)?.[0] ??
+    // Only the CLI's own "claude --teleport <id>" hint, never a bare session_ word: terminal output echoes the prompt,
+    // and a prompt that mentions the tool session_whoami must not read as a session id.
+    /--teleport\s+((?:session|cse)_[A-Za-z0-9]+)/.exec(stdout)?.[1] ??
     null;
   return { cloudSessionId: id, url };
 }

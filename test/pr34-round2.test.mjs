@@ -169,9 +169,10 @@ test("B3. a fork pull request into the lane's repository, with the lane's branch
   assert.equal((await hook(r.base, pr({ full_name: "ACME/Proj-A" }), did())).status, 200, "a branch of the repository itself is relayed (case-insensitive)");
 
   const check = (pulls) => JSON.stringify({ action: "completed", repository: { full_name: "acme/proj-a" }, check_run: { name: "build", conclusion: "failure", html_url: "https://github.com/acme/proj-a/runs/1", completed_at: new Date().toISOString(), check_suite: { head_branch: "agent-hub/aaaa1111-evil" }, pull_requests: pulls } });
+  const laneRef = "agent-hub/aaaa1111-work";
   assert.equal((await hook(r.base, check([]), did(), {}, "check_run")).status, 202, "a check on a fork PR lists no pull request");
-  assert.equal((await hook(r.base, check([{ number: 5, head: { ref: "x", repo: { id: 9 } }, base: { repo: { id: 5 } } }]), did(), {}, "check_run")).status, 202, "head and base repositories differ");
-  assert.equal((await hook(r.base, check([{ number: 5, head: { ref: "x", repo: { id: 5 } }, base: { repo: { id: 5 } } }]), did(), {}, "check_run")).status, 200);
+  assert.equal((await hook(r.base, check([{ number: 5, head: { ref: laneRef, repo: { id: 9 } }, base: { repo: { id: 5 } } }]), did(), {}, "check_run")).status, 202, "head and base repositories differ");
+  assert.equal((await hook(r.base, check([{ number: 5, head: { ref: laneRef, repo: { id: 5 } }, base: { repo: { id: 5 } } }]), did(), {}, "check_run")).status, 200);
   const blockers = (await r.local.getInbox("parent-1", false)).messages.filter((m) => m.kind === "blocker");
   assert.equal(blockers.length, 1, "only the same-repository check became a blocker");
 });

@@ -191,7 +191,9 @@ export function parseGithubEvent(eventName: string, payload: Record<string, any>
       event: {
         what: `check_run.completed`,
         repo,
-        branch: str(run.check_suite?.head_branch) ?? str(pr?.head?.ref),
+        // The same-repository pull request's own head ref decides, not the suite's branch: if the two ever disagreed, the
+        // pull request is the one we verified belongs to this repository.
+        branch: str(pr?.head?.ref) ?? str(run.check_suite?.head_branch),
         searchText: "",
         prNumber: typeof pr?.number === "number" ? pr.number : null,
         url: str(run.html_url),

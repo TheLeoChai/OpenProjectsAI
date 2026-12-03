@@ -64,7 +64,7 @@ const GH_LANE = { channel_endpoint: { cloud: true, project: "github.com/exampleg
 
 // ---- finding 1 (high): the lane id the dispatch prompt hands out must work -----------------------------------------
 
-test("1. lane callbacks work with exactly the lane id the dispatch prompt gives (the bare agent id)", async (t) => {
+test("1. lane callbacks work with exactly the lane id the dispatch prompt gives (<agent id>.<lane key>)", async (t) => {
   const tok = generateToken();
   const r = await boot(t, [caller("c", tok)]);
   const prompt = buildLanePrompt({ agentId: "aaaa1111", laneRef: "aaaa1111.testkey", provider: "claude", account: "main", branch: "agent-hub/aaaa1111-x", task: "t", callback: "mcp" });

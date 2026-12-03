@@ -66,6 +66,11 @@ export interface LaneResult {
   note?: string;
 }
 
+/** Provider output can echo the prompt, which holds the lane key: never show it to the summon caller. */
+function redactKey(text: string, laneKey: string): string {
+  return text.split(laneKey).join("[redacted]");
+}
+
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "lane";
 
 /**
@@ -187,7 +192,7 @@ export async function startCloudLane(
   }
 
   if (!started.ok) {
-    return { ok: false, agent_id: agentId, session_id: deps.client ? sessionId : undefined, provider: spec.provider, account, branch, error: started.detail };
+    return { ok: false, agent_id: agentId, session_id: deps.client ? sessionId : undefined, provider: spec.provider, account, branch, error: redactKey(started.detail, laneKey) };
   }
   return {
     ok: true,

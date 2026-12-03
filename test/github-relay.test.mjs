@@ -278,3 +278,28 @@ test("verifySignature handles malformed headers without throwing", () => {
   const src = fs.readFileSync(new URL("../src/remote/github-relay.ts", import.meta.url), "utf8");
   assert.match(src, /timingSafeEqual/);
 });
+
+test("a check_run is mapped by the same-repository pull request's own head ref, not by the check suite's branch name", async (t) => {
+  const r = await startRelay(t);
+  await seedLane(r.local);
+  const check = (suiteBranch, prRef) => ({
+    action: "completed",
+    repository: { full_name: "exampleGW/mcp-agent-hub" },
+    check_run: {
+      name: "build",
+      conclusion: "failure",
+      html_url: "https://github.com/exampleGW/mcp-agent-hub/runs/1",
+      completed_at: new Date().toISOString(),
+      check_suite: { head_branch: suiteBranch },
+      pull_requests: [{ number: 41, head: { ref: prRef, repo: { id: 5 } }, base: { repo: { id: 5 } } }],
+    },
+  });
+  // The suite names the lane's branch but the pull request is some other branch: the pull request decides, so nothing is relayed.
+  const spoof = await hook(r.url, check("agent-hub/a1b2c3d4-spoofed", "feature/unrelated"), { event: "check_run" });
+  assert.equal(spoof.status, 202);
+  assert.equal((await r.local.getInbox("parent-1")).messages.length, 0);
+  // The suite names an unrelated branch but the pull request is the lane's: relayed.
+  const real = await hook(r.url, check("main", "agent-hub/a1b2c3d4-add-the-thing"), { event: "check_run" });
+  assert.equal(real.status, 200);
+  assert.equal((await r.local.getInbox("parent-1")).messages.length, 1);
+});
