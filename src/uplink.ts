@@ -108,7 +108,7 @@ if (process.env.AGENT_HUB_COMMS === "1") {
         to: z.string().min(1).describe("Who to message: a name, name@provider[:account], or session:<id>."),
         message: z.string().min(1).describe("The message."),
         reply_to: z.string().optional().describe("msg_id of the message this answers."),
-        notify_on: z.array(z.enum(SEND_NOTIFY)).optional().describe("Events of the recipient to be told about. Default: turn_end and failure."),
+        notify_on: z.array(z.enum(SEND_NOTIFY)).optional().describe("Events of the recipient to be told about. Default: failure only; the reply arrives as a message anyway. turn_end and done are opt-in."),
         msg_id: z.string().min(8).optional().describe("This send's idempotency key. Made for you if omitted. If a send ends 'unknown, msg_id X', send again with that id: it is stored once."),
       },
     },

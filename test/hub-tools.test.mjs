@@ -111,7 +111,7 @@ test("by-name send between two providers wakes an idle agent and notifies the se
   const bob = await s.registry.spawn({ name: "bob", provider: "beta" });
 
   const annWoken = s.turnStarts(ann);
-  const sent = await sendByName(s.client, { from: ann.id, to: "bob", message: "please review the plan" });
+  const sent = await sendByName(s.client, { from: ann.id, to: "bob", message: "please review the plan", notifyOn: ["turn_end", "failure"] });
 
   assert.equal(sent.ok, true);
   assert.equal(sent.to.name, "bob");
@@ -311,7 +311,7 @@ test("an agent started outside the hub sends and receives through the same path 
 
   // Send: the plain session writes to bob by name. Bob, a hub agent of another provider, is woken.
   const answered = nextArrival();
-  const out = await mcp.callTool({ name: "peer_send", arguments: { to: "bob", message: "hello from outside" } });
+  const out = await mcp.callTool({ name: "peer_send", arguments: { to: "bob", message: "hello from outside", notify_on: ["turn_end", "failure"] } });
   const sent = JSON.parse(out.content[0].text);
   assert.equal(sent.ok, true);
   assert.equal(sent.how.rung, "wake");
@@ -486,6 +486,30 @@ test("notify_on failure, done and waiting_for_input fire from the hub's own agen
   await ann.wait(15_000);
   assert.match(s.prompts("alpha").at(-1), /Agent cat \(beta\/main\) completed/);
   void bob;
+});
+
+test("an agent-to-agent send watches failure only by default, so a ping between two peers does not wake the sender at every turn end; turn_end and an orchestrator's agent_notify still work", async (t) => {
+  const s = await setup(t, { providers: ["alpha", "beta"] });
+  const ann = await s.registry.spawn({ name: "ann", provider: "alpha" });
+  const bob = await s.registry.spawn({ name: "bob", provider: "beta" });
+  const sent = await sendByName(s.client, { from: ann.id, to: "bob", message: "ping" });
+  assert.deepEqual(sent.notify_on, ["failed"]);
+  assert.ok(await bob.wait(15_000));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(s.prompts("alpha").length, 0, "bob's turn end did not wake ann");
+  assert.deepEqual((await s.client.listSubscriptions(ann.id)).subscriptions.map((x) => x.events), [["failed"]]);
+
+  // turn_end is an explicit opt-in.
+  const woken = s.turnStarts(ann);
+  await sendByName(s.client, { from: ann.id, to: "bob", message: "ping again", notifyOn: ["turn_end"] });
+  await woken;
+  await ann.wait(15_000);
+  assert.match(s.prompts("alpha").at(-1), /Agent bob \(beta\/main\) finished a turn/);
+
+  // The orchestrator pattern: a session that watches the worker it dispatched hears its turn ends and done.
+  const lead = await s.registry.spawn({ name: "lead", provider: "alpha" });
+  const w = await watchAgent(s.client, { subscriber: lead.id, agent: "bob", events: ["turn_end", "done"] });
+  assert.deepEqual([...w.subscription.events].sort(), ["completed", "turn_end"]);
 });
 
 test("done fires when a turn of a hub-held agent ends normally, not only when it is stopped (real registry path)", async (t) => {

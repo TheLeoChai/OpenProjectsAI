@@ -30,7 +30,13 @@ const EVENT_OF: Record<string, readonly NotifyEvent[]> = {
   waiting_for_input: ["waiting_input"],
 };
 
-const DEFAULT_SEND_NOTIFY = ["turn_end", "failure"] as const;
+/**
+ * What an agent-to-agent send watches for by default: failure only. The reply arrives as a message anyway, and a
+ * turn_end subscription between two peers makes each one's turn wake the other (one ping between two workers became
+ * 28 messages and 11 orchestrator turns). turn_end stays an explicit opt-in; an orchestrator watches the workers it
+ * dispatched with agent_notify (default turn_end and done).
+ */
+const DEFAULT_SEND_NOTIFY = ["failure"] as const;
 
 export function toNotifyEvents(words: readonly string[]): NotifyEvent[] {
   return [...new Set(words.flatMap((w) => EVENT_OF[w] ?? []))];
@@ -320,7 +326,7 @@ export const AGENT_SEND_COMMS_TEXT =
   "pass `to` (name, name@provider[:account], or session:<id>) instead of agent_id. The hub never creates a queue for an unknown name: " +
   "it errors and lists the nearest names. An idle recipient is woken, a running one gets the message at its next turn end, a stopped " +
   "one is resumed or reported unreachable. `reply_to` answers a message you were sent, by its msg_id (refused otherwise). `notify_on` (turn_end, done, failure) says which " +
-  "of the recipient's events should be delivered back to you as messages; the default is turn_end and failure. mode, wait and the other fields below apply only to agent_id. " +
+  "of the recipient's events should be delivered back to you as messages; the default is failure only (the reply comes back as a message; ask for turn_end or done only when you will act on it). mode, wait and the other fields below apply only to agent_id. " +
   "A chain of messages caused by replies or notices stops after 8 hops or 24 messages: the send is refused, nothing is delivered on that chain, and whoever started it is told once. " +
   "At most 6 messages a minute, 60 an hour and 200 a day go from one session to one other (sending a seventh task to one worker within a minute is refused; wait, or batch them into one message). When the daily cap is hit both sides are told once. " +
   "The send returns once the message is stored (up to a second of delivery is waited for); a slow wake continues in the daemon. msg_id is this send's idempotency key, " +

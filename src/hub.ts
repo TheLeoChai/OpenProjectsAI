@@ -927,7 +927,7 @@ server.registerTool(
             notify_on: z
               .array(z.enum(SEND_NOTIFY))
               .optional()
-              .describe("With `to`: which of the recipient's events come back to you as messages. Default: turn_end and failure."),
+              .describe("With `to`: which of the recipient's events come back to you as messages. Default: failure only; the reply arrives as a message anyway. turn_end and done are opt-in."),
             kind: z
               .enum(["question", "progress", "result", "blocker"])
               .optional()
