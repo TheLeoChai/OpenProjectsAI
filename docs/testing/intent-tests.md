@@ -1,6 +1,6 @@
 # Intent tests and staging plan for long-memory agents
 
-This is the test plan for the features in `docs/design/long-memory-agents.md`. Its job is to prove, before anything runs on the live hub, that the system does what example asked for and refuses what he ruled out. Nothing here builds a feature. The M0 scenarios exist as real tests in `test/intent-m0.test.mjs`; the rest are written as plain-words scenarios that each milestone's builder turns into tests or scripts.
+This is the test plan for the features in `docs/design/long-memory-agents.md`. Its job is to prove, before anything runs on the live hub, that the system does what example asked for and refuses what he ruled out. Nothing here builds a feature. example's priority is communication between every link (Claude Code on both accounts, Codex, Antigravity), so that section comes first and has its own tests in `test/intent-comms.test.mjs`. The memory, template and dreaming scenarios are secondary. The M0 scenarios are real tests in `test/intent-m0.test.mjs`, written against draft PR #27; the rest are plain-words scenarios that each milestone's builder turns into tests or scripts.
 
 Quotes are copied from the design's Appendix A (example's plan) and Appendix B (his rulings), typos included. "Brief" means example's staging instruction for this plan (feature switch, separate test hub, shadow mode, dry-run, rollback), which is not in either appendix. Where a scenario comes from a design section and not from example's words, the Source line says so, so he can confirm it. Where Appendix A and B disagree, B wins: A says "if running makes a copy", B rules that a busy agent the caller manages is queued and copied only when the call asks.
 
@@ -26,7 +26,8 @@ Shared conventions every scenario inherits:
 
 | Milestone | Scenarios | In a test file today |
 |---|---|---|
-| M0 Rows, templates, opinions | 12 | 12 in `test/intent-m0.test.mjs` (2 pass now, 10 todo) |
+| Communication (each across 4 links) | 8 | 4 guards pass today, 16 per-link placeholders, in `test/intent-comms.test.mjs` |
+| M0 Rows, templates, opinions | 13 | 13 in `test/intent-m0.test.mjs` (2 pass today, 11 todo until #27 merges, M0-13 stays todo) |
 | M1 Memory tiers | 8 | 0 |
 | M2 Projects and routing | 17 | 0 |
 | M3 One daemon and wake | 9 | 0 |
@@ -34,93 +35,173 @@ Shared conventions every scenario inherits:
 | M5 Self-tuning, split and merge | 8 | 0 |
 | M6 Agent host, any-provider manager | 6 | 0 |
 | M7 Cloud | 8 | 0 |
-| Total | 84 | 12 |
+| Total | 92 | 24 |
 
-## M0 Rows, templates, opinions, limits
+## Communication intent (priority)
+
+example's priority is that every link in the chain can talk to every other: Claude Code on both accounts, Codex, and Antigravity. Eight behaviours, each checked for each of the four links (claude = main account, example = second account, codex, antigravity). Source for all of them: A: "We need the ability to start a session from cold, or activate a session not actively working when an agent is done so we do not rely on timers to check and make sure progress does not hang because of communication", A: "agents are also able to talk to each other", A: "We should also be able to include the ability to dispatch agents in cloud", and B: "cloud agents must be able to actively evoked and be evoked from". The no-duplicates scenario also comes from B: "should not just go to a new agent duplicated".
+
+Tests: `test/intent-comms.test.mjs`. Four guards run today against fake providers named after the four links (the hub treats provider keys alike, so these prove the hub logic is neutral, not that the real CLI cooperates). The rest are `todo` placeholders, one per link, each naming what is missing. Live scripts on the real CLIs are named per scenario.
+
+Status of each link today, from the code and the design's verification (2 December 2026; Antigravity is not installed on this machine, so everything about it beyond its ACP entry in `config.ts` is UNVERIFIED):
+
+| Behaviour | claude, example | codex | antigravity |
+|---|---|---|---|
+| COM-01 cold start, local | Built (ACP) | Built (ACP) | Built (ACP entry; not run here) |
+| COM-02 summon cloud session | `claude --cloud` verified by hand; hub has no cloud provider (M7) | `codex cloud exec`; callback UNVERIFIED, relay not built (M7) | Remote Agents; headers and egress UNVERIFIED |
+| COM-03 resume stopped session | Built for hub-spawned (`agent_resume`); `claude --bg --resume` verified by hand for interactive, not built | Built for hub-spawned; `codex exec resume` confirmed from docs, not built for interactive | Hub-spawned not run here; `agy --conversation <id>` from docs |
+| COM-04 wake idle session waiting for input | Inbox socket verified by hand, not built (M3); daemon wake channels today are only `opencode_http` and `webhook` | `codex queue` on an already idle thread UNVERIFIED | UNVERIFIED |
+| COM-05 deliver to a running session | Built for hub-spawned (`agent_send` steer); interactive needs the Stop-hook drain (verified by hand, not built) | Built for hub-spawned; interactive via `notify` and hooks, not built | Built for hub-spawned (not run here) |
+| COM-06 agent to agent, recipient woken, sender told | `parent_message` and the daemon inbox exist; waking an off recipient and notifying on completion are not built (M3) | same | same |
+| COM-07 no duplicate sessions | Built for hub-spawned (guard passes); interactive depends on the liveness check (M3) | same | same |
+| COM-08 no timers or polling | Not yet: `agent_wait` is a held call, and the daemon wake path is not built | same | same |
+
+#### COM-01 Cold start: start a new local session on request
+- Given nothing is running on that link.
+- When `agent_dispatch` names the link as provider (for example: the `example` provider).
+- Then a session starts, answers the prompt, and exactly one agent exists.
+- Test: U for all four links (`COM-01`, passes today); L on claude, example and codex with real CLIs. example looks at: the card's line "started <link>, answered in <n> s, agents: 1".
+
+#### COM-02 Summon a cloud session and get its result back
+- Given a repository set up for cloud lanes.
+- When the hub asks the link to start a cloud session.
+- Then the cloud session starts, and when it finishes the local caller receives its result as a message (or a branch or PR for Codex) without anyone checking on it.
+- Test: L, per link, after M7 (`todo` placeholders today). example looks at: the card's "result arrived by: <message | webhook>", and "status checks made: 0".
+
+#### COM-03 Resume a stopped session
+- Given a session that was stopped, or whose hub restarted.
+- When something asks for it by its id.
+- Then it comes back under the same agent id with its history, and a follow-up turn sees the earlier turn.
+- Test: U (`COM-03`, passes today); L for interactive Claude and Codex sessions (the process is stopped, then a message resumes it under the same session id). example looks at: session id before and after (equal) and the follow-up's answer.
+
+#### COM-04 Wake an idle session that is waiting for input
+- Given an interactive session that finished its turn and is waiting.
+- When another session or agent sends it a message.
+- Then it starts a new turn with that message in the same session, and no second session appears.
+- Test: L per link (`todo` placeholders). example looks at: the card's timeline (message sent at, turn started at) and the session count (unchanged).
+
+#### COM-05 Deliver a message to a running session
+- Given a session in the middle of a turn.
+- When a message is sent to it.
+- Then the message is delivered to that session (steered in, or queued for when the turn ends), none is lost, and no second agent is made.
+- Test: U (`COM-05`, passes today for hub-spawned agents); L for interactive sessions via the Stop-hook drain. example looks at: the delivery record ("delivered by") and the agent list (unchanged).
+
+#### COM-06 Agent to agent: recipient woken, sender told
+- Given agent A messages agent B, and B is idle or off.
+- When B finishes or replies.
+- Then B was woken by the message, and A receives the reply or completion as a message without polling.
+- Test: U on the daemon where it exists, L per link (`todo` placeholders). example looks at: the card timeline with both sides and "polling calls: 0".
+
+#### COM-07 No duplicate sessions
+- Given any of the above, repeated, including a nudge to a busy agent and a resume of an agent that is already live.
+- When they are run in a loop.
+- Then the number of agents and provider session ids never grows beyond what was asked for.
+- Test: U (`COM-07`, passes today); L deliberately waking a running interactive Claude session (it must never start a second session id; design section 6 notes `claude --bg --resume` does exactly that). example looks at: session ids before and after.
+
+#### COM-08 No timers, no polling for completion
+- Given an orchestrator that ends its turn after dispatching an agent.
+- When the agent finishes.
+- Then the orchestrator continues within 30 seconds, with zero `agent_status` or other check calls made by the hub or the caller in between, and no timer in the hub involved.
+- Test: L (`todo` placeholders), with a counter on every status and poll call. example looks at: "polling calls: 0" and the finish-to-continue time.
+
+## M0 Rows, templates, opinions, limits (secondary for now)
+
+example has moved communication ahead of this milestone, so these are read after "Communication intent". M0 is built in draft PR #27 (switch `AGENT_HUB_MEMORY=on`, or `"memory": true` in `config.json`). The test file `test/intent-m0.test.mjs` is written against what #27 actually exposes: the `TemplateStore`, the `agent-hub` CLI (`seed`, `export`, `put-template`, `replace-opinions`), and a read-only `agent_admin` (`history`, `diff`, `show`) that exists only with the switch on. Hand edits go through the CLI, not the tool. See "What PR #27 already satisfies" at the end of this section.
 
 #### M0-01 Off means off: the database does not change
 Source: Brief; B: "I want to see how good this works."
-- Given the switch is unset (or `off`, or a typo such as `banana`).
-- When the hub opens its database, as every hub already does.
-- Then none of the new tables exist: no projects, templates, opinions, limits, agents, memory, turns, routing, changes, dreams, remote callers, and no `_history` table.
-- Test: U (`M0-01`, passes today and must keep passing). example looks at: the green line. Also in staging step (a): the live database's table list before and after the build lands is identical.
+- Given the switch is unset, `off`, a typo, or `shadow` (which M0 does not know, so it must mean off).
+- When the hub runs and answers questions, against a database that already exists.
+- Then none of the new tables (templates, opinions, limits, projects, or any `_history`) appear.
+- Test: U (`M0-01`, runs today).
 
 #### M0-02 Off means off: the hub behaves as before and writes nothing new
 Source: Brief.
-- Given the switch is off.
-- When a session asks an agent a question, and also tries `agent_admin` to create a template.
-- Then the question is answered as today; `agent_admin` is absent or says the feature is off and creates nothing; no `agents/`, `export/`, `dreams/` or `shadow/` folder appears; no new port is opened and no new process is started.
-- Test: U (`M0-02`, passes today). L in staging step (a): list listening ports and child processes of the hub before and after. example looks at: the green line, and the port and process list in the staging report.
+- Given the switch is off and template rows already exist.
+- When an agent type of the same name is requested, and `agent_admin` is called.
+- Then the name is unknown, `agent_types` lists no rows, `agent_admin` is not offered, and no `agents/` or `export/` folder appears.
+- Test: U (`M0-02`, runs today). Staging step (a) repeats it with port and process lists.
 
 #### M0-03 A template is a stored row
 Source: B: "templates should live in database rows, because this is personal for me not for use for the entire company yet".
-- Given the switch is on and no template called `reviewer` exists.
-- When a template `reviewer` is created with a reason.
-- Then `agent_admin show` returns it as version 1, and `history` has one entry with the reason.
-- Test: U (`M0-03`, todo). example looks at: `agent_admin show` and `history` output.
+- Given the switch is on and a template is put with a reason.
+- When `agent_admin show` and `history` are read.
+- Then it is version 1 with one `create` history row carrying the reason.
+- Test: U (`M0-03`).
 
 #### M0-04 A hand edit is visible, with who, when and why
-Source: Design section 2 and the M0 acceptance test (no example quote; his example is that he can inspect rows as he could files).
-- Given `reviewer` is at version 1.
-- When example adds one rule and gives a reason.
-- Then `agent_admin diff` shows the added line and the reason, and version 1 is still readable exactly as it was.
-- Test: U (`M0-04`, todo). example looks at: the diff text.
+Source: Design section 2 and the M0 acceptance test.
+- Given `reviewer` at version 1 and an edit adding one rule.
+- When `agent_admin diff` and `show` with an `at` date are read.
+- Then the diff shows the added line, the actor and the reason; as of before the edit the old two rules are shown.
+- Test: U (`M0-04`).
 
 #### M0-05 A template over the size limit is refused and the limit is named
 Source: B: "starting limits 12kb is this starting size of new templates?"; M0 acceptance test.
-- Given the template body limit is at its starting value (8 KB live cap, 12 KB ceiling).
-- When a 20 KB template is submitted.
-- Then it is refused, the message names the limit and its number, and nothing is stored.
-- Test: U (`M0-05`, todo). example looks at: the refusal message. Open point for the builder: the design says the loader refuses over the ceiling and also that the live cap starts at 8 KB. The test accepts either number in the message; the builder should say which one refuses.
+- Given a 20 KB template file.
+- When `agent-hub put-template` is run on it.
+- Then it fails naming `template_bytes`, and no row or history is left.
+- Test: U (`M0-05`).
 
 #### M0-06 Limits cannot leave their floor and ceiling
-Source: B: "How do we make sure this gets actively tuned without needing my explicit attention?" (limits are tuned inside bounds); design section 7.
-- Given the limit `template_body` has floor 4 KB and ceiling 12 KB.
-- When a write of 13,000 bytes and a write of 1,000 bytes are attempted.
-- Then both are refused and the limits listing is unchanged.
-- Test: U (`M0-06`, todo). example looks at: `agent_admin limits` before and after. Assumption to confirm: moving a floor or ceiling is a separate example-only action, recorded in history.
+Source: B: "How do we make sure this gets actively tuned without needing my explicit attention?"
+- Given `template_bytes` with its floor and ceiling.
+- When a write above the ceiling, below the floor, or a fraction is attempted.
+- Then each is refused, the limits are unchanged, and no history row is added.
+- Test: U (`M0-06`, through `setLimit`; #27 has no CLI or tool for limits, so this is store-level only).
 
-#### M0-07 Rows still work as agent definitions
-Source: Design section 2 (rendered files keep `agent_types` and `agent_type` working).
-- Given a template `reviewer` exists.
-- When `agent_types` is listed and an agent is dispatched with `agent_type: reviewer`.
-- Then the definition file exists under the hub's agents folder with a "generated" header, `agent_types` lists it, and the agent starts with the template text.
-- Test: U (`M0-07`, todo). example looks at: the generated file and the `agent_types` listing.
+#### M0-07 Rows work as agent types and as definition files
+Source: Design section 2.
+- Given a template row.
+- When `agent_types` is listed, an agent is dispatched with `agent_type`, and the hub has started.
+- Then the row is listed with source `db:templates/<name>@v<n>`, the agent starts from the template text, and a definition file with a "Generated from the database row" header exists next to the database.
+- Test: U (`M0-07`).
 
-#### M0-08 Every provider gets the same opinions
+#### M0-08 Every provider gets the same opinions, in the same place
 Source: B: "opinion documents go to GPT and Gemini same way they go to claude ... Each provider is treated equaly and all must be equally good and effective."
-- Given an opinion document with core rules and a template `reviewer`.
-- When `reviewer` is dispatched on three different providers.
-- Then each provider's first prompt contains every core rule word for word, and in the same order: opinion, then template, then the task.
-- Test: U with three fake providers (`M0-08`, todo). L on real CLIs: the M0 acceptance test, asking each of Claude (example), Codex and Antigravity to state three of example's rules. Antigravity is not installed on this machine, so that leg is UNVERIFIED until `agy` is. example looks at: the verdict card, which prints the three rules each agent stated side by side.
+- Given core opinion rules and a template.
+- When the template is dispatched on three providers.
+- Then what each provider hears is identical, with opinion first, template second, task last.
+- Test: U with three fake providers (`M0-08`); L on real CLIs: the M0 acceptance test (each states three rules). Antigravity is not installed here, so that leg is UNVERIFIED.
 
 #### M0-09 A situational opinion reaches only templates that carry its tag
 Source: Design section 8; A: "we should also upkeep a basic context to pass to agents that forms my opinion on things and direct agents what to do in different situations".
-- Given a core rule and a security rule tagged `security`.
-- When a template with the tag and one without are dispatched.
+- Given a core rule and a rule tagged `security`.
+- When a tagged and an untagged template are dispatched.
 - Then both get the core rule; only the tagged one gets the security rule.
-- Test: U (`M0-09`, todo). example looks at: the two prompts in the verdict.
+- Test: U (`M0-09`).
 
-#### M0-10 Export is readable and is never read back
+#### M0-10 Export is readable and never read back
 Source: Design section 2.
-- Given a template exists.
-- When example runs export, edits the exported file by hand, and exports again.
-- Then the edit is not in the row, and the second export overwrote it.
-- Test: U (`M0-10`, todo). example looks at: the export folder, and `show` after the hand edit.
+- Given an export, then a hand edit of the exported file.
+- When an agent is dispatched, and export is run again.
+- Then the agent never sees the edit, the row is unchanged, and the second export overwrites the edit.
+- Test: U (`M0-10`).
 
-#### M0-11 Rollback of a hand edit works and edits nothing in place
-Source: Brief ("rollback works"); design section 2 (nothing is updated in place without a history row).
-- Given `reviewer` has versions 1 and 2.
-- When example restores version 1.
-- Then the current text is version 1's text, it is recorded as version 3, and version 2 is still readable.
-- Test: U (`M0-11`, todo). example looks at: `history` showing 1, 2, 3 with the restore reason.
+#### M0-11 A hand edit is undone by putting the old text back
+Source: Brief ("rollback works"); design section 2 (nothing updated in place without a history row).
+- Given versions 1 and 2, then the version 1 text put again with the reason "undo".
+- When the history is read.
+- Then the undo is version 3, the current text equals version 1, and version 2 is still readable from the history.
+- Test: U (`M0-11`). #27 has no `restore` command: re-putting the old text is the rollback. M4's automatic rollback needs a real restore operation that does not exist yet.
 
-#### M0-12 A test hub can be pointed at its own folder
-Source: Brief (separate test hub with its own state); gap found in `src/definitions.ts`, which builds the agents folder from the user's home directory.
-- Given `AGENT_HUB_HOME` points at a scratch folder.
-- When a template is created and exported.
-- Then the definition file and export are under the scratch folder and nothing appears in the real `~/.agent-hub`.
-- Test: U (`M0-12`, todo). example looks at: the green line. This one gates the whole staging plan; see "Env vars and ports".
+#### M0-12 A test hub keeps every row and file out of the live folder
+Source: Brief (separate test hub with its own state).
+- Given a hub started with `AGENT_HUB_SESSIONS_DB` in its own folder.
+- When it renders definition files and an export is run with `--db` on that database.
+- Then both land next to that database and nothing appears under the hub's home `.agent-hub`.
+- Test: U (`M0-12`). In #27 the definition and export folders are always next to the database, so a separate `AGENT_HUB_HOME` is not needed. The CLI uses the live database when `--db` and `AGENT_HUB_SESSIONS_DB` are both missing, and works with the switch off, so every CLI command in staging must pass `--db`.
+
+#### M0-13 The template size limit starts at 8 KB
+Source: B: "starting limits 12kb is this starting size of new templates?"; design section 7 (the live cap starts at 8 KB, 12 KB is the ceiling).
+- Given a fresh install.
+- When the limits are listed.
+- Then `template_bytes` is 8192 with a ceiling of 12288.
+- Test: U (`M0-13`, stays todo). #27 starts it at 12288, which is the ceiling, so tuning could only ever lower it. This is a deviation from the design for example to rule on.
+
+### What PR #27 already satisfies
+
+Checked by reading its diff and running `test/intent-m0.test.mjs` against its build (result in the PR description). Satisfied by design and by its own tests: M0-01, M0-02, M0-03, M0-04, M0-05, M0-06, M0-07, M0-08, M0-09, M0-10, M0-11 (as re-put), M0-12. Not satisfied: M0-13 (8 KB starting cap). Gaps that are not scenarios yet: no restore operation (needed by M4-11), no CLI or tool to change a limit, and `AGENT_HUB_MEMORY` is a plain on/off, so the `shadow` mode staging needs does not exist.
 
 ## M1 Memory tiers
 
@@ -381,7 +462,7 @@ Source: Brief.
 
 #### M4-02 Shadow and dry-run write nothing
 Source: Brief.
-- Given the switch is `shadow`, or the run is `--dry-run`.
+- Given shadow mode is on (`AGENT_HUB_MEMORY_SHADOW=on`), or the run is `--dry-run`.
 - When a full run completes.
 - Then the database file hash, the template and opinion rows, and the definition and export folders are identical to before; only the report is new.
 - Test: U (hash compare) and R. example looks at: the line "rows changed: 0, files changed: 0" in the report.
@@ -662,13 +743,15 @@ The aim is that example can watch the feature do the right thing, or do the wron
 
 ### (a) The feature switch, off by default
 
-One switch, named `AGENT_HUB_LONG_MEMORY`, with three values: `off`, `shadow`, `on`. Unset, empty, or any other value means `off`. It is read in `loadConfig()` in `src/config.ts` and exposed in `agent_status` as `long_memory`, so example can see which mode the hub he is talking to is in.
+The master switch exists in PR #27: `AGENT_HUB_MEMORY` (on, 1 or true is on; unset or anything else is off, so a typo fails closed), or `"memory": true` in `config.json`. When the environment variable is set it wins over the config file, so `AGENT_HUB_MEMORY=off` turns it off even if the file says on. It is read once when the hub starts, so changing it needs a hub restart. It is a plain on/off, so `AGENT_HUB_MEMORY=shadow` would silently mean off. Shadow mode therefore needs a second setting, new in M2: `AGENT_HUB_MEMORY_SHADOW` (same on/off parsing). Recommendation: with the memory switch on, routing and dreaming default to shadow until `AGENT_HUB_MEMORY_SHADOW=off` is set on purpose. `agent_status` should also report both settings, so example can see which mode the hub he is talking to is in.
 
-What off must guarantee (tests M0-01, M0-02, and the `Off means off` scenario of every milestone): no new table is created (the `SessionDb` constructor creates tables on open, so migrations must be behind the switch), no new folder is written, no new port is opened, no new process or scheduled task acts, no model is called by the feature, and every tool behaves as it does today.
+What off must guarantee (tests M0-01, M0-02, and the `Off means off` scenario of every milestone): no new table is created (in #27 the `TemplateStore` is only opened when the switch is on, which M0-01 proves), no new folder is written, no new port is opened, no new process or scheduled task acts, no model is called by the feature, and every tool behaves as it does today.
 
 Landing order matters because the live hub self-updates. With `AGENT_HUB_SELF_UPDATE` unset, `src/self-update.ts` fast-forwards the live checkout to `origin/main` at startup. So anything merged to `main` reaches the live hub on its next restart. Recommendation for example to confirm: milestone work merges into a long-lived integration branch (`feature/long-memory`), not `main`; `main` receives it only at promotion (step e). If example prefers merging each milestone to `main` with the switch off, the `Off means off` tests are what make that safe and they must run in CI on every PR.
 
 ### (b) The test hub "agent-hub-next"
+
+Note: `example\example` already exists on this machine as a git worktree of the live repository (it appears in the live repo's worktree list, detached at the same commit as `main`). That shares git metadata with the live checkout, so replace it with a clone before the first session, or accept the sharing knowingly.
 
 Source: a separate clone, not a worktree of the live repo, so it shares no git metadata, no `node_modules` and no `dist/` with the live one (the live hub's self-update can never swap its build):
 
@@ -686,8 +769,8 @@ Settings the next hub runs with. Names are checked against `src/config.ts` and t
 
 | Variable | Exists? | Next hub value | Why |
 |---|---|---|---|
-| `AGENT_HUB_LONG_MEMORY` | new (config.ts) | `shadow` or `on` per stage | The switch |
-| `AGENT_HUB_HOME` | new (config.ts, and `definitions.ts` line 65) | `C:\Users\example\example` | Root for config, `sessions.db`, `daemon.token`, `agents/`, `export/`, `dreams/`, `shadow/`. Today `definitions.ts` builds the agents folder from `os.homedir()`, so without this the next hub would write generated definitions into the live `~\.agent-hub\agents` and the live hub's `agent_types` would pick them up. Blocker for M0. Test M0-12. |
+| `AGENT_HUB_MEMORY` | yes, in PR #27 (config.ts) | `on` | The master switch; on, 1 or true |
+| `AGENT_HUB_MEMORY_SHADOW` | new (M2) | `on` | Decide and log, do not act, for routing and dreaming |
 | `AGENT_HUB_KILL_FILE` | new | `C:\Users\example\example\KILL` | If the file exists, the feature acts as `off` at the next tool call, wake, or run. The design names a kill-switch file but no variable. |
 | `AGENT_HUB_BACKUP_DIR` | new | `C:\Users\example\example\backups` | The design hard-codes `exampleexample\db`; the next hub must not write there. |
 | `AGENT_HUB_CONFIG` | yes (config.ts:140) | `...\example\config.json` | Default is the live `~\.agent-hub\config.json` |
@@ -713,14 +796,13 @@ Registration in Claude Code, under a different name and on example only. Run wit
 ```
 $env:CLAUDE_CONFIG_DIR = "C:\Users\example\.claude-example"
 claude mcp add agent-hub-next --scope user `
-  -e AGENT_HUB_HOME=C:\Users\example\example `
   -e AGENT_HUB_CONFIG=C:\Users\example\example\config.json `
   -e AGENT_HUB_STATE_DIR=C:\Users\example\example\runs `
   -e AGENT_HUB_SESSIONS_DB=C:\Users\example\example\sessions.db `
   -e AGENT_HUB_DAEMON_TOKEN_FILE=C:\Users\example\example\daemon.token `
   -e AGENT_HUB_DAEMON_PORT=18786 -e AGENT_HUB_EVENTS_PORT=18787 `
   -e AGENT_HUB_SELF_UPDATE=0 -e AGENT_HUB_UPDATE_CHECK=0 `
-  -e AGENT_HUB_LONG_MEMORY=shadow -e AGENT_HUB_CLIENT_CLI=claude-code `
+  -e AGENT_HUB_MEMORY=on -e AGENT_HUB_CLIENT_CLI=claude-code `
   -- node example\example\dist\index.js
 ```
 
@@ -737,7 +819,7 @@ Rule of use: only example sessions example or a builder starts on purpose, in sc
 
 ### (c) Shadow mode for routing and dreaming
 
-`AGENT_HUB_LONG_MEMORY=shadow` means decide and log, do not act.
+`AGENT_HUB_MEMORY_SHADOW=on` (with the memory switch on) means decide and log, do not act.
 
 - Routing (M2): for every `agent_dispatch`, `agent_ask`, `agent_send`, and `agent_route`, the router computes its decision, writes it to `routing_decisions` marked `acted: false`, and the call proceeds exactly as the old code would. The log pairs "what the router would have done" with "what actually happened".
 - Dreaming (M4, M5): the 04:00 task `agent-hub-next-dream` runs the full review but writes proposed changes with state `shadow`; nothing is applied, no limit moves, no definition file changes.
@@ -783,12 +865,12 @@ Promotion steps:
 
 1. Tag the live `main` as `pre-long-memory-<date>` and take a manual online backup of the live `sessions.db` to `exampleexample\db\<date>-pre-promotion.db`.
 2. Merge the milestone into `main` with the switch off. The live hub self-updates on restart. Verify: `agent_status` shows `long_memory: off`, the live table list is unchanged (M0-01), ports and processes are unchanged (M0-02).
-3. Set `AGENT_HUB_LONG_MEMORY=shadow` on the live hub for one day, read the daily report, then `on`.
+3. Set `AGENT_HUB_MEMORY=on` with `AGENT_HUB_MEMORY_SHADOW=on` on the live hub for one day, read the daily report, then turn shadow off.
 4. Promote the next milestone only after the previous has run clean on live for seven days.
 
 Rollback, three levers, rehearsed before promotion:
 
-1. Kill switch, seconds. Create the file named by `AGENT_HUB_KILL_FILE` (or set `AGENT_HUB_LONG_MEMORY=off` and restart the hub). The feature acts as off at the next tool call, wake or run. Verify with M0-02's checks.
+1. Kill switch, seconds. Create the file named by `AGENT_HUB_KILL_FILE` (or set `AGENT_HUB_MEMORY=off` and restart the hub; #27 reads the switch only at startup, so today a restart is required, and the kill file is new work). With the file, the feature acts as off at the next tool call, wake or run. Verify with M0-02's checks.
 2. Version pin, minutes. Set `"selfUpdate": false` in the live `config.json` (or `AGENT_HUB_SELF_UPDATE=0`) so a bad build is not re-pulled, then check out the `pre-long-memory-<date>` tag in the live checkout and rebuild. Never rewrite `main`; undo with a revert PR. The old build must open a database the new one has touched: this is rehearsed by running the tagged build against a copy of the next hub's database (new tables are additive and ignored).
 3. Database restore, minutes, loses at most one day. Stop the daemon, copy the pre-run backup over `sessions.db` and delete its `-wal` and `-shm` files, start, run `PRAGMA integrity_check`, expect `ok`. Rehearsed once on a scratch copy before promotion.
 

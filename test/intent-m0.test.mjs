@@ -1,58 +1,68 @@
-// Intent tests for milestone M0 (rows, templates, opinions, limits, export, agent_admin) of the
-// long-memory design, docs/design/long-memory-agents.md. The plain-words version of every
+// Intent tests for milestone M0 (template, opinion and limit rows with history, behind a switch) of
+// the long-memory design, docs/design/long-memory-agents.md. The plain-words version of every
 // scenario, with where it came from in example's own words, is docs/testing/intent-tests.md; the ids
 // below (M0-01 ...) are the ones used there.
 //
-// Two kinds of test live here:
-//   * Guards that pass today (M0-01, M0-02): with the feature switch off, the hub behaves as it
-//     did before the feature existed. They must stay green for the life of the feature.
-//   * `todo` tests: the M0 builder's PR turns each one green by deleting `todo`. node:test still
-//     runs a todo body and reports it, but a failing todo does not fail `npm test`.
+// Written against the M0 builder's PR #27, which exposes: the switch AGENT_HUB_MEMORY (on, 1 or
+// true; anything else is off) or "memory": true in config.json; the TemplateStore in
+// src/template-store.ts; the `agent-hub` CLI (seed, export, put-template, replace-opinions);
+// and a read-only agent_admin tool (history, diff, show) that exists only with the switch on.
+// Rows and files live next to the database named by AGENT_HUB_SESSIONS_DB.
 //
-// CONTRACT ASSUMPTIONS. The design names `agent_admin` with the actions history, diff, show,
-// export and limits, and the env var below is the switch the staging plan asks for. It does not
-// say how a hand edit is made, so these tests assume `agent_admin({ action: "put", kind, name,
-// ... })` and `action: "restore"`. If the builder picks other names, change the helpers in the
-// section marked CONTRACT and nothing else: the assertions are about behaviour, not field names.
+// Three kinds of test live here:
+//   * Guards (M0-01, M0-02) run today and must stay green for the life of the feature: with the
+//     switch off the hub behaves as it did before the feature existed.
+//   * Tests that need the M0 code (HAS_M0). Before #27 is merged they are `todo`: node:test runs
+//     the body and reports it, but a failure does not fail `npm test`. Once src/template-store.ts
+//     is built they switch themselves to real tests, so no one has to remember to unmark them.
+//   * Tests that stay `todo` because #27 does not satisfy the scenario yet (M0-13).
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { SessionDb } from "../dist/session-db.js";
 import { startHub } from "./fixtures/hub-client.mjs";
 
-/** The master switch. Unset means off. Not in src/config.ts yet: M0 adds it. */
-const SWITCH = "AGENT_HUB_LONG_MEMORY";
+const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+/** True once the M0 code is in this build. */
+const HAS_M0 = fs.existsSync(path.join(repoRoot, "dist", "template-store.js"));
+const needsM0 = { todo: HAS_M0 ? false : "needs the M0 rows (PR #27)" };
 
-/** Tables and folders the feature adds. With the switch off none of them may appear. */
-const NEW_TABLES = [
-  "projects", "templates", "opinions", "limits", "agents", "agent_memory", "agent_sessions", "turns",
-  "routing_decisions", "dream_runs", "changes", "remote_callers",
-];
-const NEW_FOLDERS = ["agents", "export", "dreams", "shadow"];
+const SWITCH = "AGENT_HUB_MEMORY";
+const DB_ENV = "AGENT_HUB_SESSIONS_DB";
+const example = { actor: "example", reason: "intent test", evidence: "intent-m0" };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-intent-m0-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+/** Tables the feature adds. With the switch off none of them may appear. */
+const NEW_TABLES = ["templates", "opinions", "limits", "projects"];
+const hasNewTable = (n) => NEW_TABLES.includes(n) || n.endsWith("_history");
+
+/** Folders to remove once every test in the file is done: hubs close in their own after hooks, which run later than a test's. */
+const toRemove = [];
+after(() => {
+  for (const dir of toRemove) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
+
+function tempDir() {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-intent-m0-")));
+  toRemove.push(dir);
   return dir;
 }
 
 /**
- * Start a hub with the switch set to `mode` (undefined leaves it unset). The hub child copies
- * the environment when it is spawned, so the value is put back as soon as the hub is up and
- * one test cannot leak a setting into the next.
+ * Start a hub with extra environment for the hub child. The child copies the environment when it
+ * is spawned, so the values are put back as soon as it is up and one test cannot leak into the next.
  */
-async function startHubWithSwitch(t, mode, options, extraEnv = {}) {
+async function startHubWith(t, env, options) {
   const saved = new Map();
-  const set = (key, value) => {
-    if (!saved.has(key)) saved.set(key, process.env[key]);
+  for (const [key, value] of Object.entries(env)) {
+    saved.set(key, process.env[key]);
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
-  };
-  set(SWITCH, mode);
-  for (const [key, value] of Object.entries(extraEnv)) set(key, value);
+  }
   try {
     return await startHub(t, options);
   } finally {
@@ -63,229 +73,279 @@ async function startHubWithSwitch(t, mode, options, extraEnv = {}) {
   }
 }
 
-/** Call a tool, turning "no such tool" (thrown by the client) into the same shape as an error. */
-async function tryCall(hub, name, args) {
+const tablesOf = (dbPath) => {
+  if (!fs.existsSync(dbPath)) return [];
+  const db = new DatabaseSync(dbPath);
   try {
-    return await hub.call(name, args);
-  } catch (e) {
-    return { error: String(e?.message ?? e) };
+    return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name);
+  } finally {
+    db.close();
   }
+};
+
+/** A store on `dbPath`, closed at the end of the test (Windows keeps the file locked until then). */
+async function openStore(t, dbPath) {
+  const { TemplateStore } = await import("../dist/template-store.js");
+  const store = new TemplateStore(dbPath);
+  let open = true;
+  const close = () => {
+    if (open) store.close();
+    open = false;
+  };
+  t.after(close);
+  store.closeNow = close;
+  return store;
 }
 
-// ---- CONTRACT: how the tests talk to the M0 builder's tool ---------------------------------
+const reviewer = (extra = {}) => ({
+  name: "reviewer",
+  description: "Reviews a diff",
+  tags: ["pr"],
+  role: "You review diffs and say plainly what breaks.",
+  method: ["Read the whole diff before commenting.", "Name the root cause, not the symptom."],
+  ...extra,
+});
 
-const admin = (hub, args) => hub.call("agent_admin", args);
-const putTemplate = (hub, name, body, extra = {}) =>
-  admin(hub, { action: "put", kind: "template", name, body, reason: "intent test", ...extra });
-const putOpinion = (hub, rule_id, text, tier = "core") =>
-  admin(hub, { action: "put", kind: "opinion", name: rule_id, body: text, tier, reason: "intent test" });
-const everything = (value) => JSON.stringify(value);
+// ---- M0-01 and M0-02: guards that run today -------------------------------------------------
 
-const REVIEWER_V1 = [
-  "Role: you review a diff and say plainly what breaks.",
-  "Method:",
-  "1. Read the whole diff before commenting.",
-  "2. Name the root cause, not the symptom.",
-].join("\n");
+test("M0-01 switch off: the database gains none of the new tables, whatever the switch says", async (t) => {
+  // "shadow" is on purpose: M0 treats every value except on, 1 and true as off, so a staging
+  // value the hub does not know yet fails closed instead of switching the feature on.
+  for (const mode of [undefined, "off", "banana", "shadow"]) {
+    const dir = tempDir(t);
+    const db = path.join(dir, "sessions.db");
+    new SessionDb(db).close(); // a database that already exists, like the live one
+    const hub = await startHubWith(t, { [SWITCH]: mode, [DB_ENV]: db });
+    assert.match((await hub.call("agent_ask", { agent: "a", message: "hello" })).reply, /^heard 1: /);
+    await hub.call("agent_types", {});
+    await hub.close();
 
-// ---- M0-01 and M0-02: guards that pass today ----------------------------------------------
-
-test("M0-01 switch off: the database gains none of the new tables", (t) => {
-  const dir = tempDir(t);
-  const dbPath = path.join(dir, "sessions.db");
-  for (const mode of [undefined, "off", "banana"]) {
-    const before = process.env[SWITCH];
-    if (mode === undefined) delete process.env[SWITCH];
-    else process.env[SWITCH] = mode;
-    try {
-      new SessionDb(dbPath).close();
-    } finally {
-      if (before === undefined) delete process.env[SWITCH];
-      else process.env[SWITCH] = before;
-    }
-    const db = new DatabaseSync(dbPath);
-    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name);
-    db.close();
-    const leaked = tables.filter((n) => NEW_TABLES.includes(n) || n.endsWith("_history"));
+    const leaked = tablesOf(db).filter(hasNewTable);
     assert.deepEqual(leaked, [], `switch ${mode === undefined ? "unset" : `"${mode}"`} created ${leaked.join(", ")}`);
   }
 });
 
-test("M0-02 switch off: a normal hub works, writes none of the new folders, and agent_admin does nothing", async (t) => {
-  for (const mode of [undefined, "off", "banana"]) {
-    const hub = await startHubWithSwitch(t, mode);
-    // The old behaviour is intact: an ordinary ask is answered.
-    const r = await hub.call("agent_ask", { agent: "a", message: "hello" });
-    assert.match(r.reply, /^heard 1: /);
+test("M0-02 switch off: the hub behaves as before, writes no new folders, and agent_admin is not offered", async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "state", "sessions.db");
+  fs.mkdirSync(path.dirname(db), { recursive: true });
+  if (HAS_M0) {
+    // Rows exist, as after `agent-hub seed`; an off hub must not look at them.
+    const store = await openStore(t, db);
+    store.putTemplate(reviewer(), example);
+    store.closeNow();
+  }
+  const hub = await startHubWith(t, { [SWITCH]: undefined, [DB_ENV]: db });
 
-    // agent_admin is either not offered at all or says the feature is off and changes nothing.
-    const put = await tryCall(hub, "agent_admin", { action: "put", kind: "template", name: "reviewer", body: REVIEWER_V1 });
-    assert.ok(put.error || /off/i.test(everything(put)), `agent_admin must refuse while off, got ${everything(put)}`);
-    assert.doesNotMatch(everything(put), /"version"\s*:\s*1/, "no template may be created while off");
+  assert.match((await hub.call("agent_ask", { agent: "a", message: "hello" })).reply, /^heard 1: /);
+  const listed = await hub.call("agent_types", {});
+  assert.deepEqual(listed.definitions, [], "no template row shows up as an agent type");
+  const refused = await hub.call("agent_dispatch", { agent_type: "reviewer", prompt: "go" });
+  assert.match(refused.error, /unknown agent_type "reviewer"/);
+  const admin = await hub.call("agent_admin", { action: "show" }).catch((e) => ({ error: String(e) }));
+  assert.match(admin.error, /not found/i, "agent_admin is not registered while off");
 
-    const home = path.join(hub.home, ".agent-hub");
-    for (const folder of NEW_FOLDERS) {
-      assert.equal(fs.existsSync(path.join(home, folder)), false, `${folder}/ appeared with the switch ${mode ?? "unset"}`);
-    }
-    await hub.close();
+  for (const folder of ["agents", "export"]) {
+    assert.equal(fs.existsSync(path.join(path.dirname(db), folder)), false, `${folder}/ appeared next to the database`);
+    assert.equal(fs.existsSync(path.join(hub.home, ".agent-hub", folder)), false, `${folder}/ appeared in the hub's home`);
   }
 });
 
-// ---- M0-03 onward: the M0 builder turns these green ----------------------------------------
+// ---- M0-03 onward: pass on the M0 build, todo before it -------------------------------------
 
-test("M0-03 a template is a stored row with a version and a first history entry", { todo: "M0 builds templates" }, async (t) => {
-  const hub = await startHubWithSwitch(t, "on");
-  const put = await putTemplate(hub, "reviewer", REVIEWER_V1);
-  assert.equal(put.error, undefined, put.error);
+test("M0-03 a template is a stored row with a version and a first history entry", needsM0, async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "sessions.db");
+  const store = await openStore(t, db);
+  store.putTemplate(reviewer(), { actor: "example", reason: "first draft" });
+  store.closeNow();
 
-  const shown = await admin(hub, { action: "show", kind: "template", name: "reviewer" });
-  assert.match(everything(shown), /Name the root cause/);
-  assert.match(everything(shown), /"version"\s*:\s*1/);
-
-  const history = await admin(hub, { action: "history", kind: "template", name: "reviewer" });
-  assert.equal(history.error, undefined, history.error);
-  assert.match(everything(history), /intent test/, "the history row carries the reason");
+  const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
+  const shown = await hub.call("agent_admin", { action: "show", table: "templates", key: "reviewer" });
+  assert.equal(shown.row.version, 1);
+  assert.match(shown.row.method.join("\n"), /Name the root cause/);
+  const history = await hub.call("agent_admin", { action: "history", table: "templates", key: "reviewer" });
+  assert.deepEqual(history.changes.map((c) => [c.kind, c.actor, c.reason]), [["create", "example", "first draft"]]);
 });
 
-test("M0-04 a hand edit shows in diff with who, when and why, and the old text is kept", { todo: "M0 builds history and diff" }, async (t) => {
-  const hub = await startHubWithSwitch(t, "on");
-  await putTemplate(hub, "reviewer", REVIEWER_V1);
-  await putTemplate(hub, "reviewer", `${REVIEWER_V1}\n3. Say what you did not check.`, { reason: "example added a rule" });
+test("M0-04 a hand edit shows in diff with who, when and why, and the old version stays readable", needsM0, async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "sessions.db");
+  const store = await openStore(t, db);
+  store.putTemplate(reviewer(), { actor: "example", reason: "first draft" });
+  await sleep(25);
+  const beforeEdit = new Date().toISOString();
+  await sleep(25);
+  store.putTemplate(reviewer({ method: [...reviewer().method, "Say what you did not check."] }), { actor: "example", reason: "example added a rule" });
+  store.closeNow();
 
-  const diff = await admin(hub, { action: "diff", kind: "template", name: "reviewer", from: 1, to: 2 });
-  assert.equal(diff.error, undefined, diff.error);
-  assert.match(everything(diff), /Say what you did not check/, "the added line is in the diff");
-  assert.match(everything(diff), /example added a rule/, "the reason is in the diff");
+  const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
+  const diff = await hub.call("agent_admin", { action: "diff", table: "templates", key: "reviewer" });
+  assert.equal(diff.change.actor, "example");
+  assert.equal(diff.change.reason, "example added a rule");
+  assert.ok(diff.change.at, "the change is dated");
+  assert.match(diff.diff, /^\+ 3\. Say what you did not check\.$/m);
 
-  const old = await admin(hub, { action: "show", kind: "template", name: "reviewer", version: 1 });
-  assert.doesNotMatch(everything(old), /did not check/, "version 1 is still exactly what it was");
+  const then = await hub.call("agent_admin", { action: "show", table: "templates", key: "reviewer", at: beforeEdit });
+  assert.equal(then.row.method.length, 2, "as of before the edit the template has its two rules");
 });
 
-test("M0-05 a template over the body limit is refused and the limit is named", { todo: "M0 builds the ceiling" }, async (t) => {
-  const hub = await startHubWithSwitch(t, "on");
-  const tooBig = `${REVIEWER_V1}\n${"3. A rule that goes on. ".repeat(900)}`; // about 20 KB, over the 12 KB ceiling
-  const refused = await putTemplate(hub, "bloated", tooBig);
-  assert.ok(refused.error, "an oversized template must be refused");
-  assert.match(refused.error, /template[_ ]body/i, "the message names the limit");
-  assert.match(refused.error, /12\s?KB|12288|8\s?KB|8192/i, "the message gives the number");
+test("M0-05 a template over the size limit is refused through the CLI, the limit is named, nothing is stored", needsM0, async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "sessions.db");
+  const file = path.join(dir, "big.json");
+  fs.writeFileSync(file, JSON.stringify({ name: "bloated", role: "x".repeat(20000) }));
+  const { run } = await import("../dist/cli.js");
 
-  const shown = await tryCall(hub, "agent_admin", { action: "show", kind: "template", name: "bloated" });
-  assert.ok(shown.error, "nothing was stored");
+  assert.throws(() => run(["put-template", file, "--db", db, "--reason", "intent test"], () => undefined), /template_bytes = \d+/);
+  const store = await openStore(t, db);
+  assert.deepEqual(store.listTemplates(), [], "the refused template left no row");
+  assert.deepEqual(store.history("templates"), [], "and no history");
 });
 
-test("M0-06 a limit cannot be written below its floor or above its ceiling", { todo: "M0 builds limits with floor and ceiling" }, async (t) => {
-  const hub = await startHubWithSwitch(t, "on");
-  const before = await admin(hub, { action: "limits" });
-  assert.match(everything(before), /template_body/, "the starting limits are listed");
+test("M0-06 a limit cannot be written below its floor or above its ceiling", needsM0, async (t) => {
+  const store = await openStore(t, path.join(tempDir(t), "sessions.db"));
+  const before = JSON.stringify(store.listLimits());
+  const limit = store.listLimits().find((l) => l.name === "template_bytes");
+  assert.ok(limit.floor < limit.ceiling, "the limit has a real range");
 
-  const above = await admin(hub, { action: "put", kind: "limit", name: "template_body", body: "13000", reason: "intent test" });
-  assert.ok(above.error, "12 KB is the ceiling, 13000 bytes must be refused");
-  const below = await admin(hub, { action: "put", kind: "limit", name: "template_body", body: "1000", reason: "intent test" });
-  assert.ok(below.error, "4 KB is the floor, 1000 bytes must be refused");
-
-  const after = await admin(hub, { action: "limits" });
-  assert.equal(everything(after), everything(before), "refused writes change nothing");
+  assert.throws(() => store.setLimit("template_bytes", limit.ceiling + 1, example), /must be a whole number from/);
+  assert.throws(() => store.setLimit("template_bytes", limit.floor - 1, example), /must be a whole number from/);
+  assert.throws(() => store.setLimit("template_bytes", 5000.5, example), /whole number/);
+  assert.equal(JSON.stringify(store.listLimits()), before, "refused writes change nothing");
+  assert.equal(store.history("limits", "template_bytes").length, 1, "and leave no history row");
 });
 
-test("M0-07 a template row is rendered as a definition file, which agent_types and agent_type use", { todo: "M0 renders definition files" }, async (t) => {
-  const hub = await startHubWithSwitch(t, "on");
-  await putTemplate(hub, "reviewer", REVIEWER_V1, { tags: ["reviewer"] });
+test("M0-07 rows work as agent types, and are also rendered as definition files next to the database", needsM0, async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "sessions.db");
+  const store = await openStore(t, db);
+  store.putTemplate(reviewer(), example);
+  store.closeNow();
 
-  const file = path.join(hub.home, ".agent-hub", "agents", "reviewer.md");
-  assert.ok(fs.existsSync(file), "the definition file is written from the row");
-  assert.match(fs.readFileSync(file, "utf8"), /generated/i, "the file says it is generated");
+  const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
+  const listed = await hub.call("agent_types", {});
+  assert.deepEqual(listed.definitions.map((d) => [d.name, d.source]), [["reviewer", "db:templates/reviewer@v1"]]);
 
-  const types = await hub.call("agent_types", { cwd: hub.dir });
-  assert.match(everything(types), /reviewer/);
+  const file = path.join(dir, "agents", "reviewer.md");
+  assert.ok(fs.existsSync(file), "the definition file is rendered from the row");
+  assert.match(fs.readFileSync(file, "utf8"), /Generated from the database row/);
 
-  const r = await hub.call("agent_dispatch", { agent_type: "reviewer", cwd: hub.dir, prompt: "review this", wait: true });
-  assert.match(r.reply, /Name the root cause/, "the agent was started from the template text");
+  const r = await hub.call("agent_dispatch", { agent_type: "reviewer", prompt: "review this", wait: true });
+  assert.match(r.reply, /Name the root cause/, "the agent started from the template text");
 });
 
-test("M0-08 every provider receives the same opinion rules, in the same place", { todo: "M0 builds opinions and the renderer" }, async (t) => {
-  const hub = await startHubWithSwitch(t, "on", { providers: { fa: {}, fb: {}, fc: {} } });
-  const rules = [
-    ["core-root-cause", "Push for the root root cause and fix that, not the symptom."],
-    ["core-evidence", "Say what you verified and what you did not."],
-  ];
-  for (const [id, text] of rules) await putOpinion(hub, id, text);
-  await putTemplate(hub, "reviewer", REVIEWER_V1, { tags: ["reviewer"] });
+test("M0-08 every provider gets the same opinions and template, word for word and in the same order", needsM0, async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "sessions.db");
+  const store = await openStore(t, db);
+  store.putOpinion({ rule_id: "core-1", tier: "core", position: 1, text: "Push for the root root cause and fix that, not the symptom." }, example);
+  store.putOpinion({ rule_id: "core-2", tier: "core", position: 2, text: "Say what you verified and what you did not." }, example);
+  store.putTemplate(reviewer(), example);
+  store.closeNow();
 
-  const seen = {};
+  const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db }, { providers: { fa: {}, fb: {}, fc: {} } });
+  const heard = {};
   for (const provider of ["fa", "fb", "fc"]) {
-    await hub.call("agent_dispatch", { provider, agent_type: "reviewer", cwd: hub.dir, prompt: "review this", wait: true });
-    seen[provider] = hub.prompts(provider)[0];
-    assert.ok(seen[provider], `${provider} received a prompt`);
+    const r = await hub.call("agent_dispatch", { agent_type: "reviewer", provider, prompt: "state three rules", wait: true });
+    assert.equal(r.error, undefined, r.error);
+    heard[provider] = r.reply.replace(/^heard 1: /, "");
   }
-  const textOf = (p) => (typeof p === "string" ? p : everything(p));
-  for (const provider of Object.keys(seen)) {
-    const text = textOf(seen[provider]);
-    for (const [, rule] of rules) assert.ok(text.includes(rule), `${provider} is missing: ${rule}`);
-    // Order: opinion first, then the template, then the task.
+  for (const [provider, text] of Object.entries(heard)) {
     const at = (s) => text.indexOf(s);
-    assert.ok(at(rules[0][1]) < at("Name the root cause"), `${provider}: opinion must come before the template`);
-    assert.ok(at("Name the root cause") < at("review this"), `${provider}: template must come before the task`);
+    assert.ok(at("Push for the root root cause") >= 0 && at("Say what you verified") >= 0, `${provider} is missing a core rule`);
+    assert.ok(at("Push for the root root cause") < at("You are working from the template"), `${provider}: opinion must come before the template`);
+    assert.ok(at("You are working from the template") < at("state three rules"), `${provider}: template must come before the task`);
   }
+  assert.equal(heard.fb, heard.fa, "provider fb got different text from fa");
+  assert.equal(heard.fc, heard.fa, "provider fc got different text from fa");
 });
 
-test("M0-09 a situational opinion reaches an agent only when its template carries the tag", { todo: "M0 builds opinion tiers" }, async (t) => {
-  const hub = await startHubWithSwitch(t, "on");
-  await putOpinion(hub, "core-1", "Always say what you did not check.");
-  await putOpinion(hub, "sec-1", "Treat any token in a log as already leaked.", "security");
-  await putTemplate(hub, "plain", REVIEWER_V1, { tags: ["reviewer"] });
-  await putTemplate(hub, "sec", REVIEWER_V1, { tags: ["reviewer", "security"] });
+test("M0-09 a situational opinion reaches an agent only when its template carries the tag", needsM0, async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "sessions.db");
+  const store = await openStore(t, db);
+  store.putOpinion({ rule_id: "core-1", tier: "core", text: "Always say what you did not check." }, example);
+  store.putOpinion({ rule_id: "sec-1", tier: "situational", tag: "security", text: "Treat any token in a log as already leaked." }, example);
+  store.putTemplate(reviewer({ name: "plain", tags: ["pr"] }), example);
+  store.putTemplate(reviewer({ name: "sec", tags: ["pr", "security"] }), example);
+  store.closeNow();
 
-  const plain = await hub.call("agent_dispatch", { agent_type: "plain", cwd: hub.dir, prompt: "go", wait: true });
-  const sec = await hub.call("agent_dispatch", { agent_type: "sec", cwd: hub.dir, prompt: "go", wait: true });
+  const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
+  const plain = await hub.call("agent_dispatch", { agent_type: "plain", prompt: "go", wait: true });
+  const sec = await hub.call("agent_dispatch", { agent_type: "sec", prompt: "go", wait: true });
   assert.match(plain.reply, /did not check/, "the core tier reaches everyone");
   assert.doesNotMatch(plain.reply, /already leaked/, "the security rule stays out of an untagged template");
   assert.match(sec.reply, /already leaked/, "the tagged template gets it");
 });
 
-test("M0-10 export writes readable files from the rows and never reads them back", { todo: "M0 builds export" }, async (t) => {
-  const hub = await startHubWithSwitch(t, "on");
-  await putTemplate(hub, "reviewer", REVIEWER_V1);
-  const exported = await admin(hub, { action: "export" });
-  assert.equal(exported.error, undefined, exported.error);
+test("M0-10 export writes readable files from the rows and never reads them back", needsM0, async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "sessions.db");
+  const store = await openStore(t, db);
+  store.putTemplate(reviewer(), example);
+  store.closeNow();
+  const { run } = await import("../dist/cli.js");
+  run(["export", "--db", db], () => undefined);
 
-  const dir = path.join(hub.home, ".agent-hub", "export");
-  const files = fs.readdirSync(dir, { recursive: true }).map(String);
-  const file = files.find((f) => /reviewer.*\.md$/.test(f));
-  assert.ok(file, `an exported file for the template, saw: ${files.join(", ")}`);
+  const file = path.join(dir, "export", "templates", "reviewer.md");
+  assert.match(fs.readFileSync(file, "utf8"), /Name the root cause/);
+  fs.appendFileSync(file, "\n3. A rule typed into the export.\n");
 
-  // Edit the export, export again: the row is unchanged and the edit is overwritten.
-  fs.appendFileSync(path.join(dir, file), "\n3. A rule typed into the export.\n");
-  await admin(hub, { action: "export" });
-  const shown = await admin(hub, { action: "show", kind: "template", name: "reviewer" });
-  assert.doesNotMatch(everything(shown), /typed into the export/);
-  assert.doesNotMatch(fs.readFileSync(path.join(dir, file), "utf8"), /typed into the export/);
+  const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
+  const r = await hub.call("agent_dispatch", { agent_type: "reviewer", prompt: "go", wait: true });
+  assert.doesNotMatch(r.reply, /typed into the export/, "an agent never sees an edit made to the export");
+  const shown = await hub.call("agent_admin", { action: "show", table: "templates", key: "reviewer" });
+  assert.doesNotMatch(JSON.stringify(shown), /typed into the export/, "the row is unchanged");
+  await hub.close();
+
+  run(["export", "--db", db], () => undefined);
+  assert.doesNotMatch(fs.readFileSync(file, "utf8"), /typed into the export/, "the next export overwrote the edit");
 });
 
-test("M0-11 restoring an old version adds a new history entry and edits nothing in place", { todo: "M0 builds restore from history" }, async (t) => {
-  const hub = await startHubWithSwitch(t, "on");
-  await putTemplate(hub, "reviewer", REVIEWER_V1);
-  await putTemplate(hub, "reviewer", `${REVIEWER_V1}\n3. A rule example later dislikes.`);
+test("M0-11 a hand edit is undone by putting the old text back: a new version, nothing edited in place", needsM0, async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "sessions.db");
+  const store = await openStore(t, db);
+  store.putTemplate(reviewer(), { actor: "example", reason: "first draft" });
+  store.putTemplate(reviewer({ method: [...reviewer().method, "A rule example later dislikes."] }), { actor: "example", reason: "try a rule" });
+  store.putTemplate(reviewer(), { actor: "example", reason: "undo" });
+  store.closeNow();
 
-  const restored = await admin(hub, { action: "restore", kind: "template", name: "reviewer", version: 1, reason: "undo" });
-  assert.equal(restored.error, undefined, restored.error);
-
-  const now = await admin(hub, { action: "show", kind: "template", name: "reviewer" });
-  assert.doesNotMatch(everything(now), /later dislikes/, "the current text is version 1's text again");
-  assert.match(everything(now), /"version"\s*:\s*3/, "the restore is version 3, not an overwrite of version 2");
-
-  const bad = await admin(hub, { action: "show", kind: "template", name: "reviewer", version: 2 });
-  assert.match(everything(bad), /later dislikes/, "version 2 is still readable");
+  const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
+  const now = await hub.call("agent_admin", { action: "show", table: "templates", key: "reviewer" });
+  assert.equal(now.row.version, 3, "the undo is version 3, not an overwrite of version 2");
+  assert.doesNotMatch(now.row.method.join("\n"), /later dislikes/);
+  const history = await hub.call("agent_admin", { action: "history", table: "templates", key: "reviewer" });
+  assert.deepEqual(history.changes.map((c) => c.reason), ["undo", "try a rule", "first draft"]);
+  const version2 = history.changes[0].prior;
+  assert.match(version2.method.join("\n"), /later dislikes/, "version 2 is still readable from the history");
 });
 
-test("M0-12 AGENT_HUB_HOME moves every long-memory file, so a test hub never writes the live folder", { todo: "M0 adds AGENT_HUB_HOME" }, async (t) => {
-  const alt = path.join(tempDir(t), "hub-home");
-  const hub = await startHubWithSwitch(t, "on", undefined, { AGENT_HUB_HOME: alt });
-  await putTemplate(hub, "reviewer", REVIEWER_V1);
-  await admin(hub, { action: "export" });
+test("M0-12 a hub pointed at its own database keeps every row and file out of the live folder", needsM0, async (t) => {
+  const dir = tempDir(t);
+  const db = path.join(dir, "next", "sessions.db");
+  fs.mkdirSync(path.dirname(db), { recursive: true });
+  const store = await openStore(t, db);
+  store.putTemplate(reviewer(), example);
+  store.closeNow();
+  const { run } = await import("../dist/cli.js");
 
-  assert.ok(fs.existsSync(path.join(alt, "agents", "reviewer.md")), "the definition file is under AGENT_HUB_HOME");
-  assert.ok(fs.existsSync(path.join(alt, "export")), "the export is under AGENT_HUB_HOME");
-  for (const folder of NEW_FOLDERS) {
-    assert.equal(fs.existsSync(path.join(hub.home, ".agent-hub", folder)), false, `${folder}/ leaked into the real home`);
+  const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
+  await hub.call("agent_types", {});
+  run(["export", "--db", db], () => undefined);
+
+  assert.ok(fs.existsSync(path.join(path.dirname(db), "agents", "reviewer.md")), "definition file next to the database");
+  assert.ok(fs.existsSync(path.join(path.dirname(db), "export", "templates", "reviewer.md")), "export next to the database");
+  for (const leaked of ["agents", "export", "sessions.db"]) {
+    assert.equal(fs.existsSync(path.join(hub.home, ".agent-hub", leaked)), false, `${leaked} leaked into the hub's own home`);
   }
+});
+
+test("M0-13 the template size limit starts at 8 KB with a 12 KB ceiling", { todo: "PR #27 starts template_bytes at 12288, which is the ceiling; the design says the live cap starts at 8 KB" }, async (t) => {
+  if (!HAS_M0) assert.fail("needs the M0 rows (PR #27)");
+  const store = await openStore(t, path.join(tempDir(t), "sessions.db"));
+  const limit = store.listLimits().find((l) => l.name === "template_bytes");
+  assert.equal(limit.value, 8192, "a new install's live cap");
+  assert.equal(limit.ceiling, 12288, "the ceiling example asked about");
 });
