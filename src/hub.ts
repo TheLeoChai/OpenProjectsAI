@@ -908,6 +908,13 @@ server.registerTool(
               .enum(["question", "progress", "result", "blocker"])
               .optional()
               .describe("With `to`: what the message is. Default question (reply when reply_to is set)."),
+            msg_id: z
+              .string()
+              .min(8)
+              .optional()
+              .describe(
+                "With `to`: this send's idempotency key. Made for you if omitted and returned in the result. If a send ends 'unknown, msg_id X', send again with that id: it is stored once.",
+              ),
           }
         : {}),
       message: z.string().min(1).optional().describe("Or message_file."),
@@ -944,6 +951,7 @@ server.registerTool(
       reply_to?: string;
       notify_on?: readonly (typeof SEND_NOTIFY)[number][];
       kind?: "question" | "progress" | "result" | "blocker";
+      msg_id?: string;
     };
     if (args.to !== undefined) {
       if (args.agent_id !== undefined) return fail("pass either agent_id (an agent this hub started) or to (any registered agent), not both");
@@ -959,6 +967,7 @@ server.registerTool(
             kind: args.kind,
             replyTo: args.reply_to,
             notifyOn: args.notify_on,
+            msgId: args.msg_id,
           }),
         );
       } catch (e) {

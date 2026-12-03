@@ -37,11 +37,6 @@ const LEGAL: Record<LiveState, readonly DeliveryOpName[]> = {
   cloud: ["cloud_push"],
 };
 
-function chainOf(m: SessionMessage): Chain | undefined {
-  const c = m.metadata?.chain as Chain | undefined;
-  return c && typeof c.id === "string" && Number.isFinite(c.hops) ? c : undefined;
-}
-
 /** The sender of notices the daemon writes itself. */
 export const DAEMON_SENDER = "agent-hub";
 
@@ -73,11 +68,13 @@ export interface EngineOptions {
   /**
    * Hops a causal chain may take (every message or notice caused by a notice or a reply is one hop deeper
    * than what caused it). The message that would be hop `maxChainHops` is not delivered and the chain's
-   * originator is told once. Default 12.
+   * originator is told once. Default 8.
    */
   maxChainHops?: number;
-  /** Real messages (not notices) from one session to another: at most `max` per `windowMs`. Default 20 per minute. */
-  pairRate?: { max: number; windowMs: number };
+  /** Messages and notices one chain may hold in all, however many branches it has. Default 24. */
+  maxChainMessages?: number;
+  /** Real messages (not notices) from one session to another: at most `max` per `windowMs`, and `hourly` an hour. Default 6 a minute, 60 an hour. */
+  pairRate?: { max: number; windowMs: number; hourly?: number };
   /** Bounds on stored messages and subscriptions. Defaults: 14 days, 20000 rows, 7 days for a recipient that never registers. */
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
   retry?: Partial<RetryPolicy>;
@@ -172,7 +169,28 @@ export class DeliveryEngine {
   // ---------------------------------------------------------------- chains and rates
 
   get maxHops(): number {
-    return this.opts.maxChainHops ?? 12;
+    return this.opts.maxChainHops ?? 8;
+  }
+
+  get maxMessages(): number {
+    return this.opts.maxChainMessages ?? 24;
+  }
+
+  /**
+   * Whether `chain` may carry one more message or notice: null if so, else the reason it may not. The first
+   * refusal stops the chain for good (its originator is told once); a stopped chain stays stopped.
+   */
+  chainRefusal(chain: Chain): string | null {
+    const db = this.opts.db;
+    let why: "hops" | "budget" | null = null;
+    if (db.isChainStopped(chain.id)) return `this chain of messages was already stopped (limit: ${this.maxHops} hops, ${this.maxMessages} messages)`;
+    if (chain.hops >= this.maxHops) why = "hops";
+    else if (db.chainMessageCount(chain.id) >= this.maxMessages) why = "budget";
+    if (!why) return null;
+    this.stopChain({ ...chain }, why);
+    return why === "hops"
+      ? `this chain of messages reached its limit of ${this.maxHops} hops and was stopped`
+      : `this chain of messages reached its budget of ${this.maxMessages} messages and notices and was stopped`;
   }
 
   /** The chain a message written now by `senderId` is part of: its cause one hop deeper, or a fresh chain. */
@@ -183,11 +201,12 @@ export class DeliveryEngine {
 
   /** Whether another real message from `from` to `to` fits the pair's rate; counts it when it does. */
   pairAllowed(from: string, to: string): boolean {
-    const rate = this.opts.pairRate ?? { max: 20, windowMs: 60_000 };
-    const key = `${from} ${to}`;
+    const rate = this.opts.pairRate ?? { max: 6, windowMs: 60_000 };
+    const hourly = rate.hourly ?? (this.opts.pairRate ? Infinity : 60);
+    const key = `${from}|${to}`;
     const now = Date.now();
-    const recent = (this.pairLog.get(key) ?? []).filter((t) => now - t < rate.windowMs);
-    if (recent.length >= rate.max) {
+    const recent = (this.pairLog.get(key) ?? []).filter((t) => now - t < 3_600_000);
+    if (recent.filter((t) => now - t < rate.windowMs).length >= rate.max || recent.length >= hourly) {
       this.pairLog.set(key, recent);
       return false;
     }
@@ -198,10 +217,10 @@ export class DeliveryEngine {
   }
 
   /** The chain reached its cap: nothing more is delivered on it, and its originator hears so, once. */
-  stopChain(chain: Chain): boolean {
+  stopChain(chain: Chain, why: "hops" | "budget" = "hops"): boolean {
     const db = this.opts.db;
     if (!db.markChainStopped(chain.id, chain.origin)) return false;
-    this.log(`chain ${chain.id} stopped at ${chain.hops} hops (origin ${chain.origin})`);
+    this.log(`chain ${chain.id} stopped at ${chain.hops} hops (${why}; origin ${chain.origin})`);
     if (db.getSession(chain.origin)) {
       db.enqueueIdempotent({
         msg_id: `chainlimit:${chain.id}`,
@@ -209,7 +228,7 @@ export class DeliveryEngine {
         to_session_id: chain.origin,
         kind: "blocker",
         body:
-          `A chain of messages you started (id ${chain.id}) reached the limit of ${this.maxHops} hops and was stopped: ` +
+          `A chain of messages you started (id ${chain.id}) reached its ${why === "hops" ? `limit of ${this.maxHops} hops` : `budget of ${this.maxMessages} messages and notices`} and was stopped: ` +
           "no more of its messages or notices are delivered. This is how a loop between agents ends. " +
           "If the work is not finished, ask a person, or start a new conversation from a turn nobody's message caused.",
         metadata: { system: true, notice: "chain_limit", chain_id: chain.id },
@@ -352,22 +371,33 @@ export class DeliveryEngine {
     let n = 0;
     const rate = this.opts.noticeRate ?? { max: 10, windowMs: 60_000 };
     const watched = this.opts.db.getChain(session.session_id);
+    // One event is one chain for all its subscribers, so a turn nobody's message caused cannot start a chain
+    // (and a budget) per watcher. Its originator is the session whose turn it was.
+    const fresh: Chain = { id: randomUUID(), hops: 0, origin: session.session_id };
     for (const sub of this.opts.db.activeSubscriptions(session.session_id, event)) {
       // A notice caused by a turn that was itself caused by a message or notice is one hop deeper.
-      const chain: Chain = watched
-        ? { id: watched.id, hops: watched.hops + 1, origin: watched.origin }
-        : { id: randomUUID(), hops: 0, origin: sub.subscriber_session_id };
-      if (chain.hops >= this.maxHops) {
-        this.stopChain(chain);
-        continue;
-      }
+      const chain: Chain = watched ? { id: watched.id, hops: watched.hops + 1, origin: watched.origin } : fresh;
+      if (this.chainRefusal(chain)) continue;
       // Safety net behind the turn-cause rule: however a loop forms, one subscription can only
       // produce so many notices a minute.
       const now = Date.now();
       const recent = (this.noticeLog.get(sub.sub_id) ?? []).filter((t) => now - t < rate.windowMs);
       if (recent.length >= rate.max) {
-        this.log(`subscription ${sub.sub_id}: ${rate.max} notices in ${rate.windowMs} ms, dropping this one`);
+        this.log(`subscription ${sub.sub_id}: ${rate.max} notices in ${rate.windowMs} ms, suppressing this one`);
         this.noticeLog.set(sub.sub_id, recent);
+        // Never silent: the subscriber is told once per window that more are being held back.
+        const windowStart = Math.floor(now / rate.windowMs);
+        const told = this.opts.db.enqueueIdempotent({
+          msg_id: `suppressed:${sub.sub_id}:${windowStart}`,
+          from_session_id: DAEMON_SENDER,
+          to_session_id: sub.subscriber_session_id,
+          kind: "progress",
+          body:
+            `Notices about ${session.name ?? session.session_id} are coming faster than ${rate.max} a minute, so the rest of this minute's are not sent. ` +
+            "Ask it directly (agent_status, agent_transcript) for its state.",
+          metadata: { system: true, notice: "suppressed", session_id: session.session_id },
+        });
+        if (told.created) this.onLivenessChange(sub.subscriber_session_id, false);
         continue;
       }
       recent.push(now);
@@ -537,8 +567,8 @@ export class DeliveryEngine {
       to_session_id: m.from_session_id,
       kind: event === "failed" ? "blocker" : "progress",
       body: text,
+      // A delivery receipt carries no chain: it is not new work, so it must not deepen the sender's own chain.
       metadata: { system: true, notice: event, about_msg_id: m.msg_id },
-      ...(chainOf(m) ? { chain: { ...chainOf(m)!, hops: chainOf(m)!.hops + 1 } } : {}),
     });
     this.onLivenessChange(m.from_session_id, false);
   }

@@ -93,10 +93,17 @@ export interface SessionDaemonOptions {
   leaseMs?: number;
   statusTtlMs?: number;
   noticeRate?: { max: number; windowMs: number };
-  /** Hops a chain of messages caused by notices or replies may take before it is stopped. Default 12. */
+  /** Hops a chain of messages caused by notices or replies may take before it is stopped. Default 8. */
   maxChainHops?: number;
-  /** Real messages from one session to another per window. Default 20 a minute. */
-  pairRate?: { max: number; windowMs: number };
+  /** Messages and notices one chain may hold in all. Default 24. */
+  maxChainMessages?: number;
+  /** Real messages from one session to another per window, and per hour. Default 6 a minute, 60 an hour. */
+  pairRate?: { max: number; windowMs: number; hourly?: number };
+  /**
+   * Hosts or origins a session credential may point a channel URL at, besides the origins an admin
+   * registered a channel for (the hub's own inbox). Default none.
+   */
+  webhookAllow?: string[];
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
 }
 
@@ -146,6 +153,7 @@ export class SessionDaemon {
     this.host = opts.host ?? "127.0.0.1";
     this.token = opts.token;
     this.comms = opts.comms === true;
+    this.webhookAllow = new Set(opts.webhookAllow ?? []);
     this.db = new SessionDb(opts.dbPath);
     if (this.comms) {
       const stateDir = opts.stateDir ?? path.dirname(opts.dbPath);
@@ -164,6 +172,7 @@ export class SessionDaemon {
         statusTtlMs: opts.statusTtlMs,
         noticeRate: opts.noticeRate,
         maxChainHops: opts.maxChainHops,
+        maxChainMessages: opts.maxChainMessages,
         pairRate: opts.pairRate,
         retention: opts.retention,
         log: (m) => console.error(`[session-daemon] ${m}`),
@@ -264,6 +273,33 @@ export class SessionDaemon {
   }
 
   private readonly callers = new WeakMap<http.IncomingMessage, Caller>();
+  private readonly webhookAllow: Set<string>;
+
+  /**
+   * Whether a channel endpoint's URL may be set by this caller. The daemon POSTs to it, so a session credential
+   * (an agent) may only use an origin an admin already registered a channel for (the hub's inbox) or one the
+   * admin allowlisted; any other URL would let an agent make the daemon call a service of its choosing.
+   */
+  private urlChannelDenied(caller: Caller, endpoint: Record<string, unknown> | null | undefined): string | null {
+    const raw = endpoint?.url;
+    if (raw === undefined || raw === null) return null;
+    let origin: string;
+    let host: string;
+    try {
+      const u = new URL(String(raw));
+      if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("scheme");
+      origin = u.origin;
+      host = u.hostname;
+    } catch {
+      return "channel_endpoint.url must be an http or https URL";
+    }
+    if (caller.admin) {
+      this.db.trustOrigin(origin);
+      return null;
+    }
+    if (this.db.isTrustedOrigin(origin) || this.webhookAllow.has(origin) || this.webhookAllow.has(host)) return null;
+    return `a session credential may not point a channel at ${origin}: only the hub's own inbox or an origin the daemon's webhookAllow lists`;
+  }
 
   /** The daemon token is admin. With the contract on a session's own secret is accepted too, scoped to that session. */
   private callerOf(req: http.IncomingMessage): Caller | null {
@@ -568,11 +604,11 @@ export class SessionDaemon {
         }
       }
       chain = engine.chainForSend(body.from_session_id);
-      if (chain.hops >= engine.maxHops) {
-        engine.stopChain(chain);
+      const refusal = engine.chainRefusal(chain);
+      if (refusal) {
         return this.sendJson(res, 429, {
           error:
-            `this chain of messages reached its limit of ${engine.maxHops} hops and was stopped. Nothing was sent. ` +
+            `${refusal}. Nothing was sent. ` +
             "The session that started it has been told. Do not keep replying in this chain; ask a person, or start again from a turn nobody's message caused.",
           chain_id: chain.id,
         });
@@ -607,12 +643,29 @@ export class SessionDaemon {
       this.broadcast(to.id, { type: "session_message", message: msg });
     }
 
-    const latest = (await engine.submit(msg.msg_id)) ?? msg;
-    const attempt = engine.takeResult(msg.msg_id);
+    // wait_ms: answer once the message is stored, or after at most that long if delivery is still going on.
+    // Without it the answer waits for the delivery, which can be a slow wake (seconds to a minute).
+    const waitMs = typeof (body as unknown as { wait_ms?: unknown }).wait_ms === "number" ? Math.max(0, (body as unknown as { wait_ms: number }).wait_ms) : null;
+    const delivering = engine.submit(msg.msg_id);
+    let pending = false;
+    if (waitMs === null) await delivering;
+    else {
+      delivering.catch(() => undefined);
+      let timer: NodeJS.Timeout | undefined;
+      const settled = await Promise.race([
+        delivering.then(() => true),
+        new Promise<boolean>((r) => (timer = setTimeout(() => r(false), waitMs))),
+      ]);
+      clearTimeout(timer);
+      pending = !settled;
+    }
+    const latest = this.db.getMessage(msg.msg_id) ?? msg;
+    const attempt = pending ? undefined : engine.takeResult(msg.msg_id);
     return this.sendJson(res, 200, {
       message: latest,
       delivered: latest.delivery_status === "delivered" || latest.delivery_status === "acked",
-      detail: latest.delivery_detail ?? attempt?.detail ?? "queued in inbox",
+      detail: latest.delivery_detail ?? attempt?.detail ?? (pending ? "stored; delivery in progress" : "queued in inbox"),
+      ...(pending ? { pending: true } : {}),
       duplicate: !enqueued.created,
       rung: attempt?.rung ?? null,
       state: attempt?.state ?? null,
@@ -677,13 +730,28 @@ export class SessionDaemon {
       failed: `Agent ${who} failed${str("error") ? `: ${str("error")}` : ""}.`,
       waiting_input: `Agent ${who} is waiting for input.`,
     };
+    // Requests for input within one turn are one notice, then one summary with the count when the turn ends:
+    // a turn with fifteen permission prompts is not fifteen paid turns for its watcher, and none is lost.
+    let waitingSummary = 0;
+    if (event === "turn_start") this.db.takeWaiting(updated.session_id);
+    let coalesced = 0;
+    if (event === "waiting_input") coalesced = this.db.bumpWaiting(updated.session_id);
+    const waitedTimes = event === "turn_end" || event === "completed" || event === "failed" ? this.db.takeWaiting(updated.session_id) : 0;
+    if (waitedTimes > 1) {
+      waitingSummary = engine.fanout(
+        updated,
+        "waiting_input",
+        `Agent ${who} asked for input ${waitedTimes} times during that turn. You were told when the first request was made.`,
+        `wait-summary:${str("event_id") ?? Date.now()}`,
+      );
+    }
     // A turn that only notices caused does not notify anyone in turn: that is what stops two sessions
     // that watch each other from echoing forever. A turn a peer's message or a human caused does.
     const turnLevel = event === "turn_end" || event === "completed" || event === "failed";
     const noticeCaused = turnLevel && session.turn_cause === "notice";
     if (turnLevel) this.db.setTurnCause(updated.session_id, null);
     let notified = 0;
-    if (text[event] && !noticeCaused) {
+    if (text[event] && !noticeCaused && !(event === "waiting_input" && coalesced > 1)) {
       notified = engine.fanout(updated, event as NotifyEvent, preview ? `${text[event]}\n\nLast message:\n${preview}` : text[event], str("event_id") ?? undefined);
     }
     // What caused this turn is over with it; the next turn is caused by whatever is delivered next.
@@ -694,7 +762,8 @@ export class SessionDaemon {
       ok: true,
       session_id: updated.session_id,
       status: updated.status,
-      notified,
+      notified: notified + waitingSummary,
+      ...(coalesced > 1 ? { coalesced: `request ${coalesced} for input this turn: counted in one summary when the turn ends` } : {}),
       ...(noticeCaused ? { suppressed: "the turn was caused only by notices" } : {}),
     });
   }
@@ -906,6 +975,15 @@ export class SessionDaemon {
           if (body.secret !== undefined && (typeof body.secret !== "string" || body.secret.length < 16)) {
             return this.sendJson(res, 400, { error: "secret must be a string of at least 16 characters" });
           }
+          if (!caller.admin) {
+            // A name stays with the session that held it until an admin releases it (PATCH name: null).
+            const held = body.name ? this.db.nameHeldByOther(body.name, body.session_id ?? "", true) : null;
+            if (held) {
+              return this.sendJson(res, 409, {
+                error: `the name "${body.name}" belongs to a stopped session; only the daemon's admin can hand it to another session (release it first)`,
+              });
+            }
+          }
           // A session credential registers itself again, or a child of itself; the daemon token registers anyone.
           if (!caller.admin) {
             const own = body.session_id === caller.session_id;
@@ -914,6 +992,8 @@ export class SessionDaemon {
               return this.sendJson(res, 403, { error: `this credential belongs to session ${caller.session_id}; it can register itself or its children` });
             }
           }
+          const urlDenied = this.urlChannelDenied(caller, body.channel_endpoint);
+          if (urlDenied) return this.sendJson(res, 403, { error: urlDenied });
         }
         let nameRequested: string | undefined;
         if (this.comms && body.name) {
@@ -973,6 +1053,14 @@ export class SessionDaemon {
         }
         if (method === "PATCH") {
           const patch = (await this.readJson(req)) as UpdateSessionPatch;
+          const patchCaller = this.callers.get(req) ?? ADMIN;
+          if (this.comms) {
+            if (!patchCaller.admin && patch.name && this.db.nameHeldByOther(patch.name, id, false)) {
+              return this.sendJson(res, 409, { error: `the name "${patch.name}" belongs to another session` });
+            }
+            const urlDenied = this.urlChannelDenied(patchCaller, patch.channel_endpoint);
+            if (urlDenied) return this.sendJson(res, 403, { error: urlDenied });
+          }
           const before = this.db.getSession(id)?.status;
           const updated = this.db.updateSession(id, patch);
           if (!updated) return this.sendJson(res, 404, { error: "session not found" });
@@ -1079,7 +1167,7 @@ export async function ensureDaemon(opts: EnsureDaemonOptions): Promise<SessionCl
   const client = new SessionClient(url, token);
 
   try {
-    await client.health();
+    await client.health(2000);
     return client;
   } catch {
     // Not running yet — spawn detached daemon process.
@@ -1104,7 +1192,7 @@ export async function ensureDaemon(opts: EnsureDaemonOptions): Promise<SessionCl
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 100));
     try {
-      await client.health();
+      await client.health(2000);
       return client;
     } catch {
       // Keep waiting until daemon binds.

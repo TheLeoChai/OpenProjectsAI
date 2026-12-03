@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AgentRun } from "./agent-run.js";
 import { DaemonError, type SessionClient } from "./session-client.js";
@@ -40,8 +40,14 @@ const FALLBACK_OFF =
   "agent-to-agent messaging needs the communication contract: start the daemon and the hub with AGENT_HUB_COMMS=1.";
 
 /** Throws a short, actionable error when the daemon is unreachable or runs without the contract. */
+/** A daemon that answered once with the contract on is not asked again for a while: a busy daemon is not an absent one. */
+const commsSeen = new WeakMap<SessionClient, number>();
+const COMMS_RECHECK_MS = 60_000;
+
 export async function requireComms(client: SessionClient | null): Promise<SessionClient> {
   if (!client) throw new Error("no session daemon: agent messaging needs it (is AGENT_HUB_DAEMON_PORT 0?)");
+  const seen = commsSeen.get(client);
+  if (seen !== undefined && Date.now() - seen < COMMS_RECHECK_MS) return client;
   let health: { comms?: boolean };
   try {
     health = await client.health();
@@ -49,6 +55,7 @@ export async function requireComms(client: SessionClient | null): Promise<Sessio
     throw new Error(`session daemon unreachable: ${e instanceof Error ? e.message : String(e)}`);
   }
   if (!health.comms) throw new Error(FALLBACK_OFF);
+  commsSeen.set(client, Date.now());
   return client;
 }
 
@@ -120,6 +127,13 @@ export interface SendByNameArgs {
   /** msg_id of the message this answers; makes it a reply and wakes whoever waits on that message. */
   replyTo?: string;
   /**
+   * This send's idempotency key. Made here when the caller has none, and reused on the one internal retry. Send again with
+   * the same id after an "unknown" outcome: the daemon returns the stored message instead of storing a second.
+   */
+  msgId?: string;
+  /** How long the daemon may spend delivering before it answers (default 1000 ms). 0 answers as soon as the message is stored. */
+  waitMs?: number;
+  /**
    * `turn_end`, `done`, `failure`: which of the recipient's events come back to the sender. Omitted = turn_end and
    * failure. Not the daemon's default, which also sends a "delivered" notice: to an agent every notice is a paid turn.
    */
@@ -153,20 +167,23 @@ export async function sendByName(client: SessionClient, a: SendByNameArgs): Prom
     body: a.message,
     ...(a.replyTo ? { reply_to_msg_id: a.replyTo } : {}),
     notify: events.includes("failed") ? ["failed"] : [],
-  });
+    msg_id: a.msgId ?? randomUUID(),
+  }, { idempotent: true, waitMs: a.waitMs ?? 1000 });
   return {
     ok: true,
     msg_id: sent.message.msg_id,
     to: { session_id: target.session_id, name: target.name, provider: providerKey(target), account: target.account },
     delivered: sent.delivered,
+    ...(sent.duplicate ? { duplicate: true } : {}),
     how: { rung: sent.rung ?? null, state: sent.state ?? null, mode_used: sent.mode_used ?? null, detail: sent.detail },
     notify_on: events,
     ...(sent.delivered
       ? {}
       : {
-          note:
-            "Not delivered yet. It is stored and is delivered when the recipient can take it (a turn end, a registration), " +
-            "not by polling. `agent_status` shows why it waits.",
+          note: sent.pending
+            ? "Stored. Delivery is still in progress (a slow wake); the message will arrive, and it is stored once however often you retry with this msg_id."
+            : "Not delivered yet. It is stored and is delivered when the recipient can take it (a turn end, a registration), " +
+              "not by polling. `agent_status` shows why it waits.",
         }),
   };
 }
@@ -290,7 +307,7 @@ export const COMMS_INSTRUCTIONS = [
   "- Tell another agent something, or ask it: agent_send with `to` (a name, name@provider, or session:<id>). It wakes the agent if it is idle and queues behind its turn if it is running. Nothing to poll: the reply comes back to you as a message.",
   "- Get told when another agent finishes, waits for input or fails, without sending it anything: agent_notify. It subscribes you; each event reaches you through the same delivery path.",
   "- Push finished turns of hub agents into an OpenCode session or a URL: agent_wake. That is for an orchestrator outside the hub; it is not agent-to-agent.",
-  "- A notice you receive is information, not a request. Do not answer one with a message unless you have something to add. Loops between agents are capped, not impossible: a chain of messages and notices caused by replies or notices stops after 12 hops (AGENT_HUB_MAX_CHAIN_HOPS), the send is refused with an error, and whoever started the chain is told once.",
+  "- A notice you receive is information, not a request. Do not answer one with a message unless you have something to add. Loops between agents are capped, not impossible: a chain of messages and notices caused by replies or notices stops after 8 hops or 24 messages (AGENT_HUB_MAX_CHAIN_HOPS, AGENT_HUB_MAX_CHAIN_MESSAGES), the send is refused with an error, and whoever started the chain is told once.",
 ].join("\n");
 
 export const AGENT_SEND_COMMS_TEXT =
@@ -299,13 +316,16 @@ export const AGENT_SEND_COMMS_TEXT =
   "it errors and lists the nearest names. An idle recipient is woken, a running one gets the message at its next turn end, a stopped " +
   "one is resumed or reported unreachable. `reply_to` answers a message you were sent, by its msg_id (refused otherwise). `notify_on` (turn_end, done, failure) says which " +
   "of the recipient's events should be delivered back to you as messages; the default is turn_end and failure. mode, wait and the other fields below apply only to agent_id. " +
-  "A chain of messages caused by replies or notices stops after 12 hops: the send is refused, nothing is delivered on that chain, and whoever started it is told once. " +
-  "At most 20 messages a minute go from one session to one other.";
+  "A chain of messages caused by replies or notices stops after 8 hops or 24 messages: the send is refused, nothing is delivered on that chain, and whoever started it is told once. " +
+  "At most 6 messages a minute and 60 an hour go from one session to one other. " +
+  "The send returns once the message is stored (up to a second of delivery is waited for); a slow wake continues in the daemon. msg_id is this send's idempotency key, " +
+  "made for you if omitted: if a send ends 'unknown, msg_id X', send again with that id and it is stored once.";
 
 export const AGENT_NOTIFY_TEXT =
   "Subscribe this session to another agent's events: turn_end, waiting_for_input, done, failed. Each one is delivered to you as a " +
   "message through the delivery path: a wake if you are idle, queued behind your turn if you are running. Nothing polls. Use it when you want to be told " +
   "without sending the agent anything; agent_send(notify_on) does the same while sending. Subscriptions expire (default 12 hours; ttl_s up to 7 days). " +
   "turn_end: it finished a turn. failed: a turn errored or its process died. done: it was stopped on purpose. waiting_for_input: it is parked on a permission request or waiting for a reply. " +
-  "A turn you start only because of a notice sends no notice back, but a message you send from it still counts toward the hop limit of the chain (12; then the chain stops and its starter is told once). " +
+  "A turn you start only because of a notice sends no notice back, but a message you send from it still counts toward the hop limit of the chain (8 hops or 24 messages; then the chain stops and its starter is told once). " +
+  "Several permission requests in one turn are one notice, then one summary with the count when the turn ends. " +
   "action 'list' shows yours, 'cancel' removes one by subscription_id.";

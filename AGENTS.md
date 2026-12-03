@@ -77,7 +77,7 @@ agent_notify(agent: "reviewer", events: ["done", "failed"])       // be told, wi
 ```
 
 An unknown name is an error with the nearest names. A notice you get is information, not a request. A chain of
-messages caused by replies or notices stops after 12 hops (the send is refused, its starter is told once), so do
+messages caused by replies or notices stops after 8 hops or 24 messages (the send is refused, its starter is told once), so do
 not answer a notice unless you have something to add. From inside a dispatched agent use `peer_send` (same arguments).
 
 ### Letting an agent run its own agents

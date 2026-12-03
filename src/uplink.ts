@@ -109,6 +109,7 @@ if (process.env.AGENT_HUB_COMMS === "1") {
         message: z.string().min(1).describe("The message."),
         reply_to: z.string().optional().describe("msg_id of the message this answers."),
         notify_on: z.array(z.enum(SEND_NOTIFY)).optional().describe("Events of the recipient to be told about. Default: turn_end and failure."),
+        msg_id: z.string().min(8).optional().describe("This send's idempotency key. Made for you if omitted. If a send ends 'unknown, msg_id X', send again with that id: it is stored once."),
       },
     },
     async (args) => {
@@ -122,6 +123,7 @@ if (process.env.AGENT_HUB_COMMS === "1") {
             message: args.message,
             replyTo: args.reply_to,
             notifyOn: args.notify_on,
+            msgId: args.msg_id,
           }),
         );
       } catch (e) {

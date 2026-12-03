@@ -17,6 +17,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { AgentRegistry } from "../dist/registry.js";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
+import { SendOutcomeUnknown } from "../dist/session-client.js";
 import { HubInbox, nearestNames, resolveTarget, sendByName, toNotifyEvents, watchAgent } from "../dist/comms.js";
 import { startHub } from "./fixtures/hub-client.mjs";
 
@@ -564,7 +565,7 @@ test("a loop of real messages is stopped at the hop limit, the originator is tol
   assert.equal(s.daemon.db.db.prepare("SELECT COUNT(*) AS n FROM chains_stopped").get().n, 1);
 
   // The refusal is an error to the sender that says what happened.
-  await assert.rejects(send("a", "b"), /reached its limit of 6 hops and was stopped\. Nothing was sent/);
+  await assert.rejects(send("a", "b"), /(reached its limit of|already stopped \(limit:) 6 hops.*Nothing was sent/);
 
   // A reply is never blocked below the limit: a four message exchange with reply_to goes through.
   const t2 = await setup(t, { providers: [], daemonOptions: { maxChainHops: 12 } });
@@ -726,4 +727,290 @@ test("with the switch off the hub advertises exactly what main does", async () =
   const send = now.hub.tools.find((x) => x.name === "agent_send");
   assert.deepEqual(send.inputSchema.required, ["agent_id"], "agent_id stays required");
   assert.equal(send.inputSchema.properties.to, undefined);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Review round 2: loop budgets, names, channel URLs, coalesced input requests, source hygiene.
+// ---------------------------------------------------------------------------------------------
+
+test("the default loop limits are 8 hops, 24 messages per chain, 6 a minute and 60 an hour per pair, with a 60 s grace", async (t) => {
+  const { CHAIN_GRACE_MS } = await import("../dist/session-db.js");
+  const s = await setup(t, { providers: [] });
+  assert.equal(s.daemon.engine.maxHops, 8);
+  assert.equal(s.daemon.engine.maxMessages, 24);
+  assert.equal(CHAIN_GRACE_MS, 60_000);
+
+  // The grace: what a session sends shortly after its turn ends is still part of that turn's chain.
+  await peers(t, s.daemon, s.client, ["g", "h"]);
+  await s.client.sendMessage({ from_session_id: "h", to_session_id: "g", kind: "question", body: "ask", notify: [] });
+  await s.client.notify({ event: "turn_end", session_id: "g" });
+  assert.ok(s.daemon.db.getChain("g"), "after its turn end report the chain still counts as g's cause");
+  s.daemon.db.endChain("g", 30);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(s.daemon.db.getChain("g"), null, "and lapses when the grace is over");
+
+  // Six per minute from one session to one other; the seventh is refused and says why.
+  await peers(t, s.daemon, s.client, ["x", "y"]);
+  const send = (body) => s.client.sendMessage({ from_session_id: "x", to_session_id: "y", kind: "progress", body, notify: [] });
+  for (let n = 1; n <= 6; n++) await send(`m${n}`);
+  await assert.rejects(send("m7"), /too many messages from this session to that one/);
+
+  // An hourly cap holds even when the minute cap would allow it.
+  const h = await setup(t, { providers: [], daemonOptions: { pairRate: { max: 100, windowMs: 60_000, hourly: 5 } } });
+  await peers(t, h.daemon, h.client, ["x", "y"]);
+  const sendH = (body) => h.client.sendMessage({ from_session_id: "x", to_session_id: "y", kind: "progress", body, notify: [] });
+  for (let n = 1; n <= 5; n++) await sendH(`m${n}`);
+  await assert.rejects(sendH("m6"), /too many messages/);
+});
+
+test("a normal back-and-forth of six messages is never refused under the defaults", async (t) => {
+  const s = await setup(t, { providers: [] });
+  const log = [];
+  const talk = await peers(t, s.daemon, s.client, ["p", "q"], async (name, msg) => {
+    log.push(msg.body);
+    if (log.length >= 6) return;
+    await s.client.sendMessage({
+      from_session_id: name,
+      to_session_id: name === "p" ? "q" : "p",
+      kind: "reply",
+      body: `turn ${log.length}`,
+      reply_to_msg_id: msg.msg_id,
+      notify: [],
+    });
+  });
+  await s.client.sendMessage({ from_session_id: "p", to_session_id: "q", kind: "question", body: "start", notify: [] });
+  // Each delivery makes the next send; wait for the sixth.
+  while (log.length < 6) await new Promise((r) => setTimeout(r, 20));
+  await talk.settle();
+  assert.equal(log.length, 6);
+  assert.equal(s.daemon.db.db.prepare("SELECT COUNT(*) AS n FROM chains_stopped").get().n, 0, "no chain was stopped");
+});
+
+test("a chain's message budget bounds a broad loop however many branches it has", async (t) => {
+  const s = await setup(t, { providers: [], daemonOptions: { maxChainHops: 100, pairRate: { max: 1000, windowMs: 60_000 } } });
+  const names = ["p1", "p2", "p3", "p4", "p5"];
+  const told = [];
+  const { limitSeen, settle } = await peers(t, s.daemon, s.client, names, async (name, msg) => {
+    if (msg.metadata?.notice === "chain_limit") return told.push(name);
+    // The mesh: every delivery makes the agent write to each of the other four.
+    for (const other of names.filter((x) => x !== name)) {
+      await s.client.sendMessage({ from_session_id: name, to_session_id: other, kind: "question", body: `${name} to ${other}`, notify: [] }).catch(() => undefined);
+    }
+  });
+  await s.client.sendMessage({ from_session_id: "p1", to_session_id: "p2", kind: "question", body: "seed", notify: [] });
+  await limitSeen;
+  await settle();
+  const rows = s.daemon.db.db.prepare("SELECT chain_id, COUNT(*) AS n FROM messages WHERE chain_id IS NOT NULL GROUP BY chain_id").all();
+  const total = rows.reduce((a, r) => a + r.n, 0);
+  assert.equal(rows.length >= 1, true);
+  // 24 in the chain, plus the one blocker that tells its originator; unbounded this reaches hundreds in seconds.
+  assert.ok(total <= 25, `bounded at the budget (${total} messages)`);
+  assert.ok(rows.some((r) => r.n >= 24), "the budget was reached, so the cap was what stopped it");
+  assert.deepEqual(told, ["p1"], "the originator is told once");
+});
+
+test("a fan-out of 20 sends from one orchestrator is not blocked by its own delivery receipts", async (t) => {
+  const s = await setup(t, { providers: [] });
+  const targets = Array.from({ length: 20 }, (_, i) => `w${i}`);
+  let receipts = 0;
+  let allReceipts;
+  const receiptsIn = new Promise((r) => (allReceipts = r));
+  await peers(t, s.daemon, s.client, ["orch", ...targets], async (name, msg) => {
+    if (name === "orch" && msg.metadata?.notice === "delivered" && ++receipts === 20) allReceipts();
+  });
+  const sent = [];
+  for (const w of targets) {
+    // The default asks for a delivery receipt on every send: twenty of them come back to the orchestrator.
+    sent.push(await s.client.sendMessage({ from_session_id: "orch", to_session_id: w, kind: "question", body: `task for ${w}`, notify: ["delivered"] }));
+  }
+  await receiptsIn;
+  assert.equal(sent.every((r) => r.message.metadata.chain.hops === 0), true, "no send was made deeper by a receipt");
+  assert.equal(s.daemon.db.getChain("orch"), null, "receipts are not new work: they leave the orchestrator's chain alone");
+  const after = await s.client.sendMessage({ from_session_id: "orch", to_session_id: "w0", kind: "question", body: "one more", notify: [] });
+  assert.equal(after.message.metadata.chain.hops, 0);
+});
+
+test("a name stays with its owner: a child cannot take a stopped agent's name until an admin releases it", async (t) => {
+  const s = await setup(t, { providers: [] });
+  await peers(t, s.daemon, s.client, ["eve"]);
+  const eveSecret = "eve-secret-0123456789abcdef";
+  const owner = "owner-secret-0123456789abcdef";
+  await s.client.registerSession({ session_id: "bob-old", cli_type: "fake", provider: "fake", name: "bob", status: "idle", secret: owner });
+  await s.client.registerSession({ session_id: "eve", cli_type: "fake", provider: "fake", name: "eve", status: "idle", secret: eveSecret });
+  await s.client.updateSession("bob-old", { status: "stopped" });
+  const eve = new SessionClient(s.daemon.address, eveSecret);
+
+  await assert.rejects(
+    eve.registerSession({ session_id: "eve-child", parent_session_id: "eve", cli_type: "fake", name: "bob", status: "idle" }),
+    /belongs to a stopped session; only the daemon's admin can hand it/,
+  );
+  await assert.rejects(eve.updateSession("eve", { name: "bob" }), /belongs to another session/);
+  assert.equal(s.daemon.db.getSession("eve-child"), null);
+  assert.equal((await resolveTarget(s.client, "bob")).session_id, "bob-old", "the name still reaches its owner");
+
+  // The same identity may register it again (a resumed agent), and so may the admin (the hub starting a new agent of that name).
+  const back = await new SessionClient(s.daemon.address, owner).registerSession({ session_id: "bob-old", cli_type: "fake", provider: "fake", name: "bob", status: "idle" });
+  assert.equal(back.name, "bob");
+  await s.client.updateSession("bob-old", { status: "stopped" });
+
+  // An explicit release by the admin frees it.
+  await s.client.updateSession("bob-old", { name: null });
+  const child = await eve.registerSession({ session_id: "eve-child", parent_session_id: "eve", cli_type: "fake", name: "bob", status: "idle" });
+  assert.equal(child.name, "bob");
+});
+
+test("a session credential cannot make the daemon call a URL of its choosing", async (t) => {
+  const s = await setup(t, { providers: [] });
+  const hits = [];
+  const listener = http.createServer((req, res) => {
+    hits.push(req.url);
+    res.writeHead(200);
+    res.end("{}");
+  });
+  await new Promise((r) => listener.listen(0, "127.0.0.1", r));
+  t.after(() => (listener.closeAllConnections(), listener.close()));
+  const internal = `http://127.0.0.1:${listener.address().port}/internal-admin`;
+  await s.client.registerSession({ session_id: "eve", cli_type: "fake", provider: "fake", name: "eve", status: "idle", secret: "eve-secret-0123456789abcdef" });
+  const eve = new SessionClient(s.daemon.address, "eve-secret-0123456789abcdef");
+
+  const child = { session_id: "eve-child", parent_session_id: "eve", cli_type: "fake", status: "idle", channel_type: "webhook", channel_endpoint: { url: internal, token: "x" } };
+  await assert.rejects(eve.registerSession(child), /may not point a channel at http:\/\/127\.0\.0\.1/);
+  await assert.rejects(eve.updateSession("eve", { channel_type: "webhook", channel_endpoint: { url: internal } }), /may not point a channel at/);
+  await assert.rejects(eve.registerSession({ ...child, channel_endpoint: { url: "file:///etc/passwd" } }), /http or https URL/);
+  // A child with no URL is fine, and a message to the refused one never reaches the service.
+  await eve.registerSession({ ...child, session_id: "eve-quiet", channel_type: "mcp_poll", channel_endpoint: null });
+  await assert.rejects(s.client.sendMessage({ from_session_id: "eve", to_session_id: "eve-child", kind: "progress", body: "x" }), /unknown recipient/);
+  assert.deepEqual(hits, [], "nothing was posted to the internal service");
+
+  // An origin the admin registered a channel for (the hub's inbox) is allowed; so is one the admin allowlisted.
+  await s.client.registerSession({ session_id: "hub-held", cli_type: "fake", name: "held", status: "idle", channel_type: "webhook", channel_endpoint: { url: internal } });
+  await assert.doesNotReject(eve.registerSession({ ...child, session_id: "eve-ok" }));
+  const allow = await setup(t, { providers: [], daemonOptions: { webhookAllow: [new URL(internal).origin] } });
+  await allow.client.registerSession({ session_id: "eve", cli_type: "fake", status: "idle", secret: "eve-secret-0123456789abcdef" });
+  await assert.doesNotReject(new SessionClient(allow.daemon.address, "eve-secret-0123456789abcdef").registerSession({ ...child, session_id: "eve-allowed" }));
+});
+
+test("requests for input in one turn are one notice and one summary with the count, and a rate limit is never silent", async (t) => {
+  const s = await setup(t, { providers: [], daemonOptions: { noticeRate: { max: 2, windowMs: 60_000 } } });
+  const seen = [];
+  const { settle } = await peers(t, s.daemon, s.client, ["watcher", "worker"], (name, msg) => {
+    if (name === "watcher") seen.push(msg);
+  });
+  await s.client.subscribe({ subscriber: "watcher", session: "worker", events: ["waiting_input"] });
+  await s.client.notify({ event: "turn_start", session_id: "worker" });
+  for (let n = 1; n <= 15; n++) await s.client.notify({ event: "waiting_input", session_id: "worker", event_id: `prompt-${n}` });
+  await s.client.notify({ event: "turn_end", session_id: "worker", event_id: "turn-1" });
+  await settle();
+  await new Promise((r) => setTimeout(r, 100));
+  await settle();
+  const notices = seen.filter((m) => m.metadata?.notice === "waiting_input");
+  assert.equal(notices.length, 2, "the first request, then one summary: not fifteen, and none lost");
+  assert.match(notices[0].body, /is waiting for input/);
+  assert.match(notices[1].body, /asked for input 15 times during that turn/);
+  assert.equal(seen.filter((m) => m.metadata?.notice === "suppressed").length, 0);
+
+  // Rate limit: the notice that would be held back is replaced by one that says so, once per window.
+  const r = await setup(t, { providers: [], daemonOptions: { noticeRate: { max: 2, windowMs: 60_000 } } });
+  const heard = [];
+  const lim = await peers(t, r.daemon, r.client, ["w2", "d2"], (name, msg) => {
+    if (name === "w2") heard.push(msg);
+  });
+  await r.client.subscribe({ subscriber: "w2", session: "d2", events: ["turn_end"] });
+  for (let n = 1; n <= 5; n++) await r.client.notify({ event: "turn_end", session_id: "d2", event_id: `t${n}` });
+  await lim.settle();
+  await new Promise((x) => setTimeout(x, 100));
+  await lim.settle();
+  assert.equal(heard.filter((m) => m.metadata?.notice === "turn_end").length, 2);
+  const suppressed = heard.filter((m) => m.metadata?.notice === "suppressed");
+  assert.equal(suppressed.length, 1, "told once that the rest of the minute's are held back");
+  assert.match(suppressed[0].body, /coming faster than 2 a minute/);
+});
+
+test("source files are plain text: no NUL bytes in what this change edits (git would treat a file with one as binary)", () => {
+  for (const f of ["src/delivery/ladder.ts", "src/session-daemon.ts", "src/session-db.ts", "src/comms.ts", "src/registry.ts"]) {
+    const bytes = fs.readFileSync(path.join(repoRoot, f));
+    assert.equal(bytes.includes(0), false, `${f} contains a NUL byte, so git treats it as binary`);
+  }
+  // The checkout may be CRLF on Windows (core.autocrlf); what is committed is LF.
+  assert.ok(!/\0/.test(fs.readFileSync(path.join(repoRoot, "src/delivery/ladder.ts"), "utf8")));
+});
+
+// ---------------------------------------------------------------------------------------------
+// F2: quick sends to a slow recipient are each stored once, and a retry is not a duplicate.
+// ---------------------------------------------------------------------------------------------
+
+test("three quick sends to a slow recipient are stored once each and return before delivery; a retry with the same msg_id adds nothing", async (t) => {
+  const s = await setup(t, { providers: [] });
+  const seen = [];
+  const slow = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      seen.push(JSON.parse(body).msg_id);
+      // A wake that takes a while, as a real session's does.
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      }, 700);
+    });
+  });
+  await new Promise((r) => slow.listen(0, "127.0.0.1", r));
+  t.after(() => (slow.closeAllConnections(), slow.close()));
+  await s.client.registerSession({ session_id: "slow", cli_type: "fake", provider: "fake", name: "slow", status: "idle", channel_type: "webhook", channel_endpoint: { url: `http://127.0.0.1:${slow.address().port}/in` } });
+  await s.client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+
+  const started = Date.now();
+  const ids = [];
+  for (const n of [1, 2, 3]) {
+    const r = await sendByName(s.client, { from: "sender", to: "slow", message: `quick ${n}`, waitMs: 0 });
+    ids.push(r.msg_id);
+    assert.equal(r.ok, true);
+    assert.equal(r.delivered, false, "answered once stored, not once delivered");
+    assert.match(r.note, /Stored. Delivery is still in progress/);
+  }
+  assert.ok(Date.now() - started < 600, "three sends took less than one wake: they did not wait for delivery");
+  assert.equal(new Set(ids).size, 3, "each call made its own msg_id");
+  const rows = () => s.daemon.db.getInbox("slow", { unreadOnly: false }).filter((m) => m.body.startsWith("quick"));
+  assert.equal(rows().length, 3, "all three are stored");
+
+  // A retry of #2 (the caller is unsure it landed): same id, same text. Nothing new is stored.
+  const again = await sendByName(s.client, { from: "sender", to: "slow", message: "quick 2", msgId: ids[1], waitMs: 0 });
+  assert.equal(again.msg_id, ids[1]);
+  assert.equal(again.duplicate, true);
+  assert.equal(rows().length, 3);
+  // The same id with other text is a conflict, not a silent overwrite.
+  await assert.rejects(sendByName(s.client, { from: "sender", to: "slow", message: "different", msgId: ids[1], waitMs: 0 }), /already used by a different message/);
+
+  // All three arrive, once each and in order, by the daemon's own delivery.
+  while (seen.length < 3) await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 900));
+  assert.deepEqual(seen, ids, "delivered once each, in the order sent, the retry delivered nothing extra");
+});
+
+test("a send the daemon does not answer in time is 'unknown, msg_id X', tried once more with the same id, and safe to repeat", async (t) => {
+  const bodies = [];
+  const silent = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      bodies.push(JSON.parse(body));
+      // never answers
+    });
+  });
+  await new Promise((r) => silent.listen(0, "127.0.0.1", r));
+  t.after(() => (silent.closeAllConnections(), silent.close()));
+  const client = new SessionClient(`http://127.0.0.1:${silent.address().port}`, TOKEN, { send: 150 });
+
+  const err = await client
+    .sendMessage({ from_session_id: "a", to_session_id: "b", kind: "question", body: "hello" }, { idempotent: true })
+    .then(() => null, (e) => e);
+  assert.ok(err instanceof SendOutcomeUnknown);
+  assert.equal(bodies.length, 2, "one internal retry");
+  assert.equal(bodies[0].msg_id, bodies[1].msg_id, "the retry reuses the id");
+  assert.ok(err.message.startsWith(`unknown whether the message was stored (msg_id ${bodies[0].msg_id})`));
+  assert.match(err.message, /Send it again with the same msg_id/);
+  assert.equal(err.msgId, bodies[0].msg_id);
+  // A caller who has its own id keeps it.
+  await client.sendMessage({ from_session_id: "a", to_session_id: "b", kind: "question", body: "x", msg_id: "caller-chosen-id" }, { idempotent: true }).catch(() => undefined);
+  assert.equal(bodies.at(-1).msg_id, "caller-chosen-id");
 });

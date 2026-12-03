@@ -16,8 +16,12 @@ const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 const token = loadOrCreateDaemonToken(tokenFile);
 const channels = comms ? await loadChannels() : [];
 // Loop limits for messages caused by notices or replies (docs/reference.md, "Agents talking to each other").
-const maxChainHops = Number(process.env.AGENT_HUB_MAX_CHAIN_HOPS ?? 12);
-const pairRateMax = Number(process.env.AGENT_HUB_PAIR_RATE_MAX ?? 20);
+const maxChainHops = Number(process.env.AGENT_HUB_MAX_CHAIN_HOPS ?? 8);
+const maxChainMessages = Number(process.env.AGENT_HUB_MAX_CHAIN_MESSAGES ?? 24);
+const pairRateMax = Number(process.env.AGENT_HUB_PAIR_RATE_MAX ?? 6);
+const pairRateHourly = Number(process.env.AGENT_HUB_PAIR_RATE_HOURLY ?? 60);
+// Hosts or origins (comma separated) a session credential may point a channel URL at, besides the hub's own inbox.
+const webhookAllow = (process.env.AGENT_HUB_WEBHOOK_ALLOW ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 const daemon = new SessionDaemon({
   port,
   host,
@@ -27,7 +31,9 @@ const daemon = new SessionDaemon({
   stateDir,
   channels,
   ...(maxChainHops > 0 ? { maxChainHops } : {}),
-  ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000 } } : {}),
+  ...(maxChainMessages > 0 ? { maxChainMessages } : {}),
+  ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000, hourly: pairRateHourly > 0 ? pairRateHourly : Infinity } } : {}),
+  webhookAllow,
 });
 
 const stop = () => {

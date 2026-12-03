@@ -200,7 +200,7 @@ export interface Chain {
 /** How long what was delivered to a session still counts as the cause of what it sends. */
 export const CHAIN_CONTEXT_MS = 15 * 60_000;
 /** How long a chain still counts as a session's cause after the turn it caused has ended. */
-export const CHAIN_GRACE_MS = 5_000;
+export const CHAIN_GRACE_MS = 60_000;
 
 /** Metadata as stored: a chain only ever comes from the daemon, so one a client wrote is dropped. */
 function withChain(metadata: Record<string, unknown> | null | undefined, chain: Chain | undefined): string | null {
@@ -411,6 +411,11 @@ export class SessionDb {
     this.ensureColumn("sessions", "chain_hops", "INTEGER");
     this.ensureColumn("sessions", "chain_origin", "TEXT");
     this.ensureColumn("sessions", "chain_at", "INTEGER");
+    this.ensureColumn("sessions", "waiting_n", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("messages", "chain_id", "TEXT");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_messages_chain ON messages(chain_id)");
+    // Origins an admin registered a channel URL for: the only ones a session credential may point a channel at.
+    this.db.exec("CREATE TABLE IF NOT EXISTS trusted_origins (origin TEXT PRIMARY KEY)");
     this.db.exec(`CREATE TABLE IF NOT EXISTS chains_stopped (
       chain_id TEXT PRIMARY KEY,
       origin TEXT NOT NULL,
@@ -714,8 +719,8 @@ export class SessionDb {
       .prepare(
         `INSERT INTO messages (
           msg_id, from_session_id, to_session_id, kind, body, metadata,
-          reply_to_msg_id, delivery_status, created_at, mode, notify
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+          reply_to_msg_id, delivery_status, created_at, mode, notify, chain_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
       )
       .run(
         msgId,
@@ -728,6 +733,7 @@ export class SessionDb {
         now,
         input.mode === "steer" ? "steer" : "queue",
         input.notify?.length ? JSON.stringify(input.notify) : null,
+        input.chain?.id ?? null,
       );
     return { message: this.getMessage(msgId)!, created: true };
   }
@@ -819,6 +825,51 @@ export class SessionDb {
     this.db
       .prepare("UPDATE sessions SET chain_at = ? WHERE session_id = ? AND chain_id IS NOT NULL")
       .run(Date.now() - CHAIN_CONTEXT_MS + graceMs, sessionId);
+  }
+
+  /** Messages and notices written on a chain so far, for its budget. */
+  chainMessageCount(chainId: string): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE chain_id = ?").get(chainId) as { n: number };
+    return Number(row.n);
+  }
+
+  isChainStopped(chainId: string): boolean {
+    return this.db.prepare("SELECT 1 AS x FROM chains_stopped WHERE chain_id = ?").get(chainId) !== undefined;
+  }
+
+  // ---------------------------------------------------------------- input requests within a turn
+
+  /** One more request for input in the session's current turn; returns how many there have been. */
+  bumpWaiting(sessionId: string): number {
+    this.db.prepare("UPDATE sessions SET waiting_n = waiting_n + 1 WHERE session_id = ?").run(sessionId);
+    const row = this.db.prepare("SELECT waiting_n FROM sessions WHERE session_id = ?").get(sessionId) as { waiting_n: number } | undefined;
+    return Number(row?.waiting_n ?? 0);
+  }
+
+  /** The turn is over (or a new one began): how many requests it made, and start counting again. */
+  takeWaiting(sessionId: string): number {
+    const row = this.db.prepare("SELECT waiting_n FROM sessions WHERE session_id = ?").get(sessionId) as { waiting_n: number } | undefined;
+    this.db.prepare("UPDATE sessions SET waiting_n = 0 WHERE session_id = ?").run(sessionId);
+    return Number(row?.waiting_n ?? 0);
+  }
+
+  // ---------------------------------------------------------------- names and channel origins
+
+  /** A session other than `exceptId` holding this name (case-insensitive); `stoppedOnly` ignores live ones. */
+  nameHeldByOther(name: string, exceptId: string, stoppedOnly: boolean): SessionRecord | null {
+    const rows = this.db
+      .prepare("SELECT * FROM sessions WHERE lower(name) = lower(?) AND session_id != ?")
+      .all(name, exceptId) as Record<string, unknown>[];
+    const held = rows.map(toSession).filter((s) => !stoppedOnly || ENDED.has(s.status));
+    return held[0] ?? null;
+  }
+
+  trustOrigin(origin: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO trusted_origins (origin) VALUES (?)").run(origin);
+  }
+
+  isTrustedOrigin(origin: string): boolean {
+    return this.db.prepare("SELECT 1 AS x FROM trusted_origins WHERE origin = ?").get(origin) !== undefined;
   }
 
   /** True the first time a chain is stopped, so its originator is told once. */
