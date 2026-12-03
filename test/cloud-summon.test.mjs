@@ -13,7 +13,7 @@ import { SessionClient } from "../dist/session-client.js";
 import { createGateway } from "../dist/remote/gateway.js";
 import { buildLanePrompt, cloudChannels, cloudProviders, startCloudLane, withCloudPush } from "../dist/cloud/index.js";
 import { accountIdForDir, claudeAccountDirs, claudeEnvToScrub, claudeFolderTrust, claudeStateFile, claudeTrustCommand, classifyClaudeScreen, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
-import { CODEX_ENV_KEY, loadCloudSettings } from "../dist/cloud/config.js";
+import { CODEX_ENV_KEY, codexEnvMissing, loadCloudSettings } from "../dist/cloud/config.js";
 import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-cloud.js";
 import { antigravityDeliverArgs, antigravityStartArgs, parseAntigravityOutput } from "../dist/cloud/antigravity-remote.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
@@ -164,6 +164,19 @@ test("Codex: a missing environment id is a configuration error that names the co
   assert.match(r.error, /chatgpt\.com\/codex\/settings\/environments/);
   assert.equal(rec.calls.length, 0);
   assert.equal(r.session_id, undefined, "no lane row was registered for a configuration error");
+});
+
+test("Codex: the missing environment id error names the config file in use, AGENT_HUB_CONFIG when it is set", async (t) => {
+  const before = process.env.AGENT_HUB_CONFIG;
+  t.after(() => (before === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = before)));
+  const custom = path.join(os.tmpdir(), "elsewhere", "hub-config.json");
+  process.env.AGENT_HUB_CONFIG = custom;
+  const rec = recorder({ codex: { stdout: "should never run" } });
+  const r = await startCloudLane({ providers: cloudProviders(rec.run), settings: {}, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
+  assert.ok(r.error.includes(custom), r.error);
+  assert.doesNotMatch(r.error, /~\/\.agent-hub\/config\.json/);
+  delete process.env.AGENT_HUB_CONFIG;
+  assert.ok(codexEnvMissing().includes(path.join(os.homedir(), ".agent-hub", "config.json")), "without the variable it names the default file");
 });
 
 test("Codex: the environment id comes from the config file or the variable, and --env wins over both", async (t) => {

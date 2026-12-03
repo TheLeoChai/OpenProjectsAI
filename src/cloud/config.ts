@@ -44,9 +44,15 @@ export function configuredEnvironment(provider: string, settings: CloudSettings)
   return undefined;
 }
 
-/** The error for a Codex summon with no environment id: what is missing, where it goes, how to get one. */
-export const CODEX_ENV_MISSING =
-  `Codex Cloud needs an environment id and none is configured. Set "${CODEX_ENV_KEY}" in ~/.agent-hub/config.json ` +
-  `(for example {"cloud":{"codex":{"environment_id":"<id>"}}}), or set ${CODEX_ENV_VAR}, or pass --env <id>. ` +
-  "Create the environment at https://chatgpt.com/codex/settings/environments and read its id with `codex cloud list --json` " +
-  "(see docs/cloudflare-setup.md, \"Codex: creating the environment id\").";
+/**
+ * The error for a Codex summon with no environment id: what is missing, where it goes, how to get one. It names the
+ * config file actually read (`AGENT_HUB_CONFIG` when set), or the id would be written to a file nobody reads.
+ */
+export function codexEnvMissing(configPath = defaultConfigPath()): string {
+  return (
+    `Codex Cloud needs an environment id and none is configured. Set "${CODEX_ENV_KEY}" in ${configPath} ` +
+    `(for example {"cloud":{"codex":{"environment_id":"<id>"}}}), or set ${CODEX_ENV_VAR}, or pass --env <id>. ` +
+    "Create the environment at https://chatgpt.com/codex/settings/environments and read its id with `codex cloud list --json` " +
+    "(see docs/cloudflare-setup.md, \"Codex: creating the environment id\")."
+  );
+}

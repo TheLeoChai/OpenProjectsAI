@@ -7,7 +7,7 @@ import type { ProviderChannels } from "../wake.js";
 import { antigravityRemote } from "./antigravity-remote.js";
 import { claudeCloud, type ClaudeTrustCheck } from "./claude-cloud.js";
 import { codexCloud } from "./codex-cloud.js";
-import { CODEX_ENV_MISSING, configuredEnvironment, loadCloudSettings, type CloudSettings } from "./config.js";
+import { codexEnvMissing, configuredEnvironment, loadCloudSettings, type CloudSettings } from "./config.js";
 import { runCli, runInPty, type CliRunner } from "./exec.js";
 import type { CallbackKind, CloudProvider } from "./types.js";
 
@@ -142,7 +142,7 @@ export async function startCloudLane(
 
   // A required setting that is missing is a configuration error: say so before any lane is registered or anything runs.
   const environmentId = spec.environmentId ?? configuredEnvironment(spec.provider, deps.settings ?? loadCloudSettings());
-  if (spec.provider === "codex" && !environmentId) return { ok: false, provider: spec.provider, account, error: CODEX_ENV_MISSING };
+  if (spec.provider === "codex" && !environmentId) return { ok: false, provider: spec.provider, account, error: codexEnvMissing() };
 
   const agentId = randomBytes(4).toString("hex");
   const laneKey = randomBytes(16).toString("hex");

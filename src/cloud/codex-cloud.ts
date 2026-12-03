@@ -1,4 +1,4 @@
-import { CODEX_ENV_MISSING } from "./config.js";
+import { codexEnvMissing } from "./config.js";
 import { brief, runCli, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
@@ -26,7 +26,7 @@ export function codexCloud(run: CliRunner = runCli): CloudProvider {
       verified: "unverified",
       run: async (spec) => {
         if (!spec.environmentId) {
-          return { ok: false, cloudSessionId: null, url: null, detail: CODEX_ENV_MISSING, unavailable: true };
+          return { ok: false, cloudSessionId: null, url: null, detail: codexEnvMissing(), unavailable: true };
         }
         const args = ["cloud", "exec", "--env", spec.environmentId];
         if (spec.branch) args.push("--branch", spec.branch);
