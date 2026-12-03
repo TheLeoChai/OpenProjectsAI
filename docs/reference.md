@@ -511,7 +511,7 @@ For a second Claude account, define an extra provider (for example `example` wit
 |---|---|
 | `agent_ask` | **One call = one exchange.** Message a named agent, block, return just the reply. Creates the agent on first use. The conversation primitive. |
 | `agent_dispatch` | Start an agent with an initial prompt; returns an `agent_id`. Non-blocking unless `wait: true`. `orchestration: true` makes it a sub-orchestrator; `isolation: "worktree"` gives it its own git worktree; `tools` limits it to some tool kinds; `agent_type` starts it from a named preset; `context` seeds it with a brief, files or another agent's history; `run_id` tags it as part of one run. `prompt_file` sends a file's contents as the prompt — see [Sending a file](#sending-a-file). |
-| `agent_send` | Continue a conversation. `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. `output_schema` asks for structured output from the new turn. `expected_session_id` / `expected_completed_turns` pin a `"turn"` send — see [Pinned sends](#pinned-sends). `message_file` sends a file's contents byte-exact — see [Sending a file](#sending-a-file). |
+| `agent_send` | Continue a conversation with an agent this hub started (`agent_id`), or, with `AGENT_HUB_COMMS=1`, message any registered agent by name (`to`, `reply_to`, `notify_on`; see [Agents talking to each other](#agents-talking-to-each-other)). `mode: "steer"` injects into the in-flight turn; `"interrupt"` cancels then sends; `"turn"` starts a fresh turn. `output_schema` asks for structured output from the new turn. `expected_session_id` / `expected_completed_turns` pin a `"turn"` send — see [Pinned sends](#pinned-sends). `message_file` sends a file's contents byte-exact — see [Sending a file](#sending-a-file). |
 | `agent_wait` | Block until the agent finishes its turn, then return the reply. The orchestrator's pause. `agent_ids` waits on several at once — see below. |
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
 | `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent, and `tools` / `tools_enforcement` for one with an allowlist. `run_id` lists one run's agents with their last results instead — see [Resuming a run](#resuming-a-run). |
@@ -523,13 +523,15 @@ For a second Claude account, define an extra provider (for example `example` wit
 | `agent_models` | A provider's models, reasoning variants, auth methods and capabilities. |
 | `agent_auth` | Run a provider's authenticate flow. |
 | `agent_events` | Event-bus address plus the exact wake-up invocations (Claude Code). |
-| `agent_wake` | Register an orchestrator that accepts inbound messages, so finished turns are pushed to it (OpenCode). |
+| `agent_wake` | Register an orchestrator outside the hub that accepts inbound messages, so finished turns are pushed to it (OpenCode). Not agent to agent. |
+| `agent_notify` | With `AGENT_HUB_COMMS=1`: subscribe this session to another agent's turn ends, input waits, completion or failure, delivered as messages. |
 | `agent_update` | Check for, or install, newer provider adapters — which is what makes new models visible. |
 | `session_tree` | The cross-CLI parent/child session hierarchy for this session or a given `session_id`. See [Cross-CLI sessions](#cross-cli-sessions-and-subagent-messaging). |
 | `session_list` | Query the cross-CLI session registry by `status`, `cli_type`, `root_only`, `parent_session_id` or `run_id`. |
 | `session_inbox` | Read messages routed to this session (progress, questions, blockers, results). `ack: true` marks them read. |
 | `child_reply` | Answer a subagent that sent `parent_message` (waking it), or send an instruction to a child session. |
 | `parent_message` | From inside a spawned subagent: send progress, a question, a blocker or a result to the parent session; `wait_for_reply` blocks for the answer. |
+| `peer_send` | From inside a spawned subagent, with `AGENT_HUB_COMMS=1`: message any registered agent by name. |
 | `hub_version` | The build this hub is running (version, commit, build time), whether it is stale, and what the startup self-update did — see [Running the newest build](#running-the-newest-build). |
 
 ### `agent_ask`
@@ -937,7 +939,7 @@ For a worker you started with `agent_dispatch`, `agent_wait` and `agent_send` al
 
 ### Delivery daemon (communication contract, off by default)
 
-**Status: built in the daemon, not yet wired into the hub's tools.** The daemon side of the communication contract (work package 2 in `docs/design/comms-contract.md`) is in place and tested with fake providers. The provider channels that actually wake a Claude, Codex or Antigravity session (work packages 3 and 4), and the hub tools that use the addressing below (work package 6), are not built yet, so today the daemon's ladder only has the channels it provides itself (websocket, OpenCode HTTP, webhook) and the inbox. Nothing changes unless you start the daemon with `AGENT_HUB_COMMS=1`; with it unset the daemon behaves as described above, byte for byte.
+**Status: built in the daemon and used by the hub's tools; the per-CLI channels are in progress.** The daemon side of the communication contract (work package 2 in `docs/design/comms-contract.md`) is in place and tested with fake providers, and the hub's tools that use the addressing below (work package 6) are described in [Agents talking to each other](#agents-talking-to-each-other). The provider channels that wake a Claude, Codex or Antigravity session in place (work packages 3 and 4) are not part of this change, so the daemon's ladder has the channels it provides itself (websocket, OpenCode HTTP, webhook), the hub's inbox for agents the hub holds, and the inbox. Nothing changes unless you start the daemon with `AGENT_HUB_COMMS=1`; with it unset the daemon behaves as described above, byte for byte.
 
 With `AGENT_HUB_COMMS=1` the daemon:
 
@@ -982,6 +984,31 @@ AGENT_HUB_COMMS=1 AGENT_HUB_DAEMON_PORT=18786 AGENT_HUB_SESSIONS_DB=/tmp/sandbox
   AGENT_HUB_DAEMON_TOKEN_FILE=/tmp/sandbox/daemon.token AGENT_HUB_STATE_DIR=/tmp/sandbox/runs \
   node dist/daemon-entry.js
 ```
+
+### Agents talking to each other
+
+**Status: in progress, behind `AGENT_HUB_COMMS=1`.** Set it on the daemon and on the hub. With it unset `agent_notify` and `peer_send` are not registered, `agent_send(to)` is refused unless the daemon itself runs with the contract, and the hub registers its agents as before.
+
+Tools:
+
+| Tool | What it does |
+|---|---|
+| `agent_send(to, message)` | Message any registered agent by name or id, across providers. `to` is `name`, `name@provider`, `name@provider:account` or `session:<id>` (use `to` instead of `agent_id`). Returns `msg_id`, who it resolved to, whether it was delivered now, and how (`rung`, `state`, `mode_used`). Not delivered yet means stored and delivered by the next event, never by polling. |
+| `agent_send(..., reply_to)` | Answers a message by its `msg_id`; the kind becomes `reply` and whoever waits on that message is woken. |
+| `agent_send(..., notify_on)` | Which events of the recipient come back to you as messages: `turn_end`, `done`, `failure`. Default `turn_end` and `failure`. The daemon's own default also sends a "delivered" notice; the tool leaves it out, because to an agent every notice costs a turn. `[]` asks for none. |
+| `agent_notify(agent, events)` | Subscribe this session to another agent's `turn_end`, `waiting_for_input`, `done` or `failed`. Default `turn_end` and `done`, 12 hours; `ttl_s` up to 7 days. `action: "list"` and `"cancel"` (with `subscription_id`) manage them. |
+| `peer_send(to, message)` | The uplink's version of `agent_send(to)`, for an agent that has only the uplink (every dispatched agent) or a session registered by a hook. Needs `AGENT_HUB_SELF_SESSION_ID` and the daemon address in its environment; the hub sets them for agents it spawns. |
+| `parent_inbox` | Reads everything addressed to the session, including peers' messages and notices. |
+
+Which tool for which job: `agent_send` to tell or ask an agent something; `agent_notify` to be told what an agent does without sending it anything; `agent_wake` to push finished turns of hub agents into something outside the hub (OpenCode, a URL); `agent_events` for the websocket a session with no inbound channel listens on.
+
+How a message gets to an agent the hub started: the hub serves a loopback HTTP inbox (random port, bearer token) and registers each agent it spawns with the daemon as a `webhook` session pointing at it, with status `idle`. The daemon's ladder posts the message there. An idle agent gets a new turn started with the envelope (a wake). A running agent is answered with a 409, so the message stays queued in the daemon and its own turn end, which the hub reports with `turn_start` and `turn_end`, is the event that delivers it. The hub does not hold such messages itself, because the daemon decides from the delivery which turn a notice caused. The same `msg_id` arriving twice starts one turn. When the hub exits it marks its agents `stopped`, so a message to one is reported unreachable instead of retried at a closed inbox.
+
+The ping-pong guard has two parts, both in the daemon. A session records whether what was delivered to it since its last turn was only notices or included a peer's message. A turn caused only by notices produces no notices when it ends (the daemon's answer to the turn-end report says `suppressed`). A turn a peer or a person caused does. As a backstop one subscription produces at most 10 notices a minute.
+
+The sender of a message is the session making the call: the hub's own session for `agent_send`, or `AGENT_HUB_SELF_SESSION_ID` for the uplink. The hub's own session has no live channel of its own, so replies and notices addressed to it wait in its inbox (`session_inbox`) and are pushed on the websocket that `agent_events` returns as `session_inbox`. A session whose CLI registers a real channel through its hook is woken directly; those channels (Claude's inbox socket, Codex's queue, Antigravity's hooks) are separate work in progress.
+
+Not built yet: waking an interactive Claude Code, Codex or Antigravity session in place (the channels above); `wait` and `output_schema` on a send by name; steering a running agent by name (a message to a running agent is queued behind its turn, and `mode_used` says so); `agent_status` reporting provider capabilities.
 
 ---
 
@@ -1272,7 +1299,7 @@ Session daemon and archive settings (each also readable from `config.json` as `d
 | `AGENT_HUB_DAEMON_URL`, `AGENT_HUB_DAEMON_TOKEN` | Join an already-running daemon instead of starting one. Set by a parent hub for its sub-orchestrators. |
 | `AGENT_HUB_DAEMON_TOKEN_FILE` | Where the daemon's bearer token lives. Default `~/.agent-hub/daemon.token`. |
 | `AGENT_HUB_SESSIONS_DB` | SQLite file for the registry. Default `~/.agent-hub/sessions.db`. |
-| `AGENT_HUB_COMMS` | `1` starts the daemon with the communication contract: delivery ladder, liveness, idempotent and ordered delivery, sender notices, and the event bus on the daemon's port. Off by default. Read by the daemon process (`dist/daemon-entry.js`), so set it where the daemon is started. See [Delivery daemon](#delivery-daemon-communication-contract-off-by-default). |
+| `AGENT_HUB_COMMS` | `1` starts the daemon with the communication contract: delivery ladder, liveness, idempotent and ordered delivery, sender notices, and the event bus on the daemon's port. Off by default. Read by the daemon process (`dist/daemon-entry.js`), so set it where the daemon is started. The hub reads it too: with it on, the hub serves an inbox for the agents it holds and registers `agent_notify`; agents it spawns get it in their environment. See [Delivery daemon](#delivery-daemon-communication-contract-off-by-default) and [Agents talking to each other](#agents-talking-to-each-other). |
 | `AGENT_HUB_CLIENT_CLI` | Which CLI this hub serves (`claude-code`, `codex`, `antigravity`, `cursor`, `opencode`). |
 | `AGENT_HUB_SELF_SESSION_ID`, `AGENT_HUB_PARENT_SESSION_ID` | This hub's session id and its parent's. Set by a parent hub; do not set by hand. |
 | `AGENT_HUB_ARCHIVE_DIR` | Archive location for finished runs and worktrees. |
@@ -1318,6 +1345,8 @@ node test/debate.mjs   # multi-round agent_ask + websocket push + long-poll + in
 node test/panel.mjs    # cross-provider: a Codex agent and a Claude agent argue opposite sides
 node test/nesting.mjs # a dispatched Claude child sees the hub's tools and runs an agent of its own
 ```
+
+The token-free `test/hub-tools.test.mjs` covers agents talking to each other: a send by name between two fake providers that wakes an idle agent and notifies the sender with the daemon's retry timer set to an hour (so only events can deliver), a message to a running agent delivered by its turn end, the notice ping-pong guard, unknown and ambiguous names, `agent_notify` events, the uplink's `peer_send` from a session registered outside the hub, and the hub's tools over stdio.
 
 `npm test` runs the token-free unit suites (`test/*.test.mjs`) against `dist/`: registry
 persistence and resume across a restart (using a fake ACP adapter in `test/fixtures/`), wake retry,

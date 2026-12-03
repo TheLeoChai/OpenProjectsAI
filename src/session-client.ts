@@ -52,6 +52,17 @@ export interface NotifyReport {
   event_id?: string;
 }
 
+/** A non-2xx answer from the daemon, with its decoded JSON body (the 404 and 409 bodies list names and candidates). */
+export class DaemonError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly body: Record<string, unknown> | null,
+  ) {
+    super(message);
+  }
+}
+
 /**
  * HTTP client for the local cross-CLI SessionDaemon.
  * Used by mcp-agent-hub stdio servers and agent-hub-uplink child servers.
@@ -100,7 +111,11 @@ export class SessionClient {
         typeof parsed === "object" && parsed && "error" in parsed
           ? String((parsed as { error: unknown }).error)
           : `${res.status} ${text.slice(0, 200)}`;
-      throw new Error(`session-daemon ${method} ${route}: ${msg}`);
+      throw new DaemonError(
+        `session-daemon ${method} ${route}: ${msg}`,
+        res.status,
+        typeof parsed === "object" && parsed ? (parsed as Record<string, unknown>) : null,
+      );
     }
     return parsed as T;
   }
@@ -173,6 +188,10 @@ export class SessionClient {
 
   subscribe(input: { subscriber: string; session: string; events: NotifyEvent[]; ttl_s?: number }): Promise<Subscription> {
     return this.request("POST", "/v1/subscriptions", input);
+  }
+
+  listSubscriptions(subscriber: string): Promise<{ subscriptions: Subscription[] }> {
+    return this.request("GET", `/v1/subscriptions?subscriber=${encodeURIComponent(subscriber)}`);
   }
 
   unsubscribe(subId: string): Promise<{ ok: boolean }> {

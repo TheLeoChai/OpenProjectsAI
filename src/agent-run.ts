@@ -148,6 +148,8 @@ export class AgentRun {
 
   /** Fired every time a turn reaches a terminal state. */
   onTurnEnd?: (payload: TurnEndPayload) => void;
+  /** Fired when a turn begins: from startTurn, or from a steer that found the agent idle and opened one. */
+  onTurnStart?: () => void;
   /** Cross-hub reservation every new turn must take. Unset only for throwaway sessions. */
   gate?: TurnGate;
 
@@ -539,6 +541,7 @@ export class AgentRun {
     this.turns.push(turn);
     this.activeTurn = turn;
     this.state = "running";
+    this.onTurnStart?.();
     this.push(
       correctionOf !== undefined ? "structured_correction" : "user_message",
       text,
@@ -629,6 +632,7 @@ export class AgentRun {
         this.turns.push(turn);
         this.activeTurn = turn;
         this.state = "running";
+        this.onTurnStart?.();
         return { outcome, turn };
       }
       if (this.activeTurn) this.activeTurn.prompt += `\n[steer] ${text}`;

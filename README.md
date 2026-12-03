@@ -101,7 +101,45 @@ Give related agents the same `run_id`. After a crash or restart, `agent_status(r
 
 A small local daemon keeps a registry of sessions from every CLI that connects a hub, with a parent and child tree and an inbox for each session. A subagent can send its parent progress, questions, blockers and results with `parent_message`, and the parent answers with `child_reply`. `session_tree`, `session_list` and `session_inbox` read the registry. The daemon listens on `127.0.0.1:8786`, and `AGENT_HUB_DAEMON_PORT=0` turns it off.
 
-In progress: the daemon can also deliver messages between sessions of different CLIs with a delivery ladder (wake an idle session, queue behind a running one, resume a stopped one, never start a duplicate), at-least-once delivery with dedupe, ordering per recipient, and notices to the sender. That part is built in the daemon and off unless it is started with `AGENT_HUB_COMMS=1`; the Claude, Codex and Antigravity channels and the hub tools that use it are not built yet. See [Delivery daemon](docs/reference.md#delivery-daemon-communication-contract-off-by-default).
+In progress: the daemon can also deliver messages between sessions of different CLIs with a delivery ladder (wake an idle session, queue behind a running one, resume a stopped one, never start a duplicate), at-least-once delivery with dedupe, ordering per recipient, and notices to the sender. That part is off unless the daemon and the hub are started with `AGENT_HUB_COMMS=1`. See [Delivery daemon](docs/reference.md#delivery-daemon-communication-contract-off-by-default) and, for the tools on top of it, [Agents talking to each other](#agents-talking-to-each-other).
+
+### Agents talking to each other
+
+In progress, and off unless you start the daemon and the hub with `AGENT_HUB_COMMS=1`. With it on, any agent can message any other by name, whatever provider either one runs on, and nobody polls.
+
+- `agent_send(to: "name", message: "...")` sends to any registered agent. `to` is a name, `name@provider`, `name@provider:account` or `session:<id>`. An idle agent is woken, a running one gets the message when its turn ends, and a stopped one is resumed or reported unreachable. An unknown name is an error that lists the nearest names; nothing is queued for it. `reply_to` answers a message by its `msg_id`, and `notify_on` (`turn_end`, `done`, `failure`) picks which of the recipient's events come back to you as messages.
+- `agent_notify(agent: "name", events: [...])` tells you when another agent finishes a turn, finishes, fails or waits for input, without sending it anything.
+- `agent_wake` is the older, different tool: it points finished turns at an orchestrator outside the hub, such as an OpenCode session or a URL.
+
+A notice is information, not a request. A turn that was started only by notices sends none back, so two agents that watch each other do not loop.
+
+What works today: agents the hub started (`agent_dispatch`, `agent_ask`) are fully addressable, by name, across providers. Their messages are delivered through a small loopback inbox the hub serves, which starts a turn in an idle agent. Sessions the hub did not start (your own Claude Code, Codex or Antigravity session) can send today through the hub's tools or the uplink's `peer_send`, and receive today through a channel they register with the daemon. Waking such a session in place needs the per-CLI channels and hooks (Claude's socket, Codex's queue, Antigravity's hooks), which are in progress and not in this change.
+
+**Claude Code.** Start the hub with `AGENT_HUB_COMMS=1`, then:
+
+```
+agent_dispatch(provider: "codex", name: "reviewer", prompt: "Review the plan in PLAN.md.")
+agent_send(to: "reviewer", message: "Also check the migration order.", notify_on: ["done"])
+```
+
+The reviewer is woken with your message. When it finishes you get a notice as a message to your session. Until Claude Code's own channel lands, listen for those with the `session_inbox` websocket that `agent_events` returns: `Monitor({ws: {url}, persistent: true})`.
+
+**Codex.** A Codex agent the hub started has the uplink, so it can reach a Claude agent by name:
+
+```
+peer_send(to: "lead", message: "Tests pass. Ready for review.", reply_to: "<msg_id of the task>")
+```
+
+`lead` is woken if idle, or reads it at the end of its turn. Its answer comes back to the Codex agent as a new turn. A Codex session you opened yourself uses `agent_send(to: ...)` the same way once the hub's MCP entry is in its `config.toml`.
+
+**Antigravity.** The same calls from an `agy` session that has the hub connected (see [Connecting it to Antigravity](docs/reference.md#connecting-it-to-antigravity)):
+
+```
+agent_notify(agent: "builder", events: ["done", "failed"])
+agent_send(to: "builder@example", message: "Use the second account for this one.")
+```
+
+The full list of tools, what each one needs, and the limits are in [Agents talking to each other](docs/reference.md#agents-talking-to-each-other) in the reference.
 
 ### Providers and accounts
 

@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { HUB_VERSION } from "./build-info.js";
 import { SessionClient } from "./session-client.js";
+import { SEND_NOTIFY, requireComms, sendByName } from "./comms.js";
 
 /**
  * Lightweight MCP server injected into every spawned subagent (`AGENT_HUB_MODE=uplink`).
@@ -89,11 +90,54 @@ server.registerTool(
   },
 );
 
+// Only with the communication contract on: without it the daemon would refuse every call.
+if (process.env.AGENT_HUB_COMMS === "1") {
+  server.registerTool(
+    "peer_send",
+    {
+      title: "Send a message to any other agent by name",
+      description:
+        "Message any registered agent, on any provider, by name (name, name@provider, name@provider:account, " +
+        "or session:<id>). An idle agent is woken, a running one gets it at its next turn end. Unknown or " +
+        "ambiguous names are refused with the names to use instead; nothing is queued for them. The answer " +
+        "arrives later as a message to you (read it with parent_inbox, or it wakes you if your CLI can be woken), " +
+        "so do not wait for it here. reply_to answers a message by its msg_id. notify_on (turn_end, done, failure) " +
+        "chooses which of the recipient's events are delivered back to you. For your parent, parent_message is simpler. " +
+        "Needs the hub's daemon to run with AGENT_HUB_COMMS=1.",
+      inputSchema: {
+        to: z.string().min(1).describe("Who to message: a name, name@provider[:account], or session:<id>."),
+        message: z.string().min(1).describe("The message."),
+        reply_to: z.string().optional().describe("msg_id of the message this answers."),
+        notify_on: z.array(z.enum(SEND_NOTIFY)).optional().describe("Events of the recipient to be told about. Default: turn_end and failure."),
+      },
+    },
+    async (args) => {
+      if (!client || !selfSessionId) return fail("uplink not configured: missing the daemon address or AGENT_HUB_SELF_SESSION_ID");
+      try {
+        await requireComms(client);
+        return json(
+          await sendByName(client, {
+            from: selfSessionId,
+            to: args.to,
+            message: args.message,
+            replyTo: args.reply_to,
+            notifyOn: args.notify_on,
+          }),
+        );
+      } catch (e) {
+        return fail(e instanceof Error ? e.message : String(e));
+      }
+    },
+  );
+}
+
 server.registerTool(
   "parent_inbox",
   {
-    title: "Read messages from your parent session",
-    description: "Check for replies or new instructions sent by your parent session.",
+    title: "Read messages sent to you",
+    description:
+      "Read messages addressed to this session: replies and instructions from your parent, and messages " +
+      "or event notices from other agents (peer_send, agent_notify). Unread only by default.",
     inputSchema: {
       unread_only: z.boolean().optional().describe("Default true: return only unacknowledged messages."),
       ack: z.boolean().optional().describe("When true, acknowledge returned messages."),

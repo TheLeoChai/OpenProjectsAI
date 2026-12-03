@@ -1,0 +1,302 @@
+import { randomBytes } from "node:crypto";
+import http from "node:http";
+import type { AgentRun } from "./agent-run.js";
+import { DaemonError, type SessionClient } from "./session-client.js";
+import type { MessageKind, NotifyEvent, SessionRecord, Subscription } from "./session-db.js";
+import { providerKey } from "./session-db.js";
+
+/**
+ * Hub-side half of the communication contract (docs/design/comms-contract.md, WP6): sending by
+ * name, subscribing to another agent's events, and the one channel the daemon cannot provide
+ * itself, delivery into an agent whose ACP adapter this hub process holds. Everything here is a
+ * thin client of the daemon's ladder; it decides nothing about wake, steer or queue.
+ */
+
+/** The `notify_on` words `agent_send` takes. The daemon's names are `completed` and `failed`. */
+export const SEND_NOTIFY = ["turn_end", "done", "failure"] as const;
+/** The event words `agent_notify` takes. */
+export const WATCH_EVENTS = ["turn_end", "waiting_for_input", "done", "failed"] as const;
+
+const EVENT_OF: Record<string, NotifyEvent> = {
+  turn_end: "turn_end",
+  done: "completed",
+  failure: "failed",
+  failed: "failed",
+  waiting_for_input: "waiting_input",
+};
+
+const DEFAULT_SEND_NOTIFY = ["turn_end", "failure"] as const;
+
+export function toNotifyEvents(words: readonly string[]): NotifyEvent[] {
+  return [...new Set(words.map((w) => EVENT_OF[w]).filter((e): e is NotifyEvent => e !== undefined))];
+}
+
+/** Whether the hub should use the daemon's contract: the same switch the daemon reads. */
+export function commsRequested(configComms: boolean | undefined): boolean {
+  return process.env.AGENT_HUB_COMMS === "1" || configComms === true;
+}
+
+const FALLBACK_OFF =
+  "agent-to-agent messaging needs the communication contract: start the daemon and the hub with AGENT_HUB_COMMS=1.";
+
+/** Throws a short, actionable error when the daemon is unreachable or runs without the contract. */
+export async function requireComms(client: SessionClient | null): Promise<SessionClient> {
+  if (!client) throw new Error("no session daemon: agent messaging needs it (is AGENT_HUB_DAEMON_PORT 0?)");
+  let health: { comms?: boolean };
+  try {
+    health = await client.health();
+  } catch (e) {
+    throw new Error(`session daemon unreachable: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (!health.comms) throw new Error(FALLBACK_OFF);
+  return client;
+}
+
+function levenshtein(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = row[j];
+      row[j] = Math.min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = tmp;
+    }
+  }
+  return row[b.length];
+}
+
+/** The registered names closest to what was typed, best first. */
+export function nearestNames(wanted: string, names: readonly string[], limit = 5): string[] {
+  const w = wanted.toLowerCase().split("@")[0];
+  return [...new Set(names)]
+    .map((n) => ({ n, d: n.toLowerCase().includes(w) || w.includes(n.toLowerCase()) ? 0 : levenshtein(w, n.toLowerCase()) }))
+    .sort((x, y) => x.d - y.d || x.n.localeCompare(y.n))
+    .slice(0, limit)
+    .map((x) => x.n);
+}
+
+interface Candidate {
+  session_id: string;
+  name: string | null;
+  provider: string;
+  account: string | null;
+}
+
+function qualified(c: Candidate): string {
+  return `${c.name ?? "(unnamed)"}@${c.provider}${c.account ? `:${c.account}` : ""} (session:${c.session_id})`;
+}
+
+/** The agent an address names, or an error that says what to type instead. Never creates a queue. */
+export async function resolveTarget(client: SessionClient, address: string): Promise<SessionRecord> {
+  try {
+    return (await client.resolveAddress(address)).session;
+  } catch (e) {
+    if (!(e instanceof DaemonError)) throw e;
+    const body = e.body ?? {};
+    if (e.status === 409) {
+      const list = ((body.candidates as Candidate[] | undefined) ?? []).map(qualified).join("; ");
+      throw new Error(`"${address}" is ambiguous: ${list}. Use name@provider, name@provider:account or session:<id>.`);
+    }
+    if (e.status === 404) {
+      const names = (body.nearest as string[] | undefined) ?? [];
+      const near = nearestNames(address, names);
+      throw new Error(
+        `no registered agent is called "${address}"` +
+          (near.length ? `. Nearest names: ${near.join(", ")}` : ". No agents are registered yet") +
+          ". Nothing was sent.",
+      );
+    }
+    throw e;
+  }
+}
+
+export interface SendByNameArgs {
+  /** The sender's session id. */
+  from: string;
+  to: string;
+  message: string;
+  kind?: MessageKind;
+  /** msg_id of the message this answers; makes it a reply and wakes whoever waits on that message. */
+  replyTo?: string;
+  /**
+   * `turn_end`, `done`, `failure`: which of the recipient's events come back to the sender. Omitted = turn_end and
+   * failure. Not the daemon's default, which also sends a "delivered" notice: to an agent every notice is a paid turn.
+   */
+  notifyOn?: readonly string[];
+}
+
+export interface SendByNameResult {
+  ok: true;
+  msg_id: string;
+  to: { session_id: string; name: string | null; provider: string; account: string | null };
+  /** Whether the message reached the recipient's session now; false means it is queued and will be delivered by an event. */
+  delivered: boolean;
+  how: { rung: string | null; state: string | null; mode_used: string | null; detail: string | undefined };
+  notify_on: NotifyEvent[];
+  note?: string;
+}
+
+export async function sendByName(client: SessionClient, a: SendByNameArgs): Promise<SendByNameResult> {
+  const target = await resolveTarget(client, a.to);
+  if (target.session_id === a.from) throw new Error("that address is this session itself; nothing was sent");
+  const events = toNotifyEvents(a.notifyOn ?? DEFAULT_SEND_NOTIFY);
+  const sent = await client.sendMessage({
+    from_session_id: a.from,
+    to_session_id: target.session_id,
+    kind: a.replyTo ? "reply" : (a.kind ?? "question"),
+    body: a.message,
+    ...(a.replyTo ? { reply_to_msg_id: a.replyTo } : {}),
+    notify: events,
+  });
+  return {
+    ok: true,
+    msg_id: sent.message.msg_id,
+    to: { session_id: target.session_id, name: target.name, provider: providerKey(target), account: target.account },
+    delivered: sent.delivered,
+    how: { rung: sent.rung ?? null, state: sent.state ?? null, mode_used: sent.mode_used ?? null, detail: sent.detail },
+    notify_on: events,
+    ...(sent.delivered
+      ? {}
+      : {
+          note:
+            "Not delivered yet. It is stored and is delivered when the recipient can take it (a turn end, a registration), " +
+            "not by polling. `agent_status` shows why it waits.",
+        }),
+  };
+}
+
+export async function watchAgent(
+  client: SessionClient,
+  a: { subscriber: string; agent: string; events: readonly string[]; ttlS?: number },
+): Promise<{ subscription: Subscription; watching: { session_id: string; name: string | null; provider: string } }> {
+  const target = await resolveTarget(client, a.agent);
+  if (target.session_id === a.subscriber) throw new Error("an agent cannot subscribe to itself");
+  const events = toNotifyEvents(a.events);
+  if (!events.length) throw new Error(`events must be some of: ${WATCH_EVENTS.join(", ")}`);
+  const subscription = await client.subscribe({
+    subscriber: a.subscriber,
+    session: target.session_id,
+    events,
+    ...(a.ttlS ? { ttl_s: a.ttlS } : {}),
+  });
+  return { subscription, watching: { session_id: target.session_id, name: target.name, provider: providerKey(target) } };
+}
+
+// ---------------------------------------------------------------------------
+// Delivery into agents this hub holds
+// ---------------------------------------------------------------------------
+
+/**
+ * The `webhook` channel of agents whose ACP adapter lives in this hub process. The daemon cannot
+ * reach such an agent itself; it POSTs the message here and this server does the one thing only
+ * the hub can: start a turn. Idle agent: the message becomes a new turn (a wake). Running agent:
+ * refused with 409, so the message stays queued in the daemon and its next liveness event (this
+ * agent's own turn end) delivers it. Holding it here instead would lose track of which turn a
+ * notice caused, and that is what the daemon's ping-pong guard reads.
+ */
+export class HubInbox {
+  private readonly token = randomBytes(24).toString("hex");
+  private server: http.Server | null = null;
+  private port = 0;
+  private readonly seen = new Set<string>();
+  /** Messages accepted since start, for tests and `agent_status`. */
+  accepted = 0;
+
+  constructor(
+    private readonly getRun: (id: string) => AgentRun | undefined,
+    private readonly log: (m: string) => void = () => undefined,
+  ) {}
+
+  async start(): Promise<void> {
+    const server = http.createServer((req, res) => void this.handle(req, res));
+    this.server = server;
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        this.port = (server.address() as { port: number }).port;
+        resolve();
+      });
+    });
+    server.unref();
+  }
+
+  /** What an agent's session row records so the daemon's `webhook` channel reaches this server. */
+  get endpoint(): { url: string; token: string } {
+    return { url: `http://127.0.0.1:${this.port}/deliver`, token: this.token };
+  }
+
+  async stop(): Promise<void> {
+    const s = this.server;
+    this.server = null;
+    if (!s) return;
+    // The daemon's fetch keeps connections alive, and close() waits for them.
+    s.closeAllConnections();
+    await new Promise<void>((r) => s.close(() => r()));
+  }
+
+  private reply(res: http.ServerResponse, status: number, body: Record<string, unknown>): void {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+  }
+
+  private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (req.method !== "POST" || req.url !== "/deliver") return this.reply(res, 404, { error: "not found" });
+    if (req.headers.authorization !== `Bearer ${this.token}`) return this.reply(res, 401, { error: "unauthorized" });
+    let body: { to_session_id?: string; msg_id?: string; envelope?: string };
+    try {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+      return this.reply(res, 400, { error: "bad json" });
+    }
+    const run = body.to_session_id ? this.getRun(body.to_session_id) : undefined;
+    if (!run || typeof body.envelope !== "string") {
+      return this.reply(res, 404, { error: "this hub holds no such agent" });
+    }
+    // At-least-once delivery means the same message can arrive twice; one turn is enough.
+    if (body.msg_id && this.seen.has(body.msg_id)) return this.reply(res, 200, { ok: true, duplicate: true });
+    if (run.state !== "idle") {
+      return this.reply(res, 409, { error: `agent is ${run.state}; it takes the message at its next turn end` });
+    }
+    try {
+      run.startTurn(body.envelope);
+    } catch (e) {
+      return this.reply(res, 409, { error: e instanceof Error ? e.message : String(e) });
+    }
+    if (body.msg_id) {
+      this.seen.add(body.msg_id);
+      if (this.seen.size > 500) this.seen.delete(this.seen.values().next().value as string);
+    }
+    this.accepted++;
+    this.log(`delivered ${body.msg_id ?? "a message"} to ${run.name ?? run.id}: new turn`);
+    return this.reply(res, 200, { ok: true, action: "wake" });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tool text
+// ---------------------------------------------------------------------------
+
+/** One paragraph for the MCP instructions: which tool for which job. Shown only with the contract on. */
+export const COMMS_INSTRUCTIONS = [
+  "Agents can talk to each other by name, across providers. Pick the tool by job:",
+  "- Tell another agent something, or ask it: agent_send with `to` (a name, name@provider, or session:<id>). It wakes the agent if it is idle and queues behind its turn if it is running. Nothing to poll: the reply comes back to you as a message.",
+  "- Get told when another agent finishes, waits for input or fails, without sending it anything: agent_notify. It subscribes you; each event reaches you through the same delivery path.",
+  "- Push finished turns of hub agents into an OpenCode session or a URL: agent_wake. That is for an orchestrator outside the hub; it is not agent-to-agent.",
+  "- A notice you receive is information, not a request. A turn started only by notices sends none back, so two agents that watch each other do not loop.",
+].join("\n");
+
+export const AGENT_SEND_COMMS_TEXT =
+  " To message ANY registered agent by name instead (any provider, including sessions the hub did not start), " +
+  "pass `to` (name, name@provider[:account], or session:<id>) instead of agent_id. The hub never creates a queue for an unknown name: " +
+  "it errors and lists the nearest names. An idle recipient is woken, a running one gets the message at its next turn end, a stopped " +
+  "one is resumed or reported unreachable. `reply_to` answers a message by its msg_id. `notify_on` (turn_end, done, failure) says which " +
+  "of the recipient's events should be delivered back to you as messages; the default is turn_end and failure. mode, wait and the other fields below apply only to agent_id.";
+
+export const AGENT_NOTIFY_TEXT =
+  "Subscribe this session to another agent's events: turn_end, waiting_for_input, done, failed. Each one is delivered to you as a " +
+  "message through the delivery path: a wake if you are idle, queued behind your turn if you are running. Nothing polls. Use it when you want to be told " +
+  "without sending the agent anything; agent_send(notify_on) does the same while sending. Subscriptions expire (default 12 hours; ttl_s up to 7 days). " +
+  "A turn you start only because of a notice does not notify anyone back. action 'list' shows yours, 'cancel' removes one by subscription_id.";

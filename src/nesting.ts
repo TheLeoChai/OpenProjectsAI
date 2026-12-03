@@ -96,6 +96,8 @@ export interface SessionLinkEnv {
   parentSessionId: string;
   selfSessionId: string;
   clientCli?: string;
+  /** The communication contract is on: the child gets the tools that use it (agent_send `to`, peer_send). */
+  comms?: boolean;
 }
 
 /**
@@ -127,6 +129,7 @@ export function hubMcpServer(
     env.AGENT_HUB_PARENT_SESSION_ID = sessionLink.parentSessionId;
     env.AGENT_HUB_SELF_SESSION_ID = sessionLink.selfSessionId;
     if (sessionLink.clientCli) env.AGENT_HUB_CLIENT_CLI = sessionLink.clientCli;
+    if (sessionLink.comms) env.AGENT_HUB_COMMS = "1";
   }
 
   return {
@@ -150,6 +153,7 @@ export function uplinkMcpServer(link: SessionLinkEnv): StdioMcpServer {
     AGENT_HUB_PARENT_SESSION_ID: link.parentSessionId,
     AGENT_HUB_SELF_SESSION_ID: link.selfSessionId,
     AGENT_HUB_SELF_UPDATE: "0",
+    ...(link.comms ? { AGENT_HUB_COMMS: "1" } : {}),
   };
   return {
     name: UPLINK_SERVER_NAME,

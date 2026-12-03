@@ -16,6 +16,7 @@ import {
   type WorktreeInfo,
   type WorktreeRelease,
 } from "./worktree.js";
+import type { HubInbox } from "./comms.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 import type { ToolKind } from "./tool-kinds.js";
 
@@ -68,6 +69,7 @@ export class AgentRegistry {
   readonly owners: AdapterOwners;
   private sessionClient: SessionClient | null = null;
   private parentSessionId: string | null = null;
+  private inbox: HubInbox | null = null;
 
   constructor(
     private config: HubConfig,
@@ -81,6 +83,25 @@ export class AgentRegistry {
   setSessionContext(client: SessionClient | null, parentSessionId: string | null): void {
     this.sessionClient = client;
     this.parentSessionId = parentSessionId;
+  }
+
+  /**
+   * With the communication contract on: agents this hub holds register the inbox as their
+   * delivery channel, and report turn starts as well as ends so the daemon knows idle from running.
+   */
+  setInbox(inbox: HubInbox | null): void {
+    this.inbox = inbox;
+  }
+
+  private get comms(): boolean {
+    return this.inbox !== null || process.env.AGENT_HUB_COMMS === "1";
+  }
+
+  /** The agent's turn start, to the daemon: its recorded state is what the ladder routes on. */
+  private reportTurnStart(run: AgentRun): void {
+    void this.sessionClient
+      ?.notify({ event: "turn_start", session_id: run.id, agent_id: run.id })
+      .catch(() => undefined);
   }
 
   /**
@@ -242,6 +263,7 @@ export class AgentRegistry {
             parentSessionId: this.parentSessionId,
             selfSessionId: id,
             clientCli: `acp-${key}`,
+            comms: this.inbox !== null,
           }
         : undefined;
 
@@ -336,7 +358,7 @@ export class AgentRegistry {
         preview: payload.turn.text.slice(0, 400),
         error: payload.turn.error,
       });
-      if (process.env.AGENT_HUB_COMMS === "1") {
+      if (this.comms) {
         // With the communication contract on, a hub-spawned agent's turn end also goes to the daemon:
         // its bus on the daemon port (/v1/wait, /v1/events), its subscriptions and its session state.
         // An agent the daemon does not know is a 404 (the event is still published there); not fatal.
@@ -353,6 +375,8 @@ export class AgentRegistry {
       }
     };
 
+    if (this.comms) run.onTurnStart = () => this.reportTurnStart(run);
+
     try {
       await run.start(start);
     } catch (e) {
@@ -366,7 +390,7 @@ export class AgentRegistry {
     this.agents.set(run.id, run);
     persist();
     if (sessionLink && this.sessionClient) {
-      void this.sessionClient
+      const registered = this.sessionClient
         .registerSession({
           session_id: run.id,
           parent_session_id: sessionLink.parentSessionId,
@@ -379,12 +403,17 @@ export class AgentRegistry {
           run_id: run.runId ?? null,
           cwd: run.cwd,
           worktree_path: run.worktree?.path ?? null,
-          status: "active",
+          // With the contract on, the agent is addressable: the daemon reaches it through the hub's
+          // inbox, and `idle` is first-hand (this hub holds the process), not the "active" nobody reported.
+          ...(this.inbox
+            ? { status: "idle" as const, channel_type: "webhook" as const, channel_endpoint: this.inbox.endpoint }
+            : { status: "active" as const, channel_type: "mcp_poll" as const }),
           hub_pid: process.pid,
           host: os.hostname(),
-          channel_type: "mcp_poll",
         })
         .catch(() => undefined);
+      // With the contract on, an agent is addressable by name the moment spawn returns.
+      if (this.inbox) await registered;
     }
     return run;
   }
@@ -420,7 +449,15 @@ export class AgentRegistry {
    * before an MCP client's 2 s grace runs out and it force-kills the hub.
    */
   async shutdown(): Promise<void> {
-    await Promise.allSettled(this.list().map((a) => a.stop()));
+    // With the contract on, the daemon is told these agents are gone, so a message to one is
+    // reported unreachable instead of being retried at an inbox that no longer exists.
+    const told = this.comms && this.sessionClient ? this.list().map((a) => this.sessionClient!.updateSession(a.id, { status: "stopped" })) : [];
+    await Promise.allSettled([...this.list().map((a) => a.stop()), ...told]);
     this.agents.clear();
+  }
+
+  /** The live agent this hub holds under exactly this id, if any. */
+  held(id: string): AgentRun | undefined {
+    return this.agents.get(id);
   }
 }
