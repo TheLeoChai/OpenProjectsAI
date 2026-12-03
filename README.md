@@ -19,7 +19,10 @@ The first round takes about 5 seconds while the session starts. Later rounds tak
 
 ## Quick start
 
-You need Node.js 22 or newer and an account with at least one provider.
+You need:
+
+- **Node.js 22+** on Windows, Linux or macOS. CI runs the tests on all three with Node 22 and 24.
+- An account with at least one provider.
 
 1. Install and build.
 
