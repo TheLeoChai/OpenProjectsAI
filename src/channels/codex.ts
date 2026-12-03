@@ -62,7 +62,7 @@ export interface CodexChannelOptions {
   /** Passed to every `codex` call as CODEX_HOME; unset means the caller's own. Tests use a sandbox. */
   codexHome?: string;
   launch?: CodexLaunch;
-  /** The app-server websocket that holds a session's thread. Default: the endpoint the hook registered, or AGENT_HUB_CODEX_APP_SERVER. */
+  /** The app-server websocket that holds a session's thread. Default: the endpoint the hook registered, or AGENT_HUB_CODEX_APP_SERVER when the session registered no pid. */
   appServerUrl?: (session: SessionRecord) => string | undefined;
   /** Environment variable holding the bearer token for the app-server websocket, if it wants one. */
   appServerTokenEnv?: string;
@@ -85,6 +85,10 @@ function appServerUrlOf(opts: CodexChannelOptions, s: SessionRecord): string | u
   if (fromOpt) return fromOpt;
   const ep = s.channel_endpoint?.app_server;
   if (typeof ep === "string" && ep) return ep;
+  // A session whose hook registered a pid but no address is held by that process (a plain TUI or a hub
+  // exec), not by the configured app-server: that server would call it notLoaded and the ladder would
+  // resume a thread the live process still writes. Its pid decides liveness instead.
+  if (Number(s.channel_endpoint?.pid) > 0 || (s.adapter_pid ?? 0) > 0) return undefined;
   return process.env.AGENT_HUB_CODEX_APP_SERVER || undefined;
 }
 

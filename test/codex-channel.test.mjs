@@ -805,6 +805,49 @@ test("a hand-started TUI whose hook ran under a launcher that has exited is stil
   assert.ok(!row2.adapter_pid, "no recognisable codex ancestor: no pid");
 });
 
+test("regression: AGENT_HUB_CODEX_APP_SERVER set for another TUI does not get a live plain TUI's thread resumed; a dead one still is", async (t) => {
+  const spy = spyLog(t);
+  const app = await startFakeAppServer({ loaded: [] }); // the configured app-server holds some other thread
+  t.after(() => app.close());
+  const before = process.env.AGENT_HUB_CODEX_APP_SERVER;
+  process.env.AGENT_HUB_CODEX_APP_SERVER = app.url;
+  t.after(() => (before === undefined ? delete process.env.AGENT_HUB_CODEX_APP_SERVER : (process.env.AGENT_HUB_CODEX_APP_SERVER = before)));
+  const resumed = [];
+  const { client } = await startDaemon(t, [createCodexChannels({ launch: SPY, requestTimeoutMs: 1000, resumeStartTimeoutMs: 400, onResumeSpawn: (pid) => resumed.push(pid) })]);
+  await client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  const register = (thread, name, pid) =>
+    client.registerSession({
+      session_id: thread,
+      cli_type: "codex",
+      provider: "codex",
+      provider_session_id: thread,
+      name,
+      cwd: os.tmpdir(),
+      status: "idle",
+      adapter_pid: pid,
+      channel_type: "codex_queue",
+      channel_endpoint: { thread_id: thread, pid }, // a plain `codex` TUI: its hook saw no app-server address
+      human_attended: false, // started from a hub agent's shell (AGENT_HUB_AGENT_ID set): an attended one is never resumed anyway
+    });
+
+  const live = "019a0000-0000-7000-8000-0000000000c1";
+  await register(live, "codex-live", process.pid);
+  const sent = await client.sendMessage({ from_session_id: "sender", to_session_id: "codex-live", kind: "question", body: "hi" });
+  assert.equal(sent.delivered, false);
+  assert.notEqual(sent.state, "stopped", "a live TUI is not stopped because an unrelated app-server has not loaded its thread");
+  assert.match(sent.detail, /delivered on its next turn/);
+  assert.equal(resumed.length, 0, "no `codex exec resume` beside the TUI that holds the thread");
+  assert.ok(!spy.calls().some((c) => c.args.includes("resume")));
+  assert.equal((await client.getInbox(live, false)).messages.find((m) => m.msg_id === sent.message.msg_id).delivery_status, "queued");
+
+  const gone = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await new Promise((r) => gone.once("exit", r));
+  const dead = "019a0000-0000-7000-8000-0000000000c2";
+  await register(dead, "codex-dead", gone.pid);
+  await client.sendMessage({ from_session_id: "sender", to_session_id: "codex-dead", kind: "question", body: "hi" });
+  await until(() => spy.calls().some((c) => c.args.includes("resume") && c.args.includes(dead)), 10_000, "a stopped thread to be resumed");
+});
+
 test("confirm(): a message is delivered when the thread's rollout holds its msg_id, from the registered path or CODEX_HOME/sessions", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-confirm-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
