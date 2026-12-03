@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 export type SessionStatus =
@@ -15,7 +15,10 @@ export type SessionStatus =
   // runs with AGENT_HUB_COMMS=1; the old statuses keep their meaning.
   | "running"
   | "waiting_input"
-  | "cloud";
+  | "cloud"
+  // A cloud task ends: the lane reported completed or failed (comms-contract.md 1.2). Terminal.
+  | "cloud_finished"
+  | "cloud_failed";
 
 export type ChannelType =
   | "opencode_http"
@@ -32,7 +35,12 @@ export type ChannelType =
   | "resume";
 
 export type MessageKind = "progress" | "question" | "blocker" | "result" | "reply" | "steer";
-export type DeliveryStatus = "queued" | "delivered" | "acked" | "failed";
+/**
+ * `pending_confirmation`: a channel reported an ambiguous result (it may or may not have carried the
+ * message). The body is never sent again through any rung; the message waits for evidence (an ack, the
+ * provider's own transcript check) and, if none comes in time, becomes `failed` ("delivery unconfirmed").
+ */
+export type DeliveryStatus = "queued" | "delivered" | "acked" | "failed" | "pending_confirmation";
 export type DeliveryMode = "steer" | "queue";
 /** What a channel actually did: a steer can degrade to a queue, or be done by interrupting the turn. */
 export type ModeUsed = DeliveryMode | "interrupt";
@@ -56,6 +64,8 @@ export interface SessionRecord {
   archive_path: string | null;
   status: SessionStatus;
   hub_pid: number | null;
+  /** "<hub_pid>:<start-time identity>", read by the daemon when the hub registered: tells the hub from a stranger that reused its pid. */
+  hub_identity: string | null;
   adapter_pid: number | null;
   host: string | null;
   channel_type: ChannelType | null;
@@ -70,6 +80,13 @@ export interface SessionRecord {
    * anyone in turn, which is what stops two sessions that watch each other from echoing forever.
    */
   turn_cause: "notice" | "message" | null;
+  /** The sessions whose notices were delivered since its last turn; only the echo back to one of them is suppressed. */
+  notice_sources: string[];
+  /**
+   * Counts every status write. The engine reads it before a channel call and writes the call's
+   * status back only if it has not moved, so an event that arrived while the call ran is not overwritten.
+   */
+  status_seq: number;
   created_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -96,6 +113,15 @@ export interface RegisterSessionInput {
   channel_endpoint?: Record<string, unknown> | null;
   account?: string | null;
   human_attended?: boolean;
+  /**
+   * The registering hub is a nested hub running INSIDE this session (its parent hub spawned the session
+   * and owns its row), not the session's owner. The row's channel, status and hub_pid are the owner's and
+   * are kept; the nested hub is only recorded in `channel_endpoint.nested_hub`.
+   */
+  via_hub?: boolean;
+
+  /** Daemon with the contract on: the credential this session will use. Only its hash is stored. */
+  secret?: string;
 }
 
 export interface UpdateSessionPatch {
@@ -149,6 +175,8 @@ export interface SessionMessage {
    * restarts) and it is queued again.
    */
   lease_until: string | null;
+  /** When the message entered `pending_confirmation`. */
+  pending_since: string | null;
 }
 
 export interface EnqueueMessageInput {
@@ -167,6 +195,8 @@ export interface EnqueueMessageInput {
    * queue nobody will ever read).
    */
   hold?: boolean;
+  /** Set by the daemon, never taken from a client: see Chain. */
+  chain?: Chain;
 }
 
 export interface Subscription {
@@ -183,6 +213,46 @@ export interface SessionTreeResult {
   ancestors: SessionRecord[];
   descendants: SessionRecord[];
   siblings: SessionRecord[];
+}
+
+/** A conversation's causal chain: every message caused by a notice or a reply carries it, one hop deeper. */
+export interface Chain {
+  id: string;
+  hops: number;
+  /** The session to tell when the chain is stopped. */
+  origin: string;
+}
+
+/** How long what was delivered to a session still counts as the cause of what it sends. */
+export const CHAIN_CONTEXT_MS = 15 * 60_000;
+/** How long a chain still counts as a session's cause after the turn it caused has ended. */
+export const CHAIN_GRACE_MS = 60_000;
+/**
+ * A session that never reports its turns (the hub's own orchestrator row) has no turn end to shed a chain its
+ * person-driven rounds stopped. Once that long has passed since both the stop and the last delivery on the chain,
+ * nothing on it can be the cause of what the session sends next, since nothing on a stopped chain is delivered.
+ */
+export const CHAIN_RELEASE_MS = 2 * 60_000;
+
+/** Metadata as stored: a chain only ever comes from the daemon, so one a client wrote is dropped. */
+function withChain(metadata: Record<string, unknown> | null | undefined, chain: Chain | undefined): string | null {
+  const { chain: _client, ...rest } = metadata ?? {};
+  const md = chain ? { ...rest, chain } : rest;
+  return Object.keys(md).length ? JSON.stringify(md) : null;
+}
+
+function hashSecret(secret: string): string {
+  return createHash("sha256").update(secret).digest("hex");
+}
+
+/** Keys of a channel endpoint that are credentials. They are never shown to a client. */
+const SECRET_KEY = /token|secret|authorization|password/i;
+
+/** A session as a client may see it: the channel endpoint without its credentials. */
+export function publicSession<T extends { channel_endpoint: Record<string, unknown> | null }>(s: T): T {
+  if (!s.channel_endpoint) return s;
+  const endpoint = Object.fromEntries(Object.entries(s.channel_endpoint).filter(([k]) => !SECRET_KEY.test(k)));
+  return { ...s, channel_endpoint: endpoint };
 }
 
 function parseJson(raw: unknown): Record<string, unknown> | null {
@@ -212,6 +282,7 @@ function toSession(row: Record<string, unknown>): SessionRecord {
     archive_path: row.archive_path ? String(row.archive_path) : null,
     status: String(row.status) as SessionStatus,
     hub_pid: row.hub_pid !== null && row.hub_pid !== undefined ? Number(row.hub_pid) : null,
+    hub_identity: row.hub_identity ? String(row.hub_identity) : null,
     adapter_pid: row.adapter_pid !== null && row.adapter_pid !== undefined ? Number(row.adapter_pid) : null,
     host: row.host ? String(row.host) : null,
     channel_type: row.channel_type ? (String(row.channel_type) as ChannelType) : null,
@@ -219,10 +290,22 @@ function toSession(row: Record<string, unknown>): SessionRecord {
     account: row.account ? String(row.account) : null,
     human_attended: Number(row.human_attended ?? 0) === 1,
     turn_cause: row.turn_cause === "notice" || row.turn_cause === "message" ? row.turn_cause : null,
+    notice_sources: parseSources(row.notice_sources),
+    status_seq: Number(row.status_seq ?? 0),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     ended_at: row.ended_at ? String(row.ended_at) : null,
   };
+}
+
+function parseSources(v: unknown): string[] {
+  if (typeof v !== "string" || !v) return [];
+  try {
+    const a = JSON.parse(v) as unknown;
+    return Array.isArray(a) ? a.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 function toMessage(row: Record<string, unknown>): SessionMessage {
@@ -247,6 +330,7 @@ function toMessage(row: Record<string, unknown>): SessionMessage {
     notify: parseList(row.notify),
     notified: parseList(row.notified),
     lease_until: row.lease_until ? String(row.lease_until) : null,
+    pending_since: row.pending_since ? String(row.pending_since) : null,
   };
 }
 
@@ -367,6 +451,30 @@ export class SessionDb {
     this.ensureColumn("messages", "notified", "TEXT");
     this.ensureColumn("messages", "lease_until", "TEXT");
     this.ensureColumn("sessions", "turn_cause", "TEXT");
+    this.ensureColumn("sessions", "notice_sources", "TEXT");
+    this.ensureColumn("sessions", "status_seq", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("sessions", "hub_identity", "TEXT");
+    this.ensureColumn("messages", "pending_since", "TEXT");
+    // Per-session credential (hash only) and the causal chain a session is currently inside.
+    this.ensureColumn("sessions", "secret_hash", "TEXT");
+    this.ensureColumn("sessions", "chain_id", "TEXT");
+    this.ensureColumn("sessions", "chain_hops", "INTEGER");
+    this.ensureColumn("sessions", "chain_origin", "TEXT");
+    this.ensureColumn("sessions", "chain_at", "INTEGER");
+    this.ensureColumn("sessions", "waiting_n", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("messages", "chain_id", "TEXT");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_messages_chain ON messages(chain_id)");
+    // Origins an admin registered a channel URL for, bound to the session that registered it: a session credential
+    // may point a channel only at an origin some live session was registered with, so trust ends with the session.
+    this.db.exec("DROP TABLE IF EXISTS trusted_origins");
+    this.db.exec("CREATE TABLE IF NOT EXISTS channel_trust (origin TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (origin, session_id))");
+    // The session credential that registered a session, so a child cannot be used to shed its parent's limits.
+    this.ensureColumn("sessions", "cred_parent", "TEXT");
+    this.db.exec(`CREATE TABLE IF NOT EXISTS chains_stopped (
+      chain_id TEXT PRIMARY KEY,
+      origin TEXT NOT NULL,
+      stopped_at TEXT NOT NULL
+    )`);
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {
@@ -394,6 +502,16 @@ export class SessionDb {
     }
 
     const existing = this.getSession(sessionId);
+    if (existing && this.isNestedHubOfOwner(input)) {
+      // A hub started inside the session by its owner's hub. Overwriting the row would replace the
+      // owner's delivery channel (a webhook the daemon can wake it through) with this hub's own, which
+      // cannot wake anything, and the session would never be reached again. Record it, change nothing else.
+      const endpoint = { ...(existing.channel_endpoint ?? {}), nested_hub: { pid: input.hub_pid ?? null, since: now } };
+      this.db
+        .prepare("UPDATE sessions SET channel_endpoint = ?, updated_at = ? WHERE session_id = ?")
+        .run(JSON.stringify(endpoint), now, sessionId);
+      return this.getSession(sessionId)!;
+    }
     const createdAt = existing?.created_at ?? now;
     const status = input.status ?? existing?.status ?? "active";
     const endpointJson =
@@ -435,6 +553,7 @@ export class SessionDb {
           worktree_path = COALESCE(excluded.worktree_path, sessions.worktree_path),
           archive_path = COALESCE(excluded.archive_path, sessions.archive_path),
           status = excluded.status,
+          status_seq = sessions.status_seq + 1,
           hub_pid = COALESCE(excluded.hub_pid, sessions.hub_pid),
           adapter_pid = COALESCE(excluded.adapter_pid, sessions.adapter_pid),
           host = COALESCE(excluded.host, sessions.host),
@@ -475,9 +594,17 @@ export class SessionDb {
     return this.getSession(sessionId)!;
   }
 
-  updateSession(sessionId: string, patch: UpdateSessionPatch): SessionRecord | null {
+  /**
+   * `ifStatusSeq`: apply the status in the patch only if no status write happened since the caller read
+   * `status_seq`. The other fields are applied either way (a pid learned from a channel is still true).
+   */
+  updateSession(sessionId: string, patch: UpdateSessionPatch, opts: { ifStatusSeq?: number } = {}): SessionRecord | null {
     const existing = this.getSession(sessionId);
     if (!existing) return null;
+    if (patch.status !== undefined && opts.ifStatusSeq !== undefined && existing.status_seq !== opts.ifStatusSeq) {
+      patch = { ...patch };
+      delete patch.status;
+    }
 
     const sets: string[] = ["updated_at = ?"];
     const values: (string | number | null)[] = [new Date().toISOString()];
@@ -498,6 +625,7 @@ export class SessionDb {
     push("worktree_path", patch.worktree_path);
     push("archive_path", patch.archive_path);
     push("status", patch.status);
+    if (patch.status !== undefined) sets.push("status_seq = status_seq + 1");
     push("hub_pid", patch.hub_pid);
     push("adapter_pid", patch.adapter_pid);
     push("channel_type", patch.channel_type);
@@ -508,12 +636,15 @@ export class SessionDb {
     }
     if (patch.ended_at !== undefined) {
       push("ended_at", patch.ended_at);
-    } else if (patch.status === "stopped" || patch.status === "archived" || patch.status === "crashed") {
+    } else if (patch.status === "stopped" || patch.status === "archived" || patch.status === "crashed" || patch.status === "cloud_finished" || patch.status === "cloud_failed") {
       push("ended_at", existing.ended_at ?? new Date().toISOString());
     }
 
     values.push(sessionId);
     this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE session_id = ?`).run(...values);
+    if (patch.status === "stopped" || patch.status === "archived" || patch.status === "crashed") {
+      this.db.prepare("DELETE FROM channel_trust WHERE session_id = ?").run(sessionId);
+    }
     return this.getSession(sessionId);
   }
 
@@ -656,7 +787,7 @@ export class SessionDb {
         existing.to_session_id !== input.to_session_id ||
         existing.body !== input.body
       ) {
-        throw new Error(`msg_id ${msgId} is already used by a different message`);
+        throw new Error(`msg_id ${msgId} is already used by a different message; choose another msg_id, or leave it out and one is made for you`);
       }
       return { message: existing, created: false };
     }
@@ -665,8 +796,8 @@ export class SessionDb {
       .prepare(
         `INSERT INTO messages (
           msg_id, from_session_id, to_session_id, kind, body, metadata,
-          reply_to_msg_id, delivery_status, created_at, mode, notify
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+          reply_to_msg_id, delivery_status, created_at, mode, notify, chain_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
       )
       .run(
         msgId,
@@ -674,11 +805,12 @@ export class SessionDb {
         input.to_session_id,
         input.kind,
         input.body,
-        input.metadata ? JSON.stringify(input.metadata) : null,
+        withChain(input.metadata, input.chain),
         input.reply_to_msg_id ?? null,
         now,
         input.mode === "steer" ? "steer" : "queue",
         input.notify?.length ? JSON.stringify(input.notify) : null,
+        input.chain?.id ?? null,
       );
     return { message: this.getMessage(msgId)!, created: true };
   }
@@ -722,7 +854,192 @@ export class SessionDb {
   }
 
   setTurnCause(sessionId: string, cause: "notice" | "message" | null): void {
-    this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
+    // A turn that ends forgets whose notices it saw.
+    if (cause === null) {
+      this.db.prepare("UPDATE sessions SET turn_cause = NULL, notice_sources = NULL WHERE session_id = ?").run(sessionId);
+    } else {
+      this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
+    }
+  }
+
+  /**
+   * Whether `input` is a hub registering inside a session its parent hub already registered: the row for
+   * that exact session exists, a hub holds it, and the registrant names the same parent. Only then is
+   * `via_hub` honoured (row kept, name check skipped); a `via_hub` registration of anything else is an
+   * ordinary registration, with the ordinary name-uniqueness check.
+   */
+  isNestedHubOfOwner(input: RegisterSessionInput): boolean {
+    if (!input.via_hub || !input.session_id || !input.parent_session_id) return false;
+    const existing = this.getSession(input.session_id);
+    return !!existing && existing.hub_pid !== null && existing.parent_session_id === input.parent_session_id;
+  }
+
+  setHubIdentity(sessionId: string, identity: string | null): void {
+    this.db.prepare("UPDATE sessions SET hub_identity = ? WHERE session_id = ?").run(identity, sessionId);
+  }
+
+  /** Sessions a hub holds that are not already ended: candidates for "its hub is gone". */
+  sessionsWithHub(): SessionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM sessions WHERE hub_pid IS NOT NULL AND status NOT IN ('stopped','archived','crashed','cloud','cloud_finished','cloud_failed')",
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(toSession);
+  }
+
+  addNoticeSource(sessionId: string, source: string): void {
+    const cur = this.getSession(sessionId)?.notice_sources ?? [];
+    if (cur.includes(source)) return;
+    this.db.prepare("UPDATE sessions SET notice_sources = ? WHERE session_id = ?").run(JSON.stringify([...cur, source]), sessionId);
+  }
+
+  /** Messages a channel accepted that the recipient has not confirmed (acked) yet. */
+  deliveredUnackedFor(sessionId: string): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'delivered' ORDER BY rowid ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map(toMessage);
+  }
+
+  // ---------------------------------------------------------------- per-session credentials
+
+  /** Store the hash of a session's secret. The secret itself is never kept. */
+  setSecret(sessionId: string, secret: string): void {
+    this.db.prepare("UPDATE sessions SET secret_hash = ? WHERE session_id = ?").run(hashSecret(secret), sessionId);
+  }
+
+  /** The session a secret belongs to, or null. */
+  sessionForSecret(secret: string): string | null {
+    const row = this.db.prepare("SELECT session_id FROM sessions WHERE secret_hash = ?").get(hashSecret(secret)) as
+      | { session_id: string }
+      | undefined;
+    return row ? row.session_id : null;
+  }
+
+  // ---------------------------------------------------------------- causal chains
+
+  /** The chain a session is inside because of what was delivered to it, if that is recent enough to still be its cause. */
+  getChain(sessionId: string, maxAgeMs = CHAIN_CONTEXT_MS): (Chain & { at: number }) | null {
+    const row = this.db
+      .prepare("SELECT chain_id, chain_hops, chain_origin, chain_at FROM sessions WHERE session_id = ?")
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row || !row.chain_id) return null;
+    if (Date.now() - Number(row.chain_at ?? 0) > maxAgeMs) return null;
+    return { id: String(row.chain_id), hops: Number(row.chain_hops ?? 0), origin: String(row.chain_origin), at: Number(row.chain_at ?? 0) };
+  }
+
+  /**
+   * Delivered messages say what the next turn is part of; the deepest chain wins when several arrive. A late
+   * delivery on the current chain still renews it (see CHAIN_RELEASE_MS), and a stopped chain yields to live work.
+   */
+  noteChain(sessionId: string, chain: Chain): void {
+    const cur = this.getChain(sessionId);
+    if (cur && cur.hops > chain.hops) {
+      if (cur.id === chain.id) chain = cur;
+      else if (!this.isChainStopped(cur.id)) return;
+    }
+    this.db
+      .prepare("UPDATE sessions SET chain_id = ?, chain_hops = ?, chain_origin = ?, chain_at = ? WHERE session_id = ?")
+      .run(chain.id, chain.hops, chain.origin, Date.now(), sessionId);
+  }
+
+  /**
+   * The turn that was part of the chain is over. What it sent a moment after reporting its end (a send
+   * and a turn-end report race) is still its doing, so the chain stays the session's context for a short
+   * grace, then lapses. Without the grace a loop could shed its chain by sending just after its turn.
+   */
+  endChain(sessionId: string, graceMs = CHAIN_GRACE_MS): void {
+    this.db
+      .prepare("UPDATE sessions SET chain_at = ? WHERE session_id = ? AND chain_id IS NOT NULL")
+      .run(Date.now() - CHAIN_CONTEXT_MS + graceMs, sessionId);
+  }
+
+  /** Messages and notices written on a chain so far, for its budget. */
+  chainMessageCount(chainId: string): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE chain_id = ?").get(chainId) as { n: number };
+    return Number(row.n);
+  }
+
+  isChainStopped(chainId: string): boolean {
+    return this.chainStoppedAt(chainId) !== null;
+  }
+
+  chainStoppedAt(chainId: string): number | null {
+    const row = this.db.prepare("SELECT stopped_at FROM chains_stopped WHERE chain_id = ?").get(chainId) as { stopped_at: string } | undefined;
+    return row ? Date.parse(row.stopped_at) : null;
+  }
+
+  // ---------------------------------------------------------------- input requests within a turn
+
+  /** One more request for input in the session's current turn; returns how many there have been. */
+  bumpWaiting(sessionId: string): number {
+    this.db.prepare("UPDATE sessions SET waiting_n = waiting_n + 1 WHERE session_id = ?").run(sessionId);
+    const row = this.db.prepare("SELECT waiting_n FROM sessions WHERE session_id = ?").get(sessionId) as { waiting_n: number } | undefined;
+    return Number(row?.waiting_n ?? 0);
+  }
+
+  /** The turn is over (or a new one began): how many requests it made, and start counting again. */
+  takeWaiting(sessionId: string): number {
+    const row = this.db.prepare("SELECT waiting_n FROM sessions WHERE session_id = ?").get(sessionId) as { waiting_n: number } | undefined;
+    this.db.prepare("UPDATE sessions SET waiting_n = 0 WHERE session_id = ?").run(sessionId);
+    return Number(row?.waiting_n ?? 0);
+  }
+
+  // ---------------------------------------------------------------- names and channel origins
+
+  /** A session other than `exceptId` holding this name (case-insensitive); `stoppedOnly` ignores live ones. */
+  nameHeldByOther(name: string, exceptId: string, stoppedOnly: boolean): SessionRecord | null {
+    const rows = this.db
+      .prepare("SELECT * FROM sessions WHERE lower(name) = lower(?) AND session_id != ?")
+      .all(name, exceptId) as Record<string, unknown>[];
+    const held = rows.map(toSession).filter((s) => !stoppedOnly || ENDED.has(s.status));
+    return held[0] ?? null;
+  }
+
+  trustOrigin(origin: string, sessionId: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO channel_trust (origin, session_id) VALUES (?, ?)").run(origin, sessionId);
+  }
+
+  /** Whether a session that has not ended was registered with a channel at this origin. */
+  isTrustedOrigin(origin: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 AS x FROM channel_trust t JOIN sessions s ON s.session_id = t.session_id
+           WHERE t.origin = ? AND s.status NOT IN ('stopped', 'archived', 'crashed')`,
+        )
+        .get(origin) !== undefined
+    );
+  }
+
+  /** The credential's session that registered this one, when a session credential (not the admin) did. */
+  credParent(sessionId: string): string | null {
+    const row = this.db.prepare("SELECT cred_parent FROM sessions WHERE session_id = ?").get(sessionId) as { cred_parent: string | null } | undefined;
+    return row?.cred_parent ?? null;
+  }
+
+  setCredParent(sessionId: string, parent: string): void {
+    this.db.prepare("UPDATE sessions SET cred_parent = ? WHERE session_id = ? AND cred_parent IS NULL").run(parent, sessionId);
+  }
+
+  /** What rate limits are counted against: the top of a line of sessions that registered one another with session credentials. */
+  limitKey(sessionId: string): string {
+    let id = sessionId;
+    for (let i = 0; i < 16; i++) {
+      const parent = this.credParent(id);
+      if (!parent || parent === id) break;
+      id = parent;
+    }
+    return id;
+  }
+
+  /** True the first time a chain is stopped, so its originator is told once. */
+  markChainStopped(chainId: string, origin: string): boolean {
+    const r = this.db
+      .prepare("INSERT OR IGNORE INTO chains_stopped (chain_id, origin, stopped_at) VALUES (?, ?, ?)")
+      .run(chainId, origin, new Date().toISOString());
+    return Number(r.changes) > 0;
   }
 
   /**
@@ -751,7 +1068,7 @@ export class SessionDb {
     const nowIso = new Date(now).toISOString();
     const doneCutoff = new Date(now - opts.maxAgeMs).toISOString();
     const pendingCutoff = new Date(now - opts.pendingMaxAgeMs).toISOString();
-    const done = "delivery_status IN ('delivered','acked','failed')";
+    const done = "delivery_status IN ('delivered','acked','failed','pending_confirmation')";
     let deleted = Number(
       this.db
         .prepare(`DELETE FROM messages WHERE ${done} AND COALESCE(acked_at, delivered_at, created_at) < ?`)
@@ -816,9 +1133,63 @@ export class SessionDb {
       .prepare(
         `UPDATE messages SET delivery_status = 'delivered', delivered_by = ?, delivery_detail = ?,
            mode_used = ?, delivered_at = ?, next_attempt_at = NULL, lease_until = NULL
-         WHERE msg_id = ? AND delivery_status = 'queued'`,
+         WHERE msg_id = ? AND delivery_status IN ('queued','pending_confirmation')`,
       )
       .run(by, detail, modeUsed, new Date().toISOString(), msgId);
+    return Number(r.changes) > 0;
+  }
+
+  /** queued -> pending_confirmation: an attempt whose outcome is unknown. Counts the attempt; no retry time. */
+  markPending(msgId: string, detail: string): boolean {
+    const r = this.db
+      .prepare(
+        `UPDATE messages SET delivery_status = 'pending_confirmation', delivery_detail = ?, attempts = attempts + 1,
+           next_attempt_at = NULL, lease_until = NULL, pending_since = ?
+         WHERE msg_id = ? AND delivery_status = 'queued'`,
+      )
+      .run(detail, new Date().toISOString(), msgId);
+    return Number(r.changes) > 0;
+  }
+
+  /** Messages of a recipient waiting for confirmation of an attempt whose outcome is unknown. */
+  pendingFor(sessionId: string): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'pending_confirmation' ORDER BY rowid ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map(toMessage);
+  }
+
+  allPending(): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE delivery_status = 'pending_confirmation' ORDER BY rowid ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map(toMessage);
+  }
+
+  /** A message that cannot be delivered (the recipient is stopped and its provider cannot resume it) is settled as failed, so the sender's later messages are not held behind it. */
+  markUndeliverable(msgId: string, detail: string): boolean {
+    const r = this.db
+      .prepare("UPDATE messages SET delivery_status = 'failed', delivery_detail = ?, next_attempt_at = NULL WHERE msg_id = ? AND delivery_status = 'queued'")
+      .run(detail, msgId);
+    return Number(r.changes) > 0;
+  }
+
+  /**
+   * Remove a message nobody has seen: still queued and not held by a hook. Used for an interim notice that a final one
+   * replaces before it was shown, so the reader gets one notice per outcome. False when it was already handed out.
+   */
+  withdrawUnread(msgId: string): boolean {
+    const r = this.db
+      .prepare("DELETE FROM messages WHERE msg_id = ? AND delivery_status = 'queued' AND (lease_until IS NULL OR lease_until <= ?)")
+      .run(msgId, new Date().toISOString());
+    return Number(r.changes) > 0;
+  }
+
+  /** No evidence came in time: the message is settled as failed ("delivery unconfirmed"). It is not sent again. */
+  markUnconfirmed(msgId: string, detail: string): boolean {
+    const r = this.db
+      .prepare("UPDATE messages SET delivery_status = 'failed', delivery_detail = ? WHERE msg_id = ? AND delivery_status = 'pending_confirmation'")
+      .run(detail, msgId);
     return Number(r.changes) > 0;
   }
 

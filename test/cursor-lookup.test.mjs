@@ -110,12 +110,32 @@ describe("resolveAntigravityCommand", () => {
     const empty = fs.mkdtempSync(path.join(os.tmpdir(), "agent hub agy empty "));
     const dir = shimDir({ name: "agy" });
     try {
-      assert.equal(resolveAntigravityCommand(empty), isWin ? "agy.exe" : "agy");
+      assert.equal(resolveAntigravityCommand(empty, ""), isWin ? "agy.exe" : "agy");
       const found = resolveAntigravityCommand(dir);
       assert.match(path.basename(found), /^agy/);
       assert.equal(path.dirname(found), dir);
     } finally {
       for (const d of [empty, dir]) fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("on Windows falls back to the installer folder under LOCALAPPDATA (agy/bin/agy.exe) when PATH has no agy", { skip: isWin ? false : "the installer folder is a Windows convention" }, () => {
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), "agent hub agy empty "));
+    const local = fs.mkdtempSync(path.join(os.tmpdir(), "agent hub localappdata "));
+    try {
+      assert.equal(resolveAntigravityCommand(empty, local), "agy.exe", "nothing installed there: the bare name, so the failure says what is missing");
+      fs.mkdirSync(path.join(local, "agy", "bin"), { recursive: true });
+      const exe = path.join(local, "agy", "bin", "agy.exe");
+      fs.writeFileSync(exe, "");
+      assert.equal(resolveAntigravityCommand(empty, local), exe);
+      const onPath = shimDir({ name: "agy" });
+      try {
+        assert.equal(path.dirname(resolveAntigravityCommand(onPath, local)), onPath, "PATH wins when it has one");
+      } finally {
+        fs.rmSync(onPath, { recursive: true, force: true });
+      }
+    } finally {
+      for (const d of [empty, local]) fs.rmSync(d, { recursive: true, force: true });
     }
   });
 

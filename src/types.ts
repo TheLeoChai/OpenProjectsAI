@@ -45,6 +45,8 @@ export interface Turn {
   correctionOf?: number;
   /** The message body came from a file (message_file / prompt_file). */
   promptSource?: PromptSource;
+  /** The agent started this turn itself, for example when its background task finished (`prompt` says why). */
+  selfStarted?: boolean;
 }
 
 export interface PendingPermission {
@@ -116,6 +118,11 @@ export interface HubConfig {
    * step: its tree kill is immediate (see AgentRun.stop), and only bounds the wait on taskkill.
    */
   stopTimeoutMs?: number;
+  /**
+   * How long a running turn may go without any adapter output before agent_status and
+   * agent_wait report it as stalled. Default 120000. A hint only: nothing is cancelled.
+   */
+  stallAfterMs?: number;
   /** Largest file message_file / prompt_file will send. Default 256 KiB. */
   messageFileMaxBytes?: number;
   /** Archive root (e.g. example\example) for offloaded runs and worktrees. */

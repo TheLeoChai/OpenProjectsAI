@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   EnqueueMessageInput,
   NotifyEvent,
@@ -15,6 +16,8 @@ export interface SendResult {
   delivered: boolean;
   detail?: string;
   duplicate?: boolean;
+  /** True when the answer came before delivery finished: the message is stored and delivery goes on in the daemon. */
+  pending?: boolean;
   /** The ladder rung that was tried last: steer, queue, wake, resume, cloud_push or inbox. */
   rung?: string | null;
   /** The recipient's liveness at that moment. */
@@ -50,6 +53,35 @@ export interface NotifyReport {
   error?: string;
   /** Makes a repeated report (a hook that retried) the same notice rather than a second one. */
   event_id?: string;
+  /** Messages addressed to this session that it confirms it has read (what a cloud lane sends, as it can only reach /v1/notify). */
+  acked_msg_ids?: string[];
+}
+
+/** A non-2xx answer from the daemon, with its decoded JSON body (the 404 and 409 bodies list names and candidates). */
+/**
+ * A send whose outcome the sender cannot know: the daemon did not answer in time. The message may or may not be stored.
+ * Sending again with the same `msg_id` is safe (the daemon dedupes by it) and returns the stored row if it exists.
+ */
+export class SendOutcomeUnknown extends Error {
+  constructor(
+    readonly msgId: string,
+    cause: unknown,
+  ) {
+    super(
+      `unknown whether the message was stored (msg_id ${msgId}): ${cause instanceof Error ? cause.message : String(cause)}. ` +
+        "Send it again with the same msg_id: if it was stored you get the stored copy, not a second one.",
+    );
+  }
+}
+
+export class DaemonError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly body: Record<string, unknown> | null,
+  ) {
+    super(message);
+  }
 }
 
 /**
@@ -59,11 +91,16 @@ export interface NotifyReport {
 export class SessionClient {
   private readonly baseUrl: string;
 
+  /** Sized for a loaded machine: the daemon may be busy waking a session when a request arrives. */
+  private readonly timeouts: { request: number; health: number; send: number };
+
   constructor(
     url: string,
     private readonly token: string,
+    timeouts: { request?: number; health?: number; send?: number } = {},
   ) {
     this.baseUrl = url.replace(/\/$/, "");
+    this.timeouts = { request: 30_000, health: 10_000, send: 30_000, ...timeouts };
   }
 
   get url(): string {
@@ -74,7 +111,7 @@ export class SessionClient {
     return this.token;
   }
 
-  private async request<T>(method: string, route: string, body?: unknown, timeoutMs = 10_000): Promise<T> {
+  private async request<T>(method: string, route: string, body?: unknown, timeoutMs = this.timeouts.request): Promise<T> {
     const headers: Record<string, string> = {
       authorization: `Bearer ${this.token}`,
     };
@@ -100,13 +137,17 @@ export class SessionClient {
         typeof parsed === "object" && parsed && "error" in parsed
           ? String((parsed as { error: unknown }).error)
           : `${res.status} ${text.slice(0, 200)}`;
-      throw new Error(`session-daemon ${method} ${route}: ${msg}`);
+      throw new DaemonError(
+        `session-daemon ${method} ${route}: ${msg}`,
+        res.status,
+        typeof parsed === "object" && parsed ? (parsed as Record<string, unknown>) : null,
+      );
     }
     return parsed as T;
   }
 
-  async health(): Promise<{ ok: boolean; pid: number; sessions: number; comms?: boolean }> {
-    const res = await fetch(`${this.baseUrl}/v1/health`, { signal: AbortSignal.timeout(2000) });
+  async health(timeoutMs = this.timeouts.health): Promise<{ ok: boolean; pid: number; sessions: number; comms?: boolean }> {
+    const res = await fetch(`${this.baseUrl}/v1/health`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new Error(`health HTTP ${res.status}`);
     return (await res.json()) as { ok: boolean; pid: number; sessions: number; comms?: boolean };
   }
@@ -148,8 +189,28 @@ export class SessionClient {
     return this.request<{ sessions: SessionRecord[] }>("GET", `/v1/sessions${q ? `?${q}` : ""}`);
   }
 
-  sendMessage(input: EnqueueMessageInput): Promise<SendResult> {
-    return this.request("POST", "/v1/messages", input);
+  sendMessage(input: EnqueueMessageInput): Promise<SendResult>;
+  /**
+   * Idempotent send (daemon with the contract on): the message carries a `msg_id` (made here if the caller has none), a
+   * timeout or connection failure is tried once more with the same id, and if that fails too the error is
+   * `SendOutcomeUnknown` naming the id, so the caller can send again without making a duplicate.
+   * `waitMs` is how long the daemon may spend delivering before it answers; 0 answers once the message is stored.
+   */
+  sendMessage(input: EnqueueMessageInput, opts: { idempotent: true; waitMs?: number }): Promise<SendResult>;
+  async sendMessage(input: EnqueueMessageInput, opts?: { idempotent: true; waitMs?: number }): Promise<SendResult> {
+    if (!opts) return this.request("POST", "/v1/messages", input);
+    const body = { ...input, msg_id: input.msg_id ?? randomUUID(), wait_ms: opts.waitMs ?? 0 };
+    let last: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await this.request<SendResult>("POST", "/v1/messages", body, this.timeouts.send);
+      } catch (e) {
+        // An answer from the daemon (a refusal, a conflict) is final; only silence is retried.
+        if (e instanceof DaemonError) throw e;
+        last = e;
+      }
+    }
+    throw new SendOutcomeUnknown(body.msg_id, last);
   }
 
   /** Communication contract (daemon with AGENT_HUB_COMMS=1): the state of a session and why its messages wait. */
@@ -173,6 +234,10 @@ export class SessionClient {
 
   subscribe(input: { subscriber: string; session: string; events: NotifyEvent[]; ttl_s?: number }): Promise<Subscription> {
     return this.request("POST", "/v1/subscriptions", input);
+  }
+
+  listSubscriptions(subscriber: string): Promise<{ subscriptions: Subscription[] }> {
+    return this.request("GET", `/v1/subscriptions?subscriber=${encodeURIComponent(subscriber)}`);
   }
 
   unsubscribe(subId: string): Promise<{ ok: boolean }> {

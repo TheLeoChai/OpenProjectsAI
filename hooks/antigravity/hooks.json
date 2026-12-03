@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "node \"{{HOOKS_DIR}}/stop.mjs\" SessionStart", "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "node \"{{HOOKS_DIR}}/stop.mjs\" Stop", "timeout": 15 }] }
+    ]
+  }
+}

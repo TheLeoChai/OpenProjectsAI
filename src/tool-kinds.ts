@@ -42,6 +42,20 @@ const UNASKED_KINDS: readonly ToolKind[] = ["read", "search", "think"];
 /** Session modes under which an adapter asks before changing anything (Codex, Claude). */
 export const ASKING_MODES = ["read-only", "default"];
 
+/**
+ * The session mode a `permission_mode: "ask"` agent is put in, in order of preference: the first the adapter offers.
+ * Each one sends permission requests to the client instead of approving them itself. Codex's `workspace-write` asks
+ * before writing outside the workspace (its default, `agent`, has an automatic reviewer answer instead); Claude's
+ * `default` asks before edits and commands (the adapter otherwise starts in `auto`, or the profile's `defaultMode`).
+ */
+export const ASK_PERMISSION_MODES = ["workspace-write", "default"];
+/** Modes that already ask, so a session in one is left as it is. */
+const ALREADY_ASKING = new Set([...ASKING_MODES, ...ASK_PERMISSION_MODES, "plan"]);
+export function askPermissionModeFor(offered: readonly string[], current: string | undefined): string | null {
+  if (current !== undefined && ALREADY_ASKING.has(current)) return null;
+  return ASK_PERMISSION_MODES.find((m) => offered.includes(m)) ?? null;
+}
+
 export interface ToolsEnforcement {
   level: "full" | "partial";
   /** Why the list cannot be guaranteed, when it cannot. */

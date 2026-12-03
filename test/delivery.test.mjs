@@ -259,6 +259,53 @@ test("uncertain liveness (a pid with no listing) never resumes and never wakes",
   assert.equal(prov.of("resume").length, 0);
 });
 
+test("a message held only by a live pid without a listing moves once that process exits, with no other event", async (t) => {
+  const prov = fakeProvider();
+  prov.ops.deliver = { supported: false, fallback: "none", reason: "no queue" };
+  const { client } = await startDaemon(t, { prov, options: { uncertainRecheckMs: 100 } });
+  const child = (await import("node:child_process")).spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  t.after(() => child.kill());
+  await reg(client, "sender");
+  await reg(client, "held", { status: "idle", adapter_pid: child.pid });
+  const r = await send(client, "sender", "held", "after you finish");
+  assert.equal(r.rung, "inbox");
+  assert.equal(prov.of("resume").length, 0);
+  await new Promise((x) => setTimeout(x, 400));
+  assert.equal(prov.of("resume").length, 0, "never resumed while the pid lives");
+  const before = (await client.getInbox("held", false)).messages[0];
+  child.kill();
+  const end = Date.now() + 5_000;
+  while (prov.of("resume").length === 0 && Date.now() < end) await new Promise((x) => setTimeout(x, 50));
+  assert.equal(prov.of("resume").length, 1, "resumed once the pid exited, without another send or event");
+  assert.ok(before.attempts <= 1, `rechecks are not counted as attempts (attempts ${before.attempts})`);
+});
+
+test("a message that waited behind a live pid longer than the resume bound still gets its own retries when its first resume fails", async (t) => {
+  const prov = fakeProvider();
+  prov.ops.deliver = { supported: false, fallback: "none", reason: "no queue" };
+  let resumes = 0;
+  prov.hooks.resume = async () => (++resumes === 1 ? { ok: false, detail: "transient: agy usage did not answer" } : { ok: true });
+  const { client } = await startDaemon(t, { prov, options: { uncertainRecheckMs: 50, unresumableMs: 300 } });
+  const child = (await import("node:child_process")).spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  t.after(() => child.kill());
+  await reg(client, "sender");
+  await reg(client, "held", { status: "idle", adapter_pid: child.pid });
+  const r = await send(client, "sender", "held", "after the running turn");
+  assert.equal(r.rung, "inbox");
+  // Held by the live pid for longer than the whole bound.
+  await new Promise((x) => setTimeout(x, 600));
+  child.kill();
+  const end = Date.now() + 5_000;
+  let row;
+  while (Date.now() < end) {
+    row = (await client.getInbox("held", false)).messages.find((m) => m.msg_id === r.message.msg_id);
+    if (row.delivery_status !== "queued") break;
+    await new Promise((x) => setTimeout(x, 50));
+  }
+  assert.equal(row.delivery_status, "delivered", `not failed at its first refused resume: ${row.delivery_detail}`);
+  assert.equal(resumes, 2);
+});
+
 test("a dead pid is stopped evidence: resume, not wake", async (t) => {
   const { client, prov } = await startDaemon(t);
   await reg(client, "sender");
@@ -350,11 +397,10 @@ test("crash mid-delivery: a channel that sent and then died is retried; the copy
   assert.ok(row.attempts >= 1);
 });
 
-test("crash mid-resume: the claim keeps a second resume out until the settle time, then the session is re-checked", async (t) => {
-  // Wide margins: the settle window must outlast the in-window check even on a loaded machine,
-  // and the backoff must still be running when the window ends.
+test("crash mid-resume: an ambiguous resume is not resent; the claim holds a second resume out until the settle time, a later message re-checks the session", async (t) => {
+  // Wide margins: the settle window must outlast the in-window check even on a loaded machine.
   const { client, prov, dir } = await startDaemon(t, {
-    options: { resumeSettleMs: 500, retry: { baseMs: 100, maxMs: 400, maxAttempts: 10 } },
+    options: { resumeSettleMs: 500, confirmMs: 700, retry: { baseMs: 100, maxMs: 400, maxAttempts: 10 } },
   });
   await reg(client, "sender");
   await reg(client, "napper", { status: "stopped", provider_session_id: "prov-nap" });
@@ -372,17 +418,28 @@ test("crash mid-resume: the claim keeps a second resume out until the settle tim
   const r = await send(client, "sender", "napper", "wake");
   assert.equal(r.delivered, false);
   assert.match(r.detail, /outcome unknown/);
+  assert.equal(r.message.delivery_status, "pending_confirmation", "not queued for a retry: the body is never sent again");
   assert.equal(new ClaimStore(path.join(dir, "claims")).read("prov-nap").status, "unknown");
 
-  // Inside the settle window a forced retry is refused: that spawn may still be coming up.
+  // Inside the settle window nothing resumes again, and events do not resend the pending message.
   await client.updateSession("napper", { status: "stopped", adapter_pid: DEAD_PID });
   await new Promise((r2) => setTimeout(r2, 40));
   assert.equal(prov.of("resume").length, 1);
 
-  // After it, the session is re-probed: still stopped, so the claim is reclaimed and it is resumed once more.
-  await until(() => prov.of("resume").length === 2, 4000);
-  await until(async () => (await client.getInbox("napper", false)).messages[0].delivery_status === "delivered");
+  // A later message from the same sender is held behind it until it is settled, then the session is re-probed:
+  // still stopped, so the claim is reclaimed and it is resumed once more, for that message.
+  const second = await send(client, "sender", "napper", "second");
+  assert.equal(second.delivered, false);
+  await until(() => prov.of("resume").length === 2, 5000);
+  await until(async () => (await client.getInbox("napper", false)).messages.find((m) => m.body === "second")?.delivery_status === "delivered");
+  const firstRow = (await client.getInbox("napper", false)).messages.find((m) => m.body === "wake");
+  assert.equal(firstRow.delivery_status, "failed", "the ambiguous one was settled as unconfirmed, never resent");
+  assert.match(firstRow.delivery_detail, /delivery unconfirmed/);
+  assert.equal(prov.of("resume").length, 2, "one resume per message, no duplicate of the first");
   assert.equal(new ClaimStore(path.join(dir, "claims")).read("prov-nap"), null);
+  const told = (await client.getInbox("sender", false)).messages.filter((m) => m.metadata?.notice === "failed" && m.metadata.about_msg_id === r.message.msg_id);
+  assert.equal(told.length, 1);
+  assert.match(told[0].body, /delivery unconfirmed/);
 });
 
 test("a resume already in flight elsewhere is not duplicated; a stale claim from a dead holder is reclaimed", async (t) => {
@@ -907,10 +964,13 @@ test("v2: stop is an op: the engine records the session as stopped and forgets i
   assert.equal(row.adapter_pid, null);
 });
 
-test("v2: loadChannels reports a missing channels module and returns none", async () => {
+test("v2: loadChannels loads the installed provider channels from src/channels/index.ts, quietly", async () => {
   const { loadChannels } = await import("../dist/delivery/channels.js");
+  const installed = fs.existsSync(new URL("../dist/channels/index.js", import.meta.url));
   const logs = [];
   const channels = await loadChannels((m) => logs.push(m));
-  assert.deepEqual(channels, []);
-  assert.match(logs[0], /no provider channels installed/);
+  // One entry per provider work package; Claude (WP3) is the first. Each must have a key and a status read.
+  assert.ok(channels.some((c) => c.key === "claude"), "the Claude channel is installed");
+  assert.ok(channels.every((c) => typeof c.key === "string" && c.ops));
+  assert.deepEqual(logs, [], "nothing to report when the module loads");
 });

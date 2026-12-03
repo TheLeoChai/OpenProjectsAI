@@ -83,16 +83,38 @@ export type DeliveryOpName = "wake" | "deliver" | "steer" | "interrupt" | "resum
 export type ControlOpName = "stop" | "notify";
 export type LadderOpName = DeliveryOpName | ControlOpName;
 
+/** A stdio MCP server: what a CLI's own MCP config file names (`command`, `args`, `env`). */
+export interface StdioServerSpec {
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
 export interface ChannelRequest {
   session: SessionRecord;
-  message: { msg_id: string; kind: string; body: string; from_session_id: string };
+  /** `system`: a notice or receipt the daemon wrote, which must never start a session that is not running. */
+  message: { msg_id: string; kind: string; body: string; from_session_id: string; system?: boolean };
   /** The provider-neutral envelope the receiving model sees (comms-contract.md 1.3, rule 4). */
   envelope: string;
   mode: "steer" | "queue";
+  /**
+   * For a resume of an agent a hub started: the one MCP server the resumed process should have, its uplink to the
+   * daemon that resumed it. A channel that can choose the process's MCP servers gives it this and nothing else, so the
+   * vendor profile's own servers (which may include another agent-hub) are not loaded into a worker.
+   */
+  uplink?: StdioServerSpec;
+  /**
+   * Aborted when the engine's timeout for the op runs out or the daemon stops. An op that can be
+   * cancelled (a spawned process, a socket) must stop its work on abort; one that cannot is still
+   * abandoned by the engine, so a hung op never holds the recipient's queue.
+   */
+  signal: AbortSignal;
 }
 
 export interface ControlRequest {
   session: SessionRecord;
+  signal: AbortSignal;
 }
 
 export interface ChannelOutcome {
@@ -105,6 +127,18 @@ export interface ChannelOutcome {
    * a spawn). The ladder then holds further resumes for a settle period instead of retrying.
    */
   ambiguous?: boolean;
+  /**
+   * The provider refused for a reason no retry fixes (a workspace it does not trust, a signed-out account, a session
+   * it no longer has). `detail` says why and what to do. The ladder fails the message at once and tells its sender, so
+   * the sender's later messages are not held behind it.
+   */
+  permanent?: boolean;
+  /**
+   * The final reply of the turn this delivery started, for a channel whose recipient has no agent-hub tools (a session the
+   * provider resumed in a process of its own). The engine sends it back to the sender as a reply. Never rejects; null when
+   * the turn ended without text or could not be read.
+   */
+  reply?: Promise<string | null>;
   /** pid, handle and channel of the session after the op (required in practice for resume and start). */
   session?: SessionHandle;
 }
@@ -114,7 +148,11 @@ export type Op<R> =
       supported: true;
       mechanism: string;
       run: (req: R) => Promise<ChannelOutcome>;
+      /** Longer (or shorter) than the engine's default per-op timeout, for an op that legitimately takes a while (a resume that spawns a CLI). */
+      timeoutMs?: number;
       verified?: "confirmed" | "unverified";
+      /** The op hands the turn's final reply back (ChannelOutcome.reply), so the envelope tells the agent to answer in its reply. */
+      relaysReply?: boolean;
     }
   | { supported: false; fallback: LadderOpName | "none"; reason: string };
 
@@ -136,6 +174,12 @@ export interface ProviderChannels {
     stop?: Op<ControlRequest>;
     notify?: Op<ControlRequest>;
   };
+  /**
+   * Evidence that a message whose delivery was ambiguous reached the session (its transcript holds the
+   * message's `msg_id`, the thread's turn list shows it). True = it did. False or a throw = no evidence.
+   * Called when the recipient reports a turn end and once at the confirmation deadline; never to resend.
+   */
+  confirm?: (session: SessionRecord, message: { msg_id: string; body: string }) => Promise<boolean>;
   /** One session's listing. The engine caches it per tick and per event; it is not re-run per message. */
   status?: (session: SessionRecord) => Promise<ListingReport | null>;
   /**
@@ -149,14 +193,38 @@ export interface ProviderChannels {
 
 export interface ChannelRegistry {
   forSession(session: SessionRecord): ProviderChannels | undefined;
+  /**
+   * The channels that can resume a session whose hub is gone, found through the vendor behind its provider name
+   * ("example" is Claude). Unlike `forSession` it applies to a session a hub still names as its channel
+   * (`webhook`), for which only `resume` is borrowed: the vendor's listing and its wake and steer ops describe
+   * CLI-held sessions and would misread an agent a live hub holds as "not loaded".
+   */
+  forResume?(session: SessionRecord): ProviderChannels | undefined;
 }
 
+/**
+ * `keyOf` is the provider an address names ("example" for a second Claude account the hub started). A session
+ * the hub registered under a configured provider name has no channels of that name, so `vendorOf` (the vendor
+ * behind it, "claude") is tried next: the vendor's channel is the one that can resume or wake it.
+ */
 export function createChannelRegistry(
   providers: ProviderChannels[],
   keyOf: (s: SessionRecord) => string,
+  vendorOf?: (s: SessionRecord) => string,
 ): ChannelRegistry {
   const byKey = new Map(providers.map((p) => [p.key.toLowerCase(), p]));
-  return { forSession: (s) => byKey.get(keyOf(s)) };
+  // Only a session a hub registered (cli_type `acp-<vendor>`) borrows its vendor's channels. A session its own hooks
+  // registered whose provider has no channel waits for its hook to collect the inbox (lease, ack); the vendor named by
+  // its cli_type must not wake or resume it behind that hook's back.
+  const hubHeld = (s: SessionRecord) => s.channel_type === "webhook" && /^acp-/i.test(s.cli_type);
+  const vendor = (s: SessionRecord) => (vendorOf && /^acp-/i.test(s.cli_type) ? byKey.get(vendorOf(s)) : undefined);
+  return {
+    // A session the vendor's own channel holds now (it was resumed there: channel_type is no longer `webhook`) is theirs fully.
+    // While a hub holds it, it is the hub's even when its provider name is the vendor's ("claude"): the vendor's listing
+    // (`claude agents --json`, seconds) cannot see it and only slows its wake.
+    forSession: (s) => (hubHeld(s) ? undefined : byKey.get(keyOf(s)) ?? vendor(s)),
+    forResume: (s) => byKey.get(keyOf(s)) ?? vendor(s),
+  };
 }
 
 /** How a turn-end reads when it lands in the orchestrator's session. */

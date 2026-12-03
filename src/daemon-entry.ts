@@ -1,7 +1,11 @@
 import os from "node:os";
 import path from "node:path";
+import { cloudChannels, withCloudPush } from "./cloud/index.js";
+import { remoteEnabled } from "./remote/callers.js";
+import { createGateway } from "./remote/gateway.js";
 import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./session-daemon.js";
 import { loadChannels } from "./delivery/channels.js";
+import { processIdentity } from "./process-table.js";
 
 const baseDir = path.join(os.homedir(), ".agent-hub");
 const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
@@ -14,8 +18,39 @@ const comms = process.env.AGENT_HUB_COMMS === "1";
 const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 
 const token = loadOrCreateDaemonToken(tokenFile);
-const channels = comms ? await loadChannels() : [];
-const daemon = new SessionDaemon({ port, host, dbPath, token, comms, stateDir, channels });
+// Remote access (the MCP endpoint, the GitHub relay, cloud summon) is off unless the config file or
+// AGENT_HUB_REMOTE=1 turns it on. A malformed remote section stops the daemon rather than starting half-configured.
+// Read without validating the callers: with remote access off, a malformed callers list must not stop the daemon.
+// With it on, createGateway validates them and a bad entry stops the daemon.
+const remote = remoteEnabled();
+const loaded = comms ? await loadChannels() : [];
+// One registry: the cloud_push rung joins whatever the provider modules loaded for the same provider key.
+const channels = remote ? withCloudPush(loaded, cloudChannels()) : loaded;
+// Loop limits for messages caused by notices or replies (docs/reference.md, "Agents talking to each other").
+const maxChainHops = Number(process.env.AGENT_HUB_MAX_CHAIN_HOPS ?? 8);
+const maxChainMessages = Number(process.env.AGENT_HUB_MAX_CHAIN_MESSAGES ?? 24);
+const pairRateMax = Number(process.env.AGENT_HUB_PAIR_RATE_MAX ?? 6);
+const pairRateHourly = Number(process.env.AGENT_HUB_PAIR_RATE_HOURLY ?? 60);
+const pairRateDaily = Number(process.env.AGENT_HUB_PAIR_RATE_DAILY ?? 200);
+// Hosts or origins (comma separated) a session credential may point a channel URL at, besides the hub's own inbox.
+const webhookAllow = (process.env.AGENT_HUB_WEBHOOK_ALLOW ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+const daemon = new SessionDaemon({
+  port,
+  host,
+  dbPath,
+  token,
+  comms,
+  stateDir,
+  channels,
+  // The pid-reuse check needs the real thing: the start time of a pid, from the OS (the process table the
+  // hub's orphan recovery reads). Without it a resumed session's pid could never be told from a stranger's.
+  liveness: { pidIdentity: processIdentity },
+  ...(remote ? { extension: createGateway() } : {}),
+  ...(maxChainHops > 0 ? { maxChainHops } : {}),
+  ...(maxChainMessages > 0 ? { maxChainMessages } : {}),
+  ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000, hourly: pairRateHourly > 0 ? pairRateHourly : Infinity, daily: pairRateDaily > 0 ? pairRateDaily : Infinity } } : {}),
+  webhookAllow,
+});
 
 const stop = () => {
   void daemon.stop().finally(() => process.exit(0));

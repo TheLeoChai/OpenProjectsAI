@@ -75,9 +75,10 @@ export function resolveCursorCommand(pathValue = process.env.PATH ?? ""): string
 
 /**
  * Probe PATH for the Antigravity CLI binary (`agy`) in PATHEXT order so Windows resolves
- * `agy.exe` or `agy.cmd` directly rather than an extensionless POSIX shim.
+ * `agy.exe` or `agy.cmd` directly rather than an extensionless POSIX shim. On Windows, when PATH has none, the
+ * installer's own folder (agy/bin/agy.exe under %LOCALAPPDATA%) is used if it is there.
  */
-export function resolveAntigravityCommand(pathValue = process.env.PATH ?? ""): string {
+export function resolveAntigravityCommand(pathValue = process.env.PATH ?? "", localAppData = process.env.LOCALAPPDATA): string {
   const exts = pathExtensions();
   const dirs = pathValue.split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
@@ -85,6 +86,11 @@ export function resolveAntigravityCommand(pathValue = process.env.PATH ?? ""): s
       const candidate = path.join(dir, "agy" + ext);
       if (fs.existsSync(candidate)) return candidate;
     }
+  }
+  // Where the Windows installer puts it, which a shell started before the install (or by a service) does not list.
+  if (process.platform === "win32" && localAppData) {
+    const installed = path.join(localAppData, "agy", "bin", "agy.exe");
+    if (fs.existsSync(installed)) return installed;
   }
   return process.platform === "win32" ? "agy.exe" : "agy";
 }
@@ -173,6 +179,7 @@ export function loadConfig(): HubConfig {
     ),
     structuredRetries: parseDepth(process.env.AGENT_HUB_STRUCTURED_RETRIES, 1),
     stopTimeoutMs: parseDepth(process.env.AGENT_HUB_STOP_TIMEOUT_MS, 500),
+    stallAfterMs: parseDepth(process.env.AGENT_HUB_STALL_AFTER_MS, 120_000),
     messageFileMaxBytes: parseDepth(process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES, DEFAULT_MESSAGE_FILE_MAX_BYTES),
     archiveDir: process.env.AGENT_HUB_ARCHIVE_DIR,
     archiveOnStop:
@@ -215,6 +222,9 @@ export function loadConfig(): HubConfig {
     }
     if (raw.stopTimeoutMs !== undefined && process.env.AGENT_HUB_STOP_TIMEOUT_MS === undefined) {
       base.stopTimeoutMs = raw.stopTimeoutMs;
+    }
+    if (raw.stallAfterMs !== undefined && process.env.AGENT_HUB_STALL_AFTER_MS === undefined) {
+      base.stallAfterMs = raw.stallAfterMs;
     }
     if (raw.messageFileMaxBytes !== undefined && process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES === undefined) {
       base.messageFileMaxBytes = raw.messageFileMaxBytes;

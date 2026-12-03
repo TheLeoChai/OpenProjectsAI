@@ -8,9 +8,19 @@
 // `REPLIES:["a","b"]` (to the end of its line) scripts this and the following replies.
 // FAKE_ACP_EMBEDDED=1 advertises embedded-context support; resource blocks are echoed back
 // as `[resource <uri> <chars>]`. `FAIL:` records the prompt, then answers with a JSON-RPC
-// error — a provider failure that leaves unclear whether the turn happened.
+// error — a provider failure that leaves unclear whether the turn happened. `AUTHFAIL:` answers
+// with the `authRequired` error (-32000) instead, and `STDERR:` writes an API error to stderr.
+// `LEAK:` writes request headers and environment with credentials to stderr. `ERRCODE:<code>:<message>`
+// (to the end of its line) answers with that JSON-RPC error; `PARTIAL:` sends a reply chunk first,
+// so the turn fails after it produced output. `ERRDATA:{json}` (before ERRCODE) puts that object in the
+// error's `data`. `PEM:` writes a private key, as multi-line PEM and as a GCP JSON key, to stderr.
 // Every prompt received is appended to `<FAKE_ACP_STATE>.prompts`, one JSON line each: append
 // survives several adapters sharing the state file, which their read-modify-write does not.
+//
+// `BGTASK:<ms>:<label>` starts a background task during the turn and finishes it <ms> after the reply,
+// reported as `async_task_*` session updates to a client that advertised the `asyncTasks` capability
+// (claude-agent-acp 0.114.0). Like that adapter it never starts a turn of its own afterwards. Add `REPEAT` to publish the
+// terminal state twice more, `MONITOR` to make it a monitor, `CHAIN` to start another such task after every hub wake prompt.
 //
 // Process-lifetime knobs, for the shutdown tests: FAKE_ACP_PID_DIR records `<pid>.json`
 // there (with the grandchild's pid, if any); FAKE_ACP_GRANDCHILD=1 starts a child process
@@ -88,6 +98,8 @@ if (isGrandchild) {
   if (crashAfter > 0) setTimeout(() => process.exit(7), crashAfter).unref();
 }
 
+// FAKE_ACP_ENV_OUT=<file>: write the environment this adapter was started with, for tests of what the hub passes down.
+if (process.env.FAKE_ACP_ENV_OUT) fs.writeFileSync(process.env.FAKE_ACP_ENV_OUT, JSON.stringify(process.env));
 const stateFile = process.env.FAKE_ACP_STATE;
 
 // Every fake sharing a state file does load → change → save, and rename makes each write whole
@@ -151,6 +163,9 @@ const modeOption = (current) => ({
   options: modes.map((value) => ({ value, name: value })),
 });
 
+let asyncTasks = false;
+/** Set by a BGTASK prompt that also says CHAIN: every hub wake prompt after it starts another such task. */
+let chain = null;
 let nextRequestId = 1000;
 const pending = new Map();
 /** Ask the client something and wait for its answer, as an adapter's permission check does. */
@@ -188,10 +203,11 @@ rl?.on("line", async (line) => {
     return;
   }
   let state = load();
-  state.calls.push({ method, sessionId: params?.sessionId, cwd: params?.cwd, modelId: params?.modelId, mcpServers: params?.mcpServers });
+  state.calls.push({ method, sessionId: params?.sessionId, cwd: params?.cwd, modelId: params?.modelId, mcpServers: params?.mcpServers, ...(params?._meta !== undefined ? { meta: params._meta } : {}) });
   let result;
   switch (method) {
     case "initialize":
+      asyncTasks = params?.clientCapabilities?._meta?.jetbrains?.air?.capabilities?.includes("asyncTasks") === true;
       result = {
         protocolVersion: 1,
         agentCapabilities: {
@@ -227,6 +243,22 @@ rl?.on("line", async (line) => {
         .map((p) => (p.type === "resource" ? `[resource ${p.resource.uri} ${p.resource.text.length}]` : p.text))
         .join("");
       fs.appendFileSync(`${stateFile}.prompts`, JSON.stringify({ sessionId: params.sessionId, text }) + "\n");
+      // A provider retrying a failing API call: it writes to stderr and says nothing else.
+      if (text.includes("STDERR:")) process.stderr.write("api_error: getaddrinfo ENOTFOUND api.anthropic.com\n");
+      if (text.includes("PEM:")) {
+        process.stderr.write(
+          "loading key\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7PEMBODYONE\nabcdEFGHijklMNOPqrstUVWXyz0123456789PEMBODYTWO+/abcdEFGHijklMNOPqr\n-----END PRIVATE KEY-----\n" +
+            '{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----\\nGCPBODYONEabcdefgh\\nGCPBODYTWOijklmnop\\n-----END PRIVATE KEY-----\\n"}\n' +
+            "key loaded\n",
+        );
+      }
+      if (text.includes("LEAK:")) {
+        process.stderr.write(
+          "POST /v1/messages Authorization: Bearer sk-ant-api03-SECRETSECRETSECRET\n" +
+            "env ANTHROPIC_API_KEY=sk-ant-oat01-ENVENVENVENV GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123\n" +
+            "Cookie: session=COOKIEVALUE123; other=1\nrequest failed\n",
+        );
+      }
       const permissions = await askPermissions(params.sessionId, text);
       const sleep = Number(/SLEEP:(\d+)/.exec(text)?.[1] ?? 0);
       if (sleep) await new Promise((r) => setTimeout(r, sleep));
@@ -235,6 +267,32 @@ rl?.on("line", async (line) => {
       state = load();
       const s = state.sessions[params.sessionId];
       s.history.push(text);
+      const errdata = /ERRDATA:(\{[^}]*\})/.exec(text);
+      // `ERRAFTER:<code>:<message>` in an earlier prompt of the session fails only the structured-output
+      // correction turn that follows it, after the first turn replied.
+      const errcode =
+        /ERRCODE:(-?\d+):(.*)$/m.exec(text) ??
+        (text.startsWith("Your reply did not end with JSON") ? /ERRAFTER:(-?\d+):(.*)$/m.exec(s.history.join("\n")) : null);
+      if (errcode) {
+        if (text.includes("PARTIAL:")) {
+          send({
+            method: "session/update",
+            params: {
+              sessionId: params.sessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "half a reply" } },
+            },
+          });
+        }
+        save(state);
+        return send({
+          id,
+          error: { code: Number(errcode[1]), message: errcode[2], ...(errdata ? { data: JSON.parse(errdata[1]) } : {}) },
+        });
+      }
+      if (text.includes("AUTHFAIL:")) {
+        save(state);
+        return send({ id, error: { code: -32000, message: "Authentication required: OAuth access token has been revoked." } });
+      }
       if (text.includes("FAIL:")) {
         save(state);
         return send({ id, error: { code: -32603, message: "fake provider failure" } });
@@ -253,6 +311,31 @@ rl?.on("line", async (line) => {
         },
       });
       result = { stopReason: "end_turn" };
+      let bg = /BGTASK:(\d+):(.*)$/m.exec(text);
+      if (bg && /CHAIN/.test(text)) chain = { ms: bg[1], label: bg[2] };
+      if (!bg && chain && /^\[agent-hub\] (A background task|\d+ background tasks)/.test(text)) bg = [null, chain.ms, chain.label];
+      const taskType = /MONITOR/.test(text) ? "monitor" : "shell";
+      const repeat = /REPEAT/.test(text);
+      if (bg && asyncTasks) {
+        const taskId = `task_${Math.random().toString(36).slice(2, 8)}`;
+        const note = (update) => send({ method: "session/update", params: { sessionId: params.sessionId, update } });
+        note({ sessionUpdate: "async_task_spawned", asyncTaskId: taskId, name: bg[2], taskType, description: bg[2], showInTranscript: false, canStop: true });
+        const autonomous = /AUTONOMOUS:(.*)$/m.exec(text);
+        setTimeout(() => {
+          note({ sessionUpdate: "async_task_state_update", asyncTaskId: taskId, state: "completed", summary: `${bg[2]} done`, outputFilePath: `/tmp/${taskId}.output` });
+          if (repeat) {
+            // The adapter republishes a corrected terminal state on purpose: the same task, completed again and then stopped.
+            note({ sessionUpdate: "async_task_state_update", asyncTaskId: taskId, state: "completed", summary: `${bg[2]} done` });
+            note({ sessionUpdate: "async_task_state_update", asyncTaskId: taskId, state: "stopped" });
+          }
+          if (!autonomous) return;
+          // As 0.114.0 does: the notification starts a turn of its own, reported as an autonomous-turn task.
+          const turnId = `autonomous-turn-${Math.random().toString(36).slice(2, 10)}`;
+          note({ sessionUpdate: "async_task_spawned", asyncTaskId: turnId, name: "Claude is working", taskType: "agent", description: `Background command "${bg[2]}" completed`, showInTranscript: false, canStop: false });
+          note({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: autonomous[1] } });
+          note({ sessionUpdate: "async_task_state_update", asyncTaskId: turnId, state: "completed" });
+        }, Number(bg[1]));
+      }
       break;
     }
     case "session/close":
@@ -265,6 +348,10 @@ rl?.on("line", async (line) => {
       result = {};
       break;
     default:
+      // FAKE_ACP_NO_STEER=1: like agy, no `_session/steering`, so the hub falls back to cancel and re-prompt.
+      if (method === "_session/steering" && process.env.FAKE_ACP_NO_STEER === "1") {
+        return send({ id, error: { code: -32601, message: "Method not found: _session/steering" } });
+      }
       result = {};
   }
   save(state);
