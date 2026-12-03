@@ -162,6 +162,62 @@ test("a message to a running agent waits for its turn end and is delivered by th
   assert.equal(row.attempts <= 2, true, "one refusal while busy, then the event delivery");
 });
 
+test("steer on an adapter without steering: the cancel frees the turn for the steer text, ahead of a message queued for the turn end", async (t) => {
+  const s = await setup(t, { env: { beta: { FAKE_ACP_NO_STEER: "1" } } });
+  const ann = await s.registry.spawn({ name: "ann", provider: "alpha" });
+  const bob = await s.registry.spawn({ name: "bob", provider: "beta" });
+
+  const busy = s.nextReport((e) => e.report.session_id === bob.id && e.report.event === "turn_start");
+  // The fake has no _session/steering and ignores session/cancel, so the turn ends on its own after the sleep.
+  bob.startTurn("SLEEP:800 long job");
+  await busy;
+  const queued = await sendByName(s.client, { from: ann.id, to: "bob", message: "QUEUED behind the turn", notifyOn: [] });
+  assert.equal(queued.delivered, false);
+  // A competitor that starts a turn the moment the cancelled one ends: the race a queued delivery wins in real use.
+  let raced = null;
+  const race = () => {
+    if (bob.state === "idle") {
+      try {
+        bob.startTurn("RACER took the freed turn");
+        raced = "won";
+      } catch (e) {
+        raced = e.message;
+      }
+      return;
+    }
+    setImmediate(race);
+  };
+  race();
+
+  const steered = await bob.steer("STEERTEXT add this");
+  assert.match(String(raced), /cancelling its turn/, "the freed turn was held for the steer text");
+  assert.equal(steered.outcome, "startedNewTurn");
+  assert.match(steered.turn.prompt, /STEERTEXT/);
+  const texts = () => s.prompts("beta");
+  const end = Date.now() + 15_000;
+  while (!texts().some((p) => /QUEUED behind the turn/.test(p)) && Date.now() < end) {
+    await bob.wait(5_000);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const order = texts().map((p) => (/STEERTEXT/.test(p) ? "steer" : /QUEUED/.test(p) ? "queued" : "first"));
+  assert.deepEqual(order, ["first", "steer", "queued"], "the steer text runs first, the queued message after it, nothing lost");
+});
+
+test("steer while a permission request is open says to answer it, not to use mode steer", async (t) => {
+  const s = await setup(t);
+  const bob = await s.registry.spawn({ name: "bob", provider: "beta", permissionMode: "ask" });
+  const parked = new Promise((r) => {
+    const end = Date.now() + 10_000;
+    const tick = () => (bob.state === "awaiting_permission" || Date.now() > end ? r() : setTimeout(tick, 20));
+    tick();
+  });
+  bob.startTurn("TOOL:edit please");
+  await parked;
+  assert.equal(bob.state, "awaiting_permission");
+  await assert.rejects(bob.steer("more"), (e) => /agent_permission/.test(e.message) && !/use mode "steer"/.test(e.message));
+  await bob.cancel();
+});
+
 test("notice ping-pong: a turn caused only by a notice sends none back, a reply still does", async (t) => {
   const s = await setup(t);
   const ann = await s.registry.spawn({ name: "ann", provider: "alpha" });

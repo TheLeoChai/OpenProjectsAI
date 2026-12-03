@@ -1031,8 +1031,7 @@ server.registerTool(
       }
       let turn: Turn;
       if (args.mode === "interrupt") {
-        await run.cancel();
-        turn = run.startTurn(body.text, structured);
+        turn = await run.cancelAndStart(body.text, structured);
       } else if (args.mode === "turn" || structured) {
         turn = run.startTurn(body.text, structured, undefined, {
           sessionId: args.expected_session_id,

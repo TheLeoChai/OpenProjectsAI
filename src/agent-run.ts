@@ -216,6 +216,11 @@ export class AgentRun {
   private wakeChain = 0;
   private wakeRetries = 0;
   private firingWake = false;
+  /**
+   * Set while a steer or interrupt cancels the running turn: the turn that cancel frees belongs to its text. Without
+   * it a message queued for the turn end takes the slot first and the steer text is refused and lost.
+   */
+  private cancelReserved = 0;
   private readonly background = new BackgroundTasks();
   private bgTimer: NodeJS.Timeout | null = null;
   /** The turn the adapter started on its own and has not yet reported finished. */
@@ -573,6 +578,9 @@ export class AgentRun {
     if (this.state === "running" || this.state === "awaiting_permission") {
       throw new TurnRefused("busy", `agent ${this.id} is mid-turn (${this.state}); use mode "steer" or "interrupt"`);
     }
+    if (this.cancelReserved > 0) {
+      throw new TurnRefused("busy", `agent ${this.id} is cancelling its turn to take a steer or interrupt instruction; this waits for that turn`);
+    }
     if (this.state === "failed" || this.state === "stopped") {
       throw new Error(`agent ${this.id} is ${this.state}: ${this.error ?? "no detail"}`);
     }
@@ -697,6 +705,12 @@ export class AgentRun {
    */
   async steer(text: string): Promise<{ outcome: string; turn: Turn }> {
     if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
+    if (this.state === "awaiting_permission") {
+      throw new TurnRefused(
+        "busy",
+        `agent ${this.id} is waiting for a permission decision, so nothing can be steered into its turn; answer it with agent_permission, or use mode "interrupt" to cancel the turn`,
+      );
+    }
 
     if (this.state !== "running") {
       return { outcome: "startedNewTurn", turn: this.startTurn(text) };
@@ -728,10 +742,30 @@ export class AgentRun {
       if (this.activeTurn) this.activeTurn.prompt += `\n[steer] ${text}`;
       return { outcome, turn: this.activeTurn ?? this.turns[this.turns.length - 1] };
     } catch {
-      // Adapter does not implement steering — cancel and re-prompt instead.
-      await this.cancel();
-      return { outcome: "startedNewTurn", turn: this.startTurn(text) };
+      // The adapter has no steering (agy): cancel the turn and prompt again with the steer text.
+      return { outcome: "startedNewTurn", turn: await this.cancelAndStart(text) };
     }
+  }
+
+  /**
+   * Cancel the running turn and start one with `text`, which takes the freed turn ahead of anything queued for the
+   * turn end. Used by the steer fallback and by mode "interrupt".
+   */
+  async cancelAndStart(text: string, structured?: StructuredRequest): Promise<Turn> {
+    this.cancelReserved++;
+    try {
+      await this.cancel();
+    } finally {
+      this.cancelReserved--;
+    }
+    // No await from here to the prompt, so nothing queued can take the turn in between.
+    if (this.state === "running" || this.state === "awaiting_permission") {
+      throw new TurnRefused(
+        "busy",
+        `agent ${this.id} did not end its turn within 15 s of the cancel, so the instruction was not sent; send it again, or agent_stop the agent`,
+      );
+    }
+    return this.startTurn(text, structured);
   }
 
   async cancel(): Promise<void> {

@@ -73,7 +73,7 @@ When you are done with an agent, call `agent_stop`. Each one holds a live proces
 
 ### Hand off work
 
-`agent_dispatch` starts an agent on a prompt and returns at once. `agent_wait` blocks until it finishes, and takes several ids to wait for a group. `agent_send` follows up: `turn` starts a new turn, `steer` redirects a running turn, and `interrupt` cancels and re-asks. `prompt_file` and `message_file` send a prepared file without it passing through your own output, and `output_schema` returns the reply as validated JSON.
+`agent_dispatch` starts an agent on a prompt and returns at once. `agent_wait` blocks until it finishes, and takes several ids to wait for a group. `agent_send` follows up: `turn` starts a new turn, `steer` redirects a running turn, and `interrupt` cancels and re-asks. A provider without steering (Antigravity) gets a cancel instead: the running turn stops and the steer text starts the next one, ahead of anything queued. `prompt_file` and `message_file` send a prepared file without it passing through your own output, and `output_schema` returns the reply as validated JSON.
 
 ### Give an agent a head start
 

@@ -346,6 +346,10 @@ rl?.on("line", async (line) => {
       result = {};
       break;
     default:
+      // FAKE_ACP_NO_STEER=1: like agy, no `_session/steering`, so the hub falls back to cancel and re-prompt.
+      if (method === "_session/steering" && process.env.FAKE_ACP_NO_STEER === "1") {
+        return send({ id, error: { code: -32601, message: "Method not found: _session/steering" } });
+      }
       result = {};
   }
   save(state);

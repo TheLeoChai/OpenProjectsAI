@@ -412,7 +412,12 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   (`low` … `max`); Antigravity supports both (`gemini-4-argon-high` or `model: "gemini-4-argon"`
   with `effort: "high"`). `agent_models` reports both.
 - **Mid-turn steering** — inject an instruction into a running turn without killing it. The agent
-  picks it up at its next step and abandons what it was doing.
+  picks it up at its next step and abandons what it was doing. A provider whose adapter has no
+  steering (Antigravity: `agy acp` advertises none) gets a fallback instead: the running turn is
+  cancelled and a new turn starts with the steer text, and `agent_send` reports `startedNewTurn`.
+  The turn the cancel frees goes to the steer text first; a message queued for the turn end is
+  delivered after it. While a permission request is open nothing can be steered in: answer it
+  with `agent_permission`, or use `interrupt`.
 - **Structured output** — `output_schema` on a turn returns the reply's JSON parsed and validated
   as `structured`, with one automatic correction turn when it does not match.
 - **Full transcripts** — per-turn summaries, complete event streams, or incremental reads.
