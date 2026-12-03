@@ -1,9 +1,10 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
+import { spawnDirect } from "../cloud/exec.js";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels } from "../wake.js";
 
@@ -355,7 +356,9 @@ interface RunResult {
 function runCodex(opts: CodexChannelOptions, args: string[], timeoutMs: number, stdin?: string, signal?: AbortSignal): Promise<RunResult> {
   const launch = opts.launch ?? resolveCodexLaunch();
   return new Promise((resolve) => {
-    const child = spawn(launch.command, [...launch.args, ...args], { env: codexEnv(opts), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const started = spawnDirect(launch.command, [...launch.args, ...args], { env: codexEnv(opts), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    if ("refused" in started) return resolve({ code: null, stdout: "", stderr: started.refused, timedOut: false });
+    const { child } = started;
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -476,13 +479,15 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
   const what = resumeId ? `codex exec resume ${resumeId}` : "codex exec";
   const waitMs = opts.resumeStartTimeoutMs ?? 60_000;
   return new Promise((resolve) => {
-    const child = spawn(launch.command, [...launch.args, ...args], {
+    const started = spawnDirect(launch.command, [...launch.args, ...args], {
       env: codexEnv(opts),
       cwd: session.cwd && fs.existsSync(session.cwd) ? session.cwd : undefined,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       ...treeSpawnOptions,
     });
+    if ("refused" in started) return resolve({ ok: false, detail: `${what} could not be started (${started.refused}); nothing was started` });
+    const { child } = started;
     let settled = false;
     let buf = "";
     let startedThread: string | undefined;

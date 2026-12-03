@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -110,6 +110,29 @@ export function resolveShim(file: string): ShimResolution {
   const beside = path.join(dir, "node.exe");
   const node = isFile(beside) ? beside : resolveOnPath("node") ?? process.execPath;
   return { command: node, prefixArgs: [script] };
+}
+
+/**
+ * `spawn` for the channels, which start a configured binary (AGENT_HUB_AGY_BIN and the like) inside a Promise executor.
+ * Node throws EINVAL synchronously for a `.cmd`/`.bat` without a shell, so the child's "error" handler never runs and the
+ * Promise rejects, which a delivery reads as "may or may not have arrived". Here a `.cmd` gets the same treatment as
+ * `runCli` (resolveShim: the node script it launches, or the same refusal), and any other synchronous throw is returned as
+ * a refusal too, so the caller can say plainly that nothing was started. Callers always pipe all three streams.
+ */
+export function spawnDirect(command: string, args: string[], options: SpawnOptions): { child: ChildProcessWithoutNullStreams } | { refused: string } {
+  let program = command;
+  let argv = args;
+  if (WINDOWS && /\.(cmd|bat)$/i.test(command)) {
+    const shim = resolveShim(resolveOnPath(command) ?? command);
+    if ("refused" in shim) return { refused: shim.refused };
+    program = shim.command;
+    argv = [...shim.prefixArgs, ...args];
+  }
+  try {
+    return { child: spawn(program, argv, options) as ChildProcessWithoutNullStreams };
+  } catch (e) {
+    return { refused: `${program} could not be started: ${(e as Error).message}` };
+  }
 }
 
 /**

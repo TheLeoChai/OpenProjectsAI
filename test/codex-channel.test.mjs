@@ -928,3 +928,15 @@ test("the hooks register the rollout path and, when set, the app-server address 
 // ---------------------------------------------------------------- BLOCKED
 
 test("BLOCKED: a Codex turn on the real ChatGPT account (usage limit until 8 Dec 2026)", { skip: "BLOCKED (usage limit): the Codex/ChatGPT account refuses model turns until 8 Dec 2026. Not passed. To run it then: `codex exec --skip-git-repo-check \"say APPLE\"` in a throwaway dir must print thread.started and an agent_message, and the live-binary tests above re-run with the sandbox config pointing at the real provider (copy auth.json into a sandbox CODEX_HOME)." }, () => {});
+
+test("F6: an AGENT_HUB_CODEX_BIN that is a plain .cmd is refused as not started, never ambiguous (Node throws EINVAL synchronously)", { skip: process.platform !== "win32" ? "Windows only" : false }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-codex-cmd-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cmd = path.join(dir, "codex.cmd");
+  fs.writeFileSync(cmd, "@echo off\r\necho hi\r\n");
+  const ch = createCodexChannels({ launch: { command: cmd, args: [] }, resumeStartTimeoutMs: 5000 });
+  const r = await ch.ops.resume.run(request({ session_id: "t-cmd", provider_session_id: "t-cmd", cwd: dir }));
+  assert.equal(r.ok, false);
+  assert.notEqual(r.ambiguous, true);
+  assert.match(r.detail, /could not be started \(.*\.cmd or \.bat file.*\); nothing was started/s);
+});

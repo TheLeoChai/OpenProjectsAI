@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { detach } from "./codex.js";
+import { spawnDirect } from "../cloud/exec.js";
 import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wake.js";
 
 /**
@@ -93,7 +93,9 @@ export function agyUsageVerdict(output: string, exitCode: number | null): { sign
 export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ signedIn: boolean; checked: boolean; detail: string }> {
   const launch = opts.launch ?? resolveAgyLaunch();
   return new Promise((resolve) => {
-    const child = spawn(launch.command, [...launch.args, "usage"], { env: agyEnv(opts), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const started = spawnDirect(launch.command, [...launch.args, "usage"], { env: agyEnv(opts), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    if ("refused" in started) return resolve({ signedIn: false, checked: false, detail: started.refused });
+    const { child } = started;
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
@@ -141,13 +143,15 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
   const args = [...launch.args, ...(conversation ? ["--conversation", conversation] : []), "--output-format", "stream-json", "-p", prompt];
   const what = conversation ? `agy --conversation ${conversation}` : "agy";
   return new Promise((resolve) => {
-    const child = spawn(launch.command, args, {
+    const started = spawnDirect(launch.command, args, {
       env: agyEnv(opts),
       cwd: session.cwd && fs.existsSync(session.cwd) ? session.cwd : undefined,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       ...treeSpawnOptions,
     });
+    if ("refused" in started) return resolve({ ok: false, detail: `${what} could not be started (${started.refused}); nothing was started` });
+    const { child } = started;
     let settled = false;
     let stderr = "";
     // A resumed conversation runs in a process with no agent-hub tools, so its final answer is handed back

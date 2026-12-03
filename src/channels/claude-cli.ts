@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawnDirect } from "../cloud/exec.js";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
 import type { ListingReport } from "../wake.js";
 
@@ -125,13 +125,15 @@ export function runClaude(
       clearTimeout(timer);
       resolve({ stdout, stderr, timedOut, ...r });
     };
-    const child = spawn(cmd.command, [...cmd.args, ...args], {
+    const started = spawnDirect(cmd.command, [...cmd.args, ...args], {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       ...treeSpawnOptions,
     });
+    if ("refused" in started) return resolve({ stdout: "", stderr: "", timedOut: false, code: null, spawnError: started.refused });
+    const { child } = started;
     const timer = setTimeout(() => {
       timedOut = true;
       void killTree(child, 300).finally(() => finish({ code: null }));

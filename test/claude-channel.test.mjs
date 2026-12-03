@@ -16,7 +16,7 @@ import { createClaudeChannels, wireRefusal, parseClaudeVersion } from "../dist/c
 import { createHash } from "node:crypto";
 import { sendToInbox, inboxPayload, fitEnvelope, pruneSpill, spillFileName } from "../dist/channels/claude-socket.js";
 import { messageIdPresent } from "../dist/channels/claude-transcript.js";
-import { parseBackgrounded, accountOfConfigDir } from "../dist/channels/claude-cli.js";
+import { parseBackgrounded, accountOfConfigDir, runClaude } from "../dist/channels/claude-cli.js";
 import { syncCliConfigs, installClaudeHooks, removeClaudeHooks } from "../scripts/sync-cli-configs.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -1244,4 +1244,14 @@ test("installer: the unmarked hooks an earlier version of this script wrote are 
   fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [legacy, extraArg] }] } }));
   syncCliConfigs({ ...opts, uninstall: true });
   assert.deepEqual(read(main).hooks.Stop, [{ hooks: [extraArg] }]);
+});
+
+test("F6: an AGENT_HUB_CLAUDE_BIN that is a plain .cmd is a spawn error, not a rejected promise (Node throws EINVAL synchronously)", { skip: process.platform !== "win32" ? "Windows only" : false }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-claude-cmd-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cmd = path.join(dir, "claude.cmd");
+  fs.writeFileSync(cmd, "@echo off\r\necho hi\r\n");
+  const r = await runClaude({ command: cmd, args: [] }, ["agents", "--json"]);
+  assert.equal(r.code, null);
+  assert.match(r.spawnError, /is a \.cmd or \.bat file/);
 });

@@ -12,7 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 import { exitGuard, killTree, waitGone } from "./fixtures/codex-sandbox.mjs";
@@ -331,4 +331,42 @@ test("agy usage that printed nothing, or failed without asking for a sign-in, ch
   assert.equal(agyUsageVerdict("panic: boom", 2).checked, false);
   assert.deepEqual(agyUsageVerdict("Error: Please sign in to view account usage.", 1), { signedIn: false, checked: true, detail: "Error: Please sign in to view account usage." });
   assert.equal(agyUsageVerdict("You are signed in. Quota: 100%", 0).signedIn, true, "\"signed in\" is not a request to sign in");
+});
+
+// F6 (comms round 7): Node throws EINVAL synchronously when spawning a .cmd without a shell, inside the Promise executor,
+// so the old code rejected and the ladder called the message "may or may not have arrived".
+const NOT_WINDOWS = process.platform !== "win32" ? "a .cmd only fails this way on Windows" : false;
+
+test("F6: an AGENT_HUB_AGY_BIN that is a plain .cmd is refused as 'could not check the agy sign-in', never ambiguous", { skip: NOT_WINDOWS }, async (t) => {
+  const sb = sandbox(t, true);
+  const cmd = path.join(sb.dir, "agy.cmd");
+  fs.writeFileSync(cmd, "@echo off\r\necho hi\r\n");
+  const opts = { ...sb.opts, launch: { command: cmd, args: [] } };
+  const auth = await agySignedIn(opts);
+  assert.equal(auth.checked, false);
+  assert.equal(auth.signedIn, false);
+  assert.match(auth.detail, /is a \.cmd or \.bat file/);
+  const out = await createAntigravityChannels(opts).ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(out.ok, false);
+  assert.notEqual(out.ambiguous, true);
+  assert.match(out.detail, /^could not check the agy sign-in \(.*\.cmd or \.bat file.*\); nothing was started$/s);
+
+  const { daemon, client } = await startDaemon(t, [createAntigravityChannels(opts)], { unresumableMs: 60_000 });
+  await reg(client, "peer");
+  await reg(client, "agy:c8", { cli_type: "antigravity", provider: "antigravity", provider_session_id: "c8", status: "stopped", cwd: sb.dir, human_attended: false });
+  const sent = await client.sendMessage({ from_session_id: "peer", to_session_id: "agy:c8", kind: "question", body: "hi" });
+  assert.equal(sent.delivered, false);
+  assert.match(sent.detail, /could not check the agy sign-in/);
+  assert.doesNotMatch(sent.detail, /may or may not/);
+  assert.doesNotMatch(daemon.db.getMessage(sent.message.msg_id).delivery_detail ?? "", /may or may not/);
+});
+
+test("F6: an npm-shaped agy.cmd is run as the node script it launches, the same as the cloud runner does", { skip: NOT_WINDOWS }, async (t) => {
+  const sb = sandbox(t, true);
+  fs.writeFileSync(path.join(sb.dir, "entry.mjs"), `import ${JSON.stringify(pathToFileURL(fakeAgy).href)};\n`);
+  const cmd = path.join(sb.dir, "agy.cmd");
+  fs.writeFileSync(cmd, '@ECHO off\r\nSET dp0=%~dp0\r\n"%_prog%" "%dp0%\\entry.mjs" %*\r\n');
+  const auth = await agySignedIn({ ...sb.opts, launch: { command: cmd, args: [] } });
+  assert.equal(auth.checked, true, auth.detail);
+  assert.equal(auth.signedIn, true);
 });
