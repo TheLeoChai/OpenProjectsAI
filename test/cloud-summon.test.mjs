@@ -151,6 +151,28 @@ test("Claude: the trust check follows Claude's own rule: exact folder, a folder 
     write(wt);
     assert.equal(claudeFolderTrust(file, repo), "untrusted", "trusting a worktree does not trust its main checkout");
 
+    // A `.git` file only borrows the main checkout's trust when it is a real linked worktree, as in Claude: its gitdir
+    // must sit in `<repo>/.git/worktrees/` and point back at this folder's `.git`.
+    write(repo);
+    const copied = path.join(dir, "copied");
+    fs.mkdirSync(copied);
+    fs.copyFileSync(path.join(wt, ".git"), path.join(copied, ".git"));
+    assert.equal(claudeFolderTrust(file, copied), "untrusted", "a copy of a worktree's .git file does not borrow the main checkout's trust");
+    const crafted = path.join(dir, "crafted");
+    fs.mkdirSync(path.join(crafted, "fake"), { recursive: true });
+    fs.writeFileSync(path.join(crafted, ".git"), "gitdir: fake\n");
+    fs.writeFileSync(path.join(crafted, "fake", "commondir"), path.join(repo, ".git") + "\n");
+    fs.writeFileSync(path.join(crafted, "fake", "gitdir"), path.join(crafted, ".git") + "\n");
+    assert.equal(claudeFolderTrust(file, crafted), "untrusted", "a crafted .git file naming a trusted repository's common dir does not count");
+
+    // A linked `.git` (a junction here, which needs no rights on Windows) still marks the checkout root, so a trusted
+    // folder above it does not cover it.
+    write(w);
+    const linked = path.join(w, "linked");
+    fs.mkdirSync(linked);
+    fs.symlinkSync(path.join(repo, ".git"), path.join(linked, ".git"), process.platform === "win32" ? "junction" : "dir");
+    assert.equal(claudeFolderTrust(file, linked), "untrusted", "a folder whose .git is a link is a checkout, so the trusted folder above it does not count");
+
     if (process.platform === "win32") {
       // Claude keys on the working directory string with forward slashes and compares case-sensitively.
       fs.writeFileSync(file, JSON.stringify({ projects: { [claudeKey(sibA).toUpperCase()]: { hasTrustDialogAccepted: true }, [path.resolve(sibB)]: { hasTrustDialogAccepted: true } } }));

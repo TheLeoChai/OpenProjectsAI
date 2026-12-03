@@ -132,7 +132,8 @@ function gitCheckout(dir: string): { top: string; main: string } | null {
     const dotGit = path.join(d, ".git");
     let st: fs.Stats | undefined;
     try {
-      st = fs.lstatSync(dotGit);
+      // Followed, as Claude follows a `.git` link: a linked `.git` still marks the checkout root.
+      st = fs.statSync(dotGit);
     } catch {
       st = undefined;
     }
@@ -144,7 +145,17 @@ function gitCheckout(dir: string): { top: string; main: string } | null {
         if (gitdir) {
           const gd = path.resolve(d, gitdir);
           const common = path.resolve(gd, fs.readFileSync(path.join(gd, "commondir"), "utf8").trim());
-          if (path.basename(common) === ".git") main = path.dirname(common);
+          // Claude only takes the main root from a real linked worktree: the gitdir sits in `<common>/worktrees/`
+          // and its `gitdir` file points back at this checkout's `.git`. A `.git` file that merely names another
+          // repository (a copied or crafted one) leaves the checkout as its own root.
+          const back = path.resolve(gd, fs.readFileSync(path.join(gd, "gitdir"), "utf8").trim());
+          const real = (p: string) => fs.realpathSync.native(p);
+          if (
+            path.basename(common) === ".git" &&
+            path.dirname(gd) === path.join(common, "worktrees") &&
+            real(back) === path.join(real(d), ".git")
+          )
+            main = path.dirname(common);
         }
       } catch {
         // No commondir (a submodule) or an unreadable link: the checkout is its own root.
