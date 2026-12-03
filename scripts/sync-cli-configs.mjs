@@ -5,6 +5,10 @@
  * tags its client identity (`AGENT_HUB_CLIENT_CLI`) and connects to the shared SessionDaemon
  * for cross-CLI session trees and subagent-to-parent messaging.
  *
+ * Claude Code: every profile found (~/.claude, ~/.claude-example...) gets the hub's MCP entry; with --claude-hooks it also gets the
+ * agent-hub SessionStart, Stop and Notification hooks (hooks/claude/*), which do nothing unless the daemon runs with AGENT_HUB_COMMS=1.
+ * Other flags: --claude-profile <dir> (repeatable), --daemon-url, --token-file, --home <dir> (a sandbox home).
+ *
  * Always creates a timestamped backup (<file>.bak-<ts>) before modifying any existing file.
  */
 import fs from "node:fs";
@@ -36,11 +40,88 @@ function backupAndWrite(file, content, apply) {
   return backup;
 }
 
+/** The Claude Code profiles on this machine: ~/.claude, every CLAUDE_CONFIG_DIR a provider in ~/.agent-hub/config.json uses, and ~/.claude-* directories. */
+export function discoverClaudeProfiles(home) {
+  const found = new Map();
+  const add = (dir) => found.set(path.resolve(dir).toLowerCase(), path.resolve(dir));
+  const main = path.join(home, ".claude");
+  add(main);
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(home, ".agent-hub", "config.json"), "utf8"));
+    for (const p of Object.values(cfg.providers ?? {})) if (p?.env?.CLAUDE_CONFIG_DIR) add(p.env.CLAUDE_CONFIG_DIR);
+  } catch {
+    // No config: the directories below still count.
+  }
+  try {
+    for (const name of fs.readdirSync(home)) {
+      if (/^\.claude-[\w.-]+$/.test(name) && fs.statSync(path.join(home, name)).isDirectory()) add(path.join(home, name));
+    }
+  } catch {
+    // Unreadable home.
+  }
+  return [...found.values()];
+}
+
+const CLAUDE_HOOKS = [
+  ["SessionStart", "session-start.mjs"],
+  ["Stop", "stop.mjs"],
+  ["Notification", "notification.mjs"],
+];
+
+function claudeHookCommand(file, { daemonUrl, tokenFile }) {
+  const fwd = (x) => x.replace(/\\/g, "/");
+  return [
+    `"${fwd(process.execPath)}"`,
+    `"${fwd(path.join(repoRoot, "hooks", "claude", file))}"`,
+    daemonUrl ? `--url "${daemonUrl}"` : "",
+    tokenFile ? `--token-file "${fwd(tokenFile)}"` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/**
+ * Put the three agent-hub hooks into a Claude settings object, leaving every other hook alone. A hook of
+ * ours that is already there unchanged stays where it is; one with a stale command is replaced.
+ */
+export function installClaudeHooks(settings, opts = {}) {
+  const next = structuredClone(settings);
+  next.hooks = next.hooks ?? {};
+  for (const [event, file] of CLAUDE_HOOKS) {
+    const marker = `hooks/claude/${file}`;
+    const wanted = claudeHookCommand(file, opts);
+    const groups = Array.isArray(next.hooks[event]) ? next.hooks[event] : [];
+    let present = false;
+    const kept = [];
+    for (const group of groups) {
+      const hooks = (group.hooks ?? []).filter((h) => {
+        if (typeof h.command !== "string" || !h.command.replace(/\\/g, "/").includes(marker)) return true;
+        if (h.command === wanted && !present) {
+          present = true;
+          return true;
+        }
+        return false; // a stale or duplicate copy of ours
+      });
+      if (hooks.length) kept.push({ ...group, hooks });
+    }
+    if (!present) kept.push({ hooks: [{ type: "command", command: wanted, timeout: 10 }] });
+    next.hooks[event] = kept;
+  }
+  return next;
+}
+
 export function syncCliConfigs({
   home = os.homedir(),
   apply = false,
   archiveDir = "example\example",
   daemonPort = 8786,
+  /** Claude profile directories to configure. Default: every one found (discoverClaudeProfiles). */
+  claudeProfiles = null,
+  /** Install the SessionStart, Stop and Notification hooks (hooks/claude) into each Claude profile. Off unless asked. */
+  claudeHooks = false,
+  /** Where the hooks find the daemon when it is not the default. */
+  daemonUrl = null,
+  tokenFile = null,
 } = {}) {
   const results = [];
 
@@ -59,25 +140,45 @@ export function syncCliConfigs({
     results.push({ target: "agent-hub-config", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
   }
 
-  // 2. Claude Code (~/.claude.json)
+  // 2. Claude Code: the hub's MCP entry in every profile's .claude.json, and with claudeHooks the three hooks in its settings.json.
   {
-    const file = path.join(home, ".claude.json");
-    if (fs.existsSync(file)) {
-      const data = JSON.parse(fs.readFileSync(file, "utf8"));
-      data.mcpServers = data.mcpServers ?? {};
-      const prev = data.mcpServers["agent-hub"] ?? {};
-      const next = {
-        type: "stdio",
-        command: prev.command ?? "node",
-        args: prev.args ?? [hubEntryForward],
-        env: { ...(prev.env ?? {}), AGENT_HUB_CLIENT_CLI: "claude-code" },
-      };
-      const changed = JSON.stringify(prev) !== JSON.stringify(next);
-      data.mcpServers["agent-hub"] = next;
-      const backup = changed ? backupAndWrite(file, JSON.stringify(data, null, 2) + "\n", apply) : null;
-      results.push({ target: "claude-code", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
-    } else {
-      results.push({ target: "claude-code", file, status: "not_installed" });
+    const mainDir = path.resolve(path.join(home, ".claude"));
+    for (const dir of (claudeProfiles ?? discoverClaudeProfiles(home)).map((d) => path.resolve(d))) {
+      const isMain = dir === mainDir;
+      const account = isMain ? "main" : path.basename(dir).replace(/^\.claude-?/, "") || path.basename(dir);
+      const label = isMain ? "claude-code" : `claude-code:${account}`;
+      const file = isMain ? path.join(home, ".claude.json") : path.join(dir, ".claude.json");
+      if (fs.existsSync(file)) {
+        const data = JSON.parse(fs.readFileSync(file, "utf8"));
+        data.mcpServers = data.mcpServers ?? {};
+        const prev = data.mcpServers["agent-hub"] ?? {};
+        const next = {
+          type: "stdio",
+          command: prev.command ?? "node",
+          args: prev.args ?? [hubEntryForward],
+          env: { ...(prev.env ?? {}), AGENT_HUB_CLIENT_CLI: "claude-code" },
+        };
+        const changed = JSON.stringify(prev) !== JSON.stringify(next);
+        data.mcpServers["agent-hub"] = next;
+        const backup = changed ? backupAndWrite(file, JSON.stringify(data, null, 2) + "\n", apply) : null;
+        results.push({ target: label, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+      } else {
+        results.push({ target: label, file, status: "not_installed" });
+      }
+
+      if (claudeHooks) {
+        const settingsFile = path.join(dir, "settings.json");
+        if (!fs.existsSync(dir)) {
+          results.push({ target: `${label}-hooks`, file: settingsFile, status: "not_installed" });
+          continue;
+        }
+        const text = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile, "utf8").trim() : "";
+        const existing = text ? JSON.parse(text) : {};
+        const next = installClaudeHooks(existing, { daemonUrl, tokenFile });
+        const changed = JSON.stringify(existing) !== JSON.stringify(next);
+        const backup = changed ? backupAndWrite(settingsFile, JSON.stringify(next, null, 2) + "\n", apply) : null;
+        results.push({ target: `${label}-hooks`, file: settingsFile, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+      }
     }
   }
 
@@ -192,6 +293,15 @@ export function syncCliConfigs({
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const apply = process.argv.includes("--apply") && !process.argv.includes("--dry-run");
-  const out = syncCliConfigs({ apply });
+  const flag = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : null);
+  const profiles = process.argv.flatMap((a, i) => (a === "--claude-profile" ? [process.argv[i + 1]] : []));
+  const out = syncCliConfigs({
+    apply,
+    claudeHooks: process.argv.includes("--claude-hooks"),
+    claudeProfiles: profiles.length ? profiles : null,
+    daemonUrl: flag("--daemon-url"),
+    tokenFile: flag("--token-file"),
+    home: flag("--home") ?? os.homedir(),
+  });
   console.log(JSON.stringify({ mode: apply ? "apply" : "dry-run", results: out }, null, 2));
 }

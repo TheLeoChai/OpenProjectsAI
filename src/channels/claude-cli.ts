@@ -1,0 +1,196 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { killTree, treeSpawnOptions } from "../process-tree.js";
+import type { ListingReport } from "../wake.js";
+
+/**
+ * The `claude` command line the Claude channel drives: `claude agents --json`, `--bg`, `--bg --resume`,
+ * `-p --cloud`, `claude stop` (comms-contract.md 2.1). Everything here is a thin wrapper that names its
+ * result precisely, so the channel can tell "refused" from "may have started".
+ */
+export interface ClaudeCommand {
+  command: string;
+  /** Arguments placed before the ones a call adds (a test points this at `node fake-claude.mjs`). */
+  args: string[];
+}
+
+export function defaultClaudeCommand(env: NodeJS.ProcessEnv = process.env): ClaudeCommand {
+  const command = env.AGENT_HUB_CLAUDE_BIN || "claude";
+  let args: string[] = [];
+  if (env.AGENT_HUB_CLAUDE_BIN_ARGS) {
+    try {
+      const parsed: unknown = JSON.parse(env.AGENT_HUB_CLAUDE_BIN_ARGS);
+      if (Array.isArray(parsed)) args = parsed.map(String);
+    } catch {
+      // Not JSON: ignore rather than fail every delivery.
+    }
+  }
+  return { command, args };
+}
+
+/** A Claude Code profile: its config directory (null = the default, ~/.claude) and the account label addresses use. */
+export interface ClaudeProfile {
+  account: string;
+  configDir: string | null;
+}
+
+/** "~/.claude" is "main"; "~/.claude-example" is "example"; any other directory is named by its last segment. */
+export function accountOfConfigDir(configDir: string | null | undefined, home = os.homedir()): string {
+  if (!configDir) return "main";
+  const norm = path.resolve(configDir);
+  if (norm === path.resolve(home, ".claude")) return "main";
+  const base = path.basename(norm).replace(/^\.claude-?/, "");
+  return base || "main";
+}
+
+/**
+ * The profiles on this machine: the default one, and every other directory a Claude provider entry
+ * of `~/.agent-hub/config.json` points CLAUDE_CONFIG_DIR at (`example` is `~/.claude-example`), plus
+ * `~/.claude-*` directories that exist.
+ */
+export function discoverProfiles(home = os.homedir()): ClaudeProfile[] {
+  const dirs = new Map<string, ClaudeProfile>();
+  const add = (dir: string | null) => {
+    const key = dir ? path.resolve(dir).toLowerCase() : "";
+    if (!dirs.has(key)) dirs.set(key, { account: accountOfConfigDir(dir, home), configDir: dir ? path.resolve(dir) : null });
+  };
+  add(null);
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(home, ".agent-hub", "config.json"), "utf8")) as {
+      providers?: Record<string, { env?: Record<string, string> }>;
+    };
+    for (const p of Object.values(cfg.providers ?? {})) {
+      const dir = p.env?.CLAUDE_CONFIG_DIR;
+      if (dir && path.resolve(dir).toLowerCase() !== path.resolve(home, ".claude").toLowerCase()) add(dir);
+    }
+  } catch {
+    // No config, or not JSON: the directories below still count.
+  }
+  try {
+    for (const name of fs.readdirSync(home)) {
+      if (/^\.claude-[\w.-]+$/.test(name) && fs.statSync(path.join(home, name)).isDirectory()) add(path.join(home, name));
+    }
+  } catch {
+    // Unreadable home: nothing to add.
+  }
+  return [...dirs.values()];
+}
+
+/** The environment `claude` runs under for a profile: the daemon's own CLAUDE_CONFIG_DIR must not leak into another account. */
+export function profileEnv(configDir: string | null, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env = { ...base };
+  for (const k of [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+  ]) {
+    delete env[k];
+  }
+  if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
+  else delete env.CLAUDE_CONFIG_DIR;
+  return env;
+}
+
+export interface RunResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  /** The process was killed for taking too long: it may have done its work anyway. */
+  timedOut: boolean;
+  /** The process could not be started at all. */
+  spawnError?: string;
+}
+
+export function runClaude(
+  cmd: ClaudeCommand,
+  args: string[],
+  opts: { env?: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number } = {},
+): Promise<RunResult> {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    const finish = (r: Omit<RunResult, "stdout" | "stderr" | "timedOut">) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdout, stderr, timedOut, ...r });
+    };
+    const child = spawn(cmd.command, [...cmd.args, ...args], {
+      cwd: opts.cwd,
+      env: opts.env ?? process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      ...treeSpawnOptions,
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void killTree(child, 300).finally(() => finish({ code: null }));
+    }, opts.timeoutMs ?? 20_000);
+    child.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
+    child.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
+    child.once("error", (e) => finish({ code: null, spawnError: e.message }));
+    child.once("close", (code) => finish({ code }));
+  });
+}
+
+/** One entry of `claude agents --json`. */
+export interface AgentEntry {
+  pid: number;
+  sessionId: string;
+  /** The short id of a background session (what `claude stop` takes). */
+  id?: string;
+  cwd?: string;
+  kind?: string;
+  name?: string;
+  status?: string;
+  state?: string;
+}
+
+/** `claude agents --json` for one profile. Throws when the command fails, so a failed read is never cached as "nothing is running". */
+export async function listAgents(
+  cmd: ClaudeCommand,
+  configDir: string | null,
+  opts: { all?: boolean; timeoutMs?: number } = {},
+): Promise<AgentEntry[]> {
+  const r = await runClaude(cmd, ["agents", "--json", ...(opts.all ? ["--all"] : [])], {
+    env: profileEnv(configDir),
+    timeoutMs: opts.timeoutMs ?? 15_000,
+  });
+  if (r.spawnError) throw new Error(`claude could not be started: ${r.spawnError}`);
+  if (r.timedOut) throw new Error("claude agents --json timed out");
+  if (r.code !== 0) throw new Error(`claude agents --json exited ${r.code}: ${r.stderr.trim().slice(0, 200)}`);
+  const parsed: unknown = JSON.parse(r.stdout.trim() || "[]");
+  if (!Array.isArray(parsed)) throw new Error("claude agents --json did not return a list");
+  return parsed.filter((e): e is AgentEntry => typeof e?.sessionId === "string");
+}
+
+export function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** `busy`, `waiting`, `idle` as `claude agents --json` writes them. */
+export function toReport(e: AgentEntry): ListingReport {
+  const state = e.status === "busy" ? "busy" : e.status === "waiting" ? "waiting" : "idle";
+  return { state, ...(e.pid > 0 ? { pid: e.pid } : {}) };
+}
+
+/** What `claude --bg ...` prints: `backgrounded · <short id>`, or a `note:` that it started a copy. */
+export function parseBackgrounded(stdout: string): { shortId?: string; copyOf?: string; copyId?: string } {
+  const copy = /note: session (\S+) is already running[^\n]*started a copy as (\S+)/i.exec(stdout);
+  if (copy) return { copyOf: copy[1], copyId: copy[2].replace(/[.,;]+$/, "") };
+  const m = /backgrounded\s*[·.\-]\s*(\S+)/i.exec(stdout);
+  return { shortId: m?.[1] };
+}

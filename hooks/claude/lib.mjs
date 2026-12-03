@@ -1,0 +1,149 @@
+// Shared by the Claude Code hooks (session-start, stop, notification). Plain Node, no build step and
+// no imports from dist/, so a hook still runs when the hub is being rebuilt. Every hook is inert
+// unless the daemon answers /v1/health with comms:true, and none of them can fail a session: errors are
+// swallowed and the exit code is 0.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+export function arg(name) {
+  const i = process.argv.indexOf(name);
+  return i > 0 ? process.argv[i + 1] : undefined;
+}
+
+function readText(file) {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/** Where the daemon is and the token it wants: hook arguments (baked in by sync-cli-configs), then the environment, then ~/.agent-hub. */
+export function daemonTarget() {
+  const home = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
+  let port = 8786;
+  try {
+    port = JSON.parse(readText(path.join(home, "config.json")) || "{}").daemonPort ?? 8786;
+  } catch {
+    // An unreadable config means the default port.
+  }
+  const url = arg("--url") || process.env.AGENT_HUB_DAEMON_URL || `http://127.0.0.1:${process.env.AGENT_HUB_DAEMON_PORT || port}`;
+  const tokenFile = arg("--token-file") || process.env.AGENT_HUB_DAEMON_TOKEN_FILE || path.join(home, "daemon.token");
+  const token = process.env.AGENT_HUB_DAEMON_TOKEN || readText(tokenFile).trim();
+  return { url: url.replace(/\/$/, ""), token };
+}
+
+/** One request to the daemon. Resolves null when it cannot be reached; a hook then does nothing. */
+export async function call(target, method, pathname, body, timeoutMs = 2500) {
+  try {
+    const res = await fetch(`${target.url}${pathname}`, {
+      method,
+      headers: { "content-type": "application/json", authorization: `Bearer ${target.token}`, connection: "close" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    let json = null;
+    try {
+      json = await res.json();
+    } catch {
+      // No body.
+    }
+    return { status: res.status, json };
+  } catch {
+    return null;
+  }
+}
+
+/** The communication contract is on in the daemon the hook can reach. */
+export async function commsOn(target) {
+  try {
+    const res = await fetch(`${target.url}/v1/health`, { headers: { connection: "close" }, signal: AbortSignal.timeout(1500) });
+    return (await res.json()).comms === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function readStdin() {
+  let s = "";
+  for await (const chunk of process.stdin) s += chunk;
+  try {
+    return JSON.parse(s || "{}");
+  } catch {
+    return {};
+  }
+}
+
+/** "~/.claude" is "main", "~/.claude-example" is "example": the same rule as src/channels/claude-cli.ts. */
+export function accountOf(configDir) {
+  if (!configDir) return "main";
+  const norm = path.resolve(configDir);
+  if (norm === path.resolve(os.homedir(), ".claude")) return "main";
+  return path.basename(norm).replace(/^\.claude-?/, "") || "main";
+}
+
+/** The daemon-side id of a Claude session: stable, so registering again (a resume, a clear) updates the same row. */
+export const daemonSessionId = (claudeSessionId) => `cc-${claudeSessionId}`;
+
+/** Sessions run by the hub's own ACP adapter (the Agent SDK) are registered and reported by the hub, not by hooks. */
+export const hubOwned = () => process.env.CLAUDE_CODE_ENTRYPOINT === "sdk-ts";
+
+/** The session's name as `claude agents --json` shows it; null when it cannot be read quickly. */
+function listedName(claudeSessionId) {
+  try {
+    const bin = process.env.AGENT_HUB_CLAUDE_BIN || "claude";
+    let extra = [];
+    try {
+      extra = JSON.parse(process.env.AGENT_HUB_CLAUDE_BIN_ARGS || "[]");
+    } catch {
+      // Ignore a malformed override.
+    }
+    const r = spawnSync(bin, [...extra, "agents", "--json"], { encoding: "utf8", timeout: 4000, windowsHide: true });
+    if (r.status !== 0) return null;
+    const hit = JSON.parse(r.stdout).find((e) => e.sessionId === claudeSessionId);
+    return hit?.name || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The body of POST /v1/sessions/register for a Claude session, from the hook's input and environment. */
+export function registrationBody(input, extra = {}) {
+  const id = input.session_id;
+  const cwd = input.cwd || process.cwd();
+  const socket = process.env.CLAUDE_CODE_MESSAGING_SOCKET || null;
+  const pid = Number(process.env.CLAUDE_PID) || undefined;
+  const configDir = process.env.CLAUDE_CONFIG_DIR || null;
+  return {
+    session_id: daemonSessionId(id),
+    cli_type: "claude-code",
+    provider: "claude",
+    provider_session_id: id,
+    name: extra.name ?? listedName(id) ?? `${path.basename(cwd) || "claude"}-${id.slice(0, 4)}`,
+    cwd,
+    status: "active",
+    adapter_pid: pid ?? null,
+    host: os.hostname(),
+    account: accountOf(configDir),
+    human_attended: process.env.CLAUDE_CODE_SESSION_ATTENDED === "1",
+    ...(socket
+      ? {
+          channel_type: "claude_socket",
+          channel_endpoint: {
+            socket,
+            token: process.env.CLAUDE_CODE_MESSAGING_TOKEN || undefined,
+            config_dir: configDir,
+            pid,
+            entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT || undefined,
+            ...(extra.permission_mode ? { permission_mode: extra.permission_mode } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+export async function register(target, input, extra) {
+  return call(target, "POST", "/v1/sessions/register", registrationBody(input, extra), 4000);
+}
