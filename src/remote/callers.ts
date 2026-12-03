@@ -59,6 +59,24 @@ export function killSwitchActive(file: string): boolean {
   try {
     fs.statSync(file);
     return true;
+  } catch (e) {
+    // Only "there is no such file" means the switch is off. Any other failure (permissions, a transient I/O error)
+    // cannot tell us it is off, so it counts as on: the switch fails closed.
+    const code = (e as NodeJS.ErrnoException)?.code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
+/**
+ * Whether remote access is switched on, read without validating the callers: a malformed `remote_callers` entry must
+ * not stop a daemon that has remote access off. An unreadable file means off; AGENT_HUB_REMOTE overrides the file.
+ */
+export function remoteEnabled(configPath = defaultConfigPath(), env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.AGENT_HUB_REMOTE === "0") return false;
+  if (env.AGENT_HUB_REMOTE === "1") return true;
+  try {
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as { remoteMcp?: { enabled?: unknown } };
+    return raw?.remoteMcp?.enabled === true;
   } catch {
     return false;
   }

@@ -21,7 +21,7 @@ import { SessionClient } from "./session-client.js";
 import type { DaemonExtension, DaemonExtensionFactory } from "./remote/http.js";
 import { ClaimStore } from "./claims.js";
 import { EventBus } from "./events.js";
-import { DAEMON_SENDER, DeliveryEngine, type DeliveryOps, type RetryPolicy } from "./delivery/ladder.js";
+import { DAEMON_SENDER, DeliveryEngine, isUntrusted, renderEnvelope, type DeliveryOps, type RetryPolicy } from "./delivery/ladder.js";
 import type { LivenessDeps } from "./delivery/liveness.js";
 import { createChannelRegistry, type ChannelRegistry, type ProviderChannels } from "./wake.js";
 
@@ -398,9 +398,14 @@ export class SessionDaemon {
   /** The pre-contract delivery: kept byte for byte so the feature switch changes nothing when off. */
   private async deliverToChannel(msg: SessionMessage): Promise<{ delivered: boolean; detail: string }> {
     const target = this.db.getSession(msg.to_session_id);
+    // Text from a remote cloud session or an outside event goes through the same untrusted envelope on every path,
+    // this legacy one included; other messages keep the exact legacy shapes.
+    const untrusted = isUntrusted(msg);
+    const envelope = untrusted ? renderEnvelope(msg, this.db.getSession(msg.from_session_id)) : null;
     const wsSent = this.broadcast(msg.to_session_id, {
       type: "session_message",
       message: msg,
+      ...(envelope ? { envelope } : {}),
     });
 
     if (target?.channel_type === "opencode_http" && target.channel_endpoint?.url && target.channel_endpoint?.session_id) {
@@ -408,7 +413,7 @@ export class SessionDaemon {
       const sid = String(target.channel_endpoint.session_id);
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (target.channel_endpoint.token) headers.authorization = `Bearer ${String(target.channel_endpoint.token)}`;
-      const prompt = `[agent-hub message (${msg.kind}) from ${msg.from_session_id} | msg_id=${msg.msg_id}]\n${msg.body}`;
+      const prompt = envelope ?? `[agent-hub message (${msg.kind}) from ${msg.from_session_id} | msg_id=${msg.msg_id}]\n${msg.body}`;
       try {
         const res = await fetch(`${base}/session/${encodeURIComponent(sid)}/prompt_async`, {
           method: "POST",
@@ -434,7 +439,7 @@ export class SessionDaemon {
         const res = await fetch(String(target.channel_endpoint.url), {
           method: "POST",
           headers,
-          body: JSON.stringify(msg),
+          body: JSON.stringify(envelope ? { ...msg, envelope } : msg),
           signal: AbortSignal.timeout(5000),
         });
         if (res.ok) {
@@ -520,7 +525,7 @@ export class SessionDaemon {
     const target = this.db.getSession(to.id);
     // Websocket watchers see the message arrive. A session whose own channel is the websocket gets it from the ladder instead.
     if (enqueued.created && target?.channel_type !== "ws_monitor") {
-      this.broadcast(to.id, { type: "session_message", message: msg });
+      this.broadcast(to.id, { type: "session_message", message: msg, ...(isUntrusted(msg) ? { envelope: renderEnvelope(msg, this.db.getSession(msg.from_session_id)) } : {}) });
     }
 
     const latest = (await engine.submit(msg.msg_id)) ?? msg;

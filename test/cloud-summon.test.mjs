@@ -163,11 +163,11 @@ test("a provider with no cloud (gemini) declares unsupported with no fallback in
 });
 
 test("the lane prompt always opens with [agent-hub], names the lane id, and tells MCP lanes to stop if the hub is unreachable", () => {
-  const base = { agentId: "a1b2c3d4", provider: "claude", account: "example", branch: "agent-hub/a1b2c3d4-x", task: "do it" };
+  const base = { agentId: "a1b2c3d4", laneRef: "a1b2c3d4.0123456789abcdef", provider: "claude", account: "example", branch: "agent-hub/a1b2c3d4-x", task: "do it" };
   const mcp = buildLanePrompt({ ...base, callback: "mcp" });
   assert.match(mcp, /^\[agent-hub\] lane=a1b2c3d4 provider=claude account=example/);
-  assert.match(mcp, /session_whoami with lane "a1b2c3d4"\. If it fails, stop/);
-  assert.match(mcp, /parent_message\(lane: "a1b2c3d4"/);
+  assert.match(mcp, /session_whoami with lane "a1b2c3d4.0123456789abcdef"\. If it fails, stop/);
+  assert.match(mcp, /parent_message\(lane: "a1b2c3d4.0123456789abcdef"/);
   assert.match(mcp, /\[agent-hub:a1b2c3d4\]/);
   assert.match(mcp, /Task:\ndo it$/);
   const relay = buildLanePrompt({ ...base, callback: "relay" });

@@ -45,21 +45,55 @@ export class InFlight {
 }
 
 /**
- * Call `onKill` as soon as `file` appears. This is a filesystem notification on the file's directory, not a
- * poll or a timer. Returns a function that stops watching. A missing directory means nothing to watch: the
- * per-request checks still hold.
+ * Call `onKill` as soon as `file` appears. These are filesystem notifications, not a poll or a timer. Two watchers:
+ * one on the file's directory (the file's creation), one on its parent (the directory itself being created, renamed or
+ * replaced, after which a watcher on the old directory is dead). Whenever the parent reports a change to the
+ * directory's name, the directory watcher is armed again on whatever is there now, and the file is checked. A
+ * directory that does not exist at start is covered by the parent watcher. Returns a function that stops both.
  */
 export function watchKillSwitch(file: string, onKill: () => void): () => void {
   const dir = path.dirname(file);
-  const name = path.basename(file).toLowerCase();
-  try {
-    const watcher = fs.watch(dir, { persistent: false }, (_event, changed) => {
-      if (changed && changed.toLowerCase() !== name) return;
-      if (fs.existsSync(file)) onKill();
-    });
-    watcher.on("error", () => undefined);
-    return () => watcher.close();
-  } catch {
-    return () => undefined;
-  }
+  const parent = path.dirname(dir);
+  const fileName = path.basename(file).toLowerCase();
+  const dirName = path.basename(dir).toLowerCase();
+  let inner: fs.FSWatcher | null = null;
+  let outer: fs.FSWatcher | null = null;
+  let stopped = false;
+
+  const check = () => {
+    if (!stopped && fs.existsSync(file)) onKill();
+  };
+  const armInner = () => {
+    inner?.close();
+    inner = null;
+    if (stopped) return;
+    try {
+      inner = fs.watch(dir, { persistent: false }, (_event, changed) => {
+        if (changed && changed.toLowerCase() !== fileName) return;
+        check();
+      });
+      inner.on("error", () => armInner()); // the directory went away or was replaced: watch what is there now
+    } catch {
+      // The directory does not exist (yet): the parent watcher re-arms this when it appears.
+    }
+  };
+  const armOuter = () => {
+    try {
+      outer = fs.watch(parent, { persistent: false }, (_event, changed) => {
+        if (changed && changed.toLowerCase() !== dirName) return;
+        armInner();
+        check();
+      });
+      outer.on("error", () => undefined);
+    } catch {
+      // No parent to watch: the per-request checks still hold.
+    }
+  };
+  armInner();
+  armOuter();
+  return () => {
+    stopped = true;
+    inner?.close();
+    outer?.close();
+  };
 }

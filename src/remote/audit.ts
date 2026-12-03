@@ -22,8 +22,9 @@ const DENIED_LINES_PER_MIN = 30;
  * One JSON line per remote call: who, which tool, which project, from where, what came of it. No message
  * bodies and no tokens, ever: the file answers "what did that lane do", not "what did it say".
  *
- * A flood of denied requests cannot push the useful history out: past 30 denied lines in a minute they are
- * counted, and one summary line says how many were left out. Accepted calls and errors are always written.
+ * A flood of denied requests cannot push the useful history out: past 30 anonymous denied lines in a minute they
+ * are counted, and one summary line says how many were left out. Accepted calls, errors and denials of an
+ * authenticated caller are always written.
  * Three generations are kept on rotation. Best effort: a full disk must not turn a remote call into a failure.
  */
 export class AuditLog {
@@ -46,7 +47,10 @@ export class AuditLog {
       this.deniedInWindow = 0;
       this.suppressed = 0;
     }
-    if (entry.outcome === "denied") {
+    // Only anonymous denials are capped: a denied call from an authenticated caller is always written, so an
+    // anonymous flood cannot hide what a real caller was refused.
+    const anonymous = entry.caller === "unauthenticated" || entry.caller === "github-relay";
+    if (entry.outcome === "denied" && anonymous) {
       if (this.deniedInWindow >= DENIED_LINES_PER_MIN) {
         this.suppressed++;
         return;

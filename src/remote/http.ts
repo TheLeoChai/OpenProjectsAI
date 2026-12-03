@@ -71,7 +71,10 @@ export function sendJson(res: http.ServerResponse, status: number, body: unknown
 export function clientKey(req: http.IncomingMessage): string {
   const cf = req.headers["cf-connecting-ip"];
   const forwarded = (Array.isArray(cf) ? cf[0] : cf)?.trim();
-  const candidate = forwarded && net.isIP(forwarded) ? forwarded : req.socket.remoteAddress || "unknown";
+  const raw = forwarded && net.isIP(forwarded) ? forwarded : req.socket.remoteAddress || "unknown";
+  // An IPv4-mapped IPv6 address (::ffff:1.2.3.4) is that IPv4 address, not a member of one shared /64.
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(raw);
+  const candidate = mapped ? mapped[1] : raw;
   return net.isIPv6(candidate) ? ipv6Prefix64(candidate) : candidate;
 }
 

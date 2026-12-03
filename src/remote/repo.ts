@@ -42,7 +42,7 @@ export function normalizeRepoId(input: string): string {
   if (!host || !repoPath) {
     throw new Error(`"${raw}" is not a repository identity: use the remote URL (https://github.com/owner/repo) or the checkout's absolute path, never a bare name`);
   }
-  const clean = repoPath.replace(/[?#].*$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+  const clean = repoPath.replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
   if (clean.split("/").filter(Boolean).length < 2) {
     throw new Error(`"${raw}" does not name an owner and a repository`);
   }

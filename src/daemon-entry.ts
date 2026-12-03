@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { cloudChannels, withCloudPush } from "./cloud/index.js";
-import { loadRemoteConfig } from "./remote/callers.js";
+import { remoteEnabled } from "./remote/callers.js";
 import { createGateway } from "./remote/gateway.js";
 import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./session-daemon.js";
 import { loadChannels } from "./delivery/channels.js";
@@ -19,7 +19,9 @@ const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 const token = loadOrCreateDaemonToken(tokenFile);
 // Remote access (the MCP endpoint, the GitHub relay, cloud summon) is off unless the config file or
 // AGENT_HUB_REMOTE=1 turns it on. A malformed remote section stops the daemon rather than starting half-configured.
-const remote = loadRemoteConfig().enabled;
+// Read without validating the callers: with remote access off, a malformed callers list must not stop the daemon.
+// With it on, createGateway validates them and a bad entry stops the daemon.
+const remote = remoteEnabled();
 const loaded = comms ? await loadChannels() : [];
 // One registry: the cloud_push rung joins whatever the provider modules loaded for the same provider key.
 const channels = remote ? withCloudPush(loaded, cloudChannels()) : loaded;

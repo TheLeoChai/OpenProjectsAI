@@ -70,7 +70,7 @@ const prPayload = (over = {}) => ({
     title: "Add the thing",
     body: "",
     html_url: "https://github.com/exampleGW/mcp-agent-hub/pull/41",
-    head: { ref: "agent-hub/a1b2c3d4-add-the-thing" },
+    head: { ref: "agent-hub/a1b2c3d4-add-the-thing", repo: { full_name: "exampleGW/mcp-agent-hub" } },
     merged: false,
     updated_at: new Date().toISOString(),
     ...over,
@@ -188,9 +188,9 @@ test("mapping: the contract's branch form, the hub's worktree form, and the PR-t
 
   const r = await startRelay(t);
   await seedLane(r.local);
-  const byMarker = await hook(r.url, prPayload({ head: { ref: "codex/some-branch" }, title: "Do it [agent-hub:a1b2c3d4]" }));
+  const byMarker = await hook(r.url, prPayload({ head: { ref: "codex/some-branch", repo: { full_name: "exampleGW/mcp-agent-hub" } }, title: "Do it [agent-hub:a1b2c3d4]" }));
   assert.equal(byMarker.status, 200, "Codex picks its own branch name; the marker maps it");
-  const stranger = await hook(r.url, prPayload({ head: { ref: "feature/unrelated" } }));
+  const stranger = await hook(r.url, prPayload({ head: { ref: "feature/unrelated", repo: { full_name: "exampleGW/mcp-agent-hub" } } }));
   assert.equal(stranger.status, 202);
   assert.match((await stranger.json()).ignored, /no cloud lane/);
   assert.equal((await r.local.getInbox("parent-1")).messages.length, 1);
@@ -209,7 +209,7 @@ test("event handling: check_run completed, merge, synchronize, ping; other event
   const run = (conclusion) => ({
     action: "completed",
     repository: { full_name: "exampleGW/mcp-agent-hub" },
-    check_run: { name: "build", conclusion, html_url: "https://github.com/x/y/runs/1", completed_at: new Date().toISOString(), check_suite: { head_branch: "agent-hub/a1b2c3d4-x" } },
+    check_run: { name: "build", conclusion, html_url: "https://github.com/x/y/runs/1", completed_at: new Date().toISOString(), check_suite: { head_branch: "agent-hub/a1b2c3d4-x" }, pull_requests: [{ number: 41, head: { ref: "agent-hub/a1b2c3d4-x", repo: { id: 5 } }, base: { repo: { id: 5 } } }] },
   });
   assert.equal((await hook(r.url, run("failure"), { event: "check_run" })).status, 200);
   assert.equal((await hook(r.url, prPayload({ merged: true }), { event: "pull_request" })).status, 200);

@@ -2,10 +2,12 @@ import http from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import { timingSafeEqual } from "node:crypto";
 import { HUB_VERSION } from "../build-info.js";
+import { fenceUntrustedBody } from "../delivery/envelope-text.js";
 import type { SessionRecord } from "../session-db.js";
 import { BodyTooLargeError, clientKey, readRawBody, sendJson, type ExtensionContext } from "./http.js";
-import { RateLimiter, bearerFrom, verifyBearer, type RemoteCaller, type RemoteConfig } from "./callers.js";
+import { RateLimiter, bearerFrom, hashToken, verifyBearer, type RemoteCaller, type RemoteConfig } from "./callers.js";
 import type { AuditLog } from "./audit.js";
 import type { InFlight } from "./kill.js";
 import { tryNormalizeRepoId } from "./repo.js";
@@ -115,14 +117,23 @@ export class RemoteMcp {
   }
 
   /**
-   * The lane a caller names, if it is a cloud lane in one of the caller's repositories. The id in the dispatch
-   * prompt is the bare agent id (`aaaa1111`); the session id (`cloud-aaaa1111`) and the name work too.
+   * The lane a caller names. The id the dispatch prompt hands out is `<agent id>.<lane key>`: the key is a random
+   * secret minted when the lane was summoned, known to that lane (and its parent) and stored only as a hash. One
+   * token covers many lanes, so the token alone cannot say which lane is calling; the key does. A lane that does
+   * not know another lane's key cannot read its inbox or speak as it. The lane must also be a cloud lane in one
+   * of the caller's repositories. Bare agent ids, session ids and names do not select a lane.
    */
   private lane(caller: RemoteCaller, address: string | undefined): SessionRecord | null {
     if (!address) return null;
-    const byAgent = this.ctx.db.findByAgentId(address);
-    const found = byAgent && byAgent.channel_endpoint?.cloud === true ? byAgent : this.ctx.db.resolveAddress(address).session;
+    const dot = address.indexOf(".");
+    if (dot < 1 || dot === address.length - 1) return null;
+    const found = this.ctx.db.findByAgentId(address.slice(0, dot));
     if (!found || found.channel_endpoint?.cloud !== true) return null;
+    const stored = found.channel_endpoint?.lane_key_sha256;
+    if (typeof stored !== "string" || !/^[0-9a-f]{64}$/.test(stored)) return null;
+    const given = Buffer.from(hashToken(address.slice(dot + 1)), "hex");
+    const want = Buffer.from(stored, "hex");
+    if (given.length !== want.length || !timingSafeEqual(given, want)) return null;
     const project = projectOf(found);
     return project && caller.projects.includes(project) ? found : null;
   }
@@ -142,7 +153,7 @@ export class RemoteMcp {
   private buildServer(caller: RemoteCaller): McpServer {
     const server = new McpServer({ name: "agent-hub-remote", version: HUB_VERSION });
     const allowed = new Set<string>(caller.tools);
-    const laneArg = z.string().min(1).max(200).describe("Your lane id, from the first line of your dispatch prompt.");
+    const laneArg = z.string().min(1).max(200).describe("Your lane id, exactly as your dispatch prompt gives it (it contains a secret; never put it in a message).");
 
     /** Run one tool call with its audit line, whatever it returns. The kill switch is checked before the call and handed to it to check again before any side effect. */
     const run = async (tool: string, lane: SessionRecord | null, body: (killed: () => boolean) => Promise<ReturnType<typeof text>>) => {
@@ -218,8 +229,8 @@ export class RemoteMcp {
               from_session_id: lane.session_id,
               to_session_id: lane.parent_session_id,
               kind: args.kind,
-              body: args.message,
-              metadata: { remote_caller: caller.id, untrusted: true },
+              body: fenceUntrustedBody(args.message),
+              metadata: { remote_caller: caller.id, untrusted: true, fenced: true },
               notify: [],
             });
             return text({ ok: true, msg_id: sent.message.msg_id, delivered: sent.delivered, detail: sent.detail });
@@ -274,8 +285,8 @@ export class RemoteMcp {
               from_session_id: lane.session_id,
               to_session_id: target.session_id,
               kind: args.kind,
-              body: args.message,
-              metadata: { remote_caller: caller.id, untrusted: true },
+              body: fenceUntrustedBody(args.message),
+              metadata: { remote_caller: caller.id, untrusted: true, fenced: true },
               notify: [],
             });
             return text({ ok: true, msg_id: sent.message.msg_id, to: target.session_id, delivered: sent.delivered, detail: sent.detail });

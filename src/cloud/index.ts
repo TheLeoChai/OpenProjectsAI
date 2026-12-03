@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { hashToken } from "../remote/callers.js";
 import { defaultKillSwitchPath, killSwitchActive } from "../remote/callers.js";
 import { normalizeRepoId, repoIdentityOf } from "../remote/repo.js";
 import type { SessionClient } from "../session-client.js";
@@ -58,8 +59,9 @@ export interface LaneResult {
   unsupported?: { fallback: string; reason: string };
   /** The launch was not attempted or failed; what the CLI said. */
   error?: string;
-  /** Set by a dry run: the exact envelope to give the provider. */
+  /** Set by a dry run: the exact envelope to give the provider, and the hash to register the lane under by hand. */
   prompt?: string;
+  lane_key_sha256?: string;
   /** The launch worked but the CLI's output carried no session id (so messages cannot be pushed in). */
   note?: string;
 }
@@ -73,6 +75,8 @@ const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").repla
  */
 export function buildLanePrompt(o: {
   agentId: string;
+  /** What the lane passes as `lane` to every tool: `<agent id>.<lane key>`. The key is a secret the hub keeps only as a hash. */
+  laneRef: string;
   provider: string;
   account: string;
   branch: string;
@@ -83,8 +87,8 @@ export function buildLanePrompt(o: {
   const steps: string[] = [];
   if (o.callback === "mcp") {
     steps.push(
-      `First call the agent-hub MCP tool session_whoami with lane "${o.agentId}". If it fails, stop and say the hub was unreachable.`,
-      `Report with parent_message(lane: "${o.agentId}", kind: "progress" | "question" | "blocker" | "result", message: ...). Read replies with parent_inbox(lane: "${o.agentId}").`,
+      `First call the agent-hub MCP tool session_whoami with lane "${o.laneRef}". If it fails, stop and say the hub was unreachable.`,
+      `Report with parent_message(lane: "${o.laneRef}", kind: "progress" | "question" | "blocker" | "result", message: ...). Read replies with parent_inbox(lane: "${o.laneRef}"). The lane id contains a secret: use it only as the lane argument, never in a message, a commit or a pull request.`,
     );
   }
   if (o.callback !== "none") {
@@ -126,6 +130,8 @@ export async function startCloudLane(
   if (!op.supported) return { ok: false, provider: spec.provider, account, unsupported: { fallback: op.fallback, reason: op.reason } };
 
   const agentId = randomBytes(4).toString("hex");
+  const laneKey = randomBytes(16).toString("hex");
+  const laneRef = `${agentId}.${laneKey}`;
   const sessionId = `cloud-${agentId}`;
   const branch = spec.branch ?? `agent-hub/${agentId}-${slugify(spec.slug ?? spec.task)}`;
   const callback = spec.callback ?? (provider.callback === "mcp_over_tunnel" ? "mcp" : "relay");
@@ -135,13 +141,13 @@ export async function startCloudLane(
   } catch (e) {
     return { ok: false, provider: spec.provider, account, error: e instanceof Error ? e.message : String(e) };
   }
-  const prompt = buildLanePrompt({ agentId, provider: spec.provider, account, branch, task: spec.task, callback });
+  const prompt = buildLanePrompt({ agentId, laneRef, provider: spec.provider, account, branch, task: spec.task, callback });
 
   if (spec.dryRun) {
-    return { ok: true, agent_id: agentId, provider: spec.provider, account, branch, mechanism: op.mechanism, verified: op.verified, prompt, note: "dry run: nothing was registered or started" };
+    return { ok: true, agent_id: agentId, provider: spec.provider, account, branch, mechanism: op.mechanism, verified: op.verified, prompt, lane_key_sha256: hashToken(laneKey), note: "dry run: nothing was registered or started; to register the lane by hand, set channel_endpoint.lane_key_sha256 to this value" };
   }
 
-  const endpoint = { cloud: true, provider: spec.provider, project, branch, ...(spec.remoteCaller ? { remote_caller: spec.remoteCaller } : {}) };
+  const endpoint = { cloud: true, provider: spec.provider, project, branch, lane_key_sha256: hashToken(laneKey), ...(spec.remoteCaller ? { remote_caller: spec.remoteCaller } : {}) };
   if (deps.client) {
     await deps.client.registerSession({
       session_id: sessionId,

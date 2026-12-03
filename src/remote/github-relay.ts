@@ -153,6 +153,12 @@ export function parseGithubEvent(eventName: string, payload: Record<string, any>
     };
     const hit = kinds[action];
     if (!hit) return { ignored: `pull_request action "${action}" is not relayed` };
+    // A pull request from a fork into this repository is signed by GitHub like any other, and its branch name and
+    // title are the fork author's to choose. Only a branch of the repository itself can be a lane's work.
+    const headRepo = str(pr.head?.repo?.full_name);
+    if (!headRepo || headRepo.toLowerCase() !== repo.toLowerCase()) {
+      return { ignored: "pull request from a fork (or from a deleted repository), which is never a lane's work" };
+    }
     const number = typeof pr.number === "number" ? pr.number : null;
     return {
       event: {
@@ -175,7 +181,12 @@ export function parseGithubEvent(eventName: string, payload: Record<string, any>
     const run = payload.check_run ?? {};
     const conclusion = String(run.conclusion ?? "unknown");
     const bad = ["failure", "timed_out", "cancelled", "action_required"].includes(conclusion);
-    const pr = Array.isArray(run.pull_requests) ? run.pull_requests[0] : undefined;
+    // A check on a fork's pull request carries no pull_requests; one on a same-repository pull request lists it with
+    // matching head and base repositories. Require the latter: anything else could be a fork's branch.
+    const pulls: any[] = Array.isArray(run.pull_requests) ? run.pull_requests : [];
+    const sameRepo = pulls.length > 0 && pulls.every((p) => p?.head?.repo?.id !== undefined && p.head.repo.id === p.base?.repo?.id);
+    if (!sameRepo) return { ignored: "check is not on a pull request from this repository, so it is not relayed" };
+    const pr = pulls[0];
     return {
       event: {
         what: `check_run.completed`,
@@ -258,21 +269,25 @@ export class GithubRelay {
     if (this.opts.killSwitch()) return deny(503, "remote access is switched off");
     if (!this.opts.secret) return deny(503, "github relay is not configured: set AGENT_HUB_GITHUB_WEBHOOK_SECRET");
 
-    const perKey = this.failures.blocked(who, FAILURES_PER_MIN, this.now());
-    const global = this.globalFailures.blocked("all", GLOBAL_FAILURES_PER_MIN, this.now());
-    if (perKey.blocked || global.blocked) {
-      const retry = Math.max(perKey.blocked ? perKey.retryAfterS : 1, global.blocked ? global.retryAfterS : 1);
-      return deny(429, "too many failed attempts", { "retry-after": String(retry) });
-    }
-
-    // Refuse what cannot be authentic before reading any of it: a request with no well-formed signature
-    // header, and one whose declared size is over the limit. (The HMAC covers the whole body, so a request
-    // that passes both still has to be read in full before it can be verified: that is what the 1 MB cap bounds.)
-    const sigHeader = header(req, "x-hub-signature-256");
-    if (!sigHeader || !/^sha256=[0-9a-f]{64}$/i.test(sigHeader.trim())) {
+    // A request that fails verification is throttled; one that passes is never refused for someone else's failures
+    // (a flood of bad signatures must not make genuine deliveries return 429: the hub does not retry them). So the
+    // order is: verify, then count failures. The body is capped at 1 MB, which keeps verifying cheap.
+    const rejectBad = (what: string) => {
+      const perKey = this.failures.blocked(who, FAILURES_PER_MIN, this.now());
+      const global = this.globalFailures.blocked("all", GLOBAL_FAILURES_PER_MIN, this.now());
+      if (perKey.blocked || global.blocked) {
+        const retry = Math.max(perKey.blocked ? perKey.retryAfterS : 1, global.blocked ? global.retryAfterS : 1);
+        return deny(429, "too many failed attempts", { "retry-after": String(retry) });
+      }
       fail();
-      return deny(401, "invalid signature");
-    }
+      return deny(401, what);
+    };
+
+    // Refuse what cannot be authentic before reading any of it: a request with no well-formed signature header, and
+    // one whose declared size is over the limit. (The HMAC covers the whole body, so a request that passes both
+    // still has to be read in full before it can be verified: that is what the 1 MB cap bounds.)
+    const sigHeader = header(req, "x-hub-signature-256");
+    if (!sigHeader || !/^sha256=[0-9a-f]{64}$/i.test(sigHeader.trim())) return rejectBad("invalid signature");
     const declared = Number(req.headers["content-length"]);
     if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return deny(413, "payload too large");
 
@@ -285,10 +300,7 @@ export class GithubRelay {
     }
 
     // Authenticity first, over the exact bytes received. Nothing in the body is looked at before this passes.
-    if (!verifySignature(this.opts.secret, raw, sigHeader)) {
-      fail();
-      return deny(401, "invalid signature");
-    }
+    if (!verifySignature(this.opts.secret, raw, sigHeader)) return rejectBad("invalid signature");
 
     const deliveryId = header(req, "x-github-delivery")?.trim();
     if (!deliveryId || !/^[A-Za-z0-9-]{8,80}$/.test(deliveryId)) return deny(400, "missing or malformed X-GitHub-Delivery");

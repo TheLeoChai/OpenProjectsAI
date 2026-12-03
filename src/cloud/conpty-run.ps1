@@ -86,9 +86,14 @@ public static class ConPtyRun {
     int limitsSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
     IntPtr limitsPtr = Marshal.AllocHGlobal(limitsSize);
     Marshal.StructureToPtr(limits, limitsPtr, false);
-    SetInformationJobObject(job, 9, limitsPtr, limitsSize);
+    bool limited = SetInformationJobObject(job, 9, limitsPtr, limitsSize);
     Marshal.FreeHGlobal(limitsPtr);
-    AssignProcessToJobObject(job, pi.hProcess);
+    // Without the job the guarantee "killing this helper kills the program" is gone, so do not run it at all.
+    if (!limited || !AssignProcessToJobObject(job, pi.hProcess)) {
+      TerminateProcess(pi.hProcess, 1);
+      Console.Error.WriteLine("could not place the program in a job object (error " + Marshal.GetLastWin32Error() + "); not running it unsupervised");
+      return 126;
+    }
     ResumeThread(pi.hThread);
 
     var text = new StringBuilder();

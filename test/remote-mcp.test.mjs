@@ -26,6 +26,8 @@ const DAEMON_TOKEN = "daemon-token-for-remote-tests-123456";
 // A project is a repository identity (remote URL or full path), never a directory name.
 const PROJ_A = "github.com/acme/proj-a";
 const PROJ_B = "github.com/acme/proj-b";
+// Every lane here shares one key; the isolation test in pr34-regression.test.mjs uses different ones.
+const KEYHASH = hashToken("testkey");
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 const caller = (id, token, over = {}) =>
@@ -76,9 +78,9 @@ async function seed(local) {
     agent_id: "aaaa1111",
     status: "cloud",
     channel_type: "mcp_poll",
-    channel_endpoint: { cloud: true, project: PROJ_A },
+    channel_endpoint: { cloud: true, lane_key_sha256: KEYHASH, project: PROJ_A },
   });
-  await local.registerSession({ session_id: "sibling-1", parent_session_id: "parent-1", cli_type: "codex", provider: "codex", name: "sib", agent_id: "cccc3333", status: "cloud", channel_type: "mcp_poll", channel_endpoint: { cloud: true, project: PROJ_A } });
+  await local.registerSession({ session_id: "sibling-1", parent_session_id: "parent-1", cli_type: "codex", provider: "codex", name: "sib", agent_id: "cccc3333", status: "cloud", channel_type: "mcp_poll", channel_endpoint: { cloud: true, lane_key_sha256: KEYHASH, project: PROJ_A } });
   await local.registerSession({ session_id: "stranger-1", cli_type: "codex", provider: "codex", name: "stranger", cwd: path.join(os.tmpdir(), "projB") });
   await local.registerSession({
     session_id: "cloud-bbbb2222",
@@ -88,7 +90,7 @@ async function seed(local) {
     name: "lane-b",
     agent_id: "bbbb2222",
     status: "cloud",
-    channel_endpoint: { cloud: true, project: PROJ_B },
+    channel_endpoint: { cloud: true, lane_key_sha256: KEYHASH, project: PROJ_B },
   });
 }
 
@@ -172,7 +174,7 @@ test("a valid caller lists only its granted tools and session_whoami returns its
   const tools = (await client.listTools()).tools.map((x) => x.name).sort();
   assert.deepEqual(tools, ["parent_message", "session_whoami"], "agent_send, parent_inbox and agent_status do not exist for this caller");
 
-  const who = payload(await client.callTool({ name: "session_whoami", arguments: { lane: "cloud-aaaa1111" } }));
+  const who = payload(await client.callTool({ name: "session_whoami", arguments: { lane: "aaaa1111.testkey" } }));
   assert.equal(who.connected, true);
   assert.equal(who.caller.id, "lane");
   assert.equal(who.lane.parent_session_id, "parent-1");
@@ -182,7 +184,7 @@ test("a valid caller lists only its granted tools and session_whoami returns its
 
   let denied;
   try {
-    denied = await client.callTool({ name: "agent_send", arguments: { lane: "cloud-aaaa1111", to: "sib", message: "hi" } });
+    denied = await client.callTool({ name: "agent_send", arguments: { lane: "aaaa1111.testkey", to: "sib", message: "hi" } });
   } catch {
     denied = { isError: true };
   }
@@ -197,24 +199,24 @@ test("project allowlist: a lane outside the caller's repositories is invisible, 
   const client = await mcp(r.url, token);
   t.after(() => client.close());
 
-  const lane = await client.callTool({ name: "session_whoami", arguments: { lane: "cloud-bbbb2222" } });
+  const lane = await client.callTool({ name: "session_whoami", arguments: { lane: "bbbb2222.testkey" } });
   assert.equal(lane.isError, true, "a projB lane cannot be claimed with a projA token");
-  const missing = await client.callTool({ name: "session_whoami", arguments: { lane: "cloud-doesnotexist" } });
+  const missing = await client.callTool({ name: "session_whoami", arguments: { lane: "doesnotexist.testkey" } });
   assert.equal(missing.content[0].text, lane.content[0].text, "unknown and not-yours read the same: no existence oracle");
   const notCloud = await client.callTool({ name: "parent_message", arguments: { lane: "parent-1", message: "x" } });
   assert.equal(notCloud.isError, true, "an ordinary local session is not a lane");
 
-  const outside = await client.callTool({ name: "agent_send", arguments: { lane: "cloud-aaaa1111", to: "stranger", message: "hello" } });
+  const outside = await client.callTool({ name: "agent_send", arguments: { lane: "aaaa1111.testkey", to: "stranger", message: "hello" } });
   assert.equal(outside.isError, true);
   assert.equal(outside.content[0].text.includes("sibling lane"), true);
   assert.equal((await r.local.getInbox("stranger-1")).messages.length, 0, "nothing was sent to projB");
 
-  const inside = payload(await client.callTool({ name: "agent_send", arguments: { lane: "cloud-aaaa1111", to: "sib", message: "hello sibling" } }));
+  const inside = payload(await client.callTool({ name: "agent_send", arguments: { lane: "aaaa1111.testkey", to: "sib", message: "hello sibling" } }));
   assert.equal(inside.ok, true);
   const got = (await r.local.getInbox("sibling-1")).messages;
   assert.equal(got.length, 1);
   assert.equal(got[0].from_session_id, "cloud-aaaa1111");
-  assert.equal(got[0].body, "hello sibling");
+  assert.equal(got[0].body, "| hello sibling", "remote text is fenced when it is stored");
 });
 
 test("callbacks reach the parent and never subscribe the lane to notices (no ping-pong)", async (t) => {
@@ -224,7 +226,7 @@ test("callbacks reach the parent and never subscribe the lane to notices (no pin
   const client = await mcp(r.url, token);
   t.after(() => client.close());
 
-  const sent = payload(await client.callTool({ name: "parent_message", arguments: { lane: "lane-a", kind: "result", message: "done" } }));
+  const sent = payload(await client.callTool({ name: "parent_message", arguments: { lane: "aaaa1111.testkey", kind: "result", message: "done" } }));
   assert.equal(sent.ok, true);
   const parent = (await r.local.getInbox("parent-1")).messages;
   assert.equal(parent.length, 1);
@@ -237,12 +239,12 @@ test("callbacks reach the parent and never subscribe the lane to notices (no pin
 
   // Reply from the parent side, read by the lane through parent_inbox and acked.
   await r.local.sendMessage({ from_session_id: "parent-1", to_session_id: "cloud-aaaa1111", kind: "reply", body: "thanks", notify: [] });
-  const inbox = payload(await client.callTool({ name: "parent_inbox", arguments: { lane: "cloud-aaaa1111", ack: true } }));
+  const inbox = payload(await client.callTool({ name: "parent_inbox", arguments: { lane: "aaaa1111.testkey", ack: true } }));
   assert.equal(inbox.messages.length, 1);
   assert.equal(inbox.messages[0].body, "thanks");
-  assert.equal(payload(await client.callTool({ name: "parent_inbox", arguments: { lane: "cloud-aaaa1111" } })).messages.length, 0, "acked, so no longer unread");
+  assert.equal(payload(await client.callTool({ name: "parent_inbox", arguments: { lane: "aaaa1111.testkey" } })).messages.length, 0, "acked, so no longer unread");
 
-  const status = payload(await client.callTool({ name: "agent_status", arguments: { lane: "cloud-aaaa1111" } }));
+  const status = payload(await client.callTool({ name: "agent_status", arguments: { lane: "aaaa1111.testkey" } }));
   assert.equal(status.status, "cloud");
 });
 
@@ -320,8 +322,8 @@ test("every remote call is audited with caller, tool and project, and the log ho
   await seed(r.local);
   const client = await mcp(r.url, token);
   t.after(() => client.close());
-  await client.callTool({ name: "parent_message", arguments: { lane: "cloud-aaaa1111", message: "TOPSECRET-BODY-TEXT" } });
-  await client.callTool({ name: "session_whoami", arguments: { lane: "cloud-bbbb2222" } });
+  await client.callTool({ name: "parent_message", arguments: { lane: "aaaa1111.testkey", message: "TOPSECRET-BODY-TEXT" } });
+  await client.callTool({ name: "session_whoami", arguments: { lane: "bbbb2222.testkey" } });
   await post(r.url, { authorization: "Bearer wrong-token-value" });
 
   const lines = auditLines(r.auditFile);
