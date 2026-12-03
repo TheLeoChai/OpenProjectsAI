@@ -105,17 +105,25 @@ function qualified(c: Candidate): string {
   return `${c.name ?? "(unnamed)"}@${c.provider}${c.account ? `:${c.account}` : ""} (session:${c.session_id})`;
 }
 
-/** The agent an address names, or an error that says what to type instead. Never creates a queue. */
-/** A request that never reached the daemon (refused or reset connection): safe to send again, unlike a timeout or an answer. */
+const CONNECTION_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "UND_ERR_SOCKET"]);
+
+/**
+ * A refused or dropped connection, worth one more try for a read. Decided by the cause's code, not by "fetch failed":
+ * undici reports its own timeouts (UND_ERR_HEADERS_TIMEOUT and the like) as "fetch failed" too, and a timeout means
+ * the daemon is slow, which another try right away does not help.
+ */
 function isConnectionError(e: unknown): boolean {
   if (!(e instanceof TypeError)) return false;
-  const code = (e.cause as { code?: unknown } | undefined)?.code;
-  return e.message === "fetch failed" || code === "ECONNREFUSED" || code === "ECONNRESET" || code === "UND_ERR_SOCKET";
+  const cause = e.cause as { code?: unknown; errors?: { code?: unknown }[] } | undefined;
+  if (CONNECTION_CODES.has(String(cause?.code))) return true;
+  // A connection tried over several addresses fails with an AggregateError of the attempts.
+  return Array.isArray(cause?.errors) && cause.errors.length > 0 && cause.errors.every((x) => CONNECTION_CODES.has(String(x?.code)));
 }
 
 /** Tries and pauses for a lookup whose connection failed: a daemon busy accepting connections recovers in well under a second. */
 const LOOKUP_BACKOFF_MS = [100, 300];
 
+/** The agent an address names, or an error that says what to type instead. Never creates a queue. */
 export async function resolveTarget(client: SessionClient, address: string): Promise<SessionRecord> {
   try {
     for (let attempt = 0; ; attempt++) {

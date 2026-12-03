@@ -41,3 +41,18 @@ test("L1 an answer from the daemon, or a timeout, is not retried", async () => {
   await assert.rejects(resolveTarget(timeout, "w1"), /timeout/);
   assert.equal(timeout.calls, 1);
 });
+
+test("L1 undici's own headers timeout, which also reads \"fetch failed\", is not retried", async () => {
+  const headersTimeout = () => new TypeError("fetch failed", { cause: Object.assign(new Error("Headers Timeout Error"), { code: "UND_ERR_HEADERS_TIMEOUT" }) });
+  const c = stub([headersTimeout, headersTimeout]);
+  await assert.rejects(resolveTarget(c, "w1"), /fetch failed/);
+  assert.equal(c.calls, 1);
+});
+
+test("L1 a connection refused on every address (an AggregateError cause) is retried", async () => {
+  const refused = () => Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+  const all = () => new TypeError("fetch failed", { cause: Object.assign(new AggregateError([refused(), refused()]), { code: undefined }) });
+  const c = stub([all]);
+  assert.equal((await resolveTarget(c, "w1")).session_id, "s1");
+  assert.equal(c.calls, 2);
+});
