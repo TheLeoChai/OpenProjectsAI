@@ -1,25 +1,35 @@
 /**
- * A timeout measured on the wall clock. `setTimeout` counts a monotonic clock that stops while
- * the machine is suspended, so a one-hour wait that spans a two-and-a-half-hour sleep fires
- * two and a half hours late (an `agent_wait` that overran by 9,000 s). This re-checks
- * `Date.now()` every `tickMs` and fires on the first check past the deadline, which after a
- * resume is the first timer tick. Returns a cancel function.
+ * A timeout that ends at whichever comes first: `ms` of monotonic time or `ms` of wall time.
+ *
+ * `setTimeout` alone counts a monotonic clock that stops while the machine is suspended, so a
+ * one-hour wait that spans a two-and-a-half-hour sleep fires that much late (an `agent_wait`
+ * that overran by about 9,000 s). The wall clock alone is wrong the other way: a clock stepped
+ * backwards (NTP, a manual change) would stretch the wait. So both run. The wall check re-reads
+ * `Date.now()` every `tickMs`, which after a resume is the first timer tick. Returns a cancel
+ * function; `fn` runs at most once.
  */
 export function wallClockTimeout(ms: number, fn: () => void, tickMs = 1000): () => void {
   const deadline = Date.now() + ms;
-  let timer: NodeJS.Timeout | undefined;
+  let wall: NodeJS.Timeout | undefined;
+  let mono: NodeJS.Timeout | undefined;
+  let done = false;
+  const cancel = () => {
+    done = true;
+    if (wall) clearTimeout(wall);
+    if (mono) clearTimeout(mono);
+    wall = mono = undefined;
+  };
+  const fire = () => {
+    if (done) return;
+    cancel();
+    fn();
+  };
   const check = () => {
     const left = deadline - Date.now();
-    if (left <= 0) {
-      timer = undefined;
-      fn();
-      return;
-    }
-    timer = setTimeout(check, Math.min(left, tickMs));
+    if (left <= 0) return fire();
+    wall = setTimeout(check, Math.min(left, tickMs));
   };
-  timer = setTimeout(check, Math.min(ms, tickMs));
-  return () => {
-    if (timer) clearTimeout(timer);
-    timer = undefined;
-  };
+  wall = setTimeout(check, Math.min(ms, tickMs));
+  mono = setTimeout(fire, ms);
+  return cancel;
 }

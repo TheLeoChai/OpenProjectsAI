@@ -1251,11 +1251,15 @@ not match; default `1`), `AGENT_HUB_STOP_TIMEOUT_MS` (`stopTimeoutMs`: how long 
 waits for its adapter to close the session, then to exit, before killing its process tree;
 default `500`. Windows skips the polite close and kills the tree straight away),
 `AGENT_HUB_STALL_AFTER_MS` (`stallAfterMs`: how long a running turn may produce no adapter
-output before `agent_status` and `agent_wait` add `stalled_since` / `quiet_for_s` and the adapter's
-recent stderr; a hint only, nothing is cancelled; default `120000`),
+output before `agent_status` and `agent_wait` add `stalled_since` / `quiet_for_s`; a hint only,
+nothing is cancelled; default `120000`),
 `AGENT_HUB_MESSAGE_FILE_MAX_BYTES` (`messageFileMaxBytes`: the largest `message_file` /
 `prompt_file`; default `262144`). `agent_status` and `agent_wait` also carry `last_error`
-(`kind`: `auth_required`, `turn_failed` or `adapter_failed`) once a turn or the adapter has failed.
+(`kind`: `auth_required`, `rate_limited`, `turn_failed` or `adapter_failed`, read from the provider's error text) once a turn
+or the adapter has failed. A stalled or failed agent's `agent_status` includes `adapter_stderr`, the adapter's recent
+stderr with credentials masked; `agent_wait` leaves it out unless called with `include_adapter_stderr: true`.
+A usage-limit, credentials or invalid-request refusal that arrives before the turn produced anything releases the
+session's claim, so the next send is not refused with `claim_pending`; any other failure leaves it pending.
 
 Session daemon and archive settings (each also readable from `config.json` as `daemonPort`,
 `sessionsDbPath`, `daemonTokenFile`, `clientCli`, `archiveDir`, `archiveOnStop`):

@@ -280,8 +280,11 @@ export class TurnGate {
   /**
    * The claimed turn (and any correction turns it ran) ended. A clean end frees the session; an
    * error leaves the claim pending, since the provider may or may not have acted on the prompt.
+   * `refused` marks an error that provably came before the provider ran anything (a usage limit,
+   * a credentials failure, an invalid request): the claim is released, because resending is safe
+   * and holding it would block the follow-up for a failure that is already understood.
    */
-  settle(sessionId: string, totalTurns: number, error?: string): void {
+  settle(sessionId: string, totalTurns: number, error?: string, refused = false): void {
     const claim = this.claim;
     if (!claim) return;
     this.claim = null;
@@ -293,7 +296,7 @@ export class TurnGate {
       reason ??= `could not record the turn count: ${(e as Error).message}`;
     }
     try {
-      if (reason === undefined) {
+      if (reason === undefined || (refused && error !== undefined && reason === error)) {
         this.claims.remove(sessionId, claim.claim_id);
         return;
       }

@@ -61,9 +61,12 @@ function fail(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
 
-/** Snake-cased `AgentRun.health()`: present only when the agent is stalled or has failed. */
-function healthFields(run: AgentRun) {
-  const h = run.health();
+/**
+ * Snake-cased `AgentRun.health()`: present only when the agent is stalled or has failed. The
+ * adapter's stderr (redacted) is offered by agent_status; agent_wait leaves it out unless asked.
+ */
+function healthFields(run: AgentRun, withStderr: boolean) {
+  const h = run.health({ stderr: withStderr });
   return {
     ...(h.stalledSince ? { stalled_since: h.stalledSince, quiet_for_s: h.quietForS } : {}),
     ...(h.lastError ? { last_error: h.lastError } : {}),
@@ -94,7 +97,7 @@ function summary(run: AgentRun) {
     created_at: run.createdAt,
     last_activity_at: run.lastActivityAt,
     error: run.error,
-    ...healthFields(run),
+    ...healthFields(run, true),
     pending_permissions: [...run.pendingPermissions.values()].map((p) => ({
       request_id: p.requestId,
       tool_call: p.toolCall,
@@ -1051,7 +1054,11 @@ server.registerTool(
 // 6. wait — the orchestrator's pause
 // ---------------------------------------------------------------------------
 /** One agent's agent_wait result: its latest turn, and whether the wait ran out first. */
-function waitResult(run: AgentRun, result: TurnEndPayload | null, includeThoughts?: boolean) {
+function waitResult(
+  run: AgentRun,
+  result: TurnEndPayload | null,
+  opts: { thoughts?: boolean; stderr?: boolean } = {},
+) {
   const last = result?.turn ?? run.turns[run.turns.length - 1];
   return {
     agent_id: run.id,
@@ -1061,11 +1068,11 @@ function waitResult(run: AgentRun, result: TurnEndPayload | null, includeThought
     turn_index: last?.index,
     stop_reason: last?.stopReason,
     ...replyFields(run, last),
-    ...(includeThoughts ? { reasoning: last?.thought ?? "" } : {}),
+    ...(opts.thoughts ? { reasoning: last?.thought ?? "" } : {}),
     tool_calls: last?.toolCalls ?? [],
     usage: last?.usage,
     error: last?.error ?? run.error,
-    ...healthFields(run),
+    ...healthFields(run, opts.stderr === true),
     pending_permissions: [...run.pendingPermissions.values()].map((p) => ({
       request_id: p.requestId,
       options: p.options,
@@ -1098,9 +1105,16 @@ server.registerTool(
         .describe("With agent_ids: all = wait for every agent, any = return when the first finishes."),
       timeout_s: z.number().min(1).max(3600).default(300).describe("Max seconds to block. Default 300."),
       include_thoughts: z.boolean().optional(),
+      include_adapter_stderr: z
+        .boolean()
+        .optional()
+        .describe("Add the adapter's recent stderr (secrets redacted) to a stalled or failed agent's result."),
     },
   },
   async (args, extra) => {
+    const opts = { thoughts: args.include_thoughts, stderr: args.include_adapter_stderr };
+    // The client cancelled the call (or its connection closed): stop waiting and free the timer.
+    const cancelled = (extra as { signal?: AbortSignal }).signal;
     if ((args.agent_id === undefined) === (args.agent_ids === undefined)) {
       return fail("pass exactly one of agent_id or agent_ids");
     }
@@ -1114,7 +1128,7 @@ server.registerTool(
       }
       const stop = heartbeat(extra as never, () => runProgress(run));
       try {
-        return json(waitResult(run, await run.wait(args.timeout_s * 1000), args.include_thoughts));
+        return json(waitResult(run, await run.wait(args.timeout_s * 1000, cancelled), opts));
       } finally {
         stop();
       }
@@ -1141,9 +1155,9 @@ server.registerTool(
       if (args.mode === "all") {
         const results = await Promise.all(
           runs.map(async (run) => {
-            const r = await run.wait(timeoutMs);
+            const r = await run.wait(timeoutMs, cancelled);
             if (r) done += 1;
-            return waitResult(run, r, args.include_thoughts);
+            return waitResult(run, r, opts);
           }),
         );
         return json({ mode: "all", done, timed_out: done < runs.length, results });
@@ -1159,6 +1173,8 @@ server.registerTool(
       // Wall clock, so a suspended machine cannot stretch the wait (see wallClockTimeout).
       const deadline = new Promise<Finisher>((resolve) => {
         cancelDeadline = wallClockTimeout(timeoutMs, () => resolve(null));
+        if (cancelled?.aborted) resolve(null);
+        else cancelled?.addEventListener("abort", () => resolve(null), { once: true });
       });
       const first = await Promise.race([...finishers, deadline]);
       cancelDeadline?.();
@@ -1167,7 +1183,7 @@ server.registerTool(
       return json({
         mode: "any",
         timed_out: first === null,
-        result: first ? waitResult(first.run, first.r, args.include_thoughts) : null,
+        result: first ? waitResult(first.run, first.r, opts) : null,
         still_running: runs.filter((r) => r !== first?.run && !r.settled).map((r) => r.id),
       });
     } finally {

@@ -38,6 +38,8 @@ import {
 } from "./tool-kinds.js";
 import { TurnRefused, type TurnExpectation, type TurnGate } from "./claims.js";
 import { wallClockTimeout } from "./wall-clock.js";
+import { redactSecrets, redactedTail } from "./redact.js";
+import { classifyProviderError, refusedBeforeRun } from "./provider-errors.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -54,15 +56,12 @@ function buildEnv(cfg: ProviderConfig): NodeJS.ProcessEnv {
   return env;
 }
 
-/** The JSON-RPC code ACP gives `authRequired`: credentials missing, expired or revoked. */
-const AUTH_REQUIRED_CODE = -32000;
-
 /** A running turn with no adapter output for this long is reported as stalled. */
 const DEFAULT_STALL_AFTER_MS = 120_000;
 
 /** The last thing that went wrong with an agent, kept after the state moves on. */
 export interface LastError {
-  kind: "auth_required" | "turn_failed" | "adapter_failed";
+  kind: "auth_required" | "rate_limited" | "turn_failed" | "adapter_failed";
   message: string;
   at: string;
 }
@@ -184,6 +183,8 @@ export class AgentRun {
   private readonly stallAfterMs: number;
   /** The newest adapter stderr, kept to explain a run that went quiet. */
   private stderrTail = "";
+  /** Turns the provider rejected before running anything; see `refusedBeforeRun`. */
+  private readonly refusedTurns = new WeakSet<Turn>();
 
   constructor(opts: StartOptions) {
     this.id = opts.id ?? randomUUID();
@@ -237,7 +238,7 @@ export class AgentRun {
       const exitedAt = new Date();
       if (this.state !== "stopped") {
         this.fail(
-          `adapter process exited (code=${code} signal=${signal}). stderr tail: ${this.stderrTail.slice(-800)}`,
+          `adapter process exited (code=${code} signal=${signal}). stderr tail: ${redactedTail(this.stderrTail, 800)}`,
         );
         // It exited on its own, so nothing ran to take its children with it: on Windows
         // taskkill can no longer link them to a dead parent (example-211).
@@ -577,18 +578,22 @@ export class AgentRun {
         turn.usage = res?.usage;
       })
       .catch((e: unknown) => {
-        const detail = e instanceof Error ? e.message : String(e);
-        const authFailed = (e as { code?: unknown } | null)?.code === AUTH_REQUIRED_CODE;
-        turn.error = authFailed
-          ? `provider "${this.provider}" rejected its credentials (${detail}). Sign in to it again, ` +
-            `then dispatch or resume the agent.`
-          : detail;
+        const detail = redactSecrets(e instanceof Error ? e.message : String(e));
+        const { code, data } = (e ?? {}) as { code?: unknown; data?: unknown };
+        const kind = classifyProviderError(detail, data);
+        turn.error =
+          kind === "auth_required"
+            ? `provider "${this.provider}" rejected its credentials (${detail}). Sign in to it again, ` +
+              `then dispatch or resume the agent.`
+            : kind === "rate_limited"
+              ? `provider "${this.provider}" refused the turn: usage or rate limit (${detail}). ` +
+                `Wait for the limit to reset, or use another provider.`
+              : detail;
         turn.stopReason = "failed";
-        this.lastError = {
-          kind: authFailed ? "auth_required" : "turn_failed",
-          message: turn.error,
-          at: new Date().toISOString(),
-        };
+        this.lastError = { kind, message: turn.error, at: new Date().toISOString() };
+        // Answered before the turn began: nothing ran, so the session's claim is released, not left unknown.
+        const output = turn.text !== "" || turn.thought !== "" || turn.toolCalls.length > 0;
+        if (refusedBeforeRun(kind, code, output)) this.refusedTurns.add(turn);
       })
       .finally(() => {
         turn.endedAt = new Date().toISOString();
@@ -596,8 +601,11 @@ export class AgentRun {
         // turn end only published, once the structured result is settled.
         if (structured && this.settleStructured(turn, structured, correctionOf ?? turn.index)) return;
         if (this.state === "running" || this.state === "awaiting_permission") {
-          this.state = turn.error ? "failed" : "idle";
-          if (turn.error) this.error = turn.error;
+          // A usage limit or invalid request was answered before anything ran and leaves the adapter
+          // and session intact, so the agent can take the next turn; bad credentials cannot.
+          const intact = this.refusedTurns.has(turn) && this.lastError?.kind !== "auth_required";
+          this.state = turn.error && !intact ? "failed" : "idle";
+          if (turn.error && !intact) this.error = turn.error;
         }
         this.activeTurn = null;
         this.emitTurnEnd(turn);
@@ -747,6 +755,7 @@ export class AgentRun {
       const last = this.turns[this.turns.length - 1];
       return Promise.resolve(last ? { agentId: this.id, turn: last, state: this.state } : null);
     }
+    if (signal?.aborted) return Promise.resolve(null);
     return new Promise((resolve) => {
       const giveUp = () => {
         cancelTimer();
@@ -779,16 +788,22 @@ export class AgentRun {
   }
 
   /** What an orchestrator needs to tell a slow agent from a stuck or failing one. */
-  health(): { stalledSince?: string; quietForS?: number; lastError?: LastError; adapterStderr?: string } {
+  health(opts: { stderr?: boolean } = {}): {
+    stalledSince?: string;
+    quietForS?: number;
+    lastError?: LastError;
+    adapterStderr?: string;
+  } {
     const stalledSince = this.stalledSince;
-    const stderr = this.stderrTail.trim();
+    // Redacted: adapters echo request headers and environment into stderr.
+    const stderr = opts.stderr ? redactedTail(this.stderrTail, 600) : "";
     return {
       ...(stalledSince
         ? { stalledSince, quietForS: Math.round((Date.now() - Date.parse(stalledSince)) / 1000) }
         : {}),
       ...(this.lastError ? { lastError: this.lastError } : {}),
       // Only when something is wrong; otherwise a chatty adapter would bloat every status.
-      ...(stderr && (stalledSince || this.lastError) ? { adapterStderr: stderr.slice(-600) } : {}),
+      ...(stderr && (stalledSince || this.lastError) ? { adapterStderr: stderr } : {}),
     };
   }
 
@@ -827,7 +842,7 @@ export class AgentRun {
 
   private emitTurnEnd(turn: Turn) {
     // Before waking anyone, so a caller's next turn finds the session already free.
-    this.gate?.settle(this.sessionId, this.totalTurns, turn.error);
+    this.gate?.settle(this.sessionId, this.totalTurns, turn.error, this.refusedTurns.has(turn));
     const payload: TurnEndPayload = { agentId: this.id, turn, state: this.state };
     this.push("turn_end", `stopReason=${turn.stopReason ?? "unknown"}`, { usage: turn.usage });
     this.flushWaiters(payload);

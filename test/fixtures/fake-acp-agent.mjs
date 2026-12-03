@@ -10,6 +10,9 @@
 // as `[resource <uri> <chars>]`. `FAIL:` records the prompt, then answers with a JSON-RPC
 // error — a provider failure that leaves unclear whether the turn happened. `AUTHFAIL:` answers
 // with the `authRequired` error (-32000) instead, and `STDERR:` writes an API error to stderr.
+// `LEAK:` writes request headers and environment with credentials to stderr. `ERRCODE:<code>:<message>`
+// (to the end of its line) answers with that JSON-RPC error; `PARTIAL:` sends a reply chunk first,
+// so the turn fails after it produced output.
 // Every prompt received is appended to `<FAKE_ACP_STATE>.prompts`, one JSON line each: append
 // survives several adapters sharing the state file, which their read-modify-write does not.
 //
@@ -230,6 +233,13 @@ rl?.on("line", async (line) => {
       fs.appendFileSync(`${stateFile}.prompts`, JSON.stringify({ sessionId: params.sessionId, text }) + "\n");
       // A provider retrying a failing API call: it writes to stderr and says nothing else.
       if (text.includes("STDERR:")) process.stderr.write("api_error: getaddrinfo ENOTFOUND api.anthropic.com\n");
+      if (text.includes("LEAK:")) {
+        process.stderr.write(
+          "POST /v1/messages Authorization: Bearer sk-ant-api03-SECRETSECRETSECRET\n" +
+            "env ANTHROPIC_API_KEY=sk-ant-oat01-ENVENVENVENV GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123\n" +
+            "Cookie: session=COOKIEVALUE123; other=1\nrequest failed\n",
+        );
+      }
       const permissions = await askPermissions(params.sessionId, text);
       const sleep = Number(/SLEEP:(\d+)/.exec(text)?.[1] ?? 0);
       if (sleep) await new Promise((r) => setTimeout(r, sleep));
@@ -238,6 +248,20 @@ rl?.on("line", async (line) => {
       state = load();
       const s = state.sessions[params.sessionId];
       s.history.push(text);
+      const errcode = /ERRCODE:(-?\d+):(.*)$/m.exec(text);
+      if (errcode) {
+        if (text.includes("PARTIAL:")) {
+          send({
+            method: "session/update",
+            params: {
+              sessionId: params.sessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "half a reply" } },
+            },
+          });
+        }
+        save(state);
+        return send({ id, error: { code: Number(errcode[1]), message: errcode[2] } });
+      }
       if (text.includes("AUTHFAIL:")) {
         save(state);
         return send({ id, error: { code: -32000, message: "Authentication required: OAuth access token has been revoked." } });
