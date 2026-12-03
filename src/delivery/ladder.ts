@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Claim, ClaimStore } from "../claims.js";
 import {
   providerKey,
+  CHAIN_RELEASE_MS,
   type Chain,
   type DeliveryMode,
   type ModeUsed,
@@ -328,10 +329,20 @@ export class DeliveryEngine {
     let id: string | null = senderId;
     for (let i = 0; i < 16 && id; i++) {
       const cur = this.opts.db.getChain(id);
-      if (cur) return { id: cur.id, hops: cur.hops + 1, origin: cur.origin };
+      if (cur && !this.chainReleased(cur)) return { id: cur.id, hops: cur.hops + 1, origin: cur.origin };
       id = this.opts.db.credParent(id);
     }
     return { id: randomUUID(), hops: 0, origin: senderId };
+  }
+
+  /**
+   * A stopped chain stops being a session's cause once it has been quiet for CHAIN_RELEASE_MS. A loop cannot get
+   * there: nothing on a stopped chain is delivered, so no peer's reaction can wake the session, a late delivery on
+   * it renews it (noteChain), and an immediate retry is still refused. What remains is a new prompt after a pause.
+   */
+  private chainReleased(cur: Chain & { at: number }): boolean {
+    const stoppedAt = this.opts.db.chainStoppedAt(cur.id);
+    return stoppedAt !== null && Date.now() - Math.max(stoppedAt, cur.at) >= CHAIN_RELEASE_MS;
   }
 
   /**

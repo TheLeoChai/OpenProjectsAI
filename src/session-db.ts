@@ -227,6 +227,12 @@ export interface Chain {
 export const CHAIN_CONTEXT_MS = 15 * 60_000;
 /** How long a chain still counts as a session's cause after the turn it caused has ended. */
 export const CHAIN_GRACE_MS = 60_000;
+/**
+ * A session that never reports its turns (the hub's own orchestrator row) has no turn end to shed a chain its
+ * person-driven rounds stopped. Once that long has passed since both the stop and the last delivery on the chain,
+ * nothing on it can be the cause of what the session sends next, since nothing on a stopped chain is delivered.
+ */
+export const CHAIN_RELEASE_MS = 2 * 60_000;
 
 /** Metadata as stored: a chain only ever comes from the daemon, so one a client wrote is dropped. */
 function withChain(metadata: Record<string, unknown> | null | undefined, chain: Chain | undefined): string | null {
@@ -914,19 +920,25 @@ export class SessionDb {
   // ---------------------------------------------------------------- causal chains
 
   /** The chain a session is inside because of what was delivered to it, if that is recent enough to still be its cause. */
-  getChain(sessionId: string, maxAgeMs = CHAIN_CONTEXT_MS): Chain | null {
+  getChain(sessionId: string, maxAgeMs = CHAIN_CONTEXT_MS): (Chain & { at: number }) | null {
     const row = this.db
       .prepare("SELECT chain_id, chain_hops, chain_origin, chain_at FROM sessions WHERE session_id = ?")
       .get(sessionId) as Record<string, unknown> | undefined;
     if (!row || !row.chain_id) return null;
     if (Date.now() - Number(row.chain_at ?? 0) > maxAgeMs) return null;
-    return { id: String(row.chain_id), hops: Number(row.chain_hops ?? 0), origin: String(row.chain_origin) };
+    return { id: String(row.chain_id), hops: Number(row.chain_hops ?? 0), origin: String(row.chain_origin), at: Number(row.chain_at ?? 0) };
   }
 
-  /** Delivered messages say what the next turn is part of; the deepest chain wins when several arrive. */
+  /**
+   * Delivered messages say what the next turn is part of; the deepest chain wins when several arrive. A late
+   * delivery on the current chain still renews it (see CHAIN_RELEASE_MS), and a stopped chain yields to live work.
+   */
   noteChain(sessionId: string, chain: Chain): void {
     const cur = this.getChain(sessionId);
-    if (cur && cur.hops > chain.hops) return;
+    if (cur && cur.hops > chain.hops) {
+      if (cur.id === chain.id) chain = cur;
+      else if (!this.isChainStopped(cur.id)) return;
+    }
     this.db
       .prepare("UPDATE sessions SET chain_id = ?, chain_hops = ?, chain_origin = ?, chain_at = ? WHERE session_id = ?")
       .run(chain.id, chain.hops, chain.origin, Date.now(), sessionId);
@@ -950,7 +962,12 @@ export class SessionDb {
   }
 
   isChainStopped(chainId: string): boolean {
-    return this.db.prepare("SELECT 1 AS x FROM chains_stopped WHERE chain_id = ?").get(chainId) !== undefined;
+    return this.chainStoppedAt(chainId) !== null;
+  }
+
+  chainStoppedAt(chainId: string): number | null {
+    const row = this.db.prepare("SELECT stopped_at FROM chains_stopped WHERE chain_id = ?").get(chainId) as { stopped_at: string } | undefined;
+    return row ? Date.parse(row.stopped_at) : null;
   }
 
   // ---------------------------------------------------------------- input requests within a turn

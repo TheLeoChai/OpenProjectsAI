@@ -964,6 +964,52 @@ test("a fan-out of 20 sends from one orchestrator is not blocked by its own deli
   assert.equal(after.message.metadata.chain.hops, 0);
 });
 
+test("a lead that never reports its turns is not locked out by a chain its person-driven rounds stopped; a loop still is", async (t) => {
+  const CHAIN_RELEASE_MS = (await import("../dist/session-db.js")).CHAIN_RELEASE_MS ?? 120_000;
+  const s = await setup(t, { providers: [], daemonOptions: { pairRate: { max: 100, windowMs: 60_000 } } });
+  const db = s.daemon.db;
+  // w reports the end of every turn a message caused; lead, like the hub's own orchestrator row, reports none.
+  const { settle } = await peers(t, s.daemon, s.client, ["lead", "w"], async (name, msg) => {
+    if (name === "w" && !msg.metadata?.notice) await s.client.notify({ event: "turn_end", session_id: "w" });
+  });
+  await s.client.subscribe({ subscriber: "lead", session: "w", events: ["turn_end"] });
+  const send = (body) => s.client.sendMessage({ from_session_id: "lead", to_session_id: "w", kind: "question", body, notify: [] });
+  const ago = (ms) => Date.now() - ms;
+  // A person prompts the lead every few minutes; w's turn-end notice in between deepens the lead's chain by two a round.
+  let refused;
+  for (let round = 0; round < 6 && !refused; round++) {
+    try {
+      await send(`round ${round}`);
+    } catch (e) {
+      refused = e;
+      break;
+    }
+    while ((db.getChain("lead")?.hops ?? -1) < 2 * round + 1) await new Promise((r) => setTimeout(r, 20));
+    await settle();
+    db.db.prepare("UPDATE sessions SET chain_at = ? WHERE session_id = 'lead'").run(ago(3 * 60_000));
+  }
+  assert.match(refused?.message ?? "", /reached its limit of 8 hops/, "the rounds add up to one chain until it is stopped");
+  const stopped = db.getChain("lead").id;
+  // An immediate retry is what a loop would do: still refused.
+  await assert.rejects(send("again"), /already stopped/);
+  // The person's next prompt, after a pause with nothing delivered on the stopped chain: a fresh chain.
+  db.db.prepare("UPDATE sessions SET chain_at = ? WHERE session_id = 'lead'").run(ago(CHAIN_RELEASE_MS + 1000));
+  db.db.prepare("UPDATE chains_stopped SET stopped_at = ? WHERE chain_id = ?").run(new Date(ago(CHAIN_RELEASE_MS + 1000)).toISOString(), stopped);
+  const fresh = await send("next task");
+  assert.notEqual(fresh.message.metadata.chain.id, stopped);
+  assert.equal(fresh.message.metadata.chain.hops, 0);
+  await settle();
+  // A late delivery on the stopped chain is a cause again: what reacts to it is refused, not released.
+  db.db.prepare("UPDATE sessions SET chain_at = ? WHERE session_id = 'w'").run(ago(CHAIN_RELEASE_MS + 1000));
+  db.noteChain("w", { id: stopped, hops: 9, origin: "lead" });
+  db.noteChain("w", { id: stopped, hops: 3, origin: "lead" });
+  await assert.rejects(s.client.sendMessage({ from_session_id: "w", to_session_id: "lead", kind: "question", body: "loop", notify: [] }), /already stopped/);
+  // A message on another chain is new work: it, not the stopped chain, is what w's next send continues.
+  db.noteChain("w", { id: "other", hops: 2, origin: "lead" });
+  assert.equal(db.getChain("w").id, "other");
+  assert.equal((await s.client.sendMessage({ from_session_id: "w", to_session_id: "lead", kind: "question", body: "on other", notify: [] })).message.metadata.chain.hops, 3);
+});
+
 test("a name stays with its owner: a child cannot take a stopped agent's name until an admin releases it", async (t) => {
   const s = await setup(t, { providers: [] });
   await peers(t, s.daemon, s.client, ["eve"]);
