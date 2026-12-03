@@ -103,6 +103,12 @@ A small local daemon keeps a registry of sessions from every CLI that connects a
 
 In progress: the daemon can also deliver messages between sessions of different CLIs with a delivery ladder (wake an idle session, queue behind a running one, resume a stopped one, never start a duplicate), at-least-once delivery with dedupe, ordering per recipient, and notices to the sender. That part is built in the daemon and off unless it is started with `AGENT_HUB_COMMS=1`; the Claude, Codex and Antigravity channels and the hub tools that use it are not built yet. See [Delivery daemon](docs/reference.md#delivery-daemon-communication-contract-off-by-default).
 
+### Duplicates: delivery is at-least-once
+
+In progress, with the delivery daemon (`AGENT_HUB_COMMS=1`): a message is delivered at least once, so a session can occasionally see the same message twice. The case to know is a slow Stop hook. The daemon hands the hook its queued messages under a lease (60 seconds); if the hook has not acknowledged them by then, or dies, the daemon queues them again and hands them out again. If the first hook's acknowledgement then arrives late, it is accepted and the message is settled, but the second copy has already gone out. The daemon cannot know whether the first hook showed the message to the model, so it prefers a repeat to a loss.
+
+Every copy carries the same `msg_id`, and the text the model sees ends with "If you have already handled this msg_id, ignore this copy." A hook, relay or script that acts on messages should keep the ids it has handled and skip a repeat; an action keyed on the id (a reply, a file write) is naturally safe to run twice. The same applies to a message pushed to a cloud task: it is confirmed only when the task acknowledges it, and a task that ends without confirming is reported to the sender as possibly unread. See [docs/design/comms-contract.md](docs/design/comms-contract.md) section 1.5.
+
 ### Providers and accounts
 
 The hub stores no credentials. Each provider authenticates itself, exactly as it does when you use its CLI directly.

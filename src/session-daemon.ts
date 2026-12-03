@@ -81,6 +81,21 @@ export interface SessionDaemonOptions {
   liveness?: LivenessDeps;
   retry?: Partial<RetryPolicy>;
   resumeSettleMs?: number;
+  /** How long one channel op may run before the engine abandons it (see EngineOptions). */
+  opTimeoutMs?: number;
+  /** Timeout for resume and start ops (see EngineOptions). */
+  resumeTimeoutMs?: number;
+  /** Timeout for a pid-identity probe (see EngineOptions). */
+  identityTimeoutMs?: number;
+  /** How long a pid's identity is cached (see EngineOptions). */
+  identityTtlMs?: number;
+  /** How long a message with an ambiguous delivery waits for evidence before "delivery unconfirmed" (see EngineOptions). */
+  confirmMs?: number;
+  /**
+   * How long POST /v1/messages waits for the first delivery attempt before answering 202 (accepted, delivery in
+   * progress). Default 3 s, well inside a client's timeout. The body field `wait: false` answers 202 at once.
+   */
+  sendWaitMs?: number;
   /** Engine tuning, mostly for tests: see EngineOptions. */
   leaseMs?: number;
   statusTtlMs?: number;
@@ -128,12 +143,14 @@ export class SessionDaemon {
   private readonly host: string;
   private readonly token: string;
   private readonly comms: boolean;
+  private readonly sendWaitMs: number;
 
   constructor(opts: SessionDaemonOptions) {
     this.boundPort = opts.port;
     this.host = opts.host ?? "127.0.0.1";
     this.token = opts.token;
     this.comms = opts.comms === true;
+    this.sendWaitMs = opts.sendWaitMs ?? 3000;
     this.db = new SessionDb(opts.dbPath);
     if (this.comms) {
       const stateDir = opts.stateDir ?? path.dirname(opts.dbPath);
@@ -148,6 +165,11 @@ export class SessionDaemon {
         liveness: opts.liveness,
         retry: opts.retry,
         resumeSettleMs: opts.resumeSettleMs,
+        opTimeoutMs: opts.opTimeoutMs,
+        resumeTimeoutMs: opts.resumeTimeoutMs,
+        identityTimeoutMs: opts.identityTimeoutMs,
+        identityTtlMs: opts.identityTtlMs,
+        confirmMs: opts.confirmMs,
         leaseMs: opts.leaseMs,
         statusTtlMs: opts.statusTtlMs,
         noticeRate: opts.noticeRate,
@@ -463,7 +485,9 @@ export class SessionDaemon {
 
   private async postMessage(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const engine = this.engine!;
-    const body = (await this.readJson(req)) as EnqueueMessageInput & { notify?: NotifyEvent[]; mode?: DeliveryMode };
+    const body = (await this.readJson(req)) as EnqueueMessageInput & { notify?: NotifyEvent[]; mode?: DeliveryMode; wait?: boolean };
+    const waitForDelivery = body.wait !== false;
+    delete body.wait;
     if (!body.from_session_id || !body.to_session_id || !body.kind || typeof body.body !== "string") {
       return this.sendJson(res, 400, { error: "from_session_id, to_session_id, kind, and body are required" });
     }
@@ -507,9 +531,40 @@ export class SessionDaemon {
       this.broadcast(to.id, { type: "session_message", message: msg });
     }
 
-    const latest = (await engine.submit(msg.msg_id)) ?? msg;
+    // The message is stored; delivering it can take long (a queue that waits 15 s for its turn, an exec
+    // resume that waits a minute), and a client that times out and resends would send it twice. So answer
+    // when the first attempt ends, or after `sendWaitMs` (or at once with `wait: false`) with 202 and the
+    // msg_id, and let the delivery finish on its own: the msg_id is what the caller polls or resends with.
+    const delivery = engine.submit(msg.msg_id).catch(() => null);
+    const first = waitForDelivery
+      ? await Promise.race([
+          delivery.then((m) => ({ done: true as const, m })),
+          new Promise<{ done: false }>((resolve) => {
+            const t = setTimeout(() => resolve({ done: false }), this.sendWaitMs);
+            t.unref?.();
+          }),
+        ])
+      : { done: false as const };
+    if (!first.done) {
+      const now = this.db.getMessage(msg.msg_id) ?? msg;
+      return this.sendJson(res, 202, {
+        accepted: true,
+        msg_id: msg.msg_id,
+        message: now,
+        delivered: now.delivery_status === "delivered" || now.delivery_status === "acked",
+        detail: now.delivery_detail ?? "accepted; delivery in progress",
+        duplicate: !enqueued.created,
+        rung: null,
+        state: null,
+        mode_used: now.mode_used,
+        registered: target !== null,
+      });
+    }
+    const latest = first.m ?? msg;
     const attempt = engine.takeResult(msg.msg_id);
     return this.sendJson(res, 200, {
+      accepted: true,
+      msg_id: msg.msg_id,
       message: latest,
       delivered: latest.delivery_status === "delivered" || latest.delivery_status === "acked",
       detail: latest.delivery_detail ?? attempt?.detail ?? "queued in inbox",
@@ -548,13 +603,27 @@ export class SessionDaemon {
       return this.sendJson(res, 404, { error: "unknown session: register it first", published: true });
     }
 
+    // A cloud task has no local process whose turns we track: its turn events leave it "cloud", and
+    // only completed or failed end it (a terminal state a late event does not reopen).
+    const wasCloud = session.status === "cloud";
+    const cloudEnded = session.status === "cloud_finished" || session.status === "cloud_failed";
     const patch: UpdateSessionPatch = { status: HOOK_EVENTS[event] };
+    if (wasCloud) patch.status = event === "completed" ? "cloud_finished" : event === "failed" ? "cloud_failed" : "cloud";
+    else if (cloudEnded) delete patch.status;
     if (typeof body.pid === "number" && body.pid > 0) patch.adapter_pid = body.pid;
     // The process that just sent this event is alive, so a recorded pid that is not running is stale
     // (a resumed session under a new process). Left in place it would read as "stopped" and be resumed again.
     else if (session.adapter_pid && !pidIsAlive(session.adapter_pid)) patch.adapter_pid = null;
     const updated = this.db.updateSession(session.session_id, patch) ?? session;
     this.broadcast(updated.parent_session_id, { type: "session_updated", session: updated });
+
+    // The lane confirms it read these messages (the same as POST /v1/messages/:id/ack, for a lane that
+    // can only reach the daemon through /v1/notify, such as a GitHub relay or a cloud MCP call).
+    const acked = Array.isArray(body.acked_msg_ids) ? body.acked_msg_ids.filter((x): x is string => typeof x === "string") : [];
+    for (const id of acked) {
+      if (this.db.getMessage(id)?.to_session_id === updated.session_id) engine.onAck(id);
+    }
+    if (wasCloud && (updated.status === "cloud_finished" || updated.status === "cloud_failed")) engine.onCloudEnded(updated);
 
     bus.publish({
       type: event,
@@ -577,11 +646,24 @@ export class SessionDaemon {
     // that watch each other from echoing forever. A turn a peer's message or a human caused does.
     const turnLevel = event === "turn_end" || event === "completed" || event === "failed";
     const noticeCaused = turnLevel && session.turn_cause === "notice";
+    // Only the echo back to whoever's notice caused the turn is held back; anyone else watching this
+    // session (an orchestrator above it in a chain) still hears. Only sources actually recorded are
+    // excluded: a system message with no source_session_id names nobody to hold back, so it must not
+    // silence the session's other subscribers.
+    const sources = noticeCaused ? new Set(session.notice_sources) : undefined;
     if (turnLevel) this.db.setTurnCause(updated.session_id, null);
     let notified = 0;
-    if (text[event] && !noticeCaused) {
-      notified = engine.fanout(updated, event as NotifyEvent, preview ? `${text[event]}\n\nLast message:\n${preview}` : text[event], str("event_id") ?? undefined);
+    if (text[event]) {
+      notified = engine.fanout(
+        updated,
+        event as NotifyEvent,
+        preview ? `${text[event]}\n\nLast message:\n${preview}` : text[event],
+        str("event_id") ?? undefined,
+        { exclude: sources },
+      );
     }
+    // A message whose delivery was ambiguous may show in its transcript now that it has run a turn.
+    if (turnLevel) void engine.confirmPending(updated.session_id).catch(() => undefined);
     // Its own queue may be deliverable now: it is idle or running again with a known state.
     engine.onLivenessChange(updated.session_id);
     return this.sendJson(res, 200, {
@@ -589,7 +671,7 @@ export class SessionDaemon {
       session_id: updated.session_id,
       status: updated.status,
       notified,
-      ...(noticeCaused ? { suppressed: "the turn was caused only by notices" } : {}),
+      ...(sources && sources.size > 0 ? { suppressed: "the notice's own sender is not told back; the turn was caused only by notices" } : {}),
     });
   }
 
@@ -783,7 +865,8 @@ export class SessionDaemon {
         const body = (await this.readJson(req)) as RegisterSessionInput;
         if (!body.cli_type) return this.sendJson(res, 400, { error: "cli_type is required" });
         let nameRequested: string | undefined;
-        if (this.comms && body.name) {
+        const nested = this.db.isNestedHubOfOwner(body); // decided before the row changes
+        if (this.comms && body.name && !nested) {
           // Names are unique among sessions that are not stopped (comms-contract.md 1.4).
           const wanted = body.name;
           body.name = this.db.uniqueName(wanted, body.session_id ?? "");
@@ -794,6 +877,8 @@ export class SessionDaemon {
         // Messages held for this name (sent with hold: true before it existed) are now this session's.
         if (this.engine) this.db.adoptPending(session);
         this.engine?.onLivenessChange(session.session_id);
+        // A hub registering: remember who it is, and notice hubs that died since (their sessions are ghosts).
+        if (this.engine && !nested) void this.engine.noteHubRegistered(session).catch(() => undefined);
         return this.sendJson(res, 200, nameRequested ? { ...session, name_requested: nameRequested } : session);
       }
 

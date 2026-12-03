@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./session-daemon.js";
 import { loadChannels } from "./delivery/channels.js";
+import { processIdentity } from "./process-table.js";
 
 const baseDir = path.join(os.homedir(), ".agent-hub");
 const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
@@ -15,7 +16,9 @@ const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 
 const token = loadOrCreateDaemonToken(tokenFile);
 const channels = comms ? await loadChannels() : [];
-const daemon = new SessionDaemon({ port, host, dbPath, token, comms, stateDir, channels });
+// The pid-reuse check needs the real thing: the start time of a pid, from the OS (the process table the
+// hub's orphan recovery reads). Without it a resumed session's pid could never be told from a stranger's.
+const daemon = new SessionDaemon({ port, host, dbPath, token, comms, stateDir, channels, liveness: { pidIdentity: processIdentity } });
 
 const stop = () => {
   void daemon.stop().finally(() => process.exit(0));

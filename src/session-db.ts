@@ -15,7 +15,10 @@ export type SessionStatus =
   // runs with AGENT_HUB_COMMS=1; the old statuses keep their meaning.
   | "running"
   | "waiting_input"
-  | "cloud";
+  | "cloud"
+  // A cloud task ends: the lane reported completed or failed (comms-contract.md 1.2). Terminal.
+  | "cloud_finished"
+  | "cloud_failed";
 
 export type ChannelType =
   | "opencode_http"
@@ -32,7 +35,12 @@ export type ChannelType =
   | "resume";
 
 export type MessageKind = "progress" | "question" | "blocker" | "result" | "reply" | "steer";
-export type DeliveryStatus = "queued" | "delivered" | "acked" | "failed";
+/**
+ * `pending_confirmation`: a channel reported an ambiguous result (it may or may not have carried the
+ * message). The body is never sent again through any rung; the message waits for evidence (an ack, the
+ * provider's own transcript check) and, if none comes in time, becomes `failed` ("delivery unconfirmed").
+ */
+export type DeliveryStatus = "queued" | "delivered" | "acked" | "failed" | "pending_confirmation";
 export type DeliveryMode = "steer" | "queue";
 /** What a channel actually did: a steer can degrade to a queue, or be done by interrupting the turn. */
 export type ModeUsed = DeliveryMode | "interrupt";
@@ -56,6 +64,8 @@ export interface SessionRecord {
   archive_path: string | null;
   status: SessionStatus;
   hub_pid: number | null;
+  /** "<hub_pid>:<start-time identity>", read by the daemon when the hub registered: tells the hub from a stranger that reused its pid. */
+  hub_identity: string | null;
   adapter_pid: number | null;
   host: string | null;
   channel_type: ChannelType | null;
@@ -70,6 +80,13 @@ export interface SessionRecord {
    * anyone in turn, which is what stops two sessions that watch each other from echoing forever.
    */
   turn_cause: "notice" | "message" | null;
+  /** The sessions whose notices were delivered since its last turn; only the echo back to one of them is suppressed. */
+  notice_sources: string[];
+  /**
+   * Counts every status write. The engine reads it before a channel call and writes the call's
+   * status back only if it has not moved, so an event that arrived while the call ran is not overwritten.
+   */
+  status_seq: number;
   created_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -96,6 +113,12 @@ export interface RegisterSessionInput {
   channel_endpoint?: Record<string, unknown> | null;
   account?: string | null;
   human_attended?: boolean;
+  /**
+   * The registering hub is a nested hub running INSIDE this session (its parent hub spawned the session
+   * and owns its row), not the session's owner. The row's channel, status and hub_pid are the owner's and
+   * are kept; the nested hub is only recorded in `channel_endpoint.nested_hub`.
+   */
+  via_hub?: boolean;
 }
 
 export interface UpdateSessionPatch {
@@ -149,6 +172,8 @@ export interface SessionMessage {
    * restarts) and it is queued again.
    */
   lease_until: string | null;
+  /** When the message entered `pending_confirmation`. */
+  pending_since: string | null;
 }
 
 export interface EnqueueMessageInput {
@@ -212,6 +237,7 @@ function toSession(row: Record<string, unknown>): SessionRecord {
     archive_path: row.archive_path ? String(row.archive_path) : null,
     status: String(row.status) as SessionStatus,
     hub_pid: row.hub_pid !== null && row.hub_pid !== undefined ? Number(row.hub_pid) : null,
+    hub_identity: row.hub_identity ? String(row.hub_identity) : null,
     adapter_pid: row.adapter_pid !== null && row.adapter_pid !== undefined ? Number(row.adapter_pid) : null,
     host: row.host ? String(row.host) : null,
     channel_type: row.channel_type ? (String(row.channel_type) as ChannelType) : null,
@@ -219,10 +245,22 @@ function toSession(row: Record<string, unknown>): SessionRecord {
     account: row.account ? String(row.account) : null,
     human_attended: Number(row.human_attended ?? 0) === 1,
     turn_cause: row.turn_cause === "notice" || row.turn_cause === "message" ? row.turn_cause : null,
+    notice_sources: parseSources(row.notice_sources),
+    status_seq: Number(row.status_seq ?? 0),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     ended_at: row.ended_at ? String(row.ended_at) : null,
   };
+}
+
+function parseSources(v: unknown): string[] {
+  if (typeof v !== "string" || !v) return [];
+  try {
+    const a = JSON.parse(v) as unknown;
+    return Array.isArray(a) ? a.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 function toMessage(row: Record<string, unknown>): SessionMessage {
@@ -247,6 +285,7 @@ function toMessage(row: Record<string, unknown>): SessionMessage {
     notify: parseList(row.notify),
     notified: parseList(row.notified),
     lease_until: row.lease_until ? String(row.lease_until) : null,
+    pending_since: row.pending_since ? String(row.pending_since) : null,
   };
 }
 
@@ -367,6 +406,10 @@ export class SessionDb {
     this.ensureColumn("messages", "notified", "TEXT");
     this.ensureColumn("messages", "lease_until", "TEXT");
     this.ensureColumn("sessions", "turn_cause", "TEXT");
+    this.ensureColumn("sessions", "notice_sources", "TEXT");
+    this.ensureColumn("sessions", "status_seq", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("sessions", "hub_identity", "TEXT");
+    this.ensureColumn("messages", "pending_since", "TEXT");
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {
@@ -394,6 +437,16 @@ export class SessionDb {
     }
 
     const existing = this.getSession(sessionId);
+    if (existing && this.isNestedHubOfOwner(input)) {
+      // A hub started inside the session by its owner's hub. Overwriting the row would replace the
+      // owner's delivery channel (a webhook the daemon can wake it through) with this hub's own, which
+      // cannot wake anything, and the session would never be reached again. Record it, change nothing else.
+      const endpoint = { ...(existing.channel_endpoint ?? {}), nested_hub: { pid: input.hub_pid ?? null, since: now } };
+      this.db
+        .prepare("UPDATE sessions SET channel_endpoint = ?, updated_at = ? WHERE session_id = ?")
+        .run(JSON.stringify(endpoint), now, sessionId);
+      return this.getSession(sessionId)!;
+    }
     const createdAt = existing?.created_at ?? now;
     const status = input.status ?? existing?.status ?? "active";
     const endpointJson =
@@ -435,6 +488,7 @@ export class SessionDb {
           worktree_path = COALESCE(excluded.worktree_path, sessions.worktree_path),
           archive_path = COALESCE(excluded.archive_path, sessions.archive_path),
           status = excluded.status,
+          status_seq = sessions.status_seq + 1,
           hub_pid = COALESCE(excluded.hub_pid, sessions.hub_pid),
           adapter_pid = COALESCE(excluded.adapter_pid, sessions.adapter_pid),
           host = COALESCE(excluded.host, sessions.host),
@@ -475,9 +529,17 @@ export class SessionDb {
     return this.getSession(sessionId)!;
   }
 
-  updateSession(sessionId: string, patch: UpdateSessionPatch): SessionRecord | null {
+  /**
+   * `ifStatusSeq`: apply the status in the patch only if no status write happened since the caller read
+   * `status_seq`. The other fields are applied either way (a pid learned from a channel is still true).
+   */
+  updateSession(sessionId: string, patch: UpdateSessionPatch, opts: { ifStatusSeq?: number } = {}): SessionRecord | null {
     const existing = this.getSession(sessionId);
     if (!existing) return null;
+    if (patch.status !== undefined && opts.ifStatusSeq !== undefined && existing.status_seq !== opts.ifStatusSeq) {
+      patch = { ...patch };
+      delete patch.status;
+    }
 
     const sets: string[] = ["updated_at = ?"];
     const values: (string | number | null)[] = [new Date().toISOString()];
@@ -498,6 +560,7 @@ export class SessionDb {
     push("worktree_path", patch.worktree_path);
     push("archive_path", patch.archive_path);
     push("status", patch.status);
+    if (patch.status !== undefined) sets.push("status_seq = status_seq + 1");
     push("hub_pid", patch.hub_pid);
     push("adapter_pid", patch.adapter_pid);
     push("channel_type", patch.channel_type);
@@ -508,7 +571,7 @@ export class SessionDb {
     }
     if (patch.ended_at !== undefined) {
       push("ended_at", patch.ended_at);
-    } else if (patch.status === "stopped" || patch.status === "archived" || patch.status === "crashed") {
+    } else if (patch.status === "stopped" || patch.status === "archived" || patch.status === "crashed" || patch.status === "cloud_finished" || patch.status === "cloud_failed") {
       push("ended_at", existing.ended_at ?? new Date().toISOString());
     }
 
@@ -722,7 +785,52 @@ export class SessionDb {
   }
 
   setTurnCause(sessionId: string, cause: "notice" | "message" | null): void {
-    this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
+    // A turn that ends forgets whose notices it saw.
+    if (cause === null) {
+      this.db.prepare("UPDATE sessions SET turn_cause = NULL, notice_sources = NULL WHERE session_id = ?").run(sessionId);
+    } else {
+      this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
+    }
+  }
+
+  /**
+   * Whether `input` is a hub registering inside a session its parent hub already registered: the row for
+   * that exact session exists, a hub holds it, and the registrant names the same parent. Only then is
+   * `via_hub` honoured (row kept, name check skipped); a `via_hub` registration of anything else is an
+   * ordinary registration, with the ordinary name-uniqueness check.
+   */
+  isNestedHubOfOwner(input: RegisterSessionInput): boolean {
+    if (!input.via_hub || !input.session_id || !input.parent_session_id) return false;
+    const existing = this.getSession(input.session_id);
+    return !!existing && existing.hub_pid !== null && existing.parent_session_id === input.parent_session_id;
+  }
+
+  setHubIdentity(sessionId: string, identity: string | null): void {
+    this.db.prepare("UPDATE sessions SET hub_identity = ? WHERE session_id = ?").run(identity, sessionId);
+  }
+
+  /** Sessions a hub holds that are not already ended: candidates for "its hub is gone". */
+  sessionsWithHub(): SessionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM sessions WHERE hub_pid IS NOT NULL AND status NOT IN ('stopped','archived','crashed','cloud','cloud_finished','cloud_failed')",
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(toSession);
+  }
+
+  addNoticeSource(sessionId: string, source: string): void {
+    const cur = this.getSession(sessionId)?.notice_sources ?? [];
+    if (cur.includes(source)) return;
+    this.db.prepare("UPDATE sessions SET notice_sources = ? WHERE session_id = ?").run(JSON.stringify([...cur, source]), sessionId);
+  }
+
+  /** Messages a channel accepted that the recipient has not confirmed (acked) yet. */
+  deliveredUnackedFor(sessionId: string): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'delivered' ORDER BY rowid ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map(toMessage);
   }
 
   /**
@@ -751,7 +859,7 @@ export class SessionDb {
     const nowIso = new Date(now).toISOString();
     const doneCutoff = new Date(now - opts.maxAgeMs).toISOString();
     const pendingCutoff = new Date(now - opts.pendingMaxAgeMs).toISOString();
-    const done = "delivery_status IN ('delivered','acked','failed')";
+    const done = "delivery_status IN ('delivered','acked','failed','pending_confirmation')";
     let deleted = Number(
       this.db
         .prepare(`DELETE FROM messages WHERE ${done} AND COALESCE(acked_at, delivered_at, created_at) < ?`)
@@ -816,9 +924,44 @@ export class SessionDb {
       .prepare(
         `UPDATE messages SET delivery_status = 'delivered', delivered_by = ?, delivery_detail = ?,
            mode_used = ?, delivered_at = ?, next_attempt_at = NULL, lease_until = NULL
-         WHERE msg_id = ? AND delivery_status = 'queued'`,
+         WHERE msg_id = ? AND delivery_status IN ('queued','pending_confirmation')`,
       )
       .run(by, detail, modeUsed, new Date().toISOString(), msgId);
+    return Number(r.changes) > 0;
+  }
+
+  /** queued -> pending_confirmation: an attempt whose outcome is unknown. Counts the attempt; no retry time. */
+  markPending(msgId: string, detail: string): boolean {
+    const r = this.db
+      .prepare(
+        `UPDATE messages SET delivery_status = 'pending_confirmation', delivery_detail = ?, attempts = attempts + 1,
+           next_attempt_at = NULL, lease_until = NULL, pending_since = ?
+         WHERE msg_id = ? AND delivery_status = 'queued'`,
+      )
+      .run(detail, new Date().toISOString(), msgId);
+    return Number(r.changes) > 0;
+  }
+
+  /** Messages of a recipient waiting for confirmation of an attempt whose outcome is unknown. */
+  pendingFor(sessionId: string): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'pending_confirmation' ORDER BY rowid ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map(toMessage);
+  }
+
+  allPending(): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE delivery_status = 'pending_confirmation' ORDER BY rowid ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map(toMessage);
+  }
+
+  /** No evidence came in time: the message is settled as failed ("delivery unconfirmed"). It is not sent again. */
+  markUnconfirmed(msgId: string, detail: string): boolean {
+    const r = this.db
+      .prepare("UPDATE messages SET delivery_status = 'failed', delivery_detail = ? WHERE msg_id = ? AND delivery_status = 'pending_confirmation'")
+      .run(detail, msgId);
     return Number(r.changes) > 0;
   }
 

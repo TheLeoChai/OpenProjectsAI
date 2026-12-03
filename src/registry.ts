@@ -384,6 +384,8 @@ export class AgentRegistry {
           hub_pid: process.pid,
           host: os.hostname(),
           channel_type: "mcp_poll",
+          // What this agent can call to answer, so the envelope names a tool it really has.
+          channel_endpoint: { tools: opts.orchestration ? ["agent_send", "parent_message"] : ["parent_message"] },
         })
         .catch(() => undefined);
     }
