@@ -308,6 +308,12 @@ test("resume in an untrusted workspace is refused with claude's own words, not r
   const r = await send(client, "sender", "sleeper", "hello");
   assert.equal(r.delivered, false);
   assert.match(r.detail, /Workspace not trusted/);
+  // Re-audit 2b F1: the refusal is final, so the message fails now, with what to do, and the sender's next one is not held.
+  assert.equal(r.message.delivery_status, "failed");
+  assert.match(r.detail, /claude does not trust .*; open it once in claude .*or dispatch the agent with a cwd claude already trusts/);
+  const r2 = await send(client, "sender", "sleeper", "hello again");
+  assert.doesNotMatch(r2.detail, /waiting behind/);
+  assert.equal(fake.callsOf("--bg").length, 2, "each message tried once, neither retried");
 });
 
 test("list(): every profile's sessions in one map, entries whose process is gone are left out, and a failing read throws instead of caching 'nothing'", async (t) => {

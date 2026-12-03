@@ -112,6 +112,12 @@ export interface ChannelOutcome {
    * a spawn). The ladder then holds further resumes for a settle period instead of retrying.
    */
   ambiguous?: boolean;
+  /**
+   * The provider refused for a reason no retry fixes (a workspace it does not trust, a signed-out account, a session
+   * it no longer has). `detail` says why and what to do. The ladder fails the message at once and tells its sender, so
+   * the sender's later messages are not held behind it.
+   */
+  permanent?: boolean;
   /** pid, handle and channel of the session after the op (required in practice for resume and start). */
   session?: SessionHandle;
 }

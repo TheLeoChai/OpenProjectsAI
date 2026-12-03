@@ -130,6 +130,13 @@ export interface AttemptResult {
   pending?: boolean;
   /** Nothing on this recipient can carry it right now; the sender is told once. The message stays queued. */
   unreachable: boolean;
+  /** The provider refused for good: the message is failed now and its sender told why. */
+  permanent?: boolean;
+  /**
+   * Retried, but only inside the `unresumableMs` bound from when the message was written; then failed and the sender told.
+   * For a step that ran and failed where waiting for an event would wait for good (a resume the provider refused).
+   */
+  bounded?: boolean;
 }
 
 type Step =
@@ -144,7 +151,7 @@ type Step =
       seq: number;
     }
   | { kind: "unsupported"; fallback: DeliveryOpName | "stop" | "notify" | "none"; reason: string }
-  | { kind: "failed"; detail: string; ambiguous: boolean; /** The engine gave up on the op (timeout, daemon stop); it may still finish. */ abandoned?: boolean };
+  | { kind: "failed"; detail: string; ambiguous: boolean; /** The engine gave up on the op (timeout, daemon stop); it may still finish. */ abandoned?: boolean; permanent?: boolean };
 
 /** What an op returned after the engine had already given up on it. */
 type LateResult = { ok: true; out: ChannelOutcome } | { ok: false; err: unknown };
@@ -780,11 +787,20 @@ export class DeliveryEngine {
       if (db.markPending(m.msg_id, `${r.rung}: ${r.detail}`)) this.armConfirm(m.msg_id, this.confirmMs());
       return false;
     }
+    if (r.permanent) {
+      // The provider's answer is final (it says what has to change first): waiting would only hold the sender's queue.
+      const why = `${r.detail}; it was not delivered and will not be retried`;
+      if (db.markUndeliverable(m.msg_id, why)) {
+        this.tellFinalFailure(m, `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} FAILED: ${why}. Send it again once that is fixed.`);
+      }
+      return false;
+    }
     const attempts = m.attempts + 1;
     const exhausted = attempts >= this.retry.maxAttempts;
-    // A stopped recipient whose provider has no way to resume it: wait a bounded time (a hub may register it again),
-    // then settle the message as failed and tell the sender, so it does not hold the sender's queue for good.
-    const waitEndsAt = r.unreachable && r.rung === "resume" ? Date.parse(m.created_at) + (this.opts.unresumableMs ?? 60_000) : null;
+    // A stopped recipient whose provider has no way to resume it, or whose resume keeps failing: wait a bounded time (a
+    // hub may register it again), then settle the message as failed and tell the sender, so it does not hold the
+    // sender's queue for good.
+    const waitEndsAt = (r.unreachable && r.rung === "resume") || r.bounded ? Date.parse(m.created_at) + (this.opts.unresumableMs ?? 60_000) : null;
     if (waitEndsAt !== null && Date.now() >= waitEndsAt) {
       const why = `${r.detail}; it was not delivered and will not be retried`;
       if (db.markUndeliverable(m.msg_id, why)) {
@@ -792,14 +808,19 @@ export class DeliveryEngine {
       }
       return false;
     }
-    const next = waitEndsAt !== null ? waitEndsAt : r.retry && !exhausted ? Date.now() + this.backoff(attempts) : null;
+    const next =
+      waitEndsAt !== null
+        ? r.retry ? Math.min(waitEndsAt, Date.now() + this.backoff(attempts)) : waitEndsAt
+        : r.retry && !exhausted ? Date.now() + this.backoff(attempts) : null;
     db.recordAttempt(m.msg_id, `${r.rung}: ${r.detail}`, next ? new Date(next).toISOString() : null);
     if (next) this.schedule(m.to_session_id, next - Date.now());
-    if (r.unreachable || exhausted) {
+    if (r.unreachable || r.bounded || exhausted) {
       this.tell(
         db.getMessage(m.msg_id) ?? m,
         "failed",
-        waitEndsAt !== null
+        waitEndsAt !== null && r.bounded
+          ? `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It is tried again for up to ${Math.round((this.opts.unresumableMs ?? 60_000) / 1000)} s from when it was sent, then it is marked failed and you are told.`
+          : waitEndsAt !== null
           ? `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It is held for up to ${Math.round((this.opts.unresumableMs ?? 60_000) / 1000)} s in case the agent comes back, then it is marked failed and you are told.`
           : `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It stays queued and is retried when the recipient changes state; nothing was dropped.`,
       );
@@ -1302,7 +1323,7 @@ export class DeliveryEngine {
       };
     }
     if (out.ok) return { kind: "ok", via: name, mechanism: op.mechanism, mode: out.mode, detail: out.detail, outcome: out, seq };
-    return { kind: "failed", detail: `${op.mechanism}: ${out.detail ?? "refused"}`, ambiguous: out.ambiguous === true };
+    return { kind: "failed", detail: `${op.mechanism}: ${out.detail ?? "refused"}`, ambiguous: out.ambiguous === true, permanent: out.permanent === true && out.ambiguous !== true };
   }
 
   /** The mode a successful step actually used, for the delivery record. */
@@ -1514,6 +1535,10 @@ export class DeliveryEngine {
       detail: s.kind === "failed" ? `resume failed (${s.detail})` : `resume unsupported (${s.reason})`,
       retry: s.kind === "failed",
       unreachable: s.kind === "unsupported",
+      // A resume that ran and failed has no event that would make it work later: retried inside the same bound as one
+      // that cannot be attempted, and failed at once when the provider's answer is final.
+      bounded: s.kind === "failed",
+      permanent: s.kind === "failed" && s.permanent === true,
     });
   }
 

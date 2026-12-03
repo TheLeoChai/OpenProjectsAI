@@ -80,6 +80,31 @@ export function wireRefusal(version: [number, number, number], range: WireRange 
   return null;
 }
 
+/**
+ * What `claude --bg --resume` refusing means. Some answers are final until a person changes something (trust the folder,
+ * sign in, the session is gone): those fail the message now, with what to do, instead of being retried for minutes while
+ * the sender's later messages wait behind it. Anything else is left to the ladder's bounded retry.
+ */
+export function classifyResumeRefusal(why: string, session: SessionRecord, sid: string): ChannelOutcome {
+  const who = session.provider ?? `claude (${session.account ?? "main"})`;
+  const cwd = session.cwd ?? "its working directory";
+  const base = `claude --bg --resume refused: ${why}`;
+  if (/workspace not trusted|trust prompt|trust this folder/i.test(why)) {
+    return {
+      ok: false,
+      permanent: true,
+      detail: `${who} does not trust ${cwd}; open it once in ${who} (run \`claude\` in that folder and accept the trust prompt) or dispatch the agent with a cwd ${who} already trusts (${base})`,
+    };
+  }
+  if (/not logged in|please log ?in|\/login|authentication required|invalid api key|oauth token (has )?expired|login required/i.test(why)) {
+    return { ok: false, permanent: true, detail: `${who} is not signed in; run \`claude\` with that profile and sign in (/login), then send again (${base})` };
+  }
+  if (/no conversation found|session .*not found|could not find (a )?session|no session (found|with)/i.test(why)) {
+    return { ok: false, permanent: true, detail: `${who} has no session ${sid} any more (its transcript is gone or belongs to another profile); dispatch a new agent (${base})` };
+  }
+  return { ok: false, detail: base };
+}
+
 /** A session this channel has just resumed or started: live, whatever the listing says yet. */
 interface LiveHint {
   at: number;
@@ -347,7 +372,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       }
       if (!out.shortId) {
         const why = (r.stderr || r.stdout).trim().replace(/\s+/g, " ").slice(0, 240);
-        return { ok: false, detail: `claude --bg --resume refused: ${why || `exit ${r.code}`}` };
+        return classifyResumeRefusal(why || `exit ${r.code}`, req.session, sid);
       }
       // The process exists now. Record it as live before looking for its pid, so a message that arrives
       // while the listing catches up is delivered to it instead of resuming a second copy.
