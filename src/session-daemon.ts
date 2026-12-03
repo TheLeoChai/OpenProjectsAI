@@ -464,6 +464,9 @@ export class SessionDaemon {
     const set = this.replyWaiters.get(replyToId);
     if (!set) return;
     this.replyWaiters.delete(replyToId);
+    if (set.size === 0) return;
+    // The waiting call is the delivery: the ladder must not hand the same reply over again as a new turn.
+    if (this.engine) this.db.markDelivered(msg.msg_id, "reply waiter", "handed to the call waiting for this reply (wait_for_reply)", null);
     for (const w of set) {
       clearTimeout(w.timer);
       w.resolve(msg);

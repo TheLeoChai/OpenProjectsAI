@@ -63,6 +63,8 @@ server.registerTool(
         to_session_id: parentSessionId,
         kind: args.kind,
         body: args.message,
+        // Failure only: a delivery receipt or a turn-end notice would each wake this agent for another turn.
+        notify: ["failed"],
       });
       if (!args.wait_for_reply) {
         return json({
