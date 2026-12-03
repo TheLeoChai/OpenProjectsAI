@@ -244,6 +244,7 @@ export class SessionDaemon {
       }
     }
     this.replyWaiters.clear();
+    this.extension?.stop?.();
     await this.engine?.stop();
     await this.bus?.stop();
     for (const sub of this.subs) sub.ws.close();
@@ -763,6 +764,17 @@ export class SessionDaemon {
     const pathname = url.pathname;
     const method = req.method ?? "GET";
 
+    // First: the extension answers health with less than the daemon's own when the request came through the tunnel.
+    if (this.extension) {
+      try {
+        if (await this.extension.handle(req, res, url, this.authorized(req))) return;
+      } catch (e) {
+        console.error("[session-daemon] remote extension failed:", e instanceof Error ? e.message : e);
+        if (!res.headersSent) this.sendJson(res, 500, { error: "internal error" });
+        return;
+      }
+    }
+
     if (method === "GET" && pathname === "/v1/health") {
       this.sendJson(res, 200, {
         ok: true,
@@ -772,16 +784,6 @@ export class SessionDaemon {
         comms: this.comms,
       });
       return;
-    }
-
-    if (this.extension) {
-      try {
-        if (await this.extension.handle(req, res, url, this.authorized(req))) return;
-      } catch (e) {
-        console.error("[session-daemon] remote extension failed:", e instanceof Error ? e.message : e);
-        if (!res.headersSent) this.sendJson(res, 500, { error: "internal error" });
-        return;
-      }
     }
 
     if (!this.authorized(req)) {

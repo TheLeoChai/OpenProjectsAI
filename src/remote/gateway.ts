@@ -5,6 +5,7 @@ import { AuditLog } from "./audit.js";
 import { CallerStore, defaultConfigPath, defaultKillSwitchPath, githubSecret, hubHome, killSwitchActive } from "./callers.js";
 import { GITHUB_WEBHOOK_PATH, GithubRelay } from "./github-relay.js";
 import { readRawBody, sendJson, viaTunnel, type DaemonExtension, type DaemonExtensionFactory } from "./http.js";
+import { InFlight, watchKillSwitch } from "./kill.js";
 import { MCP_PATH, RemoteMcp } from "./mcp-http.js";
 
 export interface GatewayOptions {
@@ -35,7 +36,15 @@ export function createGateway(options: GatewayOptions = {}): DaemonExtensionFact
     const killSwitch = () => killSwitchActive(killFile);
     const audit = new AuditLog(options.auditFile === undefined ? env.AGENT_HUB_REMOTE_AUDIT_FILE ?? path.join(hubHome(), "remote-audit.jsonl") : options.auditFile);
 
-    const mcp = new RemoteMcp(ctx, { config: () => callers.current(), killSwitch, audit });
+    // The moment the kill switch file appears, end the remote calls that are already running (a filesystem
+    // notification, not a timer). New requests and every side effect are refused by their own checks.
+    const inFlight = new InFlight();
+    const unwatch = watchKillSwitch(killFile, () => {
+      const ended = inFlight.abortAll();
+      audit.write({ caller: "kill-switch", tool: "kill", project: null, outcome: "ok", detail: `remote.off appeared: ${ended} in-flight remote calls ended` });
+    });
+
+    const mcp = new RemoteMcp(ctx, { config: () => callers.current(), killSwitch, audit, inFlight });
     const relay = new GithubRelay(ctx, {
       get secret() {
         return options.githubSecret !== undefined ? options.githubSecret : githubSecret(callers.current(), env);
@@ -47,8 +56,16 @@ export function createGateway(options: GatewayOptions = {}): DaemonExtensionFact
     });
 
     return {
+      stop: unwatch,
       async handle(req, res, url, daemonAuthorized) {
         const p = url.pathname;
+
+        // Health through the tunnel answers "up" and nothing else: the daemon's own health reports the database
+        // path (which names the user) and the session count, which are for local callers.
+        if (viaTunnel(req) && p === "/v1/health" && req.method === "GET") {
+          sendJson(res, 200, { ok: true });
+          return true;
+        }
 
         // A request through the tunnel may reach only the remote routes. The daemon's registry and
         // message API stay local even for a holder of the daemon token, so a leaked Access service token

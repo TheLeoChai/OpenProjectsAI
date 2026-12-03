@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { normalizeRepoId } from "./repo.js";
 
 /**
  * Remote callers (comms-contract.md 4.1): the cloud lanes that reach the hub MCP through the
@@ -23,7 +24,7 @@ export interface RemoteCaller {
   /** Lowercase hex SHA-256 of the bearer token. */
   token_sha256: string;
   tools: RemoteTool[];
-  /** Projects the caller's lanes may belong to and message into. Empty means none. */
+  /** Repository identities (remote URL or full path, see repo.ts), normalised; never a directory name. Empty means none. */
   projects: string[];
   rate_limit_per_min: number;
   /** ISO timestamp; a caller without one never expires, which `add` does not allow. */
@@ -134,9 +135,15 @@ export function validateCaller(raw: unknown): RemoteCaller {
     }
   }
   if (!Array.isArray(c.projects) || c.projects.some((p) => typeof p !== "string" || !p)) {
-    throw new Error(`${where}: projects must be a list of project names`);
+    throw new Error(`${where}: projects must be a list of repository URLs or absolute paths`);
   }
-  if (c.projects.includes("*")) throw new Error(`${where}: a wildcard project is not allowed; name each project`);
+  if (c.projects.includes("*")) throw new Error(`${where}: a wildcard project is not allowed; name each repository`);
+  let projects: string[];
+  try {
+    projects = c.projects.map(normalizeRepoId);
+  } catch (e) {
+    throw new Error(`${where}: ${e instanceof Error ? e.message : e}`);
+  }
   const rate = c.rate_limit_per_min ?? DEFAULT_RATE_LIMIT_PER_MIN;
   if (!Number.isInteger(rate) || rate < 1 || rate > 6000) throw new Error(`${where}: rate_limit_per_min must be an integer from 1 to 6000`);
   if (c.expires_at !== undefined && Number.isNaN(Date.parse(c.expires_at))) throw new Error(`${where}: expires_at is not a date`);
@@ -145,7 +152,7 @@ export function validateCaller(raw: unknown): RemoteCaller {
     label: typeof c.label === "string" ? c.label : c.id,
     token_sha256: c.token_sha256,
     tools: [...new Set(c.tools)] as RemoteTool[],
-    projects: [...new Set(c.projects)],
+    projects: [...new Set(projects)],
     rate_limit_per_min: rate,
     ...(c.expires_at ? { expires_at: new Date(c.expires_at).toISOString() } : {}),
   };

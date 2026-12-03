@@ -49,6 +49,16 @@ public static class ConPtyRun {
   [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
   [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  // A job object that kills everything in it when its last handle closes. The child and its descendants are put in
+  // one, so if this process is killed (a caller's timeout kills pwsh) nothing it started is left running.
+  [StructLayout(LayoutKind.Sequential)] struct JOBOBJECT_BASIC_LIMIT_INFORMATION { public long PerProcessUserTimeLimit, PerJobUserTimeLimit; public uint LimitFlags; public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public uint ActiveProcessLimit; public UIntPtr Affinity; public uint PriorityClass, SchedulingClass; }
+  [StructLayout(LayoutKind.Sequential)] struct IO_COUNTERS { public ulong A, B, C, D, E, F; }
+  [StructLayout(LayoutKind.Sequential)] struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION { public JOBOBJECT_BASIC_LIMIT_INFORMATION Basic; public IO_COUNTERS Io; public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed; }
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr attrs, string name);
+  [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, int len);
+  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll")] static extern bool TerminateJobObject(IntPtr job, uint code);
+  [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
 
   public static int Run(string exe, string commandLine, string outFile, int timeoutSec, string stopRegex, string send, int sendAfter) {
     IntPtr inRead, inWrite, outRead, outWrite;
@@ -68,7 +78,18 @@ public static class ConPtyRun {
     InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, ref size);
     UpdateProcThreadAttribute(si.lpAttributeList, 0, (IntPtr)0x20016, hpc, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero);
     PROCESS_INFORMATION pi;
-    if (!CreateProcessW(exe, commandLine, IntPtr.Zero, IntPtr.Zero, false, 0x80000, IntPtr.Zero, null, ref si, out pi)) return 127;
+    // Suspended, so it is inside the job before it can start anything of its own.
+    if (!CreateProcessW(exe, commandLine, IntPtr.Zero, IntPtr.Zero, false, 0x80000 | 0x4, IntPtr.Zero, null, ref si, out pi)) return 127;
+    IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+    var limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+    limits.Basic.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    int limitsSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+    IntPtr limitsPtr = Marshal.AllocHGlobal(limitsSize);
+    Marshal.StructureToPtr(limits, limitsPtr, false);
+    SetInformationJobObject(job, 9, limitsPtr, limitsSize);
+    Marshal.FreeHGlobal(limitsPtr);
+    AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
 
     var text = new StringBuilder();
     var lockObj = new object();
@@ -93,6 +114,7 @@ public static class ConPtyRun {
       if (age > timeoutSec) { code = 124; break; }
     }
     if (code == 124 || code == 125) TerminateProcess(pi.hProcess, 1);
+    TerminateJobObject(job, 1); // and anything the child started that is still running
     Thread.Sleep(300);
     ClosePseudoConsole(hpc);
     reader.Join(2000);

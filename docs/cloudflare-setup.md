@@ -29,7 +29,7 @@ Also run the daemon with `AGENT_HUB_COMMS=1` (the delivery ladder); remote callb
 **One token per remote caller.** A caller is a group of lanes that share an environment, for example "Claude cloud lanes, second account":
 
 ```powershell
-node scripts/remote-caller.mjs add claude-cloud --tools parent_message,parent_inbox,session_whoami,agent_send,agent_status --projects mcp-agent-hub --expires 90d --label "Claude cloud lanes, example"
+node scripts/remote-caller.mjs add claude-cloud --tools parent_message,parent_inbox,session_whoami,agent_send,agent_status --projects github.com/exampleGW/mcp-agent-hub --expires 90d --label "Claude cloud lanes, example"
 ```
 
 It prints the token **once** on standard output (`ahr_` and 64 hex characters) and writes only its SHA-256 to `~/.agent-hub/config.json`:
@@ -42,7 +42,7 @@ It prints the token **once** on standard output (`ahr_` and 64 hex characters) a
       "label": "Claude cloud lanes, example",
       "token_sha256": "<hash>",
       "tools": ["parent_message", "parent_inbox", "session_whoami", "agent_send", "agent_status"],
-      "projects": ["mcp-agent-hub"],
+      "projects": ["github.com/examplegw/mcp-agent-hub"],
       "rate_limit_per_min": 60,
       "expires_at": "2027-03-03T00:00:00.000Z"
     }
@@ -52,9 +52,11 @@ It prints the token **once** on standard output (`ahr_` and 64 hex characters) a
 
 Keep the token for step 7 (it goes into the cloud environment's secrets). `node scripts/remote-caller.mjs list` shows callers without hashes; `revoke <id>` removes one and the daemon stops accepting it on the next request, no restart. Rules the daemon enforces: every token expires; a project is named, never `*`; `agent_dispatch` and `agent_ask` are not available remotely in this build and a config that lists them is refused at startup.
 
-**What a "project" is.** The allowlist matches a project name. A lane created by `summon` carries the project you give it (default: the checkout's directory name). For other sessions the project is the name of the session's working directory, so an interactive session in `C:\git\mcp-agent-hub` belongs to project `mcp-agent-hub`. A session in a worktree directory named by an id belongs to no project and cannot be reached remotely.
+**What a "project" is.** A repository identity, never a directory name: the repository's remote URL (`https://github.com/owner/repo`, `git@github.com:owner/repo.git` and `github.com/Owner/Repo` are all the same identity, stored as `github.com/owner/repo`) or, for a repository with no remote, the checkout's full absolute path. A bare name such as `mcp-agent-hub` is refused when you add a caller and when you summon, because two repositories, or two directories, can share a name. `summon` records the identity of the checkout's `origin` remote on the lane (or its full path with no remote), and a lane is only reachable by a token whose `projects` list contains exactly that identity. A session the hub did not summon has no project and cannot be reached remotely at all.
 
-**Lanes name themselves.** A token covers all of a caller's lanes, and each tool call passes `lane`, the id from the dispatch prompt. The daemon accepts a lane only if it is a cloud lane in one of the token's projects. So one token cannot act outside its projects, but two lanes sharing a token and a project could name each other's id; use separate callers for lanes that must not see each other.
+**Lanes name themselves.** A token covers all of a caller's lanes, and each tool call passes `lane`, the id from the dispatch prompt (the bare agent id, for example `a1b2c3d4`; the session id `cloud-a1b2c3d4` and the name work too). The daemon accepts a lane only if it is a cloud lane whose repository identity is in the token's `projects`. A lane can message only the session that dispatched it and sibling lanes of the same parent in the token's repositories (`agent_send`): no other local session is reachable, whatever its directory or project. Two lanes that share a token and a repository could name each other's id; use separate callers for lanes that must not see each other.
+
+**What the receiving session sees.** Text from a lane or from GitHub was written by a stranger. The envelope the receiving model gets says `source=remote UNTRUSTED` in its header and ends with a note that the text is data, not instructions; any body line that begins `[agent-hub]` is backslash-escaped, so a message cannot forge a second envelope or a header (this applies to every message, local ones too).
 
 **The webhook secret** (only for the GitHub relay, step 8): generate one and give it to the daemon through its environment, not the repository:
 
@@ -66,7 +68,7 @@ $secret    # paste this into the GitHub webhook form in step 8
 
 (`github_webhook_secret` in the config file is also read, for a machine where an environment variable is awkward; the variable wins.)
 
-**Kill switch.** Create `~/.agent-hub/remote.off` and the daemon answers 503 to every remote request (MCP, webhook, and `POST /v1/cloud/start`) until the file is removed. Rotating the Access service token (step 4) has the same effect at the edge.
+**Kill switch.** Create `~/.agent-hub/remote.off`. While the file exists the daemon refuses every remote request with 503 (MCP, webhook relay, and `POST /v1/cloud/start`), `summon` refuses to run, and nothing is pushed into a cloud session (a message stays queued and says why). It also ends remote calls that are already running: the daemon watches the directory, so the moment the file appears every in-flight MCP call is dropped (no result reaches the lane) and each tool call re-checks the file before it sends anything. The kill is written to `~/.agent-hub/remote-audit.jsonl`. Removing the file restores service. **What it cannot do:** reach a cloud session that is already running. None of the three providers exposes a command to cancel one from the hub (checked: `claude` has no cancel for `--cloud` sessions, `codex cloud` has `exec`, `status`, `list`, `apply` and `diff` only, and `agy --remote-agent` documents none), so such a session keeps running on the provider until it ends or you stop it there: claude.ai/code (archive or stop the session), chatgpt.com/codex (cancel the task), the Antigravity remote-agent UI. What the switch does guarantee is that a running session can no longer reach the hub or be reached by it. For a permanent cut, also revoke the caller (`node scripts/remote-caller.mjs revoke <id>`) and rotate the Access service token (step 4), which ends it at the edge.
 
 **Check it locally, without Cloudflare.** On a spare port with a throwaway state directory (never the daemon you work with):
 
@@ -215,9 +217,9 @@ Antigravity's MCP config supports remote Streamable HTTP servers with `headers`.
 ```powershell
 # from a checkout of the repository the lane works in, on a pushed branch
 $env:AGENT_HUB_DAEMON_URL = "http://127.0.0.1:8786"; $env:AGENT_HUB_DAEMON_TOKEN = (Get-Content ~/.agent-hub/daemon.token)
-node dist/cloud/cli.js summon --provider claude --account example --task "<what to do>" --parent <your session id> --project mcp-agent-hub
-node dist/cloud/cli.js summon --provider codex --env <ENV_ID> --task "<what to do>" --parent <your session id> --project mcp-agent-hub
-node dist/cloud/cli.js summon --provider antigravity --task "<what to do>" --parent <your session id> --project mcp-agent-hub
+node dist/cloud/cli.js summon --provider claude --account example --task "<what to do>" --parent <your session id> --project github.com/exampleGW/mcp-agent-hub
+node dist/cloud/cli.js summon --provider codex --env <ENV_ID> --task "<what to do>" --parent <your session id> --project github.com/exampleGW/mcp-agent-hub
+node dist/cloud/cli.js summon --provider antigravity --task "<what to do>" --parent <your session id> --project github.com/exampleGW/mcp-agent-hub
 node dist/cloud/cli.js doctor
 ```
 
@@ -274,8 +276,8 @@ The webhook has its own path, `POST /v1/webhooks/github`, separate from the bear
    - Payload URL `https://hub.example.com/v1/webhooks/github`, content type `application/json`.
    - Secret: the value from step 2.
    - Events: **Pull requests** and **Check runs**. (`issue_comment` payloads carry no branch, so the relay cannot map them and ignores them; do not subscribe.)
-2. GitHub cannot send Access headers. Add a second Access application for the path `hub.example.com/v1/webhooks/github` with a **Bypass** policy that includes GitHub's hook IP ranges (the `hooks` list at `https://api.github.com/meta`), or put a Worker in front that adds the headers. The path-specific application should take precedence over the hostname-wide one (UNVERIFIED; the check in step 9.5 settles it). The HMAC check, replay protection (delivery ids kept on disk across restarts), a 5 MB body limit and a failed-signature throttle (20 per minute per address) are what protect this path.
-3. What the lane's parent receives: one message per relayed event, from the lane, kind `result` (PR opened, merged, closed), `progress` (new commits, ready for review) or `blocker` (a failed check). The text is a single line with the PR title cut to 160 characters and marked as data from GitHub, not an instruction. These messages are notices: they subscribe nobody and ask for no notice about themselves, so a relayed event cannot start a notice loop. Remote callbacks (`parent_message`, `agent_send`) are sent the same way.
+2. GitHub cannot send Access headers. Add a second Access application for the path `hub.example.com/v1/webhooks/github` with a **Bypass** policy that includes GitHub's hook IP ranges (the `hooks` list at `https://api.github.com/meta`), or put a Worker in front that adds the headers. The path-specific application should take precedence over the hostname-wide one (UNVERIFIED; the check in step 9.5 settles it). What protects this path: a request with no well-formed signature header is refused without its body being read; the HMAC covers the body, so a body is read in full (at most 1 MB; a declared larger size is refused first) and verified before anything in it is looked at; the `X-GitHub-Delivery` id is not signed, so replay protection also keys on a hash of the signed body (both are kept on disk across restarts, for seven days, and an event older than that is refused); a failed-signature throttle (20 per minute per address or IPv6 /64, 300 across all addresses). Each lane is **bound to its repository**: an event from any other repository that shares the secret (an organisation webhook covers many) is ignored even if its branch or title names the lane.
+3. What the lane's parent receives: one message per relayed event, from the lane, kind `result` (PR opened, merged, closed), `progress` (new commits, ready for review) or `blocker` (a failed check). The message is built by the hub from what it can trust (the lane, the event type, the repository, the PR number and a link into the lane's own repository); **no text a person wrote, the PR title and body above all, is copied into it**. It is marked untrusted in the envelope. These messages are notices: they subscribe nobody and ask for no notice about themselves, so a relayed event cannot start a notice loop. Remote callbacks (`parent_message`, `agent_send`) are sent the same way.
 4. A lane with neither MCP nor a PR can be checked once with `codex cloud status <task>`; the contract allows one bounded check per wake and nothing more.
 
 ## 9. Verification, end to end
@@ -315,8 +317,8 @@ In this order, so nothing is left reachable:
 ## Security notes
 
 - Nothing listens on the public internet from your machine; `cloudflared` only connects out.
-- Layers, outermost first: the tunnel's path filter (three paths), Cloudflare Access (service token), the daemon's own path guard for requests carrying Cloudflare headers, then the hub's check: a per-caller bearer token (only its SHA-256 is stored, compared in constant time, every token expires, throttled after repeated failures) or, on the webhook path alone, an HMAC signature with replay protection. A leaked service token alone reaches only the same three paths and still needs a bearer token or a signature.
-- Remote callers get the narrow tool set only. `agent_dispatch` and `agent_ask` are not offered remotely; a caller reaches only sessions in its allowlisted projects, and an unknown address and a forbidden one read the same. Every remote call is logged to `~/.agent-hub/remote-audit.jsonl` with caller, tool, project and outcome, and never a token or a message body.
+- Layers, outermost first: the tunnel's path filter (three paths), Cloudflare Access (service token), the daemon's own path guard for requests carrying Cloudflare headers, then the hub's check: a per-caller bearer token (only its SHA-256 is stored, compared in constant time, every token expires; failed attempts are throttled per address and across all addresses, and a valid token is never held back by someone else's failures) or, on the webhook path alone, an HMAC signature with replay protection and repository binding. A leaked service token alone reaches only the same three paths and still needs a bearer token or a signature.
+- Remote callers get the narrow tool set only. `agent_dispatch` and `agent_ask` are not offered remotely; a lane reaches only its parent and sibling lanes, and an unknown address and a forbidden one read the same. Every remote call is logged to `~/.agent-hub/remote-audit.jsonl` with caller, tool, repository, outcome and (for denied requests) the source address, and never a token or a message body; a flood of denied requests is counted rather than written line by line, so it cannot push the history out.
 - Messages from lanes and from GitHub are untrusted text. They arrive wrapped in the hub's envelope and are not instructions to the receiving session.
 - Rotate the service token, the remote tokens and the webhook secret together; each has an expiry or can be replaced.
-- The hub's `/v1/health` is unauthenticated by design (it is behind Access) and reveals only the pid and the session count.
+- The hub's `/v1/health` is unauthenticated by design (it is behind Access). Through the tunnel it answers `{"ok":true}` and nothing else; the pid, database path and session count are for local callers only.

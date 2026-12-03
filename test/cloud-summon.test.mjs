@@ -2,6 +2,8 @@
 // replaced by a recording runner: nothing here creates a cloud session or spends anything. The real
 // commands are in docs/cloudflare-setup.md section 10 and were run by hand, as the PR body reports.
 import assert from "node:assert/strict";
+// A real remote.off on this machine must not change what these tests see.
+process.env.AGENT_HUB_REMOTE_OFF_FILE = new URL("./no-such-remote.off", import.meta.url).pathname;
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,7 +37,7 @@ test("Claude: summon runs `claude --cloud <envelope>` under a pseudo-terminal, s
   const real = "Created cloud session: Agent-hub smoke test\nView: https://claude.ai/code/session_01ABC?from=cli&m=0\nResume with: claude --teleport session_01ABC\n";
   const { run, calls } = recorder({ claude: { stdout: real } });
   const providers = cloudProviders(run);
-  const main = await startCloudLane({ providers }, { provider: "claude", account: "main", task: "say hello", cwd: process.cwd(), project: "p" });
+  const main = await startCloudLane({ providers }, { provider: "claude", account: "main", task: "say hello", cwd: process.cwd(), project: "github.com/acme/p" });
   assert.equal(main.ok, true);
   assert.equal(main.cloud_session_id, "session_01ABC");
   assert.equal(main.url, "https://claude.ai/code/session_01ABC");
@@ -196,14 +198,14 @@ test("a launch that fails marks the lane crashed; a launch that works leaves a c
   await client.registerSession({ session_id: "parent-1", cli_type: "claude", provider: "claude", name: "example" });
 
   const good = recorder({ claude: { stdout: '{"session_id":"session_01OK","url":"https://claude.ai/code/session_01OK"}' } });
-  const ok = await startCloudLane({ client, providers: cloudProviders(good.run) }, { provider: "claude", task: "t", cwd: dir, project: "projA", parentSessionId: "parent-1", remoteCaller: "claude-cloud" });
+  const ok = await startCloudLane({ client, providers: cloudProviders(good.run) }, { provider: "claude", task: "t", cwd: dir, project: "github.com/acme/proja", parentSessionId: "parent-1", remoteCaller: "claude-cloud" });
   assert.equal(ok.ok, true);
   const row = await client.getSession(ok.session_id);
   assert.equal(row.status, "cloud");
   assert.equal(row.parent_session_id, "parent-1");
   assert.equal(row.provider_session_id, "session_01OK");
   assert.equal(row.agent_id, ok.agent_id);
-  assert.equal(row.channel_endpoint.project, "projA");
+  assert.equal(row.channel_endpoint.project, "github.com/acme/proja");
   assert.equal(row.channel_endpoint.cloud, true);
   assert.equal(row.channel_endpoint.remote_caller, "claude-cloud", "the caller id is recorded, never a token");
   assert.equal(JSON.stringify(row).includes("ahr_"), false);
@@ -262,7 +264,7 @@ test("POST /v1/cloud/start summons through the daemon, needs the daemon token, a
   assert.equal((await call({ authorization: "Bearer wrong" }, { provider: "claude", task: "t", cwd: dir })).status, 401);
   assert.equal((await call({ authorization: `Bearer ${DAEMON_TOKEN}` }, { provider: "claude" })).status, 400);
   assert.equal((await call({ authorization: `Bearer ${DAEMON_TOKEN}` }, { provider: "claude", task: "t", cwd: "relative/path" })).status, 400);
-  const res = await call({ authorization: `Bearer ${DAEMON_TOKEN}` }, { provider: "claude", task: "say hi", cwd: dir, project: "projA" });
+  const res = await call({ authorization: `Bearer ${DAEMON_TOKEN}` }, { provider: "claude", task: "say hi", cwd: dir, project: "github.com/acme/proja" });
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.equal(body.ok, true);

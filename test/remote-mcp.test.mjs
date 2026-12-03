@@ -23,6 +23,9 @@ import {
 } from "../dist/remote/callers.js";
 
 const DAEMON_TOKEN = "daemon-token-for-remote-tests-123456";
+// A project is a repository identity (remote URL or full path), never a directory name.
+const PROJ_A = "github.com/acme/proj-a";
+const PROJ_B = "github.com/acme/proj-b";
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 const caller = (id, token, over = {}) =>
@@ -31,7 +34,7 @@ const caller = (id, token, over = {}) =>
     label: `${id} label`,
     token_sha256: hashToken(token),
     tools: ["parent_message", "parent_inbox", "session_whoami", "agent_send", "agent_status"],
-    projects: ["projA"],
+    projects: [PROJ_A],
     rate_limit_per_min: 1000,
     expires_at: new Date(Date.now() + 86_400_000).toISOString(),
     ...over,
@@ -73,9 +76,9 @@ async function seed(local) {
     agent_id: "aaaa1111",
     status: "cloud",
     channel_type: "mcp_poll",
-    channel_endpoint: { cloud: true, project: "projA" },
+    channel_endpoint: { cloud: true, project: PROJ_A },
   });
-  await local.registerSession({ session_id: "sibling-1", cli_type: "codex", provider: "codex", name: "sib", cwd: path.join(os.tmpdir(), "projA") });
+  await local.registerSession({ session_id: "sibling-1", parent_session_id: "parent-1", cli_type: "codex", provider: "codex", name: "sib", agent_id: "cccc3333", status: "cloud", channel_type: "mcp_poll", channel_endpoint: { cloud: true, project: PROJ_A } });
   await local.registerSession({ session_id: "stranger-1", cli_type: "codex", provider: "codex", name: "stranger", cwd: path.join(os.tmpdir(), "projB") });
   await local.registerSession({
     session_id: "cloud-bbbb2222",
@@ -85,7 +88,7 @@ async function seed(local) {
     name: "lane-b",
     agent_id: "bbbb2222",
     status: "cloud",
-    channel_endpoint: { cloud: true, project: "projB" },
+    channel_endpoint: { cloud: true, project: PROJ_B },
   });
 }
 
@@ -125,7 +128,7 @@ test("authentication: no token, a wrong token, the daemon's own token and an exp
   const r = await startRemote(t, { rows: [caller("lane", good), caller("old", expired, { expires_at: new Date(Date.now() - 1000).toISOString() })] });
   assert.equal((await post(r.url)).status, 401, "no Authorization header");
   assert.equal((await post(r.url, { authorization: "Bearer nope" })).status, 401);
-  assert.equal((await post(r.url, { authorization: `Bearer ${good.slice(0, -1)}0` })).status, 401, "one character off");
+  assert.equal((await post(r.url, { authorization: `Bearer ${good.slice(0, -1)}${good.endsWith("0") ? "1" : "0"}` })).status, 401, "one character off");
   assert.equal((await post(r.url, { authorization: `Basic ${good}` })).status, 401, "wrong scheme");
   assert.equal((await post(r.url, { authorization: `Bearer ${DAEMON_TOKEN}` })).status, 401, "the daemon token is not a remote token");
   const exp = await post(r.url, { authorization: `Bearer ${expired}` });
@@ -173,7 +176,7 @@ test("a valid caller lists only its granted tools and session_whoami returns its
   assert.equal(who.connected, true);
   assert.equal(who.caller.id, "lane");
   assert.equal(who.lane.parent_session_id, "parent-1");
-  assert.equal(who.lane.project, "projA");
+  assert.equal(who.lane.project, PROJ_A);
   assert.equal(JSON.stringify(who).includes(token), false);
   assert.equal(JSON.stringify(who).includes("token_sha256"), false);
 
@@ -187,7 +190,7 @@ test("a valid caller lists only its granted tools and session_whoami returns its
   assert.equal((await r.local.getInbox("sibling-1")).messages.length, 0);
 });
 
-test("project allowlist: a lane outside the caller's projects is invisible, and so is a target outside them", async (t) => {
+test("project allowlist: a lane outside the caller's repositories is invisible, and so is a target outside parent and siblings", async (t) => {
   const token = generateToken();
   const r = await startRemote(t, { rows: [caller("lane", token)] });
   await seed(r.local);
@@ -198,12 +201,12 @@ test("project allowlist: a lane outside the caller's projects is invisible, and 
   assert.equal(lane.isError, true, "a projB lane cannot be claimed with a projA token");
   const missing = await client.callTool({ name: "session_whoami", arguments: { lane: "cloud-doesnotexist" } });
   assert.equal(missing.content[0].text, lane.content[0].text, "unknown and not-yours read the same: no existence oracle");
-  const notCloud = await client.callTool({ name: "parent_message", arguments: { lane: "sibling-1", message: "x" } });
+  const notCloud = await client.callTool({ name: "parent_message", arguments: { lane: "parent-1", message: "x" } });
   assert.equal(notCloud.isError, true, "an ordinary local session is not a lane");
 
   const outside = await client.callTool({ name: "agent_send", arguments: { lane: "cloud-aaaa1111", to: "stranger", message: "hello" } });
   assert.equal(outside.isError, true);
-  assert.equal(outside.content[0].text.includes("allowlist"), true);
+  assert.equal(outside.content[0].text.includes("sibling lane"), true);
   assert.equal((await r.local.getInbox("stranger-1")).messages.length, 0, "nothing was sent to projB");
 
   const inside = payload(await client.callTool({ name: "agent_send", arguments: { lane: "cloud-aaaa1111", to: "sib", message: "hello sibling" } }));
@@ -324,7 +327,7 @@ test("every remote call is audited with caller, tool and project, and the log ho
   const lines = auditLines(r.auditFile);
   const sendLine = lines.find((l) => l.tool === "parent_message");
   assert.equal(sendLine.caller, "lane");
-  assert.equal(sendLine.project, "projA");
+  assert.equal(sendLine.project, PROJ_A);
   assert.equal(sendLine.outcome, "ok");
   assert.equal(lines.find((l) => l.tool === "session_whoami").outcome, "denied");
   assert.equal(lines.find((l) => l.caller === "unauthenticated").outcome, "denied");
@@ -335,9 +338,11 @@ test("every remote call is audited with caller, tool and project, and the log ho
 });
 
 test("config validation refuses a wildcard project, an unknown tool, a tool not built remotely, and a bad hash", () => {
-  const base = { id: "x", token_sha256: hashToken("t"), tools: ["session_whoami"], projects: ["p"] };
+  const base = { id: "x", token_sha256: hashToken("t"), tools: ["session_whoami"], projects: ["github.com/acme/p"] };
   assert.doesNotThrow(() => validateCaller(base));
   assert.throws(() => validateCaller({ ...base, projects: ["*"] }), /wildcard/);
+  assert.throws(() => validateCaller({ ...base, projects: ["projA"] }), /never a bare name/, "a directory name is not a project");
+  assert.deepEqual(validateCaller({ ...base, projects: ["https://github.com/Acme/P.git", "git@github.com:acme/p"] }).projects, ["github.com/acme/p"], "URL forms of one repository are one identity");
   assert.throws(() => validateCaller({ ...base, tools: ["agent_dispatch"] }), /not available remotely/);
   assert.throws(() => validateCaller({ ...base, tools: ["rm_rf"] }), /unknown tool/);
   assert.throws(() => validateCaller({ ...base, token_sha256: "plaintext-token" }), /64 lowercase hex/);
@@ -353,7 +358,7 @@ test("remote-caller.mjs add/list/revoke: the token is printed once and only its 
   const script = path.join(here, "..", "scripts", "remote-caller.mjs");
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { env: { ...process.env, AGENT_HUB_CONFIG: configPath }, encoding: "utf8" });
 
-  const added = run("add", "claude-cloud", "--tools", "parent_message,session_whoami", "--projects", "projA,projB", "--expires", "30d");
+  const added = run("add", "claude-cloud", "--tools", "parent_message,session_whoami", "--projects", "github.com/acme/proj-a,https://github.com/acme/proj-b.git", "--expires", "30d");
   assert.equal(added.status, 0, added.stderr);
   const token = added.stdout.trim();
   assert.match(token, /^ahr_[0-9a-f]{64}$/);
@@ -365,8 +370,8 @@ test("remote-caller.mjs add/list/revoke: the token is printed once and only its 
   assert.ok(Date.parse(cfg.remote_callers[0].expires_at) > Date.now());
   assert.equal(verifyBearer(token, loadRemoteConfig(configPath, {}).callers).caller.id, "claude-cloud");
 
-  assert.notEqual(run("add", "claude-cloud", "--tools", "session_whoami", "--projects", "p").status, 0, "a duplicate id is refused");
-  assert.notEqual(run("add", "bad", "--tools", "agent_dispatch", "--projects", "p").status, 0);
+  assert.notEqual(run("add", "claude-cloud", "--tools", "session_whoami", "--projects", "github.com/acme/p").status, 0, "a duplicate id is refused");
+  assert.notEqual(run("add", "bad", "--tools", "agent_dispatch", "--projects", "github.com/acme/p").status, 0);
   const listed = run("list");
   assert.match(listed.stdout, /claude-cloud/);
   assert.equal(listed.stdout.includes(hashToken(token)), false, "list does not print hashes");

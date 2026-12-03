@@ -1,3 +1,4 @@
+import net from "node:net";
 import type http from "node:http";
 import type { SessionDb } from "../session-db.js";
 import type { SessionClient } from "../session-client.js";
@@ -16,6 +17,8 @@ export interface ExtensionContext {
  * `daemonAuthorized` says the request carried the daemon's own token.
  */
 export interface DaemonExtension {
+  /** Release watchers and anything else held open; called when the daemon stops. */
+  stop?(): void;
   handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL, daemonAuthorized: boolean): Promise<boolean>;
 }
 
@@ -58,11 +61,27 @@ export function sendJson(res: http.ServerResponse, status: number, body: unknown
   res.end(JSON.stringify(body));
 }
 
-/** The caller's address for throttling: Cloudflare's header when the request came through the tunnel, else the socket's. */
+/**
+ * The address a request is throttled and audited under: Cloudflare's CF-Connecting-IP when the request came
+ * through the tunnel, else the socket's. An IPv6 address is reduced to its /64, because one subscriber owns a
+ * whole /64 and rotating inside it must not buy a fresh budget. Anything that is not an IP address is
+ * ignored, so a made-up header value cannot create an unbounded number of keys. The global failure limit in
+ * mcp-http.ts is the backstop for a client that rotates addresses outright.
+ */
 export function clientKey(req: http.IncomingMessage): string {
   const cf = req.headers["cf-connecting-ip"];
-  const forwarded = Array.isArray(cf) ? cf[0] : cf;
-  return forwarded?.trim() || req.socket.remoteAddress || "unknown";
+  const forwarded = (Array.isArray(cf) ? cf[0] : cf)?.trim();
+  const candidate = forwarded && net.isIP(forwarded) ? forwarded : req.socket.remoteAddress || "unknown";
+  return net.isIPv6(candidate) ? ipv6Prefix64(candidate) : candidate;
+}
+
+function ipv6Prefix64(addr: string): string {
+  const zone = addr.split("%")[0];
+  const [head, tail = ""] = zone.split("::");
+  const groups = head ? head.split(":") : [];
+  const rest = tail ? tail.split(":") : [];
+  const full = zone.includes("::") ? [...groups, ...Array(Math.max(0, 8 - groups.length - rest.length)).fill("0"), ...rest] : groups;
+  return full.slice(0, 4).map((g) => parseInt(g || "0", 16).toString(16)).join(":") + "::/64";
 }
 
 /** A request that came through Cloudflare carries headers Cloudflare always adds and a client cannot remove. */

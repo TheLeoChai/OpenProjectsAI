@@ -1,5 +1,4 @@
 import http from "node:http";
-import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
@@ -8,6 +7,8 @@ import type { SessionRecord } from "../session-db.js";
 import { BodyTooLargeError, clientKey, readRawBody, sendJson, type ExtensionContext } from "./http.js";
 import { RateLimiter, bearerFrom, verifyBearer, type RemoteCaller, type RemoteConfig } from "./callers.js";
 import type { AuditLog } from "./audit.js";
+import type { InFlight } from "./kill.js";
+import { tryNormalizeRepoId } from "./repo.js";
 
 /**
  * The hub MCP for cloud lanes: Streamable HTTP, stateless, JSON responses. Every request is one
@@ -19,29 +20,32 @@ import type { AuditLog } from "./audit.js";
 export const MCP_PATH = "/mcp";
 const MAX_BODY_BYTES = 1024 * 1024;
 const FAILED_AUTH_PER_MIN = 20;
+/** Failures across every address: the backstop for a client that rotates addresses to get fresh budgets. */
+const GLOBAL_FAILED_AUTH_PER_MIN = 300;
 
 export interface RemoteMcpOptions {
   config: () => RemoteConfig;
   killSwitch: () => boolean;
   audit: AuditLog;
+  inFlight?: InFlight;
 }
 
-/** The project a session belongs to for the allowlist: what it declared, else its directory's name. Unknown = no project = never allowed. */
+/** The repository a lane belongs to, as recorded when it was summoned (a full identity, never a directory name). Unknown = none = never allowed. */
 export function projectOf(s: SessionRecord): string | null {
-  const declared = s.channel_endpoint?.project;
-  if (typeof declared === "string" && declared) return declared;
-  return s.cwd ? path.basename(s.cwd.replace(/[\\/]+$/, "")) || null : null;
+  return tryNormalizeRepoId(s.channel_endpoint?.project);
 }
 
 const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
 const fail = (message: string) => ({ isError: true, content: [{ type: "text" as const, text: message }] });
 /** One answer for "no such lane" and "not your lane": a caller learns nothing about sessions outside its allowlist. */
 const NO_LANE = "no such cloud lane for this token; pass the lane id from your dispatch prompt";
-const NOT_ALLOWED = "that address is unknown or outside this token's project allowlist";
+const NOT_ALLOWED = "that address is unknown, or it is not your parent session or a sibling lane under this token's repositories";
+const SWITCHED_OFF = "remote access is switched off";
 
 export class RemoteMcp {
   private readonly rates = new RateLimiter();
   private readonly authFailures = new RateLimiter();
+  private readonly globalFailures = new RateLimiter();
 
   constructor(
     private readonly ctx: ExtensionContext,
@@ -51,20 +55,26 @@ export class RemoteMcp {
   async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const who = clientKey(req);
     const refuse = (status: number, error: string, headers: Record<string, string> = {}, caller?: string) => {
-      this.opts.audit.write({ caller: caller ?? "unauthenticated", tool: "mcp", project: null, outcome: "denied", detail: `${status} ${error}` });
+      this.opts.audit.write({ caller: caller ?? "unauthenticated", tool: "mcp", project: null, outcome: "denied", detail: `${status} ${error}`, source: who });
       sendJson(res, status, { error }, headers);
     };
 
-    if (this.opts.killSwitch()) return refuse(503, "remote access is switched off");
+    if (this.opts.killSwitch()) return refuse(503, SWITCHED_OFF);
 
-    const throttled = this.authFailures.blocked(who, FAILED_AUTH_PER_MIN);
-    if (throttled.blocked) return refuse(429, "too many failed attempts", { "retry-after": String(throttled.retryAfterS) });
-
+    // Authenticate first. A valid token is never held back by failures from the same address (a shared
+    // egress IP must not lock out a legitimate lane); only failed attempts are throttled.
     const cfg = this.opts.config();
     const token = bearerFrom(req.headers.authorization);
     const verdict = token ? verifyBearer(token, cfg.callers) : ({ error: "invalid" } as const);
     if ("error" in verdict) {
+      const perKey = this.authFailures.blocked(who, FAILED_AUTH_PER_MIN);
+      const global = this.globalFailures.blocked("all", GLOBAL_FAILED_AUTH_PER_MIN);
+      if (perKey.blocked || global.blocked) {
+        const retry = Math.max(perKey.blocked ? perKey.retryAfterS : 1, global.blocked ? global.retryAfterS : 1);
+        return refuse(429, "too many failed attempts", { "retry-after": String(retry) });
+      }
       this.authFailures.record(who);
+      this.globalFailures.record("all");
       return refuse(401, verdict.error === "expired" ? "token expired" : "unauthorized", { "www-authenticate": 'Bearer realm="agent-hub"' });
     }
     const caller = verdict.caller;
@@ -82,10 +92,16 @@ export class RemoteMcp {
       if (e instanceof BodyTooLargeError) return refuse(413, "request too large", {}, caller.id);
       return refuse(400, "body is not JSON", {}, caller.id);
     }
+    if (this.opts.killSwitch()) return refuse(503, SWITCHED_OFF, {}, caller.id);
 
     const server = this.buildServer(caller);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    const forget = this.opts.inFlight?.add(res, () => {
+      void transport.close();
+      void server.close();
+    });
     res.on("close", () => {
+      forget?.();
       void transport.close();
       void server.close();
     });
@@ -98,13 +114,29 @@ export class RemoteMcp {
     }
   }
 
-  /** The lane a caller names, if it is a cloud lane in one of the caller's projects. */
+  /**
+   * The lane a caller names, if it is a cloud lane in one of the caller's repositories. The id in the dispatch
+   * prompt is the bare agent id (`aaaa1111`); the session id (`cloud-aaaa1111`) and the name work too.
+   */
   private lane(caller: RemoteCaller, address: string | undefined): SessionRecord | null {
     if (!address) return null;
-    const found = this.ctx.db.resolveAddress(address).session;
+    const byAgent = this.ctx.db.findByAgentId(address);
+    const found = byAgent && byAgent.channel_endpoint?.cloud === true ? byAgent : this.ctx.db.resolveAddress(address).session;
     if (!found || found.channel_endpoint?.cloud !== true) return null;
     const project = projectOf(found);
     return project && caller.projects.includes(project) ? found : null;
+  }
+
+  /** Who a lane may message: the session that dispatched it, and sibling lanes (same parent, in the caller's repositories). Nothing else. */
+  private target(caller: RemoteCaller, lane: SessionRecord, address: string): SessionRecord | null {
+    const found = this.ctx.db.resolveAddress(address).session;
+    if (!found || !lane.parent_session_id) return null;
+    if (found.session_id === lane.parent_session_id) return found;
+    if (found.channel_endpoint?.cloud === true && found.parent_session_id === lane.parent_session_id) {
+      const project = projectOf(found);
+      if (project && caller.projects.includes(project)) return found;
+    }
+    return null;
   }
 
   private buildServer(caller: RemoteCaller): McpServer {
@@ -112,11 +144,16 @@ export class RemoteMcp {
     const allowed = new Set<string>(caller.tools);
     const laneArg = z.string().min(1).max(200).describe("Your lane id, from the first line of your dispatch prompt.");
 
-    /** Run one tool call with its audit line, whatever it returns. */
-    const run = async (tool: string, lane: SessionRecord | null, body: () => Promise<ReturnType<typeof text>>) => {
+    /** Run one tool call with its audit line, whatever it returns. The kill switch is checked before the call and handed to it to check again before any side effect. */
+    const run = async (tool: string, lane: SessionRecord | null, body: (killed: () => boolean) => Promise<ReturnType<typeof text>>) => {
       const project = lane ? projectOf(lane) : null;
+      const killed = () => this.opts.killSwitch();
       try {
-        const out = await body();
+        if (killed()) {
+          this.opts.audit.write({ caller: caller.id, tool, project, lane: lane?.session_id ?? null, outcome: "denied", detail: "kill switch" });
+          return fail(SWITCHED_OFF);
+        }
+        const out = await body(killed);
         const denied = "isError" in out && out.isError === true;
         this.opts.audit.write({ caller: caller.id, tool, project, lane: lane?.session_id ?? null, outcome: denied ? "denied" : "ok" });
         return out;
@@ -169,18 +206,20 @@ export class RemoteMcp {
           },
         },
         async (args) =>
-          run("parent_message", this.lane(caller, args.lane), async () => {
+          run("parent_message", this.lane(caller, args.lane), async (killed) => {
             const lane = this.lane(caller, args.lane);
             if (!lane) return fail(NO_LANE);
             if (!lane.parent_session_id) return fail("this lane has no parent session to message");
+            if (killed()) return fail(SWITCHED_OFF);
             // notify: [] on purpose. A callback must never subscribe the lane to the parent's turn ends: the
-            // notice would wake the lane, whose next message would notify again.
+            // notice would wake the lane, whose next message would notify again. `untrusted` makes the receiving
+            // envelope say the text came from a remote cloud session.
             const sent = await this.ctx.client().sendMessage({
               from_session_id: lane.session_id,
               to_session_id: lane.parent_session_id,
               kind: args.kind,
               body: args.message,
-              metadata: { remote_caller: caller.id },
+              metadata: { remote_caller: caller.id, untrusted: true },
               notify: [],
             });
             return text({ ok: true, msg_id: sent.message.msg_id, delivered: sent.delivered, detail: sent.detail });
@@ -214,8 +253,8 @@ export class RemoteMcp {
       server.registerTool(
         "agent_send",
         {
-          title: "Send a message to a session in an allowed project",
-          description: "Send to a session by name or id. Only sessions in this token's projects can be reached.",
+          title: "Send a message to your parent or a sibling lane",
+          description: "Send to the session that dispatched you, or to another lane of the same parent. No other session can be reached remotely.",
           inputSchema: {
             lane: laneArg,
             to: z.string().min(1).max(200),
@@ -224,19 +263,19 @@ export class RemoteMcp {
           },
         },
         async (args) =>
-          run("agent_send", this.lane(caller, args.lane), async () => {
+          run("agent_send", this.lane(caller, args.lane), async (killed) => {
             const lane = this.lane(caller, args.lane);
             if (!lane) return fail(NO_LANE);
-            const target = this.ctx.db.resolveAddress(args.to).session;
-            const project = target ? projectOf(target) : null;
-            if (!target || !project || !caller.projects.includes(project)) return fail(NOT_ALLOWED);
+            const target = this.target(caller, lane, args.to);
+            if (!target) return fail(NOT_ALLOWED);
+            if (killed()) return fail(SWITCHED_OFF);
             // notify: [] as for parent_message: a remote send never opens a notice loop.
             const sent = await this.ctx.client().sendMessage({
               from_session_id: lane.session_id,
               to_session_id: target.session_id,
               kind: args.kind,
               body: args.message,
-              metadata: { remote_caller: caller.id },
+              metadata: { remote_caller: caller.id, untrusted: true },
               notify: [],
             });
             return text({ ok: true, msg_id: sent.message.msg_id, to: target.session_id, delivered: sent.delivered, detail: sent.detail });

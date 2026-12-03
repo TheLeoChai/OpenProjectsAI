@@ -1,5 +1,6 @@
-import path from "node:path";
 import { randomBytes } from "node:crypto";
+import { defaultKillSwitchPath, killSwitchActive } from "../remote/callers.js";
+import { normalizeRepoId, repoIdentityOf } from "../remote/repo.js";
 import type { SessionClient } from "../session-client.js";
 import type { ProviderChannels } from "../wake.js";
 import { antigravityRemote } from "./antigravity-remote.js";
@@ -25,7 +26,11 @@ export interface LaneSpec {
   cwd: string;
   /** Short words for the branch and the lane's name. */
   slug?: string;
-  /** The project name the remote allowlist is matched against. Defaults to the checkout's directory name. */
+  /**
+   * The repository the lane belongs to, as an identity the remote allowlist is matched against: its remote URL
+   * (`https://github.com/owner/repo`) or the checkout's full path. Never a directory name. Defaults to the
+   * identity of `cwd`'s `origin` remote, else its full path.
+   */
   project?: string;
   parentSessionId?: string;
   environmentId?: string;
@@ -97,12 +102,16 @@ export function buildLanePrompt(o: {
  * marked crashed if the launch failed. Without a client (no daemon) it only launches.
  */
 export async function startCloudLane(
-  deps: { client?: SessionClient; providers?: Record<string, CloudProvider> },
+  deps: { client?: SessionClient; providers?: Record<string, CloudProvider>; killed?: () => boolean },
   spec: LaneSpec,
 ): Promise<LaneResult> {
   const providers = deps.providers ?? cloudProviders();
   const provider = providers[spec.provider];
   const account = spec.account ?? "main";
+  // The kill switch stops new summons as well as callbacks: a summon spends money on someone's account.
+  if ((deps.killed ?? (() => killSwitchActive(defaultKillSwitchPath())))()) {
+    return { ok: false, provider: spec.provider, account, error: "remote access is switched off (remote.off exists): nothing is summoned while it does" };
+  }
   if (!provider) {
     return {
       ok: false,
@@ -120,7 +129,12 @@ export async function startCloudLane(
   const sessionId = `cloud-${agentId}`;
   const branch = spec.branch ?? `agent-hub/${agentId}-${slugify(spec.slug ?? spec.task)}`;
   const callback = spec.callback ?? (provider.callback === "mcp_over_tunnel" ? "mcp" : "relay");
-  const project = spec.project ?? path.basename(path.resolve(spec.cwd));
+  let project: string;
+  try {
+    project = spec.project ? normalizeRepoId(spec.project) : repoIdentityOf(spec.cwd);
+  } catch (e) {
+    return { ok: false, provider: spec.provider, account, error: e instanceof Error ? e.message : String(e) };
+  }
   const prompt = buildLanePrompt({ agentId, provider: spec.provider, account, branch, task: spec.task, callback });
 
   if (spec.dryRun) {
@@ -202,7 +216,10 @@ export function withCloudPush(loaded: ProviderChannels[], cloud: ProviderChannel
  * The providers' `cloud_push` rung for the delivery ladder: a message to a lane whose state is
  * `cloud` goes to the provider, or is declared unreachable with the provider's own reason.
  */
-export function cloudChannels(providers: Record<string, CloudProvider> = cloudProviders()): ProviderChannels[] {
+export function cloudChannels(
+  providers: Record<string, CloudProvider> = cloudProviders(),
+  killed: () => boolean = () => killSwitchActive(defaultKillSwitchPath()),
+): ProviderChannels[] {
   return Object.values(providers).map((p) => ({
     key: p.key,
     ops: {
@@ -212,6 +229,8 @@ export function cloudChannels(providers: Record<string, CloudProvider> = cloudPr
             mechanism: p.cloud_deliver.mechanism,
             verified: p.cloud_deliver.verified,
             run: async (req) => {
+              // Nothing is pushed to a cloud session while the kill switch is on; the message stays queued.
+              if (killed()) return { ok: false, detail: "remote access is switched off: nothing is pushed to cloud sessions" };
               const id = req.session.provider_session_id;
               if (!id) return { ok: false, detail: "the lane has no provider session id yet" };
               const op = p.cloud_deliver;
