@@ -21,9 +21,14 @@ Two different things can live in this file, and it is worth keeping them apart:
   `src/hub.ts`. The bootstrap may import nothing but `self-update.ts`, and the hub must never
   import `self-update.ts` at runtime — see the comment in `src/index.ts`.
 - **Tests** drive the built server over stdio and hit real vendor adapters, so they cost
-  tokens. Build first, then run each once:
-  `smoke`, `steer`, `busy`, `wake`, `debate`, `panel` (`node test/<name>.mjs`).
-  `panel` additionally needs Anthropic credentials.
+  tokens. Build first, then run each once (`node test/<name>.mjs`): `smoke`, `steer`,
+  `busy`, `wake`, `keepalive`, `models`, `update`, `debate`, `panel`, `nesting`. `panel`
+  additionally needs Anthropic credentials.
+  The token-free unit suites are `test/*.test.mjs` (bundled-adapters, claims, context,
+  cursor-lookup, definitions, fs-retry, message-file, migrate-runs, nesting, orphan-recovery,
+  registry, run, self-update, session-daemon, shutdown, structured, tools, update-bounds,
+  uplink, wait, wake, wake-lifecycle, wake-retry, win-cmd, worktree). `npm test` runs them
+  all through `test/run-tests.mjs`; pass file paths to run just some.
 - **Test harnesses must pass `env: process.env`** to `StdioClientTransport`. Its default
   forwards only a 12-variable allowlist, which starves the spawned adapters of their
   credentials and surfaces as an opaque `Internal error` at session start.
