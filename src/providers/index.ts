@@ -7,6 +7,7 @@ import { cursorDescriptor } from "./cursor.js";
 import {
   assertValidDescriptor,
   OP_NAMES,
+  untrusted,
   type AccountRef,
   type Op,
   type ProviderDescriptor,
@@ -40,13 +41,26 @@ export interface ResolvedProvider {
 /**
  * The descriptor for a provider entry. Order: a `capabilities` block on the entry; the shipped
  * descriptor of that name; Claude when the entry sets CLAUDE_CONFIG_DIR (another Claude
- * account); the generic ACP descriptor. Pure: ignores the feature switch.
+ * account); the generic ACP descriptor. A `capabilities` block is validated and every claim in
+ * it is demoted to `unverified`; an invalid one is logged and ignored. Ignores the feature switch.
  */
-export function resolveProvider(name: string, providers: Record<string, ProviderConfig>): ResolvedProvider {
+export function resolveProvider(
+  name: string,
+  providers: Record<string, ProviderConfig>,
+  log: (m: string) => void = console.error,
+): ResolvedProvider {
   const cfg = providers[name];
-  let descriptor: ProviderDescriptor;
+  let descriptor: ProviderDescriptor | undefined;
   if (cfg?.capabilities) {
-    descriptor = assertValidDescriptor({ ...cfg.capabilities, key: cfg.capabilities.key ?? name });
+    // A bad block in the user's config must not take the hub's status down: say so and ignore it.
+    try {
+      descriptor = untrusted(assertValidDescriptor({ ...cfg.capabilities, key: cfg.capabilities.key ?? name }));
+    } catch (e) {
+      log(`[agent-hub] ignoring the capabilities block of provider "${name}" in config.json: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if (descriptor) {
+    // from config
   } else if (DESCRIPTORS[name]) {
     descriptor = DESCRIPTORS[name];
   } else if (cfg?.env?.CLAUDE_CONFIG_DIR) {
@@ -70,6 +84,8 @@ export interface CapabilitySummary {
   provider: string;
   descriptor: string;
   label: string;
+  /** `config` when the descriptor came from config.json and so claims nothing as confirmed. */
+  origin?: "config";
   account?: AccountRef;
   accounts?: AccountRef[];
   ops: Record<string, Op>;
@@ -78,14 +94,19 @@ export interface CapabilitySummary {
 }
 
 /** A descriptor as plain JSON: accounts evaluated. */
-export function summarize(name: string, providers: Record<string, ProviderConfig>): CapabilitySummary {
-  const { descriptor, account } = resolveProvider(name, providers);
+export function summarize(
+  name: string,
+  providers: Record<string, ProviderConfig>,
+  log?: (m: string) => void,
+): CapabilitySummary {
+  const { descriptor, account } = resolveProvider(name, providers, log);
   const ops = Object.fromEntries(OP_NAMES.map((op) => [op, descriptor.ops[op]]));
   const accounts = descriptor.accounts?.(providers);
   return {
     provider: name,
     descriptor: descriptor.key,
     label: descriptor.label,
+    ...(descriptor.origin ? { origin: descriptor.origin } : {}),
     ...(account ? { account } : {}),
     ...(accounts && descriptor.key === name ? { accounts } : {}),
     ops,
@@ -98,7 +119,10 @@ export function summarize(name: string, providers: Record<string, ProviderConfig
  * What `agent_status` reports under `capabilities`, or undefined while the switch is off.
  * One entry per configured provider.
  */
-export function listCapabilities(config: Pick<HubConfig, "comms" | "providers">): CapabilitySummary[] | undefined {
+export function listCapabilities(
+  config: Pick<HubConfig, "comms" | "providers">,
+  log?: (m: string) => void,
+): CapabilitySummary[] | undefined {
   if (!providerCapabilitiesEnabled(config)) return undefined;
-  return Object.keys(config.providers).map((name) => summarize(name, config.providers));
+  return Object.keys(config.providers).map((name) => summarize(name, config.providers, log));
 }

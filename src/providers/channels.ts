@@ -67,10 +67,12 @@ function steerDecl(d: ProviderDescriptor, hubStarted: boolean): ChannelDecl {
  * session whose ACP adapter it holds (AgentRun.cancel, then a new prompt, agent-run.ts).
  */
 function interruptDecl(d: ProviderDescriptor, hubStarted: boolean): ChannelDecl {
-  if (!hubStarted || !d.ops.start_local.supported) {
+  const start = d.ops.start_local;
+  if (!hubStarted || !start.supported) {
     return { supported: false, fallback: "deliver", reason: "the hub can cancel a turn only on a session whose adapter it holds" };
   }
-  return { supported: true, mechanism: "ACP session/cancel, then session/prompt with the message", verified: "confirmed" };
+  // As sure as the provider's ACP start: a descriptor from config.json cannot make this confirmed.
+  return { supported: true, mechanism: "ACP session/cancel, then session/prompt with the message", verified: start.verified };
 }
 
 /**

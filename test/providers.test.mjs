@@ -213,7 +213,48 @@ test("an unknown ACP provider gets the generic descriptor and a descriptor in co
 
   const broken = JSON.parse(JSON.stringify(capabilities));
   delete broken.ops.stop;
-  assert.throws(() => resolveProvider("my-cli", { "my-cli": { command: "x", args: [], capabilities: broken } }), /ops\.stop: missing/);
+  // A broken block is logged and ignored, not thrown: the shipped or generic descriptor stands.
+  const logged = [];
+  const fell = resolveProvider("my-cli", { "my-cli": { command: "x", args: [], capabilities: broken } }, (m) => logged.push(m));
+  assert.equal(fell.descriptor.key, "acp");
+  assert.equal(fell.descriptor.origin, undefined);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /ignoring the capabilities block of provider "my-cli"[\s\S]*ops\.stop: missing/);
+  const codexBroken = resolveProvider("codex", { codex: { command: "x", args: [], capabilities: broken } }, () => {});
+  assert.equal(codexBroken.descriptor.key, "codex");
+  assert.deepEqual(
+    listCapabilities({ comms: true, providers: { "my-cli": { command: "x", args: [], capabilities: broken } } }, () => {}).map((c) => c.descriptor),
+    ["acp"],
+  );
+});
+
+test("claims in a config.json descriptor are never read as confirmed", () => {
+  const capabilities = JSON.parse(JSON.stringify({ ...DESCRIPTORS.codex, key: "mine", label: "Mine" }));
+  assert.ok(Object.values(capabilities.ops).some((o) => o.verified === "confirmed"), "the source claims confirmed");
+  capabilities.ops.stop = { supported: false, fallback: "none", reason: "r" }; // a negative is a claim too
+  const { descriptor } = resolveProvider("mine", { mine: { command: "x", args: [], capabilities } });
+  assert.equal(descriptor.origin, "config");
+  const seen = [];
+  const walk = (m, where) => {
+    seen.push(where);
+    assert.equal(m.verified, "unverified", where);
+    assert.ok(m.test, `${where} names a test`);
+    for (const [i, a] of (m.alternatives ?? []).entries()) walk(a, `${where}.alternatives[${i}]`);
+    if (m.steer) walk(m.steer, `${where}.steer`);
+  };
+  for (const [name, op] of Object.entries(descriptor.ops)) walk(op, name);
+  for (const [i, h] of descriptor.register.hooks.entries()) walk(h, `hooks[${i}]`);
+  assert.equal(descriptor.cloud.callbackVerified, "unverified");
+  walk(descriptor.cloud.deliver, "cloud.deliver");
+  // the source object is not changed, and the channel view cannot report it confirmed
+  assert.ok(Object.values(capabilities.ops).some((o) => o.verified === "confirmed"));
+  for (const hubStarted of [true, false]) {
+    for (const op of Object.values(channelView(descriptor, { hubStarted }).ops)) {
+      if (op.supported) assert.equal(op.verified, "unverified");
+    }
+  }
+  assert.equal(summarize("mine", { mine: { command: "x", args: [], capabilities } }).origin, "config");
+  assert.equal(summarize("codex", {}).origin, undefined);
 });
 
 test("capabilities are off by default and listCapabilities answers nothing then", () => {

@@ -121,6 +121,12 @@ export interface CloudDecl {
 }
 
 export interface ProviderDescriptor {
+  /**
+   * `config` for a descriptor that came from a `capabilities` block in config.json: the hub did
+   * not write it and cannot vouch for it, so every claim in it is `unverified`. Absent for the
+   * descriptors the hub ships.
+   */
+  origin?: "config";
   /** `claude`, `codex`, `antigravity`, `gemini`, `cursor`, `opencode`, `acp`. */
   key: string;
   label: string;
@@ -244,4 +250,30 @@ export function assertValidDescriptor(d: ProviderDescriptor): ProviderDescriptor
   const errs = validateDescriptor(d);
   if (errs.length) throw new Error(`invalid provider descriptor:\n  ${errs.join("\n  ")}`);
   return d;
+}
+
+const UNTRUSTED = "declared in config.json; the hub has not checked it";
+
+/**
+ * A descriptor from config.json with every claim demoted to `unverified`, so nothing the hub
+ * did not write is ever read as confirmed (the ladder and `agent_status` treat `confirmed` as
+ * evidence). Returns a copy; the config is not touched.
+ */
+export function untrusted(d: ProviderDescriptor): ProviderDescriptor {
+  const c: ProviderDescriptor = JSON.parse(JSON.stringify(d));
+  const mark = (m: { verified?: Verified; test?: string; supported?: boolean; alternatives?: Mechanism[]; steer?: SteerDecl }) => {
+    m.verified = "unverified";
+    m.test ??= UNTRUSTED;
+    for (const a of m.alternatives ?? []) mark(a);
+    if (m.steer) mark(m.steer);
+  };
+  for (const op of Object.values(c.ops ?? {})) mark(op);
+  for (const h of c.register?.hooks ?? []) mark(h);
+  if (c.cloud) {
+    c.cloud.callbackVerified = "unverified";
+    c.cloud.callbackTest ??= UNTRUSTED;
+    mark(c.cloud.deliver);
+  }
+  c.origin = "config";
+  return c;
 }

@@ -13,8 +13,12 @@ import { defineProvider, ok, type AccountRef, type ProviderDescriptor } from "./
  * is why the hook files are per `{configDir}`.
  */
 function normDir(dir: string): string {
-  const resolved = path.resolve(dir.replace(/^~(?=$|[\\/])/, os.homedir()));
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  // Same directory however it is written: separators and trailing slashes are folded on every
+  // OS (a config.json written on Windows is read on Linux in CI); case only where the file
+  // system ignores it.
+  const expanded = dir.replace(/^~(?=$|[\\/])/, os.homedir()).replace(/\\/g, "/");
+  const normal = path.posix.normalize(expanded).replace(/(?<=.)\/+$/, "");
+  return process.platform === "win32" ? normal.toLowerCase() : normal;
 }
 
 export function claudeAccounts(providers: Record<string, ProviderConfig>): AccountRef[] {
