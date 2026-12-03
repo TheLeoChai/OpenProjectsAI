@@ -1157,6 +1157,17 @@ export class SessionDb {
     return Number(r.changes) > 0;
   }
 
+  /**
+   * Remove a message nobody has seen: still queued and not held by a hook. Used for an interim notice that a final one
+   * replaces before it was shown, so the reader gets one notice per outcome. False when it was already handed out.
+   */
+  withdrawUnread(msgId: string): boolean {
+    const r = this.db
+      .prepare("DELETE FROM messages WHERE msg_id = ? AND delivery_status = 'queued' AND (lease_until IS NULL OR lease_until <= ?)")
+      .run(msgId, new Date().toISOString());
+    return Number(r.changes) > 0;
+  }
+
   /** No evidence came in time: the message is settled as failed ("delivery unconfirmed"). It is not sent again. */
   markUnconfirmed(msgId: string, detail: string): boolean {
     const r = this.db

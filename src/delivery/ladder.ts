@@ -823,13 +823,15 @@ export class DeliveryEngine {
     db.recordAttempt(m.msg_id, `${r.rung}: ${r.detail}`, next ? new Date(next).toISOString() : null);
     if (next) this.schedule(m.to_session_id, next - Date.now());
     if (r.unreachable || r.bounded || exhausted) {
+      // The time left, not the whole bound: a message tried first near its deadline must not promise a minute more.
+      const left = waitEndsAt !== null ? Math.max(1, Math.ceil((waitEndsAt - Date.now()) / 1000)) : 0;
       this.tell(
         db.getMessage(m.msg_id) ?? m,
         "failed",
         waitEndsAt !== null && r.bounded
-          ? `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It is tried again for up to ${Math.round((this.opts.unresumableMs ?? 60_000) / 1000)} s from when it was sent, then it is marked failed and you are told.`
+          ? `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It is tried again for up to ${left} s more; if it still cannot be delivered it is marked failed and you get one more notice.`
           : waitEndsAt !== null
-          ? `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It is held for up to ${Math.round((this.opts.unresumableMs ?? 60_000) / 1000)} s in case the agent comes back, then it is marked failed and you are told.`
+          ? `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It is held for up to ${left} s more in case the agent comes back; if it does not, it is marked failed and you get one more notice.`
           : `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It stays queued and is retried when the recipient changes state; nothing was dropped.`,
       );
     }
@@ -946,6 +948,10 @@ export class DeliveryEngine {
   /** The sender's last word about a message that will never be delivered. Sent whether or not it asked for notices, and once. */
   private tellFinalFailure(m: SessionMessage, text: string): void {
     if (m.metadata?.system === true || m.from_session_id === DAEMON_SENDER) return;
+    // An interim "not delivered yet" notice the sender has not read yet is out of date now: one outcome, one notice.
+    // One already shown (or being shown) was true when read, and it promised this final word, so it stays.
+    const interim = `notice:${m.msg_id}:failed`;
+    if (!this.inflight.has(interim)) this.opts.db.withdrawUnread(interim);
     this.opts.db.enqueueIdempotent({
       msg_id: `notice:${m.msg_id}:undeliverable`,
       from_session_id: DAEMON_SENDER,

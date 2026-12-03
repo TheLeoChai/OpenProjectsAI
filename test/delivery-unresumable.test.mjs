@@ -192,6 +192,7 @@ test("F1 a stopped worker is never resumed to deliver a notice; the notices wait
   await new Promise((r) => setTimeout(r, 400));
   assert.deepEqual(fake.calls.filter((x) => x.startsWith("resume:")), [], "no resume was run for a notice");
   for (const n of notices()) assert.equal(n.delivery_status, "queued", `${n.msg_id} stays queued`);
+  assert.equal(notices().length, 1, "one failed message, one notice");
   const final = notices().find((n) => n.msg_id.endsWith(":undeliverable"));
   assert.ok(final);
   assert.doesNotMatch(final.body, /agent_resume/, "a worker without agent_resume is not told to run it");
@@ -205,4 +206,39 @@ test("F1 a stopped worker is never resumed to deliver a notice; the notices wait
   await until(() => fake.calls.some((x) => x.startsWith("resume:")));
   assert.equal(fake.calls.filter((x) => x.startsWith("resume:")).length, 1);
   assert.ok(!fake.calls.some((x) => x.startsWith("resume:") && x.includes("notice:")), "the resume carried the real message");
+});
+
+test("F1-a a finally failed message leaves its sender one notice: the unread interim one is replaced by the final one", async (t) => {
+  const { d, c } = await start(t, { channels: [], unresumableMs: 400 });
+  const hub = await fakeHub(t);
+  await reg(c, "A"); // no channel: what it is told stays queued, unread
+  await reg(c, "w1", { cli_type: "acp-mystery", provider: "mystery", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL } });
+  await hub.kill();
+
+  const m1 = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "first", notify: ["failed"] });
+  const about = () => toSession(d, "A").filter((m) => m.msg_id.startsWith(`notice:${m1.message.msg_id}:`));
+  const interim = about().find((m) => m.msg_id.endsWith(":failed"));
+  assert.ok(interim, "inside the wait the sender is told it is not delivered yet");
+  assert.doesNotMatch(interim.body, /60 s/);
+  assert.match(interim.body, /up to 1 s more.*one more notice/);
+
+  await until(() => d.db.getMessage(m1.message.msg_id).delivery_status === "failed");
+  const left = about();
+  assert.deepEqual(left.map((m) => m.msg_id), [`notice:${m1.message.msg_id}:undeliverable`], "one notice, the final one");
+  assert.match(left[0].body, /FAILED/);
+});
+
+test("F1-a an interim notice the sender already read stays, and promised the final one", async (t) => {
+  const { d, c } = await start(t, { channels: [], unresumableMs: 1500 });
+  const hook = await webhook(t);
+  const hub = await fakeHub(t);
+  await reg(c, "A", { channel_type: "webhook", channel_endpoint: { url: hook.url } });
+  await reg(c, "w1", { cli_type: "acp-mystery", provider: "mystery", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL } });
+  await hub.kill();
+
+  const m1 = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "first", notify: ["failed"] });
+  await until(() => d.db.getMessage(`notice:${m1.message.msg_id}:failed`)?.delivery_status === "delivered");
+  assert.match(d.db.getMessage(`notice:${m1.message.msg_id}:failed`).body, /held for up to [12] s more in case the agent comes back; if it does not, it is marked failed and you get one more notice/);
+  await until(() => d.db.getMessage(`notice:${m1.message.msg_id}:undeliverable`)?.delivery_status === "delivered");
+  assert.equal(toSession(d, "A").filter((m) => m.msg_id.startsWith(`notice:${m1.message.msg_id}:`)).length, 2);
 });
