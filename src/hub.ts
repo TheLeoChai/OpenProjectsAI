@@ -17,6 +17,7 @@ import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } fr
 import type { RecoveryOutcome } from "./adapter-owners.js";
 import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from "./nesting.js";
 import type { AgentRun, TurnEndPayload } from "./agent-run.js";
+import { wallClockTimeout } from "./wall-clock.js";
 import type { TranscriptEvent, Turn } from "./types.js";
 import { structuredRequest } from "./structured.js";
 import { CONTEXT_LIMITS, describeContext, loadContext, renderContext, type LoadedContext } from "./context.js";
@@ -60,6 +61,16 @@ function fail(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
 
+/** Snake-cased `AgentRun.health()`: present only when the agent is stalled or has failed. */
+function healthFields(run: AgentRun) {
+  const h = run.health();
+  return {
+    ...(h.stalledSince ? { stalled_since: h.stalledSince, quiet_for_s: h.quietForS } : {}),
+    ...(h.lastError ? { last_error: h.lastError } : {}),
+    ...(h.adapterStderr ? { adapter_stderr: h.adapterStderr } : {}),
+  };
+}
+
 function summary(run: AgentRun) {
   const last = run.turns[run.turns.length - 1];
   // Only worth showing when it blocks new turns: one that is merely this agent's running turn is not news.
@@ -83,6 +94,7 @@ function summary(run: AgentRun) {
     created_at: run.createdAt,
     last_activity_at: run.lastActivityAt,
     error: run.error,
+    ...healthFields(run),
     pending_permissions: [...run.pendingPermissions.values()].map((p) => ({
       request_id: p.requestId,
       tool_call: p.toolCall,
@@ -125,6 +137,15 @@ function heartbeat(
       .catch(() => undefined);
   }, 10_000);
   return () => clearInterval(timer);
+}
+
+/** A progress line for a long wait; says so when the agent has gone quiet. */
+function runProgress(run: AgentRun): string {
+  const h = run.health();
+  return (
+    `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}` +
+    (h.quietForS !== undefined ? `, quiet for ${h.quietForS}s` : "")
+  );
 }
 
 /**
@@ -1044,6 +1065,7 @@ function waitResult(run: AgentRun, result: TurnEndPayload | null, includeThought
     tool_calls: last?.toolCalls ?? [],
     usage: last?.usage,
     error: last?.error ?? run.error,
+    ...healthFields(run),
     pending_permissions: [...run.pendingPermissions.values()].map((p) => ({
       request_id: p.requestId,
       options: p.options,
@@ -1090,7 +1112,7 @@ server.registerTool(
       } catch (e) {
         return fail(e instanceof Error ? e.message : String(e));
       }
-      const stop = heartbeat(extra as never, () => `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}`);
+      const stop = heartbeat(extra as never, () => runProgress(run));
       try {
         return json(waitResult(run, await run.wait(args.timeout_s * 1000), args.include_thoughts));
       } finally {
@@ -1110,7 +1132,10 @@ server.registerTool(
     }
 
     let done = 0;
-    const stop = heartbeat(extra as never, () => `${done}/${runs.length} done`);
+    const stop = heartbeat(
+      extra as never,
+      () => `${done}/${runs.length} done` + runs.filter((r) => r.stalledSince).map((r) => `; ${runProgress(r)}`).join(""),
+    );
     const timeoutMs = args.timeout_s * 1000;
     try {
       if (args.mode === "all") {
@@ -1126,16 +1151,17 @@ server.registerTool(
 
       type Finisher = { run: AgentRun; r: TurnEndPayload } | null;
       const abort = new AbortController();
-      let timer: NodeJS.Timeout | undefined;
+      let cancelDeadline: (() => void) | undefined;
       // A wait that times out must not win the race; only the shared deadline ends it empty.
       const finishers = runs.map((run) =>
         run.wait(timeoutMs, abort.signal).then((r) => (r ? { run, r } : new Promise<Finisher>(() => undefined))),
       );
+      // Wall clock, so a suspended machine cannot stretch the wait (see wallClockTimeout).
       const deadline = new Promise<Finisher>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
+        cancelDeadline = wallClockTimeout(timeoutMs, () => resolve(null));
       });
       const first = await Promise.race([...finishers, deadline]);
-      clearTimeout(timer);
+      cancelDeadline?.();
       abort.abort();
       if (first) done = 1;
       return json({

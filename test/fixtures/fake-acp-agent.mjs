@@ -8,7 +8,8 @@
 // `REPLIES:["a","b"]` (to the end of its line) scripts this and the following replies.
 // FAKE_ACP_EMBEDDED=1 advertises embedded-context support; resource blocks are echoed back
 // as `[resource <uri> <chars>]`. `FAIL:` records the prompt, then answers with a JSON-RPC
-// error — a provider failure that leaves unclear whether the turn happened.
+// error — a provider failure that leaves unclear whether the turn happened. `AUTHFAIL:` answers
+// with the `authRequired` error (-32000) instead, and `STDERR:` writes an API error to stderr.
 // Every prompt received is appended to `<FAKE_ACP_STATE>.prompts`, one JSON line each: append
 // survives several adapters sharing the state file, which their read-modify-write does not.
 //
@@ -227,6 +228,8 @@ rl?.on("line", async (line) => {
         .map((p) => (p.type === "resource" ? `[resource ${p.resource.uri} ${p.resource.text.length}]` : p.text))
         .join("");
       fs.appendFileSync(`${stateFile}.prompts`, JSON.stringify({ sessionId: params.sessionId, text }) + "\n");
+      // A provider retrying a failing API call: it writes to stderr and says nothing else.
+      if (text.includes("STDERR:")) process.stderr.write("api_error: getaddrinfo ENOTFOUND api.anthropic.com\n");
       const permissions = await askPermissions(params.sessionId, text);
       const sleep = Number(/SLEEP:(\d+)/.exec(text)?.[1] ?? 0);
       if (sleep) await new Promise((r) => setTimeout(r, sleep));
@@ -235,6 +238,10 @@ rl?.on("line", async (line) => {
       state = load();
       const s = state.sessions[params.sessionId];
       s.history.push(text);
+      if (text.includes("AUTHFAIL:")) {
+        save(state);
+        return send({ id, error: { code: -32000, message: "Authentication required: OAuth access token has been revoked." } });
+      }
       if (text.includes("FAIL:")) {
         save(state);
         return send({ id, error: { code: -32603, message: "fake provider failure" } });

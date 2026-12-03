@@ -37,6 +37,7 @@ import {
   type ToolsEnforcement,
 } from "./tool-kinds.js";
 import { TurnRefused, type TurnExpectation, type TurnGate } from "./claims.js";
+import { wallClockTimeout } from "./wall-clock.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -51,6 +52,19 @@ function buildEnv(cfg: ProviderConfig): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(cfg.env ?? {}) };
   for (const key of cfg.unsetEnv ?? []) delete env[key];
   return env;
+}
+
+/** The JSON-RPC code ACP gives `authRequired`: credentials missing, expired or revoked. */
+const AUTH_REQUIRED_CODE = -32000;
+
+/** A running turn with no adapter output for this long is reported as stalled. */
+const DEFAULT_STALL_AFTER_MS = 120_000;
+
+/** The last thing that went wrong with an agent, kept after the state moves on. */
+export interface LastError {
+  kind: "auth_required" | "turn_failed" | "adapter_failed";
+  message: string;
+  at: string;
 }
 
 function deferred<T>() {
@@ -91,6 +105,8 @@ export interface StartOptions {
   stopTimeoutMs?: number;
   /** Records this adapter's pid so a hard-killed hub's orphans can be found (example-210). */
   owners?: AdapterOwners;
+  /** See HubConfig.stallAfterMs. */
+  stallAfterMs?: number;
 }
 
 export interface SessionConfigOptionInfo {
@@ -139,6 +155,8 @@ export class AgentRun {
 
   state: AgentState = "starting";
   error?: string;
+  /** Set when a turn or the adapter fails; survives a later turn that succeeds. */
+  lastError?: LastError;
   lastActivityAt = this.createdAt;
 
   events: TranscriptEvent[] = [];
@@ -163,11 +181,15 @@ export class AgentRun {
   private activeTurn: Turn | null = null;
   private priorTurns: number;
   private readonly stopTimeoutMs: number;
+  private readonly stallAfterMs: number;
+  /** The newest adapter stderr, kept to explain a run that went quiet. */
+  private stderrTail = "";
 
   constructor(opts: StartOptions) {
     this.id = opts.id ?? randomUUID();
     this.priorTurns = opts.priorTurns ?? 0;
     this.stopTimeoutMs = opts.stopTimeoutMs ?? 500;
+    this.stallAfterMs = opts.stallAfterMs ?? DEFAULT_STALL_AFTER_MS;
     this.provider = opts.provider;
     this.cwd = opts.cwd;
     this.model = opts.model;
@@ -207,16 +229,15 @@ export class AgentRun {
     // uses to end this process if this one is killed outright (example-210).
     this.owners?.record(this.id, proc.pid, [invocation.command, ...invocation.args].join(" "));
 
-    let stderrTail = "";
     proc.stderr?.on("data", (d: Buffer) => {
-      stderrTail = (stderrTail + d.toString()).slice(-4000);
+      this.stderrTail = (this.stderrTail + d.toString()).slice(-4000);
     });
     proc.on("error", (e) => this.fail(`adapter process error: ${e.message}`));
     proc.on("exit", (code, signal) => {
       const exitedAt = new Date();
       if (this.state !== "stopped") {
         this.fail(
-          `adapter process exited (code=${code} signal=${signal}). stderr tail: ${stderrTail.slice(-800)}`,
+          `adapter process exited (code=${code} signal=${signal}). stderr tail: ${this.stderrTail.slice(-800)}`,
         );
         // It exited on its own, so nothing ran to take its children with it: on Windows
         // taskkill can no longer link them to a dead parent (example-211).
@@ -480,6 +501,7 @@ export class AgentRun {
     if (this.state === "stopped" || this.state === "failed") return;
     this.state = "failed";
     this.error = message;
+    this.lastError = { kind: "adapter_failed", message, at: new Date().toISOString() };
     this.push("error", message);
     const t = this.activeTurn;
     if (t) {
@@ -555,8 +577,18 @@ export class AgentRun {
         turn.usage = res?.usage;
       })
       .catch((e: unknown) => {
-        turn.error = e instanceof Error ? e.message : String(e);
+        const detail = e instanceof Error ? e.message : String(e);
+        const authFailed = (e as { code?: unknown } | null)?.code === AUTH_REQUIRED_CODE;
+        turn.error = authFailed
+          ? `provider "${this.provider}" rejected its credentials (${detail}). Sign in to it again, ` +
+            `then dispatch or resume the agent.`
+          : detail;
         turn.stopReason = "failed";
+        this.lastError = {
+          kind: authFailed ? "auth_required" : "turn_failed",
+          message: turn.error,
+          at: new Date().toISOString(),
+        };
       })
       .finally(() => {
         turn.endedAt = new Date().toISOString();
@@ -717,21 +749,47 @@ export class AgentRun {
     }
     return new Promise((resolve) => {
       const giveUp = () => {
-        clearTimeout(timer);
+        cancelTimer();
         signal?.removeEventListener("abort", giveUp);
         this.waiters = this.waiters.filter((w) => w !== waiter);
         resolve(null);
       };
       const waiter = (r: TurnEndPayload | null) => {
-        clearTimeout(timer);
+        cancelTimer();
         signal?.removeEventListener("abort", giveUp);
         resolve(r);
       };
-      const timer = setTimeout(giveUp, timeoutMs);
+      // Wall clock, not setTimeout: a suspended machine must not stretch the timeout.
+      const cancelTimer = wallClockTimeout(timeoutMs, giveUp);
       // Lets a wait on several agents drop the losers' waiters once one has answered.
       signal?.addEventListener("abort", giveUp);
       this.waiters.push(waiter);
     });
+  }
+
+  /**
+   * When a running turn went quiet, if it has been quiet longer than `stallAfterMs`. The
+   * adapter says nothing while it retries a failing API call (Claude's api_retry reaches
+   * clients only if they speak the JetBrains AIR extension), so silence is the only
+   * signal the hub has. It is a hint, not a verdict: a long tool call is silent too.
+   */
+  get stalledSince(): string | undefined {
+    if (this.state !== "running") return undefined;
+    return Date.now() - Date.parse(this.lastActivityAt) > this.stallAfterMs ? this.lastActivityAt : undefined;
+  }
+
+  /** What an orchestrator needs to tell a slow agent from a stuck or failing one. */
+  health(): { stalledSince?: string; quietForS?: number; lastError?: LastError; adapterStderr?: string } {
+    const stalledSince = this.stalledSince;
+    const stderr = this.stderrTail.trim();
+    return {
+      ...(stalledSince
+        ? { stalledSince, quietForS: Math.round((Date.now() - Date.parse(stalledSince)) / 1000) }
+        : {}),
+      ...(this.lastError ? { lastError: this.lastError } : {}),
+      // Only when something is wrong; otherwise a chatty adapter would bloat every status.
+      ...(stderr && (stalledSince || this.lastError) ? { adapterStderr: stderr.slice(-600) } : {}),
+    };
   }
 
   /** Whether wait() would return at once, because no turn is in flight. */
