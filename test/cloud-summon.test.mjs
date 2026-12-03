@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
@@ -95,7 +96,73 @@ test("Claude: a folder the account's state file does not list as trusted fails a
   assert.doesNotMatch(claudeTrustCommand("main", claudeAccountDirs().main, process.cwd()), /CLAUDE_CONFIG_DIR/, "the default account's command is plain");
 });
 
-test("Claude: the trust check reads the account's state file, exact folder only, and never writes it", () => {
+/** A folder as Claude writes it as a `projects` key: forward slashes on Windows, case kept. */
+const claudeKey = (p) => (process.platform === "win32" ? path.resolve(p).replace(/\\/g, "/") : path.resolve(p));
+
+/** A git repository with one commit at `dir`, and a linked worktree of it at `wt` when given. */
+function gitRepo(dir, wt) {
+  const git = (cwd, ...args) => {
+    const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
+  };
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, "init", "-q");
+  fs.writeFileSync(path.join(dir, "a.txt"), "x");
+  git(dir, "add", ".");
+  git(dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init");
+  if (wt) git(dir, "worktree", "add", "-q", wt);
+}
+
+test("Claude: the trust check follows Claude's own rule: exact folder, a folder above it up to the checkout root, or a worktree's main checkout", () => {
+  // Each case was first run against the real CLI (Claude Code 2.1.336) with a throwaway CLAUDE_CONFIG_DIR, and the
+  // expected answer here is whether that CLI showed its trust dialog.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trust-rule-"));
+  try {
+    const file = path.join(dir, ".claude.json");
+    const write = (...folders) => fs.writeFileSync(file, JSON.stringify({ projects: Object.fromEntries(folders.map((f) => [claudeKey(f), { hasTrustDialogAccepted: true }])) }));
+    const w = path.join(dir, "w");
+    const plainSub = path.join(w, "plain", "sub");
+    fs.mkdirSync(plainSub, { recursive: true });
+    const repo = path.join(w, "repo");
+    const wt = path.join(w, "wt");
+    gitRepo(repo, wt);
+    fs.mkdirSync(path.join(repo, "src"));
+    fs.mkdirSync(path.join(wt, "deep"));
+    const sibA = path.join(w, "sibA");
+    const sibB = path.join(w, "sibB");
+    fs.mkdirSync(sibA);
+    fs.mkdirSync(sibB);
+
+    write(sibA);
+    assert.equal(claudeFolderTrust(file, sibA), "trusted", "exact folder");
+    assert.equal(claudeFolderTrust(file, sibB), "untrusted", "a sibling of a trusted folder stays untrusted");
+    assert.equal(claudeFolderTrust(file, sibA.replace(/\\/g, "/") + "/"), "trusted", "the folder given with forward slashes and a trailing slash is the same folder");
+
+    write(w);
+    assert.equal(claudeFolderTrust(file, plainSub), "trusted", "a trusted ancestor covers a folder that is not in a git checkout");
+    assert.equal(claudeFolderTrust(file, repo), "untrusted", "a trusted folder above a repository does not cover the repository");
+    assert.equal(claudeFolderTrust(file, wt), "untrusted", "nor a worktree below it");
+
+    write(repo);
+    assert.equal(claudeFolderTrust(file, path.join(repo, "src")), "trusted", "the repository root covers its subfolders");
+    assert.equal(claudeFolderTrust(file, wt), "trusted", "a worktree counts as trusted when its main checkout root is trusted");
+    assert.equal(claudeFolderTrust(file, path.join(wt, "deep")), "trusted", "and so does a folder inside the worktree");
+
+    write(wt);
+    assert.equal(claudeFolderTrust(file, repo), "untrusted", "trusting a worktree does not trust its main checkout");
+
+    if (process.platform === "win32") {
+      // Claude keys on the working directory string with forward slashes and compares case-sensitively.
+      fs.writeFileSync(file, JSON.stringify({ projects: { [claudeKey(sibA).toUpperCase()]: { hasTrustDialogAccepted: true }, [path.resolve(sibB)]: { hasTrustDialogAccepted: true } } }));
+      assert.equal(claudeFolderTrust(file, sibA), "untrusted", "a key that differs only in case does not count, as in Claude");
+      assert.equal(claudeFolderTrust(file, sibB), "untrusted", "a key written with backslashes does not count, as in Claude");
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("Claude: the trust check reads the account's state file and never writes it", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trust-"));
   try {
     const file = path.join(dir, ".claude.json");
@@ -103,7 +170,7 @@ test("Claude: the trust check reads the account's state file, exact folder only,
     fs.writeFileSync(file, JSON.stringify({ projects: { [trustedDir.replace(/\\/g, "/")]: { hasTrustDialogAccepted: true }, [path.join(dir, "declined").replace(/\\/g, "/")]: { hasTrustDialogAccepted: false } } }));
     const before = fs.readFileSync(file, "utf8");
     assert.equal(claudeFolderTrust(file, trustedDir), "trusted");
-    assert.equal(claudeFolderTrust(file, path.join(trustedDir, "sub")), "untrusted", "a trusted parent does not make a subfolder trusted");
+    assert.equal(claudeFolderTrust(file, path.join(trustedDir, "sub")), "trusted", "a trusted parent covers a subfolder outside any git checkout");
     assert.equal(claudeFolderTrust(file, path.join(dir, "declined")), "untrusted");
     assert.equal(claudeFolderTrust(file, path.join(dir, "never-seen")), "untrusted");
     assert.equal(claudeFolderTrust(path.join(dir, "missing.json"), trustedDir), "unknown", "an unreadable file is unknown, not untrusted");

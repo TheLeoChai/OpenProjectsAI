@@ -111,15 +111,61 @@ export function claudeStateFile(configDir: string): string {
   return same ? path.join(home(), ".claude.json") : path.join(configDir, ".claude.json");
 }
 
+/**
+ * A folder the way Claude writes it as a `projects` key: resolved, forward slashes on Windows, no trailing separator.
+ * Case is kept as given, because Claude keys on the working directory string it was started with and compares keys
+ * case-sensitively (checked live with Claude Code 2.1.336 on Windows: a key differing only in case, or written with
+ * backslashes, does not count). The hub starts Claude with the same `cwd` string it checks here.
+ */
 const folderKey = (p: string) => {
-  const k = path.resolve(p).replace(/\\/g, "/").replace(/\/+$/, "");
-  return process.platform === "win32" ? k.toLowerCase() : k;
+  const k = path.resolve(p);
+  return process.platform === "win32" ? k.replace(/\\/g, "/") : k;
 };
 
 /**
- * Whether Claude has been told to trust `cwd`, read (never written) from the account's state file. Trust belongs to
- * the exact folder: a trusted parent does not make a subfolder trusted (seen on a real machine). `unknown` means the
- * file could not be read, and the caller should just try and read the screen instead.
+ * The git checkout `dir` belongs to, found as Claude finds it: the nearest folder upward holding a `.git` entry
+ * (a folder, or the file a worktree or submodule has). `main` is the main checkout's root for a linked worktree
+ * (from the worktree's `commondir`), otherwise the checkout itself. Null outside a repository.
+ */
+function gitCheckout(dir: string): { top: string; main: string } | null {
+  for (let d = path.resolve(dir); ; ) {
+    const dotGit = path.join(d, ".git");
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(dotGit);
+    } catch {
+      st = undefined;
+    }
+    if (st?.isDirectory()) return { top: d, main: d };
+    if (st?.isFile()) {
+      let main = d;
+      try {
+        const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, "utf8"))?.[1];
+        if (gitdir) {
+          const gd = path.resolve(d, gitdir);
+          const common = path.resolve(gd, fs.readFileSync(path.join(gd, "commondir"), "utf8").trim());
+          if (path.basename(common) === ".git") main = path.dirname(common);
+        }
+      } catch {
+        // No commondir (a submodule) or an unreadable link: the checkout is its own root.
+      }
+      return { top: d, main };
+    }
+    const up = path.dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+}
+
+/**
+ * Whether Claude has been told to trust `cwd`, read (never written) from the account's state file. This follows
+ * Claude Code's own rule (its startup check, confirmed live with sandbox profiles on Claude Code 2.1.336): the folder
+ * counts as trusted when a trusted record exists for
+ *  - the folder itself, or any folder above it, but inside a git checkout the search stops at that checkout's root,
+ *    so a trusted folder above a repository does not cover the repository; or
+ *  - the main checkout's root, when the folder is in a repository or in one of its linked worktrees.
+ * A sibling folder never counts. `unknown` means the file could not be read, and the caller should just try and read
+ * the screen instead.
  */
 export function claudeFolderTrust(stateFile: string, cwd: string): "trusted" | "untrusted" | "unknown" {
   let projects: Record<string, { hasTrustDialogAccepted?: boolean }> | undefined;
@@ -128,9 +174,16 @@ export function claudeFolderTrust(stateFile: string, cwd: string): "trusted" | "
   } catch {
     return "unknown";
   }
-  const want = folderKey(cwd);
-  for (const [key, value] of Object.entries(projects ?? {})) {
-    if (folderKey(key) === want && value?.hasTrustDialogAccepted === true) return "trusted";
+  const trusted = (folder: string) => Object.hasOwn(projects ?? {}, folderKey(folder)) && projects?.[folderKey(folder)]?.hasTrustDialogAccepted === true;
+  const start = path.resolve(cwd);
+  const repo = gitCheckout(start);
+  if (repo && trusted(repo.main)) return "trusted";
+  for (let d = start; ; ) {
+    if (trusted(d)) return "trusted";
+    if (repo && d === repo.top) break;
+    const up = path.dirname(d);
+    if (up === d) break;
+    d = up;
   }
   return "untrusted";
 }
@@ -146,7 +199,7 @@ export function claudeTrustCommand(account: string, configDir: string, cwd: stri
 
 function trustMessage(account: string, configDir: string, cwd: string): string {
   return (
-    `Claude account "${account}" does not trust ${cwd}. Trust is a one-time decision that only you make, and it is per folder (a trusted parent does not count). ` +
+    `Claude account "${account}" does not trust ${cwd}. Trust is a one-time decision that only you make. A trusted parent folder counts only up to the root of a git checkout, and a worktree counts as trusted when its main checkout is. ` +
     `Run this once, choose "Yes, I trust this folder", then exit with /exit: ${claudeTrustCommand(account, configDir, cwd)}. ` +
     "Then summon again. The hub never answers that dialog for you."
   );
