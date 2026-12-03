@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createHmac } from "node:crypto";
@@ -310,24 +311,47 @@ test("a malformed remote_callers list does not stop a daemon with remote access 
   assert.equal(remoteEnabled(path.join(dir, "junk.json"), {}), false);
   assert.equal(remoteEnabled(cfg(true), { AGENT_HUB_REMOTE: "0" }), false);
 
-  const run = (configPath, ms) =>
-    new Promise((resolve) => {
-      const child = spawn(process.execPath, [path.join(here, "..", "dist", "daemon-entry.js")], {
-        env: { ...process.env, AGENT_HUB_CONFIG: configPath, AGENT_HUB_REMOTE: "", AGENT_HUB_DAEMON_PORT: "0", AGENT_HUB_SESSIONS_DB: path.join(dir, `s-${ms}.db`), AGENT_HUB_DAEMON_TOKEN_FILE: path.join(dir, "tok"), AGENT_HUB_STATE_DIR: dir, AGENT_HUB_COMMS: "0" },
-        stdio: "ignore",
-        windowsHide: true,
+  // Wait on events, not a fixed window (a fixed 4 s for the exit failed under load: a cold node start alone can take
+  // that long). Each run ends at the first of: the daemon exits, or it accepts a connection on its port (it got past
+  // the remote check and started). The deadline only bounds a hang; it decides nothing.
+  const freePort = () =>
+    new Promise((resolve, reject) => {
+      const s = net.createServer().once("error", reject);
+      s.listen(0, "127.0.0.1", () => {
+        const { port } = s.address();
+        s.close(() => resolve(port));
       });
-      let exited = null;
-      child.on("exit", (code) => (exited = code ?? -1));
-      setTimeout(() => {
-        const alive = exited === null;
-        child.kill();
-        resolve({ alive, exited });
-      }, ms);
     });
-  const off = await run(cfg(false), 2500);
-  assert.equal(off.alive, true, `a daemon with remote off must keep running (exited ${off.exited})`);
-  const on = await run(cfg(true), 4000);
+  const accepts = (port) =>
+    new Promise((resolve) => {
+      const sock = net.connect({ port, host: "127.0.0.1" });
+      sock.once("connect", () => (sock.destroy(), resolve(true)));
+      sock.once("error", () => resolve(false));
+    });
+  const run = async (configPath, name) => {
+    const port = await freePort();
+    const child = spawn(process.execPath, [path.join(here, "..", "dist", "daemon-entry.js")], {
+      env: { ...process.env, AGENT_HUB_CONFIG: configPath, AGENT_HUB_REMOTE: "", AGENT_HUB_DAEMON_PORT: String(port), AGENT_HUB_SESSIONS_DB: path.join(dir, `s-${name}.db`), AGENT_HUB_DAEMON_TOKEN_FILE: path.join(dir, "tok"), AGENT_HUB_STATE_DIR: dir, AGENT_HUB_COMMS: "0" },
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    let exited = null;
+    const gone = new Promise((res) => child.once("exit", (code) => res((exited = code ?? -1))));
+    try {
+      for (const end = Date.now() + 60_000; exited === null; ) {
+        if (await accepts(port)) break;
+        assert.ok(Date.now() < end, `the daemon (${name}) neither exited nor listened within 60 s`);
+        await Promise.race([gone, new Promise((res) => setTimeout(res, 50))]);
+      }
+      return { alive: exited === null, exited };
+    } finally {
+      if (exited === null) child.kill();
+      await gone;
+    }
+  };
+  const off = await run(cfg(false), "off");
+  assert.equal(off.alive, true, `a daemon with remote off must start and keep running (exited ${off.exited})`);
+  const on = await run(cfg(true), "on");
   assert.equal(on.alive, false, "with remote on, a malformed callers list stops the daemon rather than starting half-configured");
   assert.notEqual(on.exited, 0);
 });

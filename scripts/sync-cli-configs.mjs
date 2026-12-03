@@ -36,23 +36,74 @@ function timestamp() {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
-function backupAndWrite(file, content, apply) {
-  let backup = null;
-  if (apply) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    if (fs.existsSync(file) && fs.statSync(file).size > 0) {
-      // Unique even when one run writes the same file twice in a millisecond (config.toml takes the MCP entry, the
-      // notify line and the compaction limit in turn): a reused name would lose the backup --undo restores from.
-      const stem = `${file}.bak-${timestamp()}`;
-      backup = stem;
-      for (let n = 1; fs.existsSync(backup); n++) backup = `${stem}-${n}`;
-      fs.copyFileSync(file, backup);
-    }
-    const tmp = `${file}.${process.pid}.tmp`;
+/** Copy an existing, non-empty file to a fresh `<file>.bak-<ts>` and return its path, else null. */
+function takeBackup(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (!(fs.existsSync(file) && fs.statSync(file).size > 0)) return null;
+  // Unique even when one run writes the same file twice in a millisecond (config.toml takes the MCP entry, the
+  // notify line and the compaction limit in turn): a reused name would lose the backup --undo restores from.
+  const stem = `${file}.bak-${timestamp()}`;
+  let backup = stem;
+  for (let n = 1; fs.existsSync(backup); n++) backup = `${stem}-${n}`;
+  fs.copyFileSync(file, backup);
+  return backup;
+}
+
+/** Write through `<file>.<pid>.tmp` and a rename; a failed write or rename removes the temp file before it throws. */
+export function atomicWrite(file, content) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
     fs.writeFileSync(tmp, content, "utf8");
     fs.renameSync(tmp, file);
+  } catch (e) {
+    try {
+      if (fs.statSync(tmp).isFile()) fs.rmSync(tmp);
+    } catch {
+      // Gone already, or not ours to remove (a directory); --undo also removes a temp file left next to a file it restores.
+    }
+    throw e;
   }
-  return backup;
+}
+
+/** The temp files a write of `file` can leave (`<file>.<pid>.tmp`) when its process dies between write and rename. */
+function leftoverTempFiles(file) {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  if (!fs.existsSync(dir)) return [];
+  const pattern = new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.\\d+\\.tmp$`);
+  return fs
+    .readdirSync(dir)
+    .filter((n) => pattern.test(n))
+    .map((n) => path.join(dir, n))
+    .filter((p) => fs.statSync(p).isFile());
+}
+
+const BOM = "﻿";
+
+/** A text file without its UTF-8 byte-order mark, which JSON.parse refuses. */
+function readText(file) {
+  const text = fs.readFileSync(file, "utf8");
+  return text.startsWith(BOM) ? text.slice(1) : text;
+}
+
+/**
+ * `content` in the shape of the file it replaces: CRLF line endings when the file had them, and its byte-order mark
+ * when it had one. The JSON is rebuilt with LF; without this a CRLF file was rewritten as LF while the dry run diff,
+ * which compares lines, showed only the added lines.
+ */
+export function inShapeOf(before, content) {
+  let out = content;
+  if (/\r\n/.test(before) && !/(^|[^\r])\n/.test(before)) out = out.replace(/\r?\n/g, "\r\n");
+  if (before.startsWith(BOM) && !out.startsWith(BOM)) out = BOM + out;
+  return out;
+}
+
+/**
+ * Codex's home: `$CODEX_HOME` when it is set and this run is for the real home, else `<home>/.codex`. One resolver for
+ * the MCP entry, the hooks and the compaction limit, so they all land in the config Codex reads.
+ */
+export function codexHomeFor(home) {
+  return process.env.CODEX_HOME && path.resolve(home) === path.resolve(os.homedir()) ? process.env.CODEX_HOME : path.join(home, ".codex");
 }
 
 /**
@@ -138,14 +189,14 @@ export function withCodexCompaction(text, limit) {
 /** Parse a JSON config, naming the file when it is malformed (a bare SyntaxError does not say which). */
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
+    return JSON.parse(readText(file));
   } catch (e) {
     throw new Error(`${file}: not valid JSON, nothing was changed (${e instanceof Error ? e.message : String(e)})`);
   }
 }
 
 function readJsonOrEmpty(file) {
-  return fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? readJson(file) : {};
+  return fs.existsSync(file) && readText(file).trim() ? readJson(file) : {};
 }
 
 const hookMarker = /hooks[\\/](codex|antigravity)[\\/](hook|stop)\.mjs/;
@@ -389,18 +440,22 @@ export function syncCliConfigs({
     fs.writeFileSync(manifest, JSON.stringify({ createdAt: new Date().toISOString(), status, files: journal }, null, 2) + "\n", "utf8");
   };
   let lastDiff = null;
-  const write = (file, content) => {
+  const write = (file, rebuilt) => {
     const existed = fs.existsSync(file);
     const before = existed ? fs.readFileSync(file, "utf8") : "";
+    const content = inShapeOf(before, rebuilt);
     if (!apply) {
       lastDiff = { file, lines: lineDiff(before, content) };
       return null;
     }
-    const backup = backupAndWrite(file, content, true);
+    const backup = takeBackup(file);
+    // Journaled before the write, so a write that fails (or a run killed between the temp file and the rename) is
+    // still in the manifest, and --undo restores it from the backup and removes any temp file it left.
     if (!journal.some((j) => j.file === file)) {
       journal.push({ file, backup, existed, emptyBefore: existed && !before.length });
       recordManifest("partial");
     }
+    atomicWrite(file, content);
     return backup;
   };
   const push = (r) => {
@@ -438,7 +493,7 @@ export function syncCliConfigs({
       if (!(claudeHooks && uninstall)) {
         try {
           if (fs.existsSync(file)) {
-            const data = JSON.parse(fs.readFileSync(file, "utf8"));
+            const data = JSON.parse(readText(file));
             data.mcpServers = data.mcpServers ?? {};
             const prev = data.mcpServers["agent-hub"] ?? {};
             const next = {
@@ -491,9 +546,9 @@ export function syncCliConfigs({
     }
   }
 
-  // 3. OpenAI Codex CLI & Desktop (~/.codex/config.toml)
+  // 3. OpenAI Codex CLI & Desktop (~/.codex/config.toml, or $CODEX_HOME/config.toml: codexHomeFor)
   {
-    const file = path.join(home, ".codex", "config.toml");
+    const file = path.join(codexHomeFor(home), "config.toml");
     if (fs.existsSync(file)) {
       const raw = fs.readFileSync(file, "utf8");
       const hasEnvBlock = /\[mcp_servers\.agent-hub\.env\]/.test(raw);
@@ -556,7 +611,7 @@ export function syncCliConfigs({
 
   // 4b. Codex and Antigravity hooks for the communication contract (only with `hooks: true`).
   if (hooks) {
-    const codexHome = process.env.CODEX_HOME && home === os.homedir() ? process.env.CODEX_HOME : path.join(home, ".codex");
+    const codexHome = codexHomeFor(home);
     if (fs.existsSync(codexHome)) {
       const cfg = path.join(codexHome, "config.toml");
       const raw = fs.existsSync(cfg) ? fs.readFileSync(cfg, "utf8") : "";
@@ -615,7 +670,7 @@ export function syncCliConfigs({
       }
     }
 
-    const codexHome = process.env.CODEX_HOME && home === os.homedir() ? process.env.CODEX_HOME : path.join(home, ".codex");
+    const codexHome = codexHomeFor(home);
     const cfg = path.join(codexHome, "config.toml");
     if (!fs.existsSync(codexHome)) {
       push({ target: "codex-compaction", file: cfg, status: "not_installed" });
@@ -723,21 +778,23 @@ export function undoLastRun({ home = os.homedir(), apply = false } = {}) {
       continue;
     }
     const restored = backup ? fs.readFileSync(backup, "utf8") : existed && emptyBefore ? "" : null;
+    // Temp files a failed or killed write of this file left behind (`<file>.<pid>.tmp`); they go with the undo.
+    const temps = leftoverTempFiles(file);
+    const tempNote = temps.length ? { tempFiles: temps } : {};
     if (!apply) {
-      results.push({ target: "undo", file, status: restored === null ? "would_delete" : "would_restore", restoredFrom: backup ?? null, diff: lineDiff(current ?? "", restored ?? "") });
+      results.push({ target: "undo", file, status: restored === null ? "would_delete" : "would_restore", restoredFrom: backup ?? null, diff: lineDiff(current ?? "", restored ?? ""), ...tempNote });
       continue;
     }
     const saved = current !== null && current.length ? `${file}.bak-${timestamp()}` : null;
     if (saved) fs.copyFileSync(file, saved);
     if (restored === null) {
       if (current !== null) fs.rmSync(file);
-      results.push({ target: "undo", file, status: "deleted", backup: saved });
+      results.push({ target: "undo", file, status: "deleted", backup: saved, ...tempNote });
     } else {
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, restored, "utf8");
-      fs.renameSync(tmp, file);
-      results.push({ target: "undo", file, status: "restored", restoredFrom: backup ?? null, backup: saved });
+      atomicWrite(file, restored);
+      results.push({ target: "undo", file, status: "restored", restoredFrom: backup ?? null, backup: saved, ...tempNote });
     }
+    for (const t of temps) fs.rmSync(t, { force: true });
   }
   if (apply && !results.some((r) => r.status === "backup_missing")) fs.renameSync(manifest, `${manifest}.undone`);
   results.push({ target: "undo-manifest", file: manifest, status: apply ? "used" : "would_use" });

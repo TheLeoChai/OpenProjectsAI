@@ -350,6 +350,9 @@ test("F6: an AGENT_HUB_AGY_BIN that is a plain .cmd is refused as 'could not che
   assert.equal(out.ok, false);
   assert.notEqual(out.ambiguous, true);
   assert.match(out.detail, /^could not check the agy sign-in \(.*\.cmd or \.bat file.*\); nothing was started$/s);
+  // Audit round 8 F2: the same binary is refused the same way every time, so the message fails once instead of 6 tries.
+  assert.equal(out.permanent, true);
+  assert.equal(auth.refused, true);
 
   const { daemon, client } = await startDaemon(t, [createAntigravityChannels(opts)], { unresumableMs: 60_000 });
   await reg(client, "peer");
@@ -359,6 +362,11 @@ test("F6: an AGENT_HUB_AGY_BIN that is a plain .cmd is refused as 'could not che
   assert.match(sent.detail, /could not check the agy sign-in/);
   assert.doesNotMatch(sent.detail, /may or may not/);
   assert.doesNotMatch(daemon.db.getMessage(sent.message.msg_id).delivery_detail ?? "", /may or may not/);
+  const row = daemon.db.getMessage(sent.message.msg_id);
+  assert.equal(row.delivery_status, "failed", "failed at once, not retried for the 60 s bound");
+  assert.match(row.delivery_detail, /nothing was started\); it was not delivered and will not be retried$/);
+  const notices = (await client.getInbox("peer", false)).messages.filter((x) => x.body.includes(sent.message.msg_id));
+  assert.equal(notices.length, 1, notices.map((x) => x.body).join("\n"));
 });
 
 test("F6: an npm-shaped agy.cmd is run as the node script it launches, the same as the cloud runner does", { skip: NOT_WINDOWS }, async (t) => {
@@ -369,4 +377,24 @@ test("F6: an npm-shaped agy.cmd is run as the node script it launches, the same 
   const auth = await agySignedIn({ ...sb.opts, launch: { command: cmd, args: [] } });
   assert.equal(auth.checked, true, auth.detail);
   assert.equal(auth.signedIn, true);
+});
+
+// PR #44 review: only a .cmd that is there and is not an npm shim is refused for good. One that is not installed yet, or an
+// npm shim whose script is missing part way through an install or upgrade, can start a moment later: retried, not final.
+test("PR #44 review: an agy .cmd that is missing or half installed is not a final refusal", { skip: NOT_WINDOWS }, async (t) => {
+  const sb = sandbox(t, true);
+  const missing = path.join(sb.dir, "not-installed-yet.cmd");
+  const halfInstalled = path.join(sb.dir, "half.cmd");
+  fs.writeFileSync(halfInstalled, ["@echo off", '"%_prog%" "%dp0%\\node_modules\\gone\\cli.js" %*', ""].join("\r\n"));
+  for (const cmd of [missing, halfInstalled]) {
+    const opts = { ...sb.opts, launch: { command: cmd, args: [] } };
+    const auth = await agySignedIn(opts);
+    assert.equal(auth.checked, false);
+    assert.notEqual(auth.refused, true, cmd);
+    const out = await createAntigravityChannels(opts).ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
+    assert.equal(out.ok, false);
+    assert.notEqual(out.ambiguous, true);
+    assert.notEqual(out.permanent, true, cmd);
+    assert.match(out.detail, /nothing was started$/);
+  }
 });

@@ -410,7 +410,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         env: profileEnv(configDir),
         timeoutMs: 60_000,
       });
-      if (r.spawnError) return { ok: false, detail: `claude could not be started: ${r.spawnError}` };
+      if (r.spawnError) return { ok: false, ...(r.refused ? { permanent: true } : {}), detail: `claude could not be started (${r.spawnError}); nothing was started` };
       const out = parseBackgrounded(r.stdout);
       if (out.copyId) {
         // The session was running after all: `--bg --resume` started a copy. Stop it; the session itself is live.
@@ -516,7 +516,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         env: profileEnv(configDir),
         timeoutMs: 60_000,
       });
-      if (r.spawnError) return { ok: false, detail: `claude could not be started: ${r.spawnError}` };
+      if (r.spawnError) return { ok: false, ...(r.refused ? { permanent: true } : {}), detail: `claude could not be started (${r.spawnError}); nothing was started` };
       const out = parseBackgrounded(r.stdout);
       if (!out.shortId) {
         if (r.timedOut) return { ok: false, ambiguous: true, detail: "claude --bg did not answer in time and may have started a session" };

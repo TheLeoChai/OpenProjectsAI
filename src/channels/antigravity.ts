@@ -90,11 +90,12 @@ export function agyUsageVerdict(output: string, exitCode: number | null): { sign
  * `agy acp --login` is a person's job, never this module's. `checked: false` means the command did not answer (it
  * timed out or could not run): that says nothing about the sign-in, so it must not be reported as signed out.
  */
-export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ signedIn: boolean; checked: boolean; detail: string }> {
+export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ signedIn: boolean; checked: boolean; detail: string; refused?: boolean }> {
   const launch = opts.launch ?? resolveAgyLaunch();
   return new Promise((resolve) => {
     const started = spawnDirect(launch.command, [...launch.args, "usage"], { env: agyEnv(opts), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    if ("refused" in started) return resolve({ signedIn: false, checked: false, detail: started.refused });
+    // `refused`: the binary is refused for good (a .cmd that is not an npm shim). No retry can change that.
+    if ("refused" in started) return resolve({ signedIn: false, checked: false, detail: started.refused, refused: started.final });
     const { child } = started;
     let out = "";
     child.stdout.on("data", (d) => (out += d));
@@ -133,7 +134,8 @@ function onAbortSignal(signal: AbortSignal, fn: () => void): () => void {
 async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, prompt: string, conversation?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
   const auth = await agySignedIn(opts);
   // A check that did not answer is retried like any failed resume; only an answer that asks for a sign-in says so.
-  if (!auth.checked) return { ok: false, detail: `could not check the agy sign-in (${auth.detail}); nothing was started` };
+  // A binary that cannot be started at all fails the message once: retrying the same refusal for a minute changes nothing.
+  if (!auth.checked) return { ok: false, ...(auth.refused ? { permanent: true } : {}), detail: `could not check the agy sign-in (${auth.detail}); nothing was started` };
   if (!auth.signedIn) {
     // Final, like Claude's "not signed in": no retry inside the unresumable bound signs agy in, so the sender is told at once.
     return { ok: false, permanent: true, detail: `agy is not signed in (${auth.detail}); ${AGY_SIGN_IN_ADVICE}, then send again` };
@@ -150,7 +152,7 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
       windowsHide: true,
       ...treeSpawnOptions,
     });
-    if ("refused" in started) return resolve({ ok: false, detail: `${what} could not be started (${started.refused}); nothing was started` });
+    if ("refused" in started) return resolve({ ok: false, ...(started.final ? { permanent: true } : {}), detail: `${what} could not be started (${started.refused}); nothing was started` });
     const { child } = started;
     let settled = false;
     let stderr = "";

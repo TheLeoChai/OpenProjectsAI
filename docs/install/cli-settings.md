@@ -19,6 +19,10 @@ Without `--apply` nothing is written. The flags are independent: `--compact` is 
 
 Before it writes a file, the script copies it to `<file>.bak-<timestamp>`. An applying run also writes `~/.agent-hub/install-backups/<timestamp>.json`, listing each file it wrote and its backup. The manifest is updated after every write, so a run that stops on an error (a running app holding its config file, say) exits with that error and still leaves a manifest, marked `"status": "partial"`, of the files it had already changed. `--undo --apply` restores the newest such run: each file from its backup, and a file the run created is deleted. It backs up the current file before restoring, then marks the manifest used, so the next `--undo` reaches the run before it.
 
+Each file is written to `<file>.<pid>.tmp` and renamed over the original. A write that fails removes its temp file, and the file is in the manifest before the write starts, so `--undo --apply` restores it and removes any `<file>.<pid>.tmp` a killed run left beside it.
+
+A file keeps its shape: one with CRLF line endings is written back with CRLF, and one that starts with a UTF-8 byte-order mark keeps it. A byte-order mark does not stop the run either; it is read past in every JSON file the script reads (the Codex and Antigravity hooks files among them). So the dry run diff is the whole change, line endings included.
+
 ## The compaction trigger at 70%
 
 example's example: installing agent-hub sets every CLI to compact automatically at 70% of the context window, so a long session summarizes itself well before it runs out of room.
@@ -50,7 +54,7 @@ What 70% means in tokens, and the caveats you should know before agreeing:
 |---|---|
 | File | `~/.codex/config.toml` (`$CODEX_HOME/config.toml` when `CODEX_HOME` is set) |
 | Key | `model_auto_compact_token_limit`, a top-level key (before the first `[table]`) |
-| Value | 70% of the model's context window in tokens, rounded down. For `gpt-6.1-terra` (500,000 tokens) that is `350000`; for a 272,000 token model, `190400`. |
+| Value | 70% of the model's context window in tokens, rounded down. For a 500,000 token model that is `350000` (Codex's own `models_cache.json` gives `gpt-6.1-terra` 500,000; the models page names no window for it); for a 272,000 token model, `190400`. |
 | Why | Codex takes the compaction threshold as a token count, not a percentage, so the script works out 70% of the window of the model your config selects. |
 
 How the script finds the window, in order:
@@ -65,7 +69,7 @@ Sources:
 
 - https://learn.chatgpt.com/docs/config-file/config-reference: `model_auto_compact_token_limit`: "Token threshold that triggers automatic history compaction (unset uses model defaults)." and `model_context_window`: "Context window tokens available to the active model."
 - Same page: `model_auto_compact_token_limit_scope`: "Controls whether the auto-compaction threshold counts the full active context (`total`, the default) or only growth after the carried compaction-window prefix (`body_after_prefix`)." The script leaves it at the default, `total`, so 70% means 70% of everything in context.
-- https://learn.chatgpt.com/docs/models (summary): GPT-6.2 Sol has 500,000 tokens as its "Default context in Codex", and GPT-6.2 Astra 272,000.
+- https://learn.chatgpt.com/docs/models (read 2026-12-03): only two models carry a "Default context in Codex": GPT-6.2 Sol, "500,000 tokens", and GPT-6.2 Astra, "272,000 tokens". The page says of GPT-6.1 Terra only "GPT-6.1 Terra requires Codex CLI 0.159.0 or later. To use it, run `codex -m gpt-6.1-terra`." and gives it no window, so the 500,000 in the example above comes from `models_cache.json`, not the page.
 - What Codex does when the key is unset is UNVERIFIED: the docs say only "unset uses model defaults". Settle it in the openai/codex source (search `auto_compact_token_limit` under `codex-rs`).
 
 Not used: `model_post_turn_compact_threshold_percent` is a percentage key, but it compacts only after a final response. Same config reference page: "Compact history after a final response when active context reaches this percentage of the usable context window. Omit or set to `0` to disable turn-end compaction. The usual auto-compaction limits still apply." It would not stop a long single turn from filling the window, which `model_auto_compact_token_limit` does.
@@ -89,16 +93,16 @@ Each CLI gets one MCP server named `agent-hub` that starts `<repo>/dist/index.js
 |---|---|---|
 | Claude Code, main account | `~/.claude.json` | `mcpServers.agent-hub` = `{ "type": "stdio", "command": "node", "args": ["<repo>/dist/index.js"], "env": { "AGENT_HUB_CLIENT_CLI": "claude-code" } }` |
 | Claude Code, other accounts | `<CLAUDE_CONFIG_DIR>/.claude.json` | the same |
-| Codex | `~/.codex/config.toml` | `[mcp_servers.agent-hub]` with `startup_timeout_sec = 60`, `command = '<node>'`, `args = ['<repo>/dist/index.js']`, and `[mcp_servers.agent-hub.env]` with `AGENT_HUB_CLIENT_CLI = "codex"` |
+| Codex | `~/.codex/config.toml` (`$CODEX_HOME/config.toml` when `CODEX_HOME` is set) | `[mcp_servers.agent-hub]` with `startup_timeout_sec = 60`, `command = '<node>'`, `args = ['<repo>/dist/index.js']`, and `[mcp_servers.agent-hub.env]` with `AGENT_HUB_CLIENT_CLI = "codex"` |
 | Antigravity | `~/.gemini/config/mcp_config.json` | `mcpServers.agent-hub` = `{ "command": "node", "args": ["<repo>/dist/index.js"], "timeoutSeconds": 600, "env": { "AGENT_HUB_CLIENT_CLI": "antigravity" } }` |
 | Cursor, OpenCode | `~/.cursor/mcp.json`, `~/.config/opencode/opencode.json` | the same entry, only when the file already exists |
 
-The Claude entry is written only when `.claude.json` exists, that is, once Claude Code has run in that profile. Codex is reported `not_installed` until `~/.codex/config.toml` exists.
+The Claude entry is written only when `.claude.json` exists, that is, once Claude Code has run in that profile. Codex is reported `not_installed` until its `config.toml` exists. The MCP entry, the `--hooks` files and the `--compact` limit all use the same Codex home: `$CODEX_HOME` when it is set (and no `--home` is given), else `~/.codex`.
 
 Sources:
 
 - https://code.claude.com/docs/en/settings, on `~/.claude.json`: "It holds your account details, MCP server configurations, per-project state such as trust decisions, and the global config keys that `/config` writes for you."
-- https://learn.chatgpt.com/docs/config-file/config-reference (summary): `mcp_servers.<id>.command`: "Launcher command for an MCP stdio server."; `mcp_servers.<id>.env`: "Environment variables forwarded to the MCP stdio server." The word for word text is UNVERIFIED; the keys themselves are in https://raw.githubusercontent.com/openai/codex/main/codex-rs/core/config.schema.json (`RawMcpServerConfig`: `command`, `args`, `env`).
+- https://learn.chatgpt.com/docs/config-file/config-reference (word for word, read 2026-12-03): `mcp_servers.<id>.command`: "Launcher command for an MCP stdio server."; `mcp_servers.<id>.env`: "Environment variables forwarded to the MCP stdio server." The keys themselves are also in https://raw.githubusercontent.com/openai/codex/main/codex-rs/core/config.schema.json (`RawMcpServerConfig`: `command`, `args`, `env`).
 - https://antigravity.google/docs/mcp: "Global configuration: `~/.gemini/config/mcp_config.json`, which applies to all your projects." and "The root object contains an `mcpServers` map where each key is a unique server identifier."
 
 ## The hub's hooks
@@ -126,7 +130,7 @@ Source: https://code.claude.com/docs/en/hooks: "A SessionStart hook can add cont
 
 Codex asks you once, in its terminal UI, to trust a new hook.
 
-Sources: https://learn.chatgpt.com/docs/hooks: "Hooks are enabled by default." and "Non-managed hooks must be reviewed and trusted before they run." (both as recorded in [docs/design/verification-2026-12-02-notes/v6-memory-hooks.md](../design/verification-2026-12-02-notes/v6-memory-hooks.md)). The `notify` key's own description was not quoted in this pass: UNVERIFIED, settle with the `notify` row of https://learn.chatgpt.com/docs/config-file/config-reference.
+Sources: https://learn.chatgpt.com/docs/hooks: "Hooks are enabled by default." and "Non-managed hooks must be reviewed and trusted before they run." (both as recorded in [docs/design/verification-2026-12-02-notes/v6-memory-hooks.md](../design/verification-2026-12-02-notes/v6-memory-hooks.md)). The `notify` key, from https://learn.chatgpt.com/docs/config-file/config-reference (read 2026-12-03): "Command invoked for notifications; receives a JSON payload from Codex."
 
 ### Antigravity, `--hooks`
 

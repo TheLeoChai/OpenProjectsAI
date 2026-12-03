@@ -490,7 +490,8 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
       windowsHide: true,
       ...treeSpawnOptions,
     });
-    if ("refused" in started) return resolve({ ok: false, detail: `${what} could not be started (${started.refused}); nothing was started` });
+    // A final refusal (a .cmd that is not an npm shim) repeats on every try, so the message fails once, with one notice.
+    if ("refused" in started) return resolve({ ok: false, ...(started.final ? { permanent: true } : {}), detail: `${what} could not be started (${started.refused}); nothing was started` });
     const { child } = started;
     let settled = false;
     let buf = "";

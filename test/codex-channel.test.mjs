@@ -982,4 +982,23 @@ test("F6: an AGENT_HUB_CODEX_BIN that is a plain .cmd is refused as not started,
   assert.equal(r.ok, false);
   assert.notEqual(r.ambiguous, true);
   assert.match(r.detail, /could not be started \(.*\.cmd or \.bat file.*\); nothing was started/s);
+  assert.equal(r.permanent, true, "audit round 8 F2: a refusal that cannot change is not retried");
+});
+
+// PR #44 review: only a .cmd that is there and is not an npm shim is refused for good. One that is not installed yet, or an
+// npm shim whose script is missing part way through an install or upgrade, can start a moment later: retried, not final.
+test("PR #44 review: a codex .cmd that is missing or half installed is not a final refusal", { skip: process.platform !== "win32" ? "Windows only" : false }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-codex-cmd-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const missing = path.join(dir, "not-installed-yet.cmd");
+  const halfInstalled = path.join(dir, "half.cmd");
+  fs.writeFileSync(halfInstalled, ["@echo off", '"%_prog%" "%dp0%\\node_modules\\gone\\cli.js" %*', ""].join("\r\n"));
+  for (const cmd of [missing, halfInstalled]) {
+    const ch = createCodexChannels({ launch: { command: cmd, args: [] }, resumeStartTimeoutMs: 5000 });
+    const r = await ch.ops.resume.run(request({ session_id: "t-cmd", provider_session_id: "t-cmd", cwd: dir }));
+    assert.equal(r.ok, false);
+    assert.notEqual(r.ambiguous, true);
+    assert.match(r.detail, /nothing was started/);
+    assert.notEqual(r.permanent, true, cmd);
+  }
 });

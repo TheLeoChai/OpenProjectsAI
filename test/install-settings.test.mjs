@@ -210,10 +210,13 @@ test("a run that fails part way still records what it wrote, and --undo restores
   assert.equal(names.length, 2);
   const partial = JSON.parse(fs.readFileSync(path.join(backupManifestDir(home), names[1]), "utf8"));
   assert.equal(partial.status, "partial");
-  assert.deepEqual(partial.files.map((f) => f.file), [settings]);
+  // The file whose write failed is journaled too (before its write), so undo can clean up after it.
+  assert.deepEqual(partial.files.map((f) => f.file), [settings, cursor]);
 
+  fs.rmdirSync(`${cursor}.${process.pid}.tmp`); // Cursor lets go of its file
   undoLastRun({ home, apply: true });
   assert.equal(fs.readFileSync(settings, "utf8"), changedByHand);
+  assert.equal(fs.readFileSync(cursor, "utf8"), "{}\n");
 });
 
 test("the command line: --compact is a dry run without --apply, and --undo --apply restores", () => {
@@ -238,4 +241,69 @@ test("the command line: --compact is a dry run without --apply, and --undo --app
   assert.equal(run("--undo", "--apply").mode, "undo");
   const after = snapshot(home);
   for (const [rel, text] of Object.entries(before)) assert.equal(after[rel], text, rel);
+});
+
+// Audit round 8, I1: with CODEX_HOME set (and no --home), the Codex MCP entry goes where the hooks and the compaction
+// limit go, not to ~/.codex.
+test("CODEX_HOME moves the Codex MCP entry with the hooks and the compaction limit", () => {
+  const { home } = sandbox();
+  const alt = path.join(home, "codexalt");
+  fs.renameSync(path.join(home, ".codex"), alt);
+  const env = { ...process.env, USERPROFILE: home, HOME: home, CODEX_HOME: alt };
+  const r = spawnSync(process.execPath, [script, "--hooks", "--compact"], { encoding: "utf8", env });
+  assert.equal(r.status, 0, r.stderr);
+  const by = Object.fromEntries(JSON.parse(r.stdout).results.map((x) => [x.target, x]));
+  for (const t of ["codex", "codex-notify", "codex-hooks", "codex-compaction"]) {
+    assert.equal(by[t].status, "would_update", t);
+    assert.ok(path.resolve(by[t].file).startsWith(path.resolve(alt)), `${t}: ${by[t].file}`);
+  }
+});
+
+// Audit round 8, I2: a write that fails leaves no <file>.<pid>.tmp, and --undo removes one a killed run left behind.
+test("a failed write removes its temp file, and --undo removes a temp file a run left behind", async () => {
+  const { atomicWrite } = await import("../scripts/sync-cli-configs.mjs");
+  const { home, profiles } = sandbox();
+  const target = path.join(home, "occupied");
+  fs.mkdirSync(path.join(target, "inner"), { recursive: true }); // renaming a file onto a non-empty directory fails
+  assert.throws(() => atomicWrite(target, "x"));
+  assert.deepEqual(fs.readdirSync(home).filter((n) => n.endsWith(".tmp")), []);
+
+  syncCliConfigs({ home, apply: true, compact: true, claudeProfiles: profiles });
+  const leftover = path.join(home, ".codex", "config.toml.424242.tmp");
+  fs.writeFileSync(leftover, "half written");
+  undoLastRun({ home, apply: true });
+  assert.ok(!fs.existsSync(leftover));
+});
+
+// Audit round 8, I3: a CRLF file keeps its CRLF line endings, so the dry run diff is the whole change.
+test("a CRLF file is written back with CRLF line endings", () => {
+  const { home, profiles, main } = sandbox();
+  const claudeJson = path.join(home, ".claude.json");
+  fs.writeFileSync(claudeJson, '{\r\n  "mcpServers": {\r\n    "other": { "command": "x" }\r\n  }\r\n}\r\n');
+  fs.writeFileSync(path.join(main, "settings.json"), '{\r\n  "model": "opus"\r\n}\r\n');
+  syncCliConfigs({ home, apply: true, compact: true, claudeHooks: true, claudeProfiles: profiles });
+  for (const f of [claudeJson, path.join(main, "settings.json")]) {
+    const text = fs.readFileSync(f, "utf8");
+    assert.match(text, /agent-hub|AUTOCOMPACT/);
+    assert.doesNotMatch(text, /[^\r]\n/, f);
+  }
+});
+
+// Audit round 8, I4: a byte-order mark in the Codex or agy hooks file does not stop the run, and is kept.
+test("a byte-order mark in a Codex or agy hooks file is read past and kept on write", () => {
+  const { home, profiles } = sandbox();
+  const user = { hooks: { Stop: [{ hooks: [{ type: "command", command: "echo mine" }] }] } };
+  const codexHooks = path.join(home, ".codex", "hooks.json");
+  const agyHooks = path.join(home, ".gemini", "config", "hooks.json");
+  fs.mkdirSync(path.dirname(agyHooks), { recursive: true });
+  for (const f of [codexHooks, agyHooks]) fs.writeFileSync(f, "﻿" + JSON.stringify(user, null, 2) + "\n");
+  const results = syncCliConfigs({ home, apply: true, hooks: true, claudeProfiles: profiles });
+  assert.equal(results.find((r) => r.target === "codex-hooks").status, "updated");
+  assert.equal(results.find((r) => r.target === "antigravity-hooks").status, "updated");
+  for (const f of [codexHooks, agyHooks]) {
+    const text = fs.readFileSync(f, "utf8");
+    assert.ok(text.startsWith("﻿") && !text.startsWith("﻿﻿"), f);
+    const parsed = JSON.parse(text.slice(1));
+    assert.ok(parsed.hooks.Stop.some((g) => g.hooks.some((h) => h.command === "echo mine")), f);
+  }
 });

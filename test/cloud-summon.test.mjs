@@ -669,6 +669,42 @@ test("doctor reports the switch, callers, relay secret and what it cannot check 
   assert.equal(by("kill switch").status, "ok");
 });
 
+// Audit round 8 P2: the install's step 5 runs doctor. `agy usage` installs agy's builtin plugin tree on its first run, which
+// the install's undo manifest does not cover, so during install doctor runs read-only: it starts no CLI and writes no file.
+test("doctor --read-only runs no agy and writes nothing under the home", async () => {
+  let asked = 0;
+  const agySignIn = async () => (asked++, { ok: true, notFound: false, detail: "signed in" });
+  const lines = await cloudDoctor({ PATH: process.env.PATH }, { agySignIn, readOnly: true });
+  assert.equal(asked, 0, "no agy usage");
+  const agy = lines.find((l) => l.name === "agy sign-in");
+  if (agy) {
+    assert.equal(agy.status, "UNVERIFIED");
+    assert.match(agy.detail, /--read-only/);
+  }
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-doctor-home-"));
+  try {
+    const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "dist", "cloud", "cli.js");
+    const env = { ...process.env, USERPROFILE: home, HOME: home };
+    for (const k of Object.keys(env)) if (/^AGENT_HUB_/.test(k)) delete env[k];
+    const r = spawnSync(process.execPath, [cli, "doctor", "--read-only"], { env, encoding: "utf8", timeout: 60_000 });
+    assert.ok(r.status === 0 || r.status === 1, r.stderr);
+    assert.match(r.stdout, /kill switch/);
+    const written = [];
+    const walk = (d) => {
+      for (const n of fs.readdirSync(d)) {
+        const p = path.join(d, n);
+        if (fs.statSync(p).isDirectory()) walk(p);
+        else written.push(path.relative(home, p));
+      }
+    };
+    walk(home);
+    assert.deepEqual(written, [], "doctor --read-only wrote files under the home");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("runInPty gives a program a real terminal even though this test's own stdout is a pipe (Windows ConPTY; skipped elsewhere)", { skip: process.platform !== "win32" && "the script(1) path is UNVERIFIED and not run here" }, async () => {
   const probe = "console.log('tty=' + process.stdout.isTTY + ' in=' + process.stdin.isTTY); console.log('DONE-MARKER')";
   const r = await runInPty(process.execPath, ["-e", probe], { timeoutMs: 40_000, stopOnMatch: "DONE-MARKER" });

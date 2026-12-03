@@ -12,11 +12,12 @@ Copy everything between the lines.
 
 You are installing agent-hub, an MCP server, on this machine. Follow these steps in order. Do not change any file except through the script named below, and do not skip the agreement step.
 
-1. **Get the code.** If the folder `mcp-agent-hub` does not already exist where I am working, run `git clone https://github.com/exampleGW/mcp-agent-hub.git`. In that folder run `npm install` and then `npm run build`. Stop and show me the error if either fails.
+1. **Get the code.** If the folder `mcp-agent-hub` does not already exist where I am working, run `git clone https://github.com/exampleGW/mcp-agent-hub.git`. If it does exist, do not pull or reuse it yet: show me its remote (`git remote get-url origin`), its branch (`git branch --show-current`), its last commit (`git log -1 --oneline`) and whether it has local changes (`git status --short`), and ask me whether to pull the latest `main`, use it as it is, or stop. In that folder run `npm install` and then `npm run build`. Stop and show me the error if either fails.
 
 2. **Show me the settings.** Read `docs/install/cli-settings.md` in that folder. Then run `node scripts/sync-cli-configs.mjs --claude-hooks --hooks --compact` (a dry run; it writes nothing). Show me, in plain words:
    - each file it would change, grouped by CLI (Claude Code for each account, Codex, Antigravity), and for each change the key, the value and the one line reason from the settings page;
    - the `diff` lines of each file it would change;
+   - then, for each file that has more than one change (a Claude `settings.json` gets the hooks and the compaction trigger; Codex's `config.toml` gets the MCP entry, `notify` and the compaction limit), one short summary of the combined effect on that file. Each diff is against the file as it is now, not after the change before it, so say that they add up; and where a JSON file is rewritten whole (its indentation changes), say that most changed lines are layout, not new settings;
    - anything reported as `not_installed`, `skipped_invalid_json`, `skipped_existing_notify`, `needs_context_window` or `no_setting`, and what that means;
    - the caveats in the page's compaction section, in particular what 70% means in tokens for each CLI.
 
@@ -26,7 +27,7 @@ You are installing agent-hub, an MCP server, on this machine. Follow these steps
 
 5. **Check.** Run, and show me the result of:
    - `node scripts/sync-cli-configs.mjs --claude-hooks --hooks --compact` again. Every target should now read `unchanged` (or `not_installed` or `no_setting`). Anything else means a change did not take.
-   - `node dist/cloud/cli.js doctor`. It reports what cloud sessions still need (remote callers, `cloudflared`, a Codex environment, the agy sign in). Missing cloud items do not mean the local install failed; say which of them matter only for cloud sessions.
+   - `node dist/cloud/cli.js doctor --read-only`. With `--read-only` it starts no CLI and writes no file (without it, its `agy usage` check sets up agy's own files on first run, which the undo below would not remove), so the agy sign-in shows as not checked. It reports what cloud sessions still need (remote callers, `cloudflared`, a Codex environment, the agy sign in). Missing cloud items do not mean the local install failed; say which of them matter only for cloud sessions.
 
 6. **Explain the next steps and how to undo.** Tell me:
    - to restart each CLI (Claude Code, Codex, agy), because they read these files only when a session starts, and then to run `agent_status()` in it to see the hub connected;
