@@ -13,7 +13,14 @@
  * --claude-hooks --uninstall removes only the hooks this script wrote (their command carries --agent-hub-hook); add
  * --restore-backup to put back the newest settings.json backup that predates them instead. Other flags: --claude-profile <dir> (repeatable), --daemon-url, --token-file, --home <dir> (a sandbox home).
  *
- * Always creates a timestamped backup (<file>.bak-<ts>) before modifying any existing file.
+ * `--compact` sets the auto compaction trigger to 70% (COMPACT_PERCENT): CLAUDE_AUTOCOMPACT_PCT_OVERRIDE in each Claude
+ * profile's settings.json env, and model_auto_compact_token_limit in Codex's config.toml, computed from the model's context
+ * window (--codex-context-window <tokens> when Codex does not name it). agy has no such setting and is only reported.
+ *
+ * Without --apply every run is a dry run, and each file it would change comes with its changed lines (`diff`).
+ * Always creates a timestamped backup (<file>.bak-<ts>) before modifying any existing file, and an applying run records
+ * what it wrote in ~/.agent-hub/install-backups/<ts>.json. `--undo` shows, and `--undo --apply` does, putting the newest
+ * such run back: each file from its backup, and a file the run created is deleted.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -34,7 +41,11 @@ function backupAndWrite(file, content, apply) {
   if (apply) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     if (fs.existsSync(file) && fs.statSync(file).size > 0) {
-      backup = `${file}.bak-${timestamp()}`;
+      // Unique even when one run writes the same file twice in a millisecond (config.toml takes the MCP entry, the
+      // notify line and the compaction limit in turn): a reused name would lose the backup --undo restores from.
+      const stem = `${file}.bak-${timestamp()}`;
+      backup = stem;
+      for (let n = 1; fs.existsSync(backup); n++) backup = `${stem}-${n}`;
       fs.copyFileSync(file, backup);
     }
     const tmp = `${file}.${process.pid}.tmp`;
@@ -42,6 +53,86 @@ function backupAndWrite(file, content, apply) {
     fs.renameSync(tmp, file);
   }
   return backup;
+}
+
+/**
+ * The lines that change between `before` and `after`, as `- old` and `+ new` around the first and last line that differ.
+ * Not a minimal diff: the files here are rewritten whole, so trimming the common head and tail is what keeps a dry run of
+ * a large .claude.json readable, and it costs nothing on a big file.
+ */
+export function lineDiff(before, after) {
+  const a = before.replace(/\r\n/g, "\n").split("\n");
+  const b = after.replace(/\r\n/g, "\n").split("\n");
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  if (head === a.length && head === b.length) return [];
+  return [
+    `@@ line ${head + 1}`,
+    ...a.slice(head, a.length - tail).map((l) => `- ${l}`),
+    ...b.slice(head, b.length - tail).map((l) => `+ ${l}`),
+  ];
+}
+
+/** Where each applying run records the files it wrote and their backups, so --undo can put them back. */
+export function backupManifestDir(home) {
+  return path.join(home, ".agent-hub", "install-backups");
+}
+
+/** The auto compaction trigger every CLI is set to at install: example's example, 70% of the context window. */
+export const COMPACT_PERCENT = 70;
+
+/** A Claude settings object with the auto compaction trigger set; every other key, and every other env variable, is kept. */
+export function withClaudeCompaction(settings, percent = COMPACT_PERCENT) {
+  const next = structuredClone(settings);
+  if (next.env !== undefined && (next.env === null || typeof next.env !== "object" || Array.isArray(next.env))) {
+    throw new Error('settings.json: "env" must be an object');
+  }
+  next.env = { ...(next.env ?? {}), CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(percent) };
+  return next;
+}
+
+/** The value of a top-level `key = value` line in a TOML document (before its first table), or null. */
+function topLevelToml(text, key) {
+  const firstTable = /^[ \t]*\[/m.exec(text);
+  const top = firstTable ? text.slice(0, firstTable.index) : text;
+  const m = new RegExp(`^[ \\t]*${key}[ \\t]*=[ \\t]*(.+?)[ \\t]*(#.*)?$`, "m").exec(top);
+  return m ? m[1].replace(/^["']|["']$/g, "") : null;
+}
+
+/**
+ * The context window, in tokens, Codex uses for the model this config.toml selects: `model_context_window` if the user set
+ * one, else the `context_window` of that model in Codex's own model cache (models_cache.json next to config.toml). Null when
+ * neither says, and the caller then needs --codex-context-window.
+ */
+export function codexContextWindow(configText, codexHome) {
+  const set = Number(topLevelToml(configText, "model_context_window"));
+  if (Number.isInteger(set) && set > 0) return { tokens: set, source: "model_context_window in config.toml" };
+  const model = topLevelToml(configText, "model");
+  try {
+    const cache = JSON.parse(fs.readFileSync(path.join(codexHome, "models_cache.json"), "utf8"));
+    const models = Array.isArray(cache.models) ? cache.models : [];
+    const found = model ? models.find((m) => m?.slug === model) : null;
+    if (found && Number.isInteger(found.context_window) && found.context_window > 0) {
+      return { tokens: found.context_window, source: `context_window of ${model} in models_cache.json`, model };
+    }
+  } catch {
+    // No cache, or one we cannot read: the caller asks for the window instead of guessing.
+  }
+  return null;
+}
+
+/** `text` (a Codex config.toml) with a top-level `model_auto_compact_token_limit` of `limit`, replacing any earlier value. */
+export function withCodexCompaction(text, limit) {
+  const line = `model_auto_compact_token_limit = ${limit}`;
+  const firstTable = /^[ \t]*\[/m.exec(text);
+  const at = firstTable ? firstTable.index : text.length;
+  const top = text.slice(0, at);
+  const existing = /^[ \t]*model_auto_compact_token_limit[ \t]*=.*$/m.exec(top);
+  if (existing) return text.slice(0, existing.index) + line + text.slice(existing.index + existing[0].length);
+  const sep = top.length && !top.endsWith("\n") ? "\n" : "";
+  return top + sep + line + "\n" + (firstTable && !top.endsWith("\n\n") ? "\n" : "") + text.slice(at);
 }
 
 /** Parse a JSON config, naming the file when it is malformed (a bare SyntaxError does not say which). */
@@ -272,13 +363,37 @@ export function syncCliConfigs({
   /** Where the hooks find the daemon when it is not the default. */
   daemonUrl = null,
   tokenFile = null,
+  /** Set the auto compaction trigger to COMPACT_PERCENT in every Claude profile and in Codex. Off unless asked: `--compact`. */
+  compact = false,
+  /** With compact: the Codex context window in tokens, when neither config.toml nor Codex's model cache names it. */
+  codexContextWindowTokens = null,
 } = {}) {
   if (apply) {
     // A dry run reads and parses every config and merges every hook file without writing. A
     // malformed one throws here, before the first write, so no failure leaves a partial install.
-    syncCliConfigs({ home, apply: false, archiveDir, daemonPort, hooks, claudeProfiles, claudeHooks, uninstall, restoreBackup, daemonUrl, tokenFile });
+    syncCliConfigs({ home, apply: false, archiveDir, daemonPort, hooks, claudeProfiles, claudeHooks, uninstall, restoreBackup, daemonUrl, tokenFile, compact, codexContextWindowTokens });
   }
   const results = [];
+  // Every file this run writes, with the backup taken first, so --undo can put the run back (journal) and a dry run can
+  // show what would change (lastDiff, attached to the result reported right after the write).
+  const journal = [];
+  let lastDiff = null;
+  const write = (file, content) => {
+    const existed = fs.existsSync(file);
+    const before = existed ? fs.readFileSync(file, "utf8") : "";
+    if (!apply) {
+      lastDiff = { file, lines: lineDiff(before, content) };
+      return null;
+    }
+    const backup = backupAndWrite(file, content, true);
+    if (!journal.some((j) => j.file === file)) journal.push({ file, backup, existed, emptyBefore: existed && !before.length });
+    return backup;
+  };
+  const push = (r) => {
+    if (lastDiff && lastDiff.file === r.file && /^would_/.test(r.status)) r.diff = lastDiff.lines;
+    lastDiff = null;
+    results.push(r);
+  };
 
   // 1. ~/.agent-hub/config.json
   {
@@ -291,8 +406,8 @@ export function syncCliConfigs({
       daemonPort: existing.daemonPort ?? daemonPort,
     };
     const changed = JSON.stringify(existing) !== JSON.stringify(next);
-    const backup = changed ? backupAndWrite(file, JSON.stringify(next, null, 2) + "\n", apply) : null;
-    results.push({ target: "agent-hub-config", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+    const backup = changed ? write(file, JSON.stringify(next, null, 2) + "\n") : null;
+    push({ target: "agent-hub-config", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
   }
 
   // 2. Claude Code: the hub's MCP entry in every profile's .claude.json, and with claudeHooks the three hooks in its settings.json.
@@ -304,7 +419,7 @@ export function syncCliConfigs({
       const label = isMain ? "claude-code" : `claude-code:${account}`;
       const file = isMain ? path.join(home, ".claude.json") : path.join(dir, ".claude.json");
       // A profile whose JSON cannot be read is reported and skipped; the others are still done and nothing of it is overwritten.
-      const skip = (target, f, e) => results.push({ target, file: f, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
+      const skip = (target, f, e) => push({ target, file: f, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
 
       if (!(claudeHooks && uninstall)) {
         try {
@@ -320,10 +435,10 @@ export function syncCliConfigs({
             };
             const changed = JSON.stringify(prev) !== JSON.stringify(next);
             data.mcpServers["agent-hub"] = next;
-            const backup = changed ? backupAndWrite(file, JSON.stringify(data, null, 2) + "\n", apply) : null;
-            results.push({ target: label, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+            const backup = changed ? write(file, JSON.stringify(data, null, 2) + "\n") : null;
+            push({ target: label, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
           } else {
-            results.push({ target: label, file, status: "not_installed" });
+            push({ target: label, file, status: "not_installed" });
           }
         } catch (e) {
           skip(label, file, e);
@@ -334,27 +449,27 @@ export function syncCliConfigs({
         const settingsFile = path.join(dir, "settings.json");
         const target = `${label}-hooks`;
         if (!fs.existsSync(dir)) {
-          results.push({ target, file: settingsFile, status: "not_installed" });
+          push({ target, file: settingsFile, status: "not_installed" });
           continue;
         }
         try {
           if (uninstall && restoreBackup) {
             const backupFile = fs.existsSync(settingsFile) ? newestCleanBackup(settingsFile) : null;
             if (!backupFile) {
-              results.push({ target, file: settingsFile, status: "no_clean_backup" });
+              push({ target, file: settingsFile, status: "no_clean_backup" });
               continue;
             }
             const current = fs.readFileSync(settingsFile, "utf8");
-            const backup = backupAndWrite(settingsFile, fs.readFileSync(backupFile, "utf8"), apply);
-            results.push({ target, file: settingsFile, status: apply ? "restored" : "would_restore", restoredFrom: backupFile, backup, replaced: current.length });
+            const backup = write(settingsFile, fs.readFileSync(backupFile, "utf8"));
+            push({ target, file: settingsFile, status: apply ? "restored" : "would_restore", restoredFrom: backupFile, backup, replaced: current.length });
             continue;
           }
           const text = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile, "utf8").trim() : "";
           const existing = text ? JSON.parse(text) : {};
           const next = uninstall ? removeClaudeHooks(existing) : installClaudeHooks(existing, { daemonUrl, tokenFile });
           const changed = JSON.stringify(existing) !== JSON.stringify(next);
-          const backup = changed ? backupAndWrite(settingsFile, JSON.stringify(next, null, 2) + "\n", apply) : null;
-          results.push({ target, file: settingsFile, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+          const backup = changed ? write(settingsFile, JSON.stringify(next, null, 2) + "\n") : null;
+          push({ target, file: settingsFile, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
         } catch (e) {
           skip(target, settingsFile, e);
         }
@@ -391,10 +506,10 @@ export function syncCliConfigs({
           changed = true;
         }
       }
-      const backup = changed ? backupAndWrite(file, next, apply) : null;
-      results.push({ target: "codex", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+      const backup = changed ? write(file, next) : null;
+      push({ target: "codex", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
     } else {
-      results.push({ target: "codex", file, status: "not_installed" });
+      push({ target: "codex", file, status: "not_installed" });
     }
   }
 
@@ -418,10 +533,10 @@ export function syncCliConfigs({
       };
       const changed = JSON.stringify(prev) !== JSON.stringify(next);
       data.mcpServers["agent-hub"] = next;
-      const backup = changed ? backupAndWrite(file, JSON.stringify(data, null, 2) + "\n", apply) : null;
-      results.push({ target: "antigravity", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+      const backup = changed ? write(file, JSON.stringify(data, null, 2) + "\n") : null;
+      push({ target: "antigravity", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
     } else {
-      results.push({ target: "antigravity", file, status: "not_installed" });
+      push({ target: "antigravity", file, status: "not_installed" });
     }
   }
 
@@ -433,8 +548,8 @@ export function syncCliConfigs({
       const raw = fs.existsSync(cfg) ? fs.readFileSync(cfg, "utf8") : "";
       const n = withCodexNotify(raw);
       const changed = n.text !== raw;
-      const backup = changed ? backupAndWrite(cfg, n.text, apply) : null;
-      results.push({
+      const backup = changed ? write(cfg, n.text) : null;
+      push({
         target: "codex-notify",
         file: cfg,
         status: n.status === "foreign" ? "skipped_existing_notify" : changed ? (apply ? "updated" : "would_update") : "unchanged",
@@ -445,10 +560,10 @@ export function syncCliConfigs({
       const prev = readJsonOrEmpty(file);
       const next = mergeHooks(prev, hooksTemplate("codex"));
       const hooksChanged = JSON.stringify(prev) !== JSON.stringify(next);
-      const hooksBackup = hooksChanged ? backupAndWrite(file, JSON.stringify(next, null, 2) + "\n", apply) : null;
-      results.push({ target: "codex-hooks", file, status: hooksChanged ? (apply ? "updated" : "would_update") : "unchanged", backup: hooksBackup, note: "Codex asks you to trust a new hook once, in the TUI" });
+      const hooksBackup = hooksChanged ? write(file, JSON.stringify(next, null, 2) + "\n") : null;
+      push({ target: "codex-hooks", file, status: hooksChanged ? (apply ? "updated" : "would_update") : "unchanged", backup: hooksBackup, note: "Codex asks you to trust a new hook once, in the TUI" });
     } else {
-      results.push({ target: "codex-hooks", file: codexHome, status: "not_installed" });
+      push({ target: "codex-hooks", file: codexHome, status: "not_installed" });
     }
 
     if (fs.existsSync(path.join(home, ".gemini"))) {
@@ -456,11 +571,72 @@ export function syncCliConfigs({
       const prev = readJsonOrEmpty(file);
       const next = mergeHooks(prev, hooksTemplate("antigravity"));
       const changed = JSON.stringify(prev) !== JSON.stringify(next);
-      const backup = changed ? backupAndWrite(file, JSON.stringify(next, null, 2) + "\n", apply) : null;
-      results.push({ target: "antigravity-hooks", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+      const backup = changed ? write(file, JSON.stringify(next, null, 2) + "\n") : null;
+      push({ target: "antigravity-hooks", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
     } else {
-      results.push({ target: "antigravity-hooks", file: path.join(home, ".gemini"), status: "not_installed" });
+      push({ target: "antigravity-hooks", file: path.join(home, ".gemini"), status: "not_installed" });
     }
+  }
+
+  // 4c. The auto compaction trigger (only with `compact: true`). docs/install/cli-settings.md says what each key does and cites the vendor.
+  if (compact) {
+    const mainDir = path.resolve(path.join(home, ".claude"));
+    for (const dir of (claudeProfiles ?? discoverClaudeProfiles(home)).map((d) => path.resolve(d))) {
+      const target = dir === mainDir ? "claude-code-compaction" : `claude-code:${path.basename(dir).replace(/^\.claude-?/, "") || path.basename(dir)}-compaction`;
+      const file = path.join(dir, "settings.json");
+      if (!fs.existsSync(dir)) {
+        push({ target, file, status: "not_installed" });
+        continue;
+      }
+      try {
+        const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "";
+        const existing = text ? JSON.parse(text) : {};
+        const next = withClaudeCompaction(existing);
+        const changed = JSON.stringify(existing) !== JSON.stringify(next);
+        const backup = changed ? write(file, JSON.stringify(next, null, 2) + "\n") : null;
+        const previous = existing.env?.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+        push({ target, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup, ...(changed && previous !== undefined ? { previous } : {}) });
+      } catch (e) {
+        push({ target, file, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+
+    const codexHome = process.env.CODEX_HOME && home === os.homedir() ? process.env.CODEX_HOME : path.join(home, ".codex");
+    const cfg = path.join(codexHome, "config.toml");
+    if (!fs.existsSync(codexHome)) {
+      push({ target: "codex-compaction", file: cfg, status: "not_installed" });
+    } else {
+      const raw = fs.existsSync(cfg) ? fs.readFileSync(cfg, "utf8") : "";
+      const given = Number(codexContextWindowTokens);
+      const window = Number.isInteger(given) && given > 0 ? { tokens: given, source: "--codex-context-window" } : codexContextWindow(raw, codexHome);
+      if (!window) {
+        push({
+          target: "codex-compaction",
+          file: cfg,
+          status: "needs_context_window",
+          note: "Neither model_context_window in config.toml nor Codex's models_cache.json names the window; pass --codex-context-window <tokens>",
+        });
+      } else {
+        const limit = Math.floor((window.tokens * COMPACT_PERCENT) / 100);
+        const next = withCodexCompaction(raw, limit);
+        const changed = next !== raw;
+        const backup = changed ? write(cfg, next) : null;
+        push({
+          target: "codex-compaction",
+          file: cfg,
+          status: changed ? (apply ? "updated" : "would_update") : "unchanged",
+          backup,
+          note: `model_auto_compact_token_limit = ${limit}: ${COMPACT_PERCENT}% of ${window.tokens} tokens (${window.source}); run again after changing the model`,
+        });
+      }
+    }
+
+    push({
+      target: "antigravity-compaction",
+      file: path.join(home, ".gemini", "antigravity-cli", "settings.json"),
+      status: "no_setting",
+      note: "agy has no documented compaction threshold; it compacts near the model's context limit on its own. Nothing was changed.",
+    });
   }
 
   // 5. Cursor (~/.cursor/mcp.json — only update if file already exists)
@@ -477,10 +653,10 @@ export function syncCliConfigs({
       };
       const changed = JSON.stringify(prev) !== JSON.stringify(next);
       data.mcpServers["agent-hub"] = next;
-      const backup = changed ? backupAndWrite(file, JSON.stringify(data, null, 2) + "\n", apply) : null;
-      results.push({ target: "cursor", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+      const backup = changed ? write(file, JSON.stringify(data, null, 2) + "\n") : null;
+      push({ target: "cursor", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
     } else {
-      results.push({ target: "cursor", file, status: "skipped_no_mcp_json" });
+      push({ target: "cursor", file, status: "skipped_no_mcp_json" });
     }
   }
 
@@ -499,13 +675,61 @@ export function syncCliConfigs({
       };
       const changed = JSON.stringify(prev) !== JSON.stringify(next);
       data.mcp["agent-hub"] = next;
-      const backup = changed ? backupAndWrite(file, JSON.stringify(data, null, 2) + "\n", apply) : null;
-      results.push({ target: "opencode", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+      const backup = changed ? write(file, JSON.stringify(data, null, 2) + "\n") : null;
+      push({ target: "opencode", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
     } else {
-      results.push({ target: "opencode", file, status: "skipped_remote_or_absent" });
+      push({ target: "opencode", file, status: "skipped_remote_or_absent" });
     }
   }
 
+  if (apply && journal.length) {
+    const dir = backupManifestDir(home);
+    fs.mkdirSync(dir, { recursive: true });
+    const manifest = path.join(dir, `${timestamp()}.json`);
+    fs.writeFileSync(manifest, JSON.stringify({ createdAt: new Date().toISOString(), files: journal }, null, 2) + "\n", "utf8");
+    results.push({ target: "undo-manifest", file: manifest, status: "written", note: "node scripts/sync-cli-configs.mjs --undo --apply puts these files back" });
+  }
+  return results;
+}
+
+/**
+ * Put back every file the newest applying run wrote: from the backup it took, or by deleting a file that run created.
+ * The file as it is now is backed up first, so an undo can itself be undone by hand. The manifest is renamed
+ * `<name>.undone` once every file is restored, so the next --undo reaches the run before it.
+ */
+export function undoLastRun({ home = os.homedir(), apply = false } = {}) {
+  const dir = backupManifestDir(home);
+  const manifests = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith(".json")).sort() : [];
+  if (!manifests.length) return [{ target: "undo", file: dir, status: "nothing_to_undo" }];
+  const manifest = path.join(dir, manifests[manifests.length - 1]);
+  const { files } = readJson(manifest);
+  const results = [];
+  for (const entry of [...files].reverse()) {
+    const { file, backup, existed, emptyBefore } = entry;
+    const current = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+    if (backup && !fs.existsSync(backup)) {
+      results.push({ target: "undo", file, status: "backup_missing", backup });
+      continue;
+    }
+    const restored = backup ? fs.readFileSync(backup, "utf8") : existed && emptyBefore ? "" : null;
+    if (!apply) {
+      results.push({ target: "undo", file, status: restored === null ? "would_delete" : "would_restore", restoredFrom: backup ?? null, diff: lineDiff(current ?? "", restored ?? "") });
+      continue;
+    }
+    const saved = current !== null && current.length ? `${file}.bak-${timestamp()}` : null;
+    if (saved) fs.copyFileSync(file, saved);
+    if (restored === null) {
+      if (current !== null) fs.rmSync(file);
+      results.push({ target: "undo", file, status: "deleted", backup: saved });
+    } else {
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, restored, "utf8");
+      fs.renameSync(tmp, file);
+      results.push({ target: "undo", file, status: "restored", restoredFrom: backup ?? null, backup: saved });
+    }
+  }
+  if (apply && !results.some((r) => r.status === "backup_missing")) fs.renameSync(manifest, `${manifest}.undone`);
+  results.push({ target: "undo-manifest", file: manifest, status: apply ? "used" : "would_use" });
   return results;
 }
 
@@ -513,7 +737,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   const apply = process.argv.includes("--apply") && !process.argv.includes("--dry-run");
   const flag = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : null);
   const profiles = process.argv.flatMap((a, i) => (a === "--claude-profile" ? [process.argv[i + 1]] : []));
+  if (process.argv.includes("--undo")) {
+    const out = undoLastRun({ apply, home: flag("--home") ?? os.homedir() });
+    console.log(JSON.stringify({ mode: apply ? "undo" : "undo-dry-run", results: out }, null, 2));
+    process.exit(0);
+  }
   const out = syncCliConfigs({
+    compact: process.argv.includes("--compact"),
+    codexContextWindowTokens: flag("--codex-context-window"),
     apply,
     hooks: process.argv.includes("--hooks"),
     claudeHooks: process.argv.includes("--claude-hooks"),

@@ -24,23 +24,21 @@ You need:
 - **Node.js 22+** on Windows, Linux or macOS. CI runs the tests on all three with Node 22 and 24.
 - An account with at least one provider.
 
-1. Install and build.
+1. Install through an AI session. Open Claude Code, Codex or Antigravity (`agy`) and paste the prompt in [docs/install/INSTALL-PROMPT.md](docs/install/INSTALL-PROMPT.md). The AI clones and builds the hub, shows you every config change it will make, asks you once to agree, backs up each file, applies the changes, runs the checks and tells you how to undo them. The changes are listed per CLI, with the vendor source for each, in [docs/install/cli-settings.md](docs/install/cli-settings.md): the hub's MCP server entry, the hub's hooks, and the automatic compaction trigger at 70% of the context window.
+
+2. Without an AI, run the same script yourself. It is the fallback, and it changes exactly what the AI would.
 
 ```bash
 git clone https://github.com/exampleGW/mcp-agent-hub.git
 cd mcp-agent-hub
 npm install
 npm run build
+node scripts/sync-cli-configs.mjs --claude-hooks --hooks --compact            # dry run: every change, with its diff
+node scripts/sync-cli-configs.mjs --claude-hooks --hooks --compact --apply    # apply, with a backup of each file
+node scripts/sync-cli-configs.mjs --undo --apply                              # undo the last applying run
 ```
 
-2. Register the hub with the CLI you work in. Use the absolute path to `dist/index.js`.
-
-```bash
-# Claude Code
-claude mcp add agent-hub --scope user -- node /absolute/path/to/mcp-agent-hub/dist/index.js
-```
-
-Codex, Antigravity, Cursor and OpenCode take the same command in their own MCP config. Examples for Antigravity and OpenCode are in the [reference](docs/reference.md#connecting-it-to-antigravity). To register every installed CLI at once, run `node scripts/sync-cli-configs.mjs` (a dry run) and then add `--apply`. It backs up each file it edits.
+To register a single CLI by hand instead, point it at the absolute path of `dist/index.js`, for example `claude mcp add agent-hub --scope user -- node /absolute/path/to/mcp-agent-hub/dist/index.js`. Examples for Antigravity and OpenCode are in the [reference](docs/reference.md#connecting-it-to-antigravity).
 
 3. Log in to a provider once, the same way you would use its own CLI. For the default provider, `codex login`. Other providers are covered under [Providers and accounts](#providers-and-accounts).
 
