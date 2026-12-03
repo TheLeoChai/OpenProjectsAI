@@ -270,7 +270,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         return {
           ok: false,
           ambiguous: true,
-          detail: `already written to the inbox socket ${Math.round((Date.now() - prior.at) / 1000)} s ago and not seen in the transcript; not written again. It stays queued for the Stop-hook drain, which skips it if the transcript shows it by then`,
+          detail: `already written to the inbox socket ${Math.round((Date.now() - prior.at) / 1000)} s ago and not seen in the transcript; not written again. The ladder keeps it pending and asks confirm(), which looks in the transcript`,
         };
       }
 
@@ -292,7 +292,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         return {
           ok: false,
           ambiguous: true,
-          detail: `written to the inbox socket, but the message did not appear in the session's transcript within ${Math.round(confirmMs / 1000)} s (a changed wire format, a session that does not accept cross-session messages, a message held for approval, or just late); it is not written again and stays queued for the Stop-hook drain`,
+          detail: `written to the inbox socket, but the message did not appear in the session's transcript within ${Math.round(confirmMs / 1000)} s (a changed wire format, a session that does not accept cross-session messages, a message held for approval, or just late); it is not written again; the ladder keeps it pending until confirm() finds it in the transcript or the deadline settles it as unconfirmed`,
         };
       }
       written.delete(msgId);
@@ -462,5 +462,13 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     key: "claude",
     ops: { wake: inboxOp("wake"), deliver: inboxOp("deliver"), resume, start, stop, cloud_push: cloudPush, notify },
     list,
+    // The ladder never resends an ambiguous write; it parks the message and asks here. The socket sends no receipt, so the
+    // only evidence is the session's own transcript, read the same way the write itself checks it.
+    confirm: async (session, message) => {
+      const transcript = transcriptPathOf(session, home);
+      if (!transcript || !transcriptShows(transcript, message.msg_id)) return false;
+      written.delete(message.msg_id);
+      return true;
+    },
   };
 }

@@ -665,7 +665,7 @@ test("a peer that answers with an error line is a failed send, not a delivery", 
   assert.equal((await sendToInbox({ socket: junk.socket, token: "tok" }, "hi")).ok, false);
 });
 
-test("written is not delivered: a peer that reads the line and does nothing with it leaves the message queued, and the detail says why", async (t) => {
+test("written is not delivered: a peer that reads the line and does nothing with it leaves the message pending (never resent), and the detail says why", async (t) => {
   const { client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 300 } });
   const inbox = await inboxServer(t, { consume: false });
   fake.set({ listing: [entry("sess-ignore-0001", "idle")] });
@@ -673,13 +673,13 @@ test("written is not delivered: a peer that reads the line and does nothing with
   await reg(client, "deaf", { provider_session_id: "sess-ignore-0001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
   const r = await send(client, "sender", "deaf", "are you there");
   assert.equal(r.delivered, false, "never reported delivered without evidence");
-  assert.equal(r.rung, "inbox", "the ladder fell back to the Stop-hook inbox");
+  assert.notEqual(r.rung, "inbox", "an ambiguous write is not a failure: the ladder does not fall through to the inbox");
   assert.match(r.detail, /did not appear in the session's transcript within/);
-  assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "queued");
-  assert.equal(inbox.received.length >= 1, true, "it was written, which is exactly why this is ambiguous and not a plain failure");
+  assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "pending_confirmation");
+  assert.equal(inbox.received.length, 1, "it was written once, which is exactly why this is ambiguous and not a plain failure");
 });
 
-test("a session whose transcript is unknown cannot confirm anything: ambiguous, queued", async (t) => {
+test("a session whose transcript is unknown cannot confirm anything: ambiguous, pending", async (t) => {
   const { client, fake } = await start(t, { channelOptions: { confirmMs: 200, home: path.join(os.tmpdir(), "no-such-home-wp3") } });
   const inbox = await inboxServer(t);
   fake.set({ listing: [entry("sess-notrans-001", "idle")] });
@@ -810,8 +810,8 @@ async function untilDelivered(daemon, msgId, ms = 8000) {
   return false;
 }
 
-test("a transcript that is written late is one delivery, not two: the retry looks again and does not write again", async (t) => {
-  const { client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 300, recheckMs: 2000 } });
+test("a transcript that is written late is one delivery, not two: the ladder's confirm() finds it and nothing is written again", async (t) => {
+  const { client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 300, recheckMs: 2000 }, options: { confirmMs: 1200 } });
   const inbox = await inboxServer(t, { delayMs: 700 });
   fake.set({ listing: [entry("sess-late-000001", "idle")] });
   await reg(client, "sender");
@@ -819,14 +819,15 @@ test("a transcript that is written late is one delivery, not two: the retry look
   const r = await send(client, "sender", "slowpoke", "hello");
   assert.equal(r.delivered, false, "the first attempt cannot see it yet");
   assert.match(r.detail, /not written again/);
-  assert.equal(await untilDelivered(daemon, r.message.msg_id), true, "a retry sees it and marks it delivered");
+  assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "pending_confirmation", "parked, not resent and not sent to the inbox");
+  assert.equal(await untilDelivered(daemon, r.message.msg_id), true, "confirm() sees it in the transcript and marks it delivered");
   await new Promise((res) => setTimeout(res, 300));
   assert.equal(inbox.received.length, 1, "written to the socket once");
   assert.equal(occurrences(inbox.transcript, r.message.msg_id), 1, "one copy in the session");
 });
 
 test("a transcript compacted between the write and the check is searched from its start: one copy, delivered", async (t) => {
-  const { client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 200, recheckMs: 2000 } });
+  const { client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 200, recheckMs: 2000 }, options: { confirmMs: 1200 } });
   // The file is long when the offset is taken, then replaced by a shorter one that the message lands in, late.
   const inbox = await inboxServer(t, { compact: true, delayMs: 500, prefill: JSON.stringify({ filler: "x".repeat(4000) }) + "\n" });
   fake.set({ listing: [entry("sess-compact-001", "idle")] });
@@ -839,48 +840,91 @@ test("a transcript compacted between the write and the check is searched from it
   assert.equal(occurrences(inbox.transcript, r.message.msg_id), 1);
 });
 
-test("a message that is never seen is written once, stays queued through every retry, and the Stop-hook drain hands it over exactly once", async (t) => {
-  const { dir, client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 100, recheckMs: 100 } });
+const drainEnv = (dir, daemon) => {
+  const tokenFile = path.join(dir, "hook.token");
+  fs.writeFileSync(tokenFile, TOKEN);
+  return { AGENT_HUB_HOME: dir, AGENT_HUB_DAEMON_URL: daemon.address, AGENT_HUB_DAEMON_TOKEN_FILE: tokenFile, CLAUDE_CODE_ENTRYPOINT: "cli" };
+};
+
+/** An inbox that is not listening: the write fails outright, which is a failure and not an ambiguous result. */
+const deadInbox = (t, prefill = "") => {
+  const socket = process.platform === "win32" ? `\\\\.\\pipe\\wp3-dead-${rand()}` : path.join(os.tmpdir(), `wp3-dead-${rand()}.sock`);
+  const transcript = path.join(os.tmpdir(), `wp3-dead-transcript-${rand()}.jsonl`);
+  fs.writeFileSync(transcript, prefill);
+  t.after(() => fs.rmSync(transcript, { force: true }));
+  return { transcript, endpoint: () => ({ socket, token: "tok", transcript_path: transcript }) };
+};
+
+test("a message that is written and never seen is written once, parked through every retry, settled as unconfirmed with its sender told, and never handed to the Stop-hook drain", async (t) => {
+  const { dir, client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 100, recheckMs: 100 }, options: { confirmMs: 700 } });
   const inbox = await inboxServer(t, { consume: false });
   fake.set({ listing: [entry("sess-never-00001", "idle")] });
   await reg(client, "sender");
   await reg(client, "cc-never", { session_id: "cc-never-00001", provider_session_id: "never-00001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
   const r = await send(client, "sender", "cc-never-00001", "please read this");
+  assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "pending_confirmation");
+  await new Promise((res) => setTimeout(res, 1600)); // past the confirmation deadline and every retry the ladder would make
+  assert.equal(inbox.received.length, 1, "one socket write, never a second");
+  const row = daemon.db.getMessage(r.message.msg_id);
+  assert.equal(row.delivery_status, "failed");
+  assert.match(row.delivery_detail, /delivery unconfirmed/);
+  assert.equal(daemon.db.getInbox("sender").some((m) => /delivery unconfirmed/.test(m.body)), true, "the sender was told");
+  const hook = await runHook("stop.mjs", { session_id: "never-00001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, drainEnv(dir, daemon));
+  assert.equal(hook.stdout, "", "an ambiguous message is not resent by the drain either");
+  assert.equal(inbox.received.length, 1);
+});
+
+test("a message whose socket write failed outright stays queued and the Stop-hook drain hands it over exactly once", async (t) => {
+  const { dir, client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 100, recheckMs: 100 } });
+  const inbox = deadInbox(t);
+  fake.set({ listing: [entry("sess-dead-000001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "cc-dead", { session_id: "cc-dead-000001", provider_session_id: "dead-000001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const r = await send(client, "sender", "cc-dead-000001", "please read this");
   await new Promise((res) => setTimeout(res, 1200)); // every retry the ladder will make
-  assert.equal(inbox.received.length, 1, "four attempts, one socket write");
   assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "queued");
 
-  const tokenFile = path.join(dir, "hook.token");
-  fs.writeFileSync(tokenFile, TOKEN);
-  const env = { AGENT_HUB_HOME: dir, AGENT_HUB_DAEMON_URL: daemon.address, AGENT_HUB_DAEMON_TOKEN_FILE: tokenFile, CLAUDE_CODE_ENTRYPOINT: "cli" };
-  const hook = await runHook("stop.mjs", { session_id: "never-00001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, env);
+  const env = drainEnv(dir, daemon);
+  const hook = await runHook("stop.mjs", { session_id: "dead-000001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, env);
   const decision = JSON.parse(hook.stdout);
   assert.equal(decision.decision, "block");
   assert.match(decision.reason, new RegExp(`msg_id=${r.message.msg_id}`));
   assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "acked");
-  const again = await runHook("stop.mjs", { session_id: "never-00001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, env);
+  const again = await runHook("stop.mjs", { session_id: "dead-000001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, env);
   assert.equal(again.stdout, "", "handed over once");
 });
 
-test("the drain skips a message the transcript already shows (it arrived late by the socket), acknowledges it, and still hands over the others; ids match as whole tokens", async (t) => {
+test("an ambiguous message that turns up in the transcript late is settled by confirm() at the session's next turn end, with no resend; a queued one the transcript shows is acknowledged by the drain, not handed over twice; ids match as whole tokens", async (t) => {
   const { dir, client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 100, recheckMs: 100 } });
-  const inbox = await inboxServer(t, { consume: false });
+  const written = await inboxServer(t, { consume: false });
   fake.set({ listing: [entry("sess-skip-000001", "idle")] });
   await reg(client, "sender");
-  await reg(client, "cc-skip", { session_id: "cc-skip-000001", provider_session_id: "skip-000001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  await reg(client, "cc-skip", { session_id: "cc-skip-000001", provider_session_id: "skip-000001", channel_type: "claude_socket", channel_endpoint: written.endpoint() });
   const late = await send(client, "sender", "cc-skip-000001", "arrived late", { msg_id: "q-10" });
-  const other = await send(client, "sender", "cc-skip-000001", "never arrived", { msg_id: "q-1" });
-  await new Promise((res) => setTimeout(res, 2000)); // every retry has been made and the ladder has parked both
-  // The session writes q-10 into its transcript after all. q-1 is a prefix of q-10 and must not be taken for it.
-  fs.appendFileSync(inbox.transcript, JSON.stringify({ content: "[agent-hub] message from sender (claude/main) msg_id=q-10 kind=progress\narrived late" }) + "\n");
-  const tokenFile = path.join(dir, "hook.token");
-  fs.writeFileSync(tokenFile, TOKEN);
-  const env = { AGENT_HUB_HOME: dir, AGENT_HUB_DAEMON_URL: daemon.address, AGENT_HUB_DAEMON_TOKEN_FILE: tokenFile, CLAUDE_CODE_ENTRYPOINT: "cli" };
-  const hook = await runHook("stop.mjs", { session_id: "skip-000001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, env);
-  const reason = JSON.parse(hook.stdout).reason;
-  assert.match(reason, /msg_id=q-1 /);
-  assert.doesNotMatch(reason, /msg_id=q-10/, "already in the session: not sent again");
-  assert.equal(daemon.db.getMessage(late.message.msg_id).delivery_status, "acked", `but acknowledged, so it is not drained forever; ids ${late.message.msg_id} / ${other.message.msg_id}; hook out ${hook.stdout.slice(0, 300)} err ${hook.stderr.slice(0, 300)}; rows ${JSON.stringify(daemon.db.getInbox("cc-skip-000001").map((m) => [m.msg_id, m.delivery_status, m.delivered_by]))}`);
+  assert.equal(daemon.db.getMessage(late.message.msg_id).delivery_status, "pending_confirmation", "written, not seen: parked");
+  // The session writes q-10 into its transcript after all.
+  fs.appendFileSync(written.transcript, JSON.stringify({ content: "[agent-hub] message from sender (claude/main) msg_id=q-10 kind=progress\narrived late" }) + "\n");
+  const env = drainEnv(dir, daemon);
+  const hook = await runHook("stop.mjs", { session_id: "skip-000001", cwd: os.tmpdir(), transcript_path: written.transcript, stop_hook_active: false }, env);
+  assert.equal(hook.stdout, "", "nothing queued, so nothing is handed over");
+  for (let i = 0; i < 40 && daemon.db.getMessage(late.message.msg_id).delivery_status === "pending_confirmation"; i++) await new Promise((res) => setTimeout(res, 50));
+  assert.equal(["delivered", "acked"].includes(daemon.db.getMessage(late.message.msg_id).delivery_status), true, "the turn end asked confirm(), which found it");
+  assert.equal(written.received.length, 1, "written to the socket once");
+
+  // A second recipient whose socket write failed outright: r-1 is queued for the drain, r-10 is already in its transcript.
+  // r-1 is a prefix of r-10 and must not be taken for it.
+  const dead = deadInbox(t);
+  fake.set({ listing: [entry("sess-skip-000001", "idle"), entry("sess-skip-000002", "idle")] });
+  await reg(client, "cc-skip2", { session_id: "cc-skip-000002", provider_session_id: "skip-000002", channel_type: "claude_socket", channel_endpoint: dead.endpoint() });
+  const seen = await send(client, "sender", "cc-skip-000002", "arrived by another route", { msg_id: "r-10" });
+  const other = await send(client, "sender", "cc-skip-000002", "never arrived", { msg_id: "r-1" });
+  await new Promise((res) => setTimeout(res, 1200));
+  fs.appendFileSync(dead.transcript, JSON.stringify({ content: "[agent-hub] message from sender (claude/main) msg_id=r-10 kind=progress\narrived by another route" }) + "\n");
+  const hook2 = await runHook("stop.mjs", { session_id: "skip-000002", cwd: os.tmpdir(), transcript_path: dead.transcript, stop_hook_active: false }, env);
+  const reason = JSON.parse(hook2.stdout).reason;
+  assert.match(reason, /msg_id=r-1 /);
+  assert.doesNotMatch(reason, /msg_id=r-10/, "already in the session: not handed over again");
+  assert.equal(daemon.db.getMessage(seen.message.msg_id).delivery_status, "acked", "but acknowledged, so it is not drained forever");
   assert.equal(daemon.db.getMessage(other.message.msg_id).delivery_status, "acked");
 });
 
@@ -967,7 +1011,7 @@ test("spill files: named by a hash (no two ids share one), owner-only, pruned af
 
   // The Stop hook removes the file of a message it hands over and acks.
   const { dir: sdir, client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 100, recheckMs: 100, spillDir: dir, socketMaxChars: 200 } });
-  const inbox = await inboxServer(t, { consume: false });
+  const inbox = deadInbox(t); // the write fails outright, so the message is queued for the Stop-hook drain
   fake.set({ listing: [entry("sess-spill-00001", "idle")] });
   await reg(client, "sender");
   await reg(client, "cc-spill", { session_id: "cc-spill-00001", provider_session_id: "spill-00001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
