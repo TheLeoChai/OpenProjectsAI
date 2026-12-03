@@ -199,12 +199,14 @@ test("R5 a hung op is abandoned at the engine timeout: its signal aborts, the lo
   const r = await send(c, "A", "B", "stuck?");
   assert.equal(r.delivered, false);
   assert.equal(signal.aborted, true, "the op's signal was aborted");
-  assert.match(d.db.getMessage(r.message.msg_id).delivery_detail, /timed out after 120 ms/);
+  const row = d.db.getMessage(r.message.msg_id);
+  assert.match(row.delivery_detail, /timed out after 120 ms/);
+  assert.equal(row.delivery_status, "pending_confirmation", "a timed-out op may have delivered: the message is not resent");
   const drained = await Promise.race([
     c.drainInbox("B"),
     new Promise((_, rej) => setTimeout(() => rej(new Error("drainInbox hung behind the op")), 2000)),
   ]);
-  assert.ok(drained.messages.length >= 1, "the message is still queued and handed to the hook");
+  assert.equal(drained.messages.length, 0, "and the Stop hook is not handed a second copy");
 });
 
 test("R5b daemon.stop() does not wait for an op that never answers", async (t) => {
@@ -441,8 +443,8 @@ test("R1h a resume that finishes after timeout + settle does not start a duplica
   assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 1, "calls: " + p.calls.join(","));
 });
 
-test("R1i a resume that fails after its timeout releases the claim, so the message can resume again", async (t) => {
-  const { c, d, p } = await start(t, { resumeTimeoutMs: 60, resumeSettleMs: 50 });
+test("R1i a resume that fails after its timeout releases the claim: the first message is settled as unconfirmed, a new message resumes again", async (t) => {
+  const { c, d, p } = await start(t, { resumeTimeoutMs: 60, resumeSettleMs: 50, confirmMs: 300 });
   await reg(c, "A");
   await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
   p.listing.set("S", { state: "notLoaded" });
@@ -455,8 +457,12 @@ test("R1i a resume that fails after its timeout releases the claim, so the messa
     return { ok: true, session: { pid: process.pid } };
   };
   const first = await send(c, "A", "S", "wake up");
-  await until(() => d.db.getMessage(first.message.msg_id).delivery_status === "delivered", 4000);
-  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 2, "the failed resume ended, a new one was allowed");
+  await until(() => d.db.getMessage(first.message.msg_id).delivery_status === "failed", 4000);
+  assert.match(d.db.getMessage(first.message.msg_id).delivery_detail, /delivery unconfirmed/);
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 1, "the first message was not resent");
+  const second = await send(c, "A", "S", "again");
+  await until(() => d.db.getMessage(second.message.msg_id).delivery_status === "delivered", 4000);
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 2, "the released claim let a new message resume");
 });
 
 test("R1j the engine records the identity of the pid a resume returns, when the channel gave none", async (t) => {

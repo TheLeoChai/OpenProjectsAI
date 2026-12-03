@@ -89,6 +89,13 @@ export interface SessionDaemonOptions {
   identityTimeoutMs?: number;
   /** How long a pid's identity is cached (see EngineOptions). */
   identityTtlMs?: number;
+  /** How long a message with an ambiguous delivery waits for evidence before "delivery unconfirmed" (see EngineOptions). */
+  confirmMs?: number;
+  /**
+   * How long POST /v1/messages waits for the first delivery attempt before answering 202 (accepted, delivery in
+   * progress). Default 3 s, well inside a client's timeout. The body field `wait: false` answers 202 at once.
+   */
+  sendWaitMs?: number;
   /** Engine tuning, mostly for tests: see EngineOptions. */
   leaseMs?: number;
   statusTtlMs?: number;
@@ -136,12 +143,14 @@ export class SessionDaemon {
   private readonly host: string;
   private readonly token: string;
   private readonly comms: boolean;
+  private readonly sendWaitMs: number;
 
   constructor(opts: SessionDaemonOptions) {
     this.boundPort = opts.port;
     this.host = opts.host ?? "127.0.0.1";
     this.token = opts.token;
     this.comms = opts.comms === true;
+    this.sendWaitMs = opts.sendWaitMs ?? 3000;
     this.db = new SessionDb(opts.dbPath);
     if (this.comms) {
       const stateDir = opts.stateDir ?? path.dirname(opts.dbPath);
@@ -160,6 +169,7 @@ export class SessionDaemon {
         resumeTimeoutMs: opts.resumeTimeoutMs,
         identityTimeoutMs: opts.identityTimeoutMs,
         identityTtlMs: opts.identityTtlMs,
+        confirmMs: opts.confirmMs,
         leaseMs: opts.leaseMs,
         statusTtlMs: opts.statusTtlMs,
         noticeRate: opts.noticeRate,
@@ -475,7 +485,9 @@ export class SessionDaemon {
 
   private async postMessage(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const engine = this.engine!;
-    const body = (await this.readJson(req)) as EnqueueMessageInput & { notify?: NotifyEvent[]; mode?: DeliveryMode };
+    const body = (await this.readJson(req)) as EnqueueMessageInput & { notify?: NotifyEvent[]; mode?: DeliveryMode; wait?: boolean };
+    const waitForDelivery = body.wait !== false;
+    delete body.wait;
     if (!body.from_session_id || !body.to_session_id || !body.kind || typeof body.body !== "string") {
       return this.sendJson(res, 400, { error: "from_session_id, to_session_id, kind, and body are required" });
     }
@@ -519,9 +531,40 @@ export class SessionDaemon {
       this.broadcast(to.id, { type: "session_message", message: msg });
     }
 
-    const latest = (await engine.submit(msg.msg_id)) ?? msg;
+    // The message is stored; delivering it can take long (a queue that waits 15 s for its turn, an exec
+    // resume that waits a minute), and a client that times out and resends would send it twice. So answer
+    // when the first attempt ends, or after `sendWaitMs` (or at once with `wait: false`) with 202 and the
+    // msg_id, and let the delivery finish on its own: the msg_id is what the caller polls or resends with.
+    const delivery = engine.submit(msg.msg_id).catch(() => null);
+    const first = waitForDelivery
+      ? await Promise.race([
+          delivery.then((m) => ({ done: true as const, m })),
+          new Promise<{ done: false }>((resolve) => {
+            const t = setTimeout(() => resolve({ done: false }), this.sendWaitMs);
+            t.unref?.();
+          }),
+        ])
+      : { done: false as const };
+    if (!first.done) {
+      const now = this.db.getMessage(msg.msg_id) ?? msg;
+      return this.sendJson(res, 202, {
+        accepted: true,
+        msg_id: msg.msg_id,
+        message: now,
+        delivered: now.delivery_status === "delivered" || now.delivery_status === "acked",
+        detail: now.delivery_detail ?? "accepted; delivery in progress",
+        duplicate: !enqueued.created,
+        rung: null,
+        state: null,
+        mode_used: now.mode_used,
+        registered: target !== null,
+      });
+    }
+    const latest = first.m ?? msg;
     const attempt = engine.takeResult(msg.msg_id);
     return this.sendJson(res, 200, {
+      accepted: true,
+      msg_id: msg.msg_id,
       message: latest,
       delivered: latest.delivery_status === "delivered" || latest.delivery_status === "acked",
       detail: latest.delivery_detail ?? attempt?.detail ?? "queued in inbox",
@@ -619,6 +662,8 @@ export class SessionDaemon {
         { exclude: sources },
       );
     }
+    // A message whose delivery was ambiguous may show in its transcript now that it has run a turn.
+    if (turnLevel) void engine.confirmPending(updated.session_id).catch(() => undefined);
     // Its own queue may be deliverable now: it is idle or running again with a known state.
     engine.onLivenessChange(updated.session_id);
     return this.sendJson(res, 200, {

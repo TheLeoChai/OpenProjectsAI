@@ -350,11 +350,10 @@ test("crash mid-delivery: a channel that sent and then died is retried; the copy
   assert.ok(row.attempts >= 1);
 });
 
-test("crash mid-resume: the claim keeps a second resume out until the settle time, then the session is re-checked", async (t) => {
-  // Wide margins: the settle window must outlast the in-window check even on a loaded machine,
-  // and the backoff must still be running when the window ends.
+test("crash mid-resume: an ambiguous resume is not resent; the claim holds a second resume out until the settle time, a later message re-checks the session", async (t) => {
+  // Wide margins: the settle window must outlast the in-window check even on a loaded machine.
   const { client, prov, dir } = await startDaemon(t, {
-    options: { resumeSettleMs: 500, retry: { baseMs: 100, maxMs: 400, maxAttempts: 10 } },
+    options: { resumeSettleMs: 500, confirmMs: 700, retry: { baseMs: 100, maxMs: 400, maxAttempts: 10 } },
   });
   await reg(client, "sender");
   await reg(client, "napper", { status: "stopped", provider_session_id: "prov-nap" });
@@ -372,17 +371,28 @@ test("crash mid-resume: the claim keeps a second resume out until the settle tim
   const r = await send(client, "sender", "napper", "wake");
   assert.equal(r.delivered, false);
   assert.match(r.detail, /outcome unknown/);
+  assert.equal(r.message.delivery_status, "pending_confirmation", "not queued for a retry: the body is never sent again");
   assert.equal(new ClaimStore(path.join(dir, "claims")).read("prov-nap").status, "unknown");
 
-  // Inside the settle window a forced retry is refused: that spawn may still be coming up.
+  // Inside the settle window nothing resumes again, and events do not resend the pending message.
   await client.updateSession("napper", { status: "stopped", adapter_pid: DEAD_PID });
   await new Promise((r2) => setTimeout(r2, 40));
   assert.equal(prov.of("resume").length, 1);
 
-  // After it, the session is re-probed: still stopped, so the claim is reclaimed and it is resumed once more.
-  await until(() => prov.of("resume").length === 2, 4000);
-  await until(async () => (await client.getInbox("napper", false)).messages[0].delivery_status === "delivered");
+  // A later message from the same sender is held behind it until it is settled, then the session is re-probed:
+  // still stopped, so the claim is reclaimed and it is resumed once more, for that message.
+  const second = await send(client, "sender", "napper", "second");
+  assert.equal(second.delivered, false);
+  await until(() => prov.of("resume").length === 2, 5000);
+  await until(async () => (await client.getInbox("napper", false)).messages.find((m) => m.body === "second")?.delivery_status === "delivered");
+  const firstRow = (await client.getInbox("napper", false)).messages.find((m) => m.body === "wake");
+  assert.equal(firstRow.delivery_status, "failed", "the ambiguous one was settled as unconfirmed, never resent");
+  assert.match(firstRow.delivery_detail, /delivery unconfirmed/);
+  assert.equal(prov.of("resume").length, 2, "one resume per message, no duplicate of the first");
   assert.equal(new ClaimStore(path.join(dir, "claims")).read("prov-nap"), null);
+  const told = (await client.getInbox("sender", false)).messages.filter((m) => m.metadata?.notice === "failed" && m.metadata.about_msg_id === r.message.msg_id);
+  assert.equal(told.length, 1);
+  assert.match(told[0].body, /delivery unconfirmed/);
 });
 
 test("a resume already in flight elsewhere is not duplicated; a stale claim from a dead holder is reclaimed", async (t) => {

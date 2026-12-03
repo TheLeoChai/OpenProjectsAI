@@ -88,6 +88,11 @@ export interface EngineOptions {
   identityTimeoutMs?: number;
   /** How long a pid's identity is reused before it is probed again. A pid reused inside the window is very unlikely; a probe costs about a second on Windows. Default 30 s; 0 turns the cache off. */
   identityTtlMs?: number;
+  /**
+   * How long a message whose delivery was ambiguous waits for evidence before it is settled as
+   * "delivery unconfirmed" and its sender told. It is never sent again meanwhile. Default 60 s.
+   */
+  confirmMs?: number;
   log?: (message: string) => void;
 }
 
@@ -103,6 +108,8 @@ export interface AttemptResult {
   detail: string;
   /** Schedule a backoff retry. False = wait for an event instead (a hook drain, a registration, a turn end). */
   retry: boolean;
+  /** The channel's result was ambiguous: the message may have arrived. It is not retried; it waits for confirmation. */
+  pending?: boolean;
   /** Nothing on this recipient can carry it right now; the sender is told once. The message stays queued. */
   unreachable: boolean;
 }
@@ -202,6 +209,7 @@ export class DeliveryEngine {
   private readonly aborts = new Set<AbortController>();
   /** Sessions with a resume op still running (one the engine gave up waiting for included): never a second one. */
   private readonly pendingResume = new Set<string>();
+  private readonly confirmTimers = new Map<string, NodeJS.Timeout>();
   private readonly identityCache = new Map<number, { at: number; id: string }>();
   private readonly identityInflight = new Map<number, Promise<string | null>>();
   private sinceLastPrune = 0;
@@ -256,6 +264,11 @@ export class DeliveryEngine {
     this.opts.db.clearLeases();
     this.pruneNow();
     await this.sweepDeadHubs().catch((e) => this.log(`hub sweep: ${String(e)}`));
+    // Messages whose outcome was unknown when the last daemon went away keep their deadline.
+    for (const m of this.opts.db.allPending()) {
+      const since = Date.parse(m.pending_since ?? "") || Date.now();
+      this.armConfirm(m.msg_id, Math.max(0, this.confirmMs() - (Date.now() - since)));
+    }
     for (const id of this.opts.db.recipientsWithQueued()) {
       if (this.stopped) return;
       await this.drain(id, { force: true }).catch((e) => this.log(`recover ${id}: ${String(e)}`));
@@ -297,7 +310,8 @@ export class DeliveryEngine {
     const db = this.opts.db;
     const before = db.getMessage(msgId);
     if (!before) return null;
-    if (before.delivery_status === "queued") {
+    this.clearConfirm(msgId);
+    if (before.delivery_status === "queued" || before.delivery_status === "pending_confirmation") {
       if (db.markDelivered(msgId, "hook_inbox", "acked by the session's Stop hook", before.mode_used ?? "queue")) {
         this.noteDelivered(db.getMessage(msgId)!);
         this.tell(db.getMessage(msgId)!, "delivered", `Message ${msgId} was picked up by ${this.nameOf(before.to_session_id)} (hook_inbox).`);
@@ -472,6 +486,8 @@ export class DeliveryEngine {
     this.stopped = true;
     for (const t of this.timers.values()) clearTimeout(t.timer);
     this.timers.clear();
+    for (const t of this.confirmTimers.values()) clearTimeout(t);
+    this.confirmTimers.clear();
     // An op still running must not keep a recipient's queue (and so this stop) waiting.
     for (const ac of this.aborts) ac.abort(new Error("daemon stopping"));
     await Promise.all([...this.tails.values()]);
@@ -526,8 +542,17 @@ export class DeliveryEngine {
       else lanes.set(key, [m]);
     }
     const order = [...lanes.keys()].sort((x, y) => Number(y === NOTICE_LANE) - Number(x === NOTICE_LANE)); // stable
+    // A sender whose earlier message is waiting for confirmation (outcome unknown) is held: the later
+    // messages must not pass it, and the earlier one must not be sent again to make them follow.
+    const unconfirmed = new Map<string, SessionMessage>();
+    for (const p of this.opts.db.pendingFor(sessionId)) if (!unconfirmed.has(laneOf(p))) unconfirmed.set(laneOf(p), p);
     for (const key of order) {
+      const holding = unconfirmed.get(key);
       for (const m of lanes.get(key)!) {
+        if (holding && m.mode !== "steer") {
+          this.opts.db.noteQueued(m.msg_id, `waiting for confirmation of earlier message ${holding.msg_id} (its outcome is unknown; it is not sent again)`);
+          continue;
+        }
         if (this.stopped) return;
         if (this.inflight.has(m.msg_id)) continue;
         const due = force || !m.next_attempt_at || Date.parse(m.next_attempt_at) <= Date.now();
@@ -580,6 +605,12 @@ export class DeliveryEngine {
       return true;
     }
 
+    if (r.pending) {
+      // The channel may have carried it. Resending could run the message twice, so it is not resent through
+      // any rung: it waits for evidence, and without any it is settled as unconfirmed at the deadline.
+      if (db.markPending(m.msg_id, `${r.rung}: ${r.detail}`)) this.armConfirm(m.msg_id, this.confirmMs());
+      return false;
+    }
     const attempts = m.attempts + 1;
     const exhausted = attempts >= this.retry.maxAttempts;
     const next = r.retry && !exhausted ? Date.now() + this.backoff(attempts) : null;
@@ -701,6 +732,92 @@ export class DeliveryEngine {
     else this.resumed.delete(sessionId);
   }
 
+  private confirmMs(): number {
+    return this.opts.confirmMs ?? 60_000;
+  }
+
+  private armConfirm(msgId: string, delayMs: number): void {
+    if (this.stopped) return;
+    this.clearConfirm(msgId);
+    const timer = setTimeout(() => {
+      this.confirmTimers.delete(msgId);
+      void this.settlePending(msgId).catch((e) => this.log(`confirm ${msgId}: ${String(e)}`));
+    }, Math.max(0, delayMs));
+    timer.unref();
+    this.confirmTimers.set(msgId, timer);
+  }
+
+  private clearConfirm(msgId: string): void {
+    const t = this.confirmTimers.get(msgId);
+    if (t) clearTimeout(t);
+    this.confirmTimers.delete(msgId);
+  }
+
+  /** A message in `pending_confirmation` is now known to have arrived. */
+  private settleDelivered(msgId: string, by: string, detail: string): void {
+    const db = this.opts.db;
+    if (!db.markDelivered(msgId, by, detail, db.getMessage(msgId)?.mode_used ?? "queue")) return;
+    this.clearConfirm(msgId);
+    const m = db.getMessage(msgId)!;
+    this.noteDelivered(m);
+    this.tell(m, "delivered", `Message ${msgId} reached ${this.nameOf(m.to_session_id)} (${detail}).`);
+    this.onLivenessChange(m.to_session_id, false);
+  }
+
+  /** An op the engine gave up on has now ended on its own: a success is the evidence the message arrived. */
+  private settleLateOp(m: SessionMessage, r: LateResult): void {
+    if (this.stopped) return;
+    if (r.ok && r.out.ok) this.settleDelivered(m.msg_id, "late result", "the channel confirmed after its timeout");
+    // A failure or an abort after the engine gave up says nothing about whether it arrived before: no evidence.
+  }
+
+  /**
+   * The recipient showed a sign of life (a turn end): ask the provider whether the transcript holds the
+   * messages whose delivery was ambiguous. Evidence settles them as delivered; no evidence changes nothing.
+   */
+  async confirmPending(sessionId: string): Promise<void> {
+    for (const m of this.opts.db.pendingFor(sessionId)) {
+      if (await this.hasEvidence(m)) this.settleDelivered(m.msg_id, "transcript", "the provider's transcript holds the message");
+    }
+  }
+
+  private async hasEvidence(m: SessionMessage): Promise<boolean> {
+    const session = this.opts.db.getSession(m.to_session_id);
+    const confirm = session ? this.opts.channels?.forSession(session)?.confirm : undefined;
+    if (!session || !confirm) return false;
+    try {
+      return (await this.runConfirm(() => confirm(session, { msg_id: m.msg_id, body: m.body }))) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private runConfirm<T>(fn: () => Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("confirm timed out")), this.opts.opTimeoutMs ?? 60_000);
+      timer.unref();
+    });
+    return Promise.race([fn(), timeout]).finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * The deadline for a message whose delivery was ambiguous. One last look for evidence; without any it is
+   * settled as "delivery unconfirmed" and its sender told. It is not sent again.
+   */
+  private async settlePending(msgId: string): Promise<void> {
+    const db = this.opts.db;
+    const m = db.getMessage(msgId);
+    if (!m || m.delivery_status !== "pending_confirmation" || this.stopped) return;
+    if (await this.hasEvidence(m)) return this.settleDelivered(msgId, "transcript", "the provider's transcript holds the message");
+    const after = db.getMessage(msgId);
+    if (!after || after.delivery_status !== "pending_confirmation") return; // settled while we looked
+    const detail = `delivery unconfirmed: the channel's result was ambiguous (${m.delivery_detail ?? "no detail"}) and no evidence followed within ${Math.round(this.confirmMs() / 1000)} s; it was not sent again`;
+    if (!db.markUnconfirmed(msgId, detail)) return;
+    this.tell(db.getMessage(msgId)!, "failed", `Message ${msgId} to ${this.nameOf(m.to_session_id)}: delivery unconfirmed. It may or may not have arrived and was NOT sent again; send it again if it matters.`);
+    this.onLivenessChange(m.to_session_id, false); // the sender's later messages are no longer held
+  }
+
   /**
    * The identity probe as the ladder uses it: bounded (one that hangs is a failed probe, not a hung send),
    * shared (callers asking for the same pid at the same moment wait for one probe) and cached per pid for
@@ -759,7 +876,7 @@ export class DeliveryEngine {
    * had returned in time; either way release the claim, which was held until now so that no second
    * resume ran beside it, and let the queued message move.
    */
-  private settleLateResume(session: SessionRecord, claim: Claim, key: string, r: LateResult, seq: number): void {
+  private settleLateResume(session: SessionRecord, claim: Claim, key: string, r: LateResult, seq: number, m: SessionMessage): void {
     this.pendingResume.delete(session.session_id);
     if (this.stopped) return;
     void (async () => {
@@ -769,6 +886,8 @@ export class DeliveryEngine {
           this.applyOutcome(session, out, "running", true, seq);
           this.noteResumed(session.session_id, out);
           this.log(`resume of ${session.session_id} finished after its timeout; recorded pid ${r.out.session.pid}`);
+          // The resume carried the message as its first prompt: that is the evidence it arrived.
+          this.settleDelivered(m.msg_id, "resume", "the resume finished after its timeout; it carried the message");
         } else {
           this.log(`resume of ${session.session_id} ended after its timeout without a session: ${r.ok ? (r.out.detail ?? "no pid") : String(r.err)}`);
         }
@@ -967,7 +1086,7 @@ export class DeliveryEngine {
           signal,
         }),
         // A resume that finishes after the timeout still started a process: the caller settles it.
-        name === "resume" && late ? (r) => late(r, seq) : undefined,
+        (r) => (name === "resume" && late ? late(r, seq) : this.settleLateOp(m, r)),
       );
       // A resume or start that returned a pid has its start-time identity recorded with it, so a later
       // check can tell this process from a stranger that is given the same pid.
@@ -976,7 +1095,8 @@ export class DeliveryEngine {
       return {
         kind: "failed",
         detail: `${op.mechanism}: ${e instanceof Error ? e.message : String(e)}`,
-        ambiguous: ambiguousOnThrow,
+        // An op the engine gave up on (timeout, daemon stop) may still have done its work, whatever the op.
+        ambiguous: ambiguousOnThrow || e instanceof OpAbandoned,
         abandoned: e instanceof OpAbandoned,
       };
     }
@@ -1057,6 +1177,9 @@ export class DeliveryEngine {
         modeUsed: used,
       };
     };
+    // An ambiguous result is the same for every op: the message may have arrived, so it is never sent again.
+    const unknown = (rung: Rung, detail: string): AttemptResult =>
+      this.result(rung, { ...base, detail: `outcome unknown (${detail}); not sent again, waiting for confirmation`, pending: true });
     const inbox = (detail: string, retry: boolean): AttemptResult =>
       this.result("inbox", { ...base, detail: `${detail}; queued in the inbox for the session's Stop-hook drain`, retry });
 
@@ -1076,6 +1199,7 @@ export class DeliveryEngine {
           s = await this.invoke(ctx, "deliver", m, asked);
         }
         if (s.kind === "ok") return ok(s, asked);
+        if (s.kind === "failed" && s.ambiguous) return unknown("queue", s.detail);
         if (s.kind === "failed") return inbox(`deliver failed (${s.detail})`, true);
         return inbox(`deliver unsupported (${s.reason})`, false);
       }
@@ -1084,6 +1208,7 @@ export class DeliveryEngine {
       case "waiting_input": {
         const w = await this.invoke(ctx, "wake", m, "queue");
         if (w.kind === "ok") return ok(w, "queue");
+        if (w.kind === "failed" && w.ambiguous) return unknown("wake", w.detail);
         if (w.kind === "failed") return inbox(`wake failed (${w.detail})`, true);
         return inbox(`wake unsupported (${w.reason})`, false);
       }
@@ -1092,6 +1217,7 @@ export class DeliveryEngine {
         // A pid or a stale status is not proof the session is loaded: never resume, never wake.
         const d = await this.invoke(ctx, "deliver", m, "queue");
         if (d.kind === "ok") return ok(d, "queue");
+        if (d.kind === "failed" && d.ambiguous) return unknown("queue", d.detail);
         if (d.kind === "failed") return inbox(`liveness is uncertain and deliver failed (${d.detail})`, true);
         return inbox("liveness is uncertain, so the session is not resumed", false);
       }
@@ -1099,6 +1225,7 @@ export class DeliveryEngine {
       case "cloud": {
         const c = await this.invoke(ctx, "cloud_push", m, "queue");
         if (c.kind === "ok") return ok(c, "queue");
+        if (c.kind === "failed" && c.ambiguous) return unknown("cloud_push", c.detail);
         if (c.kind === "failed") return this.result("cloud_push", { ...base, detail: `cloud push failed (${c.detail})`, retry: true });
         return this.result("cloud_push", { ...base, detail: `cloud delivery unsupported (${c.reason})`, unreachable: true });
       }
@@ -1148,7 +1275,7 @@ export class DeliveryEngine {
     }
     const key = session.provider_session_id ?? session.session_id;
     this.pendingResume.add(session.session_id);
-    const s = await this.invoke(ctx, "resume", m, "queue", true, [], (r, seq) => this.settleLateResume(session, claimed, key, r, seq));
+    const s = await this.invoke(ctx, "resume", m, "queue", true, [], (r, seq) => this.settleLateResume(session, claimed, key, r, seq, m));
     // An op the engine gave up on stays pending until it ends (settleLateResume); anything else is over now.
     if (!(s.kind === "failed" && s.abandoned)) this.pendingResume.delete(session.session_id);
     if (s.kind === "ok") {
@@ -1173,7 +1300,7 @@ export class DeliveryEngine {
       } catch {
         // The claim as first written still blocks a resume while this daemon lives.
       }
-      return this.result("resume", { ...base, detail: `resume outcome unknown (${s.detail}); waiting to see whether the session comes up`, retry: true });
+      return this.result("resume", { ...base, detail: `resume outcome unknown (${s.detail}); not sent again, waiting to see whether the session comes up`, pending: true });
     }
     this.opts.claims.remove(key, claimed.claim_id);
     return this.result("resume", {

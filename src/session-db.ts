@@ -35,7 +35,12 @@ export type ChannelType =
   | "resume";
 
 export type MessageKind = "progress" | "question" | "blocker" | "result" | "reply" | "steer";
-export type DeliveryStatus = "queued" | "delivered" | "acked" | "failed";
+/**
+ * `pending_confirmation`: a channel reported an ambiguous result (it may or may not have carried the
+ * message). The body is never sent again through any rung; the message waits for evidence (an ack, the
+ * provider's own transcript check) and, if none comes in time, becomes `failed` ("delivery unconfirmed").
+ */
+export type DeliveryStatus = "queued" | "delivered" | "acked" | "failed" | "pending_confirmation";
 export type DeliveryMode = "steer" | "queue";
 /** What a channel actually did: a steer can degrade to a queue, or be done by interrupting the turn. */
 export type ModeUsed = DeliveryMode | "interrupt";
@@ -167,6 +172,8 @@ export interface SessionMessage {
    * restarts) and it is queued again.
    */
   lease_until: string | null;
+  /** When the message entered `pending_confirmation`. */
+  pending_since: string | null;
 }
 
 export interface EnqueueMessageInput {
@@ -278,6 +285,7 @@ function toMessage(row: Record<string, unknown>): SessionMessage {
     notify: parseList(row.notify),
     notified: parseList(row.notified),
     lease_until: row.lease_until ? String(row.lease_until) : null,
+    pending_since: row.pending_since ? String(row.pending_since) : null,
   };
 }
 
@@ -401,6 +409,7 @@ export class SessionDb {
     this.ensureColumn("sessions", "notice_sources", "TEXT");
     this.ensureColumn("sessions", "status_seq", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("sessions", "hub_identity", "TEXT");
+    this.ensureColumn("messages", "pending_since", "TEXT");
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {
@@ -850,7 +859,7 @@ export class SessionDb {
     const nowIso = new Date(now).toISOString();
     const doneCutoff = new Date(now - opts.maxAgeMs).toISOString();
     const pendingCutoff = new Date(now - opts.pendingMaxAgeMs).toISOString();
-    const done = "delivery_status IN ('delivered','acked','failed')";
+    const done = "delivery_status IN ('delivered','acked','failed','pending_confirmation')";
     let deleted = Number(
       this.db
         .prepare(`DELETE FROM messages WHERE ${done} AND COALESCE(acked_at, delivered_at, created_at) < ?`)
@@ -915,9 +924,44 @@ export class SessionDb {
       .prepare(
         `UPDATE messages SET delivery_status = 'delivered', delivered_by = ?, delivery_detail = ?,
            mode_used = ?, delivered_at = ?, next_attempt_at = NULL, lease_until = NULL
-         WHERE msg_id = ? AND delivery_status = 'queued'`,
+         WHERE msg_id = ? AND delivery_status IN ('queued','pending_confirmation')`,
       )
       .run(by, detail, modeUsed, new Date().toISOString(), msgId);
+    return Number(r.changes) > 0;
+  }
+
+  /** queued -> pending_confirmation: an attempt whose outcome is unknown. Counts the attempt; no retry time. */
+  markPending(msgId: string, detail: string): boolean {
+    const r = this.db
+      .prepare(
+        `UPDATE messages SET delivery_status = 'pending_confirmation', delivery_detail = ?, attempts = attempts + 1,
+           next_attempt_at = NULL, lease_until = NULL, pending_since = ?
+         WHERE msg_id = ? AND delivery_status = 'queued'`,
+      )
+      .run(detail, new Date().toISOString(), msgId);
+    return Number(r.changes) > 0;
+  }
+
+  /** Messages of a recipient waiting for confirmation of an attempt whose outcome is unknown. */
+  pendingFor(sessionId: string): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'pending_confirmation' ORDER BY rowid ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map(toMessage);
+  }
+
+  allPending(): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE delivery_status = 'pending_confirmation' ORDER BY rowid ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map(toMessage);
+  }
+
+  /** No evidence came in time: the message is settled as failed ("delivery unconfirmed"). It is not sent again. */
+  markUnconfirmed(msgId: string, detail: string): boolean {
+    const r = this.db
+      .prepare("UPDATE messages SET delivery_status = 'failed', delivery_detail = ? WHERE msg_id = ? AND delivery_status = 'pending_confirmation'")
+      .run(detail, msgId);
     return Number(r.changes) > 0;
   }
 

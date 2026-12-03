@@ -145,6 +145,12 @@ export interface ProviderChannels {
     stop?: Op<ControlRequest>;
     notify?: Op<ControlRequest>;
   };
+  /**
+   * Evidence that a message whose delivery was ambiguous reached the session (its transcript holds the
+   * message's `msg_id`, the thread's turn list shows it). True = it did. False or a throw = no evidence.
+   * Called when the recipient reports a turn end and once at the confirmation deadline; never to resend.
+   */
+  confirm?: (session: SessionRecord, message: { msg_id: string; body: string }) => Promise<boolean>;
   /** One session's listing. The engine caches it per tick and per event; it is not re-run per message. */
   status?: (session: SessionRecord) => Promise<ListingReport | null>;
   /**
