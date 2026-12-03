@@ -107,6 +107,8 @@ export interface RunResult {
   timedOut: boolean;
   /** The process could not be started at all. */
   spawnError?: string;
+  /** With spawnError: the binary was refused before any start (spawnDirect), so every retry is refused the same way. */
+  refused?: boolean;
 }
 
 export function runClaude(
@@ -132,7 +134,7 @@ export function runClaude(
       windowsHide: true,
       ...treeSpawnOptions,
     });
-    if ("refused" in started) return resolve({ stdout: "", stderr: "", timedOut: false, code: null, spawnError: started.refused });
+    if ("refused" in started) return resolve({ stdout: "", stderr: "", timedOut: false, code: null, spawnError: started.refused, refused: true });
     const { child } = started;
     const timer = setTimeout(() => {
       timedOut = true;

@@ -350,6 +350,9 @@ test("F6: an AGENT_HUB_AGY_BIN that is a plain .cmd is refused as 'could not che
   assert.equal(out.ok, false);
   assert.notEqual(out.ambiguous, true);
   assert.match(out.detail, /^could not check the agy sign-in \(.*\.cmd or \.bat file.*\); nothing was started$/s);
+  // Audit round 8 F2: the same binary is refused the same way every time, so the message fails once instead of 6 tries.
+  assert.equal(out.permanent, true);
+  assert.equal(auth.refused, true);
 
   const { daemon, client } = await startDaemon(t, [createAntigravityChannels(opts)], { unresumableMs: 60_000 });
   await reg(client, "peer");
@@ -359,6 +362,11 @@ test("F6: an AGENT_HUB_AGY_BIN that is a plain .cmd is refused as 'could not che
   assert.match(sent.detail, /could not check the agy sign-in/);
   assert.doesNotMatch(sent.detail, /may or may not/);
   assert.doesNotMatch(daemon.db.getMessage(sent.message.msg_id).delivery_detail ?? "", /may or may not/);
+  const row = daemon.db.getMessage(sent.message.msg_id);
+  assert.equal(row.delivery_status, "failed", "failed at once, not retried for the 60 s bound");
+  assert.match(row.delivery_detail, /nothing was started\); it was not delivered and will not be retried$/);
+  const notices = (await client.getInbox("peer", false)).messages.filter((x) => x.body.includes(sent.message.msg_id));
+  assert.equal(notices.length, 1, notices.map((x) => x.body).join("\n"));
 });
 
 test("F6: an npm-shaped agy.cmd is run as the node script it launches, the same as the cloud runner does", { skip: NOT_WINDOWS }, async (t) => {

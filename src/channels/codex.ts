@@ -490,7 +490,8 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
       windowsHide: true,
       ...treeSpawnOptions,
     });
-    if ("refused" in started) return resolve({ ok: false, detail: `${what} could not be started (${started.refused}); nothing was started` });
+    // Deterministic: the same binary is refused the same way on every try, so the message fails once, with one notice.
+    if ("refused" in started) return resolve({ ok: false, permanent: true, detail: `${what} could not be started (${started.refused}); nothing was started` });
     const { child } = started;
     let settled = false;
     let buf = "";

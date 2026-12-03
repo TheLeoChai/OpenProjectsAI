@@ -15,10 +15,13 @@ const DAY = 86_400_000;
  * What a person must have set up for cloud lanes, checked from this machine. What lives only on a
  * provider's side (the Access service token's validity, a cloud environment's secrets) cannot be
  * read from here, so those lines say UNVERIFIED and name the command that settles each.
+ *
+ * `readOnly` (`doctor --read-only`, which the install prompt runs) starts no CLI: `agy usage` sets up agy's own files on its
+ * first run (its builtin plugin tree under ~/.gemini/antigravity-cli), which an install's undo would not remove.
  */
 export async function cloudDoctor(
   env: NodeJS.ProcessEnv = process.env,
-  deps: { agySignIn?: () => Promise<{ ok: boolean; notFound: boolean; detail: string }> } = {},
+  deps: { agySignIn?: () => Promise<{ ok: boolean; notFound: boolean; detail: string }>; readOnly?: boolean } = {},
 ): Promise<DoctorLine[]> {
   const out: DoctorLine[] = [];
   let cfg;
@@ -51,9 +54,13 @@ export async function cloudDoctor(
     const found = resolveOnPath(bin === "agy" ? agyCommand() : bin);
     out.push({ status: found ? "ok" : "WARN", name: bin, detail: found ? (bin === "agy" ? `found at ${found}` : "on PATH") : `not found (needed for ${why})` });
     if (bin === "agy" && found) {
-      // The same check a summon runs first: `agy usage` needs a sign-in and starts no session.
-      const auth = await (deps.agySignIn ?? (() => agySignInCheck()))();
-      out.push({ status: auth.ok ? "ok" : "WARN", name: "agy sign-in", detail: auth.detail });
+      if (deps.readOnly) {
+        out.push({ status: "UNVERIFIED", name: "agy sign-in", detail: "not checked (--read-only): `agy usage` sets up agy's own files on its first run. Run `doctor` without --read-only to check" });
+      } else {
+        // The same check a summon runs first: `agy usage` needs a sign-in and starts no session.
+        const auth = await (deps.agySignIn ?? (() => agySignInCheck()))();
+        out.push({ status: auth.ok ? "ok" : "WARN", name: "agy sign-in", detail: auth.detail });
+      }
       out.push({ status: "UNVERIFIED", name: "agy remote agents", detail: "whether this account has Remote Agents shows only when one starts; a summon reports agy's screen if it does not" });
       if (!env.AGENT_HUB_PUBLIC_URL) out.push({ status: "WARN", name: "agy reply path", detail: AGY_NO_REPLY_PATH });
     }

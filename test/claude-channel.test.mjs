@@ -1112,7 +1112,18 @@ test("an ambiguous message that turns up in the transcript late is settled by co
   await reg(client, "cc-skip2", { session_id: "cc-skip-000002", provider_session_id: "skip-000002", channel_type: "claude_socket", channel_endpoint: dead.endpoint() });
   const seen = await send(client, "sender", "cc-skip-000002", "arrived by another route", { msg_id: "r-10" });
   const other = await send(client, "sender", "cc-skip-000002", "never arrived", { msg_id: "r-1" });
-  await new Promise((res) => setTimeout(res, 1200));
+  // Wait for the event, not a fixed slack: the ladder has made every retry of r-10 it will (queued, no next attempt; r-1
+  // waits behind it untried). A retry still
+  // due when r-10 lands in the transcript would find it there and mark it delivered before the drain could ack it (audit
+  // round 8 T1: under load the 1200 ms sleep was not always enough).
+  const settled = (id, tried) => {
+    const m = daemon.db.getMessage(id);
+    return m.delivery_status === "queued" && m.attempts >= tried && m.next_attempt_at === null;
+  };
+  for (const end = Date.now() + 15_000; !(settled(seen.message.msg_id, 1) && settled(other.message.msg_id, 0)); ) {
+    assert.ok(Date.now() < end, `the ladder never stopped retrying: ${JSON.stringify([daemon.db.getMessage("r-10"), daemon.db.getMessage("r-1")])}`);
+    await new Promise((res) => setTimeout(res, 25));
+  }
   fs.appendFileSync(dead.transcript, JSON.stringify({ content: "[agent-hub] message from sender (claude/main) msg_id=r-10 kind=progress\narrived by another route" }) + "\n");
   const hook2 = await runHook("stop.mjs", { session_id: "skip-000002", cwd: os.tmpdir(), transcript_path: dead.transcript, stop_hook_active: false }, env);
   const reason = JSON.parse(hook2.stdout).reason;
@@ -1254,4 +1265,22 @@ test("F6: an AGENT_HUB_CLAUDE_BIN that is a plain .cmd is a spawn error, not a r
   const r = await runClaude({ command: cmd, args: [] }, ["agents", "--json"]);
   assert.equal(r.code, null);
   assert.match(r.spawnError, /is a \.cmd or \.bat file/);
+  assert.equal(r.refused, true);
+});
+
+test("audit round 8 F1/F2: a .cmd AGENT_HUB_CLAUDE_BIN says nothing was started, and the refusal is final (resume and start)", { skip: process.platform !== "win32" ? "Windows only" : false }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-claude-cmd-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cmd = path.join(dir, "claude.bat");
+  fs.writeFileSync(cmd, "@echo off\r\necho hi\r\n");
+  const channel = createClaudeChannels({ command: { command: cmd, args: [] }, profiles: () => [{ account: "main", configDir: null }] });
+  const message = { msg_id: "m-cmd", body: "hi" };
+  const resumed = await channel.ops.resume.run({ session: { session_id: "claude:s-cmd", provider_session_id: "s-cmd", cwd: dir }, message, envelope: "hi", mode: "queue" });
+  const started = await channel.ops.start.run({ session: { session_id: "claude:new", cwd: dir }, message, envelope: "hi", mode: "queue" });
+  for (const out of [resumed, started]) {
+    assert.equal(out.ok, false);
+    assert.notEqual(out.ambiguous, true);
+    assert.equal(out.permanent, true);
+    assert.match(out.detail, /^claude could not be started \(.*\.cmd or \.bat file.*\); nothing was started$/s);
+  }
 });

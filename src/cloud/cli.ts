@@ -18,13 +18,13 @@ function usage(code: number): never {
     "usage:\n" +
       "  cloud/cli.js summon --provider claude|codex|antigravity --task <text> [--account main|example] [--cwd <checkout>]\n" +
       "                      [--env <environment id>] [--branch <b>] [--callback mcp|relay|none] [--project <name>] [--parent <session id>] [--dry-run]\n" +
-      "  cloud/cli.js doctor",
+      "  cloud/cli.js doctor [--read-only]   (--read-only: starts no CLI and writes no file; the install runs it this way)",
   );
   process.exit(code);
 }
 
 if (command === "doctor") {
-  const lines = await cloudDoctor();
+  const lines = await cloudDoctor(process.env, { readOnly: flags["read-only"] === "true" });
   for (const l of lines) console.log(`${l.status.padEnd(10)} ${l.name}: ${l.detail}`);
   process.exit(lines.some((l) => l.status === "FAIL") ? 1 : 0);
 }

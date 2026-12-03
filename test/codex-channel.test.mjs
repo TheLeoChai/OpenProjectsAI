@@ -982,4 +982,5 @@ test("F6: an AGENT_HUB_CODEX_BIN that is a plain .cmd is refused as not started,
   assert.equal(r.ok, false);
   assert.notEqual(r.ambiguous, true);
   assert.match(r.detail, /could not be started \(.*\.cmd or \.bat file.*\); nothing was started/s);
+  assert.equal(r.permanent, true, "audit round 8 F2: a refusal that cannot change is not retried");
 });
