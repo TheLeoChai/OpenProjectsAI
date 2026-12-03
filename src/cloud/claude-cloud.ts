@@ -123,6 +123,22 @@ const folderKey = (p: string) => {
 };
 
 /**
+ * The folder Claude records trust for when it starts in `cwd`: `cwd` with every junction and symbolic link in it
+ * resolved, the way Node's `fs.realpathSync` does it. That keeps the case and the 8.3 short names of the parts that are
+ * not links, and a link's part becomes its target. Checked live with Claude Code 2.1.336 on Windows and throwaway
+ * config folders: started in `<link>\x` (link `jn` -> `real`) Claude shows and stores `real/x`, so a key for `jn` does
+ * not count and a key for `real` does; a lower-case or 8.3 cwd that crosses no link is kept as given. `realpathSync.native`
+ * would also rewrite case and short names, which Claude does not. A folder that cannot be resolved is used as given.
+ */
+export function claudeTrustFolder(cwd: string): string {
+  try {
+    return fs.realpathSync(path.resolve(cwd));
+  } catch {
+    return path.resolve(cwd);
+  }
+}
+
+/**
  * The git checkout `dir` belongs to, found as Claude finds it: the nearest folder upward holding a `.git` entry
  * (a folder, or the file a worktree or submodule has). `main` is the main checkout's root for a linked worktree
  * (from the worktree's `commondir`), otherwise the checkout itself. Null outside a repository.
@@ -186,7 +202,10 @@ export function claudeFolderTrust(stateFile: string, cwd: string): "trusted" | "
     return "unknown";
   }
   const trusted = (folder: string) => Object.hasOwn(projects ?? {}, folderKey(folder)) && projects?.[folderKey(folder)]?.hasTrustDialogAccepted === true;
-  const start = path.resolve(cwd);
+  // Links in the working directory are resolved first, as Claude does. The main checkout root read from a worktree's
+  // `.git` file is then compared as written there, not resolved: live, a worktree whose `.git` names its repository
+  // through a junction is trusted by a key for the junction path and not by one for the real path.
+  const start = claudeTrustFolder(cwd);
   const repo = gitCheckout(start);
   if (repo && trusted(repo.main)) return "trusted";
   for (let d = start; ; ) {
@@ -202,16 +221,21 @@ export function claudeFolderTrust(stateFile: string, cwd: string): "trusted" | "
 /** The exact commands that fix an untrusted folder, for the shell in use. The hub never answers the dialog itself. */
 export function claudeTrustCommand(account: string, configDir: string, cwd: string): string {
   const isDefault = path.resolve(configDir).toLowerCase() === path.resolve(path.join(home(), ".claude")).toLowerCase();
+  // The folder Claude will record (links resolved), so what the user answers there is what the next summon finds.
+  const folder = claudeTrustFolder(cwd);
   if (process.platform === "win32") {
-    return `cd "${cwd}"; ${isDefault ? "" : `$env:CLAUDE_CONFIG_DIR = "${configDir}"; `}claude`;
+    return `cd "${folder}"; ${isDefault ? "" : `$env:CLAUDE_CONFIG_DIR = "${configDir}"; `}claude`;
   }
-  return `cd "${cwd}" && ${isDefault ? "" : `CLAUDE_CONFIG_DIR="${configDir}" `}claude`;
+  return `cd "${folder}" && ${isDefault ? "" : `CLAUDE_CONFIG_DIR="${configDir}" `}claude`;
 }
 
 function trustMessage(account: string, configDir: string, cwd: string): string {
+  // Named as Claude will store it: sent to the link, the user would trust the target while the hub checked the link.
+  const folder = claudeTrustFolder(cwd);
+  const via = path.resolve(cwd) === folder ? "" : ` (where ${cwd} leads through a junction or symbolic link; Claude records the resolved folder)`;
   return (
-    `Claude account "${account}" does not trust ${cwd}. Trust is a one-time decision that only you make. A trusted parent folder counts only up to the root of a git checkout, and a worktree counts as trusted when its main checkout is. ` +
-    `Run this once, choose "Yes, I trust this folder", then exit with /exit: ${claudeTrustCommand(account, configDir, cwd)}. ` +
+    `Claude account "${account}" does not trust ${folder}${via}. Trust is a one-time decision that only you make. A trusted parent folder counts only up to the root of a git checkout, and a worktree counts as trusted when its main checkout is. ` +
+    `Run this once, choose "Yes, I trust this folder", then exit with /exit: ${claudeTrustCommand(account, configDir, folder)}. ` +
     "Then summon again. The hub never answers that dialog for you."
   );
 }

@@ -712,7 +712,8 @@ export function syncCliConfigs({
   {
     const file = path.join(home, ".cursor", "mcp.json");
     if (fs.existsSync(file)) {
-      const data = readJson(file);
+      // An empty or whitespace-only file (Cursor leaves a 0-byte one) is an empty config, as for the other CLIs.
+      const data = readJsonOrEmpty(file);
       data.mcpServers = data.mcpServers ?? {};
       const prev = data.mcpServers["agent-hub"] ?? {};
       const next = {
@@ -801,7 +802,36 @@ export function undoLastRun({ home = os.homedir(), apply = false } = {}) {
   return results;
 }
 
+const SWITCHES = ["--apply", "--dry-run", "--undo", "--compact", "--hooks", "--claude-hooks", "--uninstall", "--restore-backup"];
+const VALUE_FLAGS = ["--home", "--claude-profile", "--daemon-url", "--token-file", "--codex-context-window"];
+const USAGE = `usage: node scripts/sync-cli-configs.mjs [--apply] [--compact] [--hooks] [--claude-hooks [--uninstall [--restore-backup]]]
+       [--claude-profile <dir>]... [--daemon-url <url>] [--token-file <file>] [--codex-context-window <tokens>] [--home <dir>]
+       node scripts/sync-cli-configs.mjs --undo [--apply] [--home <dir>]
+Without --apply every run is a dry run. --home <dir> works on a sandbox home instead of the real one.`;
+
+/**
+ * The first argument this script does not know, or a value flag with no value after it, else null. Checked before
+ * anything runs: an unknown flag (`--help`) used to fall through to a dry run against the real home.
+ */
+export function badArgument(args) {
+  for (let i = 0; i < args.length; i++) {
+    if (SWITCHES.includes(args[i])) continue;
+    if (VALUE_FLAGS.includes(args[i])) {
+      if (i + 1 >= args.length || args[i + 1].startsWith("--")) return `${args[i]} needs a value`;
+      i++;
+      continue;
+    }
+    return `unknown argument: ${args[i]}`;
+  }
+  return null;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  const bad = badArgument(process.argv.slice(2));
+  if (bad) {
+    console.error(`${bad}\n${USAGE}`);
+    process.exit(2);
+  }
   const apply = process.argv.includes("--apply") && !process.argv.includes("--dry-run");
   const flag = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : null);
   const profiles = process.argv.flatMap((a, i) => (a === "--claude-profile" ? [process.argv[i + 1]] : []));

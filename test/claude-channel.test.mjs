@@ -956,9 +956,13 @@ test("a resumed process that is never seen and then dies does not leave the sess
   assert.notEqual(within.rung, "resume", "inside the window the session counts as live: no second resume");
   assert.equal(fake.callsOf("--bg").length, 1);
 
-  await new Promise((r) => setTimeout(r, 1700)); // the window is over; the process never appeared
-  const status = await client.sessionStatus("ghost");
-  assert.equal(status.state, "stopped", `released, not uncertain: ${JSON.stringify(status.evidence)}`);
+  // Wait for the release itself once the window is over (the process never appeared), not a fixed 1700 ms against the
+  // 1500 ms window: under load the window, counted from the resume, had not always run out by then (audit round 9 T2).
+  let status;
+  for (const end = Date.now() + 15_000; (status = await client.sessionStatus("ghost")).state !== "stopped"; ) {
+    assert.ok(Date.now() < end, `released, not uncertain: ${JSON.stringify(status.evidence)}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
   const later = await send(client, "sender", "ghost", "third");
   // Oldest first: the second message, which was waiting, is the one carried by the new resume; the third queues behind it.
   assert.equal(fake.callsOf("--bg").length, 2, `resumed again: ${later.detail}`);

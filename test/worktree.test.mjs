@@ -108,6 +108,37 @@ test("agent_stop removes an untouched worktree and branch, and keeps one with wo
   assert.ok(branches(repo).includes(committed.worktree.branch));
 });
 
+// Audit round 9 T3: on Windows a worktree folder is often still held for a moment after its agent is stopped (the
+// killed adapter's cwd, a scanner on a new file). `git worktree remove` failed with "Permission denied" once and the hub
+// gave up, keeping an untouched worktree with "cleanup failed". A process whose cwd is in the worktree holds it here for
+// 1.5 s, which is how Windows refuses the delete; elsewhere a cwd does not hold a folder and the test passes trivially.
+test("agent_stop removes an untouched worktree that Windows still holds for a moment", async (t) => {
+  const { dir, repo } = setup(t);
+  const registry = new AgentRegistry(hubConfig(dir));
+  t.after(() => registry.shutdown());
+  const run = await registry.spawn({ name: "held", cwd: repo, isolation: "worktree" });
+  const ready = path.join(dir, "holder-ready");
+  const { spawn } = await import("node:child_process");
+  const holder = spawn(process.execPath, ["-e", `require("fs").writeFileSync(${JSON.stringify(ready)}, "1"); setTimeout(() => {}, 1500)`], {
+    cwd: path.join(run.cwd, "pkg"),
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  const exited = new Promise((r) => holder.once("exit", r));
+  t.after(() => holder.kill());
+  for (const end = Date.now() + 15_000; !fs.existsSync(ready); ) {
+    assert.ok(Date.now() < end, "the holder never started");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  const gone = await registry.remove(run.id);
+  assert.deepEqual(gone.worktree, { path: run.worktree.path, branch: run.worktree.branch, removed: true });
+  assert.ok(!fs.existsSync(run.worktree.path));
+  assert.ok(!branches(repo).includes(run.worktree.branch), "its branch is deleted too");
+  assert.equal(git(repo, "worktree", "list", "--porcelain").includes(path.basename(run.worktree.path)), false, "and git no longer lists it");
+  await exited;
+});
+
 test("a cwd reached through a symlink or junction still maps into the worktree", async (t) => {
   const { dir, repo } = setup(t);
   const link = path.join(dir, "link");
@@ -162,8 +193,16 @@ test("a resumed isolated agent is reattached in the same worktree", async (t) =>
   assert.equal(calls.at(-1).cwd, cwd);
   await second.shutdown();
 
-  // A worktree directory that vanished is checked out again from its branch.
-  git(repo, "worktree", "remove", "--force", worktree.path);
+  // A worktree directory that vanished is checked out again from its branch. The adapter was just killed, so on Windows
+  // the folder can still be held for a moment and git stops with "Permission denied" after unregistering it (audit round
+  // 9 T3); the rest of the folder then goes with retries, which is all "vanished" needs. shutdown() waits only 500 ms for
+  // taskkill, and under CPU load the adapter held the folder for more than 5 s, so the retries run up to about 21 s.
+  try {
+    git(repo, "worktree", "remove", "--force", worktree.path);
+  } catch {
+    await fs.promises.rm(worktree.path, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+  assert.ok(!fs.existsSync(worktree.path));
   const third = new AgentRegistry(hubConfig(dir));
   const again = await third.resolve("iso");
   assert.equal(again.cwd, cwd);

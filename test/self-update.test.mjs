@@ -176,6 +176,39 @@ test("a build that fails its check is never swapped in", async (t) => {
   assert.deepEqual(p.leftovers(), []);
 });
 
+// Audit round 9 N2: after a successful swap, the old build was removed with a bare rmSync. With a file in it still held
+// open (a scanner, a process started from it) the removal threw EPERM, so an update that had already put the new build
+// in dist/ was reported as failed at the swap, and the failed record of an earlier commit was not cleared.
+test("an old build still held after a successful swap is left behind, not reported as a failure, and an old failed record is cleared", async (t) => {
+  const p = makeProject(t);
+  const logs = [];
+  const { run } = updater(p, { log: (m) => logs.push(m) });
+  await run();
+  const stateFile = path.join(p.checkout, ".self-update", "state.json");
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.writeFileSync(stateFile, JSON.stringify({ failed: { commit: "f".repeat(40), step: "build", reason: "an earlier commit", at: "2026-12-01T00:00:00.000Z" } }));
+
+  const v2 = p.push({ "src/app.js": "v2\n" });
+  const tried = [];
+  const held = (dir) => {
+    tried.push(path.basename(dir));
+    throw Object.assign(new Error(`EPERM, Permission denied: ${dir}`), { code: "EPERM" });
+  };
+  const outcome = await run({ rm: held });
+  assert.equal(outcome.status, "updated", JSON.stringify(outcome));
+  assert.equal(outcome.to, v2);
+  assert.equal(p.app(), "v2\n", "dist/ is the new build");
+  assert.match(tried.join(), /^\.dist-old-/, "the old build's removal was tried");
+  assert.equal(p.leftovers().length, 1, "the held old build is left behind");
+  assert.match(p.leftovers()[0], /^\.dist-old-/);
+  assert.ok(logs.some((l) => /left behind/.test(l)), logs.join("\n"));
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")), {}, "a successful update clears the old failed record");
+
+  const next = await run();
+  assert.equal(next.status, "current");
+  assert.deepEqual(p.leftovers(), [], "the next update removes the leftover");
+});
+
 test("concurrent hubs build once: the rest wait on the lock and find dist/ current", async (t) => {
   const p = makeProject(t);
   const buildsLog = path.join(p.dir, "builds.log");
