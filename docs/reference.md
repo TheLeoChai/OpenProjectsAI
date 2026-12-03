@@ -1259,8 +1259,27 @@ entirely), `AGENT_HUB_STRUCTURED_RETRIES` (correction turns for an `output_schem
 not match; default `1`), `AGENT_HUB_STOP_TIMEOUT_MS` (`stopTimeoutMs`: how long stopping an agent
 waits for its adapter to close the session, then to exit, before killing its process tree;
 default `500`. Windows skips the polite close and kills the tree straight away),
+`AGENT_HUB_STALL_AFTER_MS` (`stallAfterMs`: how long a running turn may produce no adapter
+output before `agent_status` and `agent_wait` add `stalled_since` / `quiet_for_s`; a hint only,
+nothing is cancelled; default `120000`),
 `AGENT_HUB_MESSAGE_FILE_MAX_BYTES` (`messageFileMaxBytes`: the largest `message_file` /
-`prompt_file`; default `262144`).
+`prompt_file`; default `262144`). `agent_status` and `agent_wait` also carry `last_error`
+(`kind`: `auth_required`, `rate_limited`, `turn_failed` or `adapter_failed`, read from the provider's error text) once a turn
+or the adapter has failed. A stalled or failed agent's `agent_status` includes `adapter_stderr`, the adapter's recent
+stderr with credentials masked (private-key blocks, authorization and cookie headers, `*_KEY`/`*_TOKEN`/`*_SECRET`
+values, URL credentials, provider token formats, and long high-entropy strings next to key-like words);
+`agent_wait` leaves it out unless called with `include_adapter_stderr: true`. `last_error` and the kept stderr are
+cleared when a later turn succeeds. A turn that failed with a usage or rate limit leaves the agent `idle`, not
+`failed`: the adapter and session are fine.
+
+A failed turn's claim is released automatically only when it is provable the turn never ran: the adapter returned a
+malformed-request error (-32600 / -32602) or an error whose `data.reason` it documents as pre-turn (today
+`claude_subscription_not_supported`), and it had sent no session update or permission request for that turn. The error
+message is never read for this, and silence is not proof: a turn can run for seconds without a notification, and a usage
+limit or auth error can come from the middle of one. Every other failure, including a usage limit or an authentication
+error, leaves the claim `unknown`, so the next send is refused with `claim_pending`. That refusal names the likely
+cause (a reading of the error text) and carries the exact call, `agent_release_claim({"agent_id": ..., "claim_id": ...})`,
+to run once you have checked what the provider did.
 
 Session daemon and archive settings (each also readable from `config.json` as `daemonPort`,
 `sessionsDbPath`, `daemonTokenFile`, `clientCli`, `archiveDir`, `archiveOnStop`):

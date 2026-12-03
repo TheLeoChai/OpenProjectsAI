@@ -37,6 +37,9 @@ import {
   type ToolsEnforcement,
 } from "./tool-kinds.js";
 import { TurnRefused, type TurnExpectation, type TurnGate } from "./claims.js";
+import { wallClockTimeout } from "./wall-clock.js";
+import { redactSecrets, redactedTail } from "./redact.js";
+import { classifyProviderError, refusedBeforeRun, type ProviderErrorKind } from "./provider-errors.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -51,6 +54,16 @@ function buildEnv(cfg: ProviderConfig): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(cfg.env ?? {}) };
   for (const key of cfg.unsetEnv ?? []) delete env[key];
   return env;
+}
+
+/** A running turn with no adapter output for this long is reported as stalled. */
+const DEFAULT_STALL_AFTER_MS = 120_000;
+
+/** The last thing that went wrong with an agent, kept after the state moves on. */
+export interface LastError {
+  kind: "auth_required" | "rate_limited" | "turn_failed" | "adapter_failed";
+  message: string;
+  at: string;
 }
 
 function deferred<T>() {
@@ -91,6 +104,8 @@ export interface StartOptions {
   stopTimeoutMs?: number;
   /** Records this adapter's pid so a hard-killed hub's orphans can be found (example-210). */
   owners?: AdapterOwners;
+  /** See HubConfig.stallAfterMs. */
+  stallAfterMs?: number;
 }
 
 export interface SessionConfigOptionInfo {
@@ -139,6 +154,8 @@ export class AgentRun {
 
   state: AgentState = "starting";
   error?: string;
+  /** Set when a turn or the adapter fails; survives a later turn that succeeds. */
+  lastError?: LastError;
   lastActivityAt = this.createdAt;
 
   events: TranscriptEvent[] = [];
@@ -163,11 +180,19 @@ export class AgentRun {
   private activeTurn: Turn | null = null;
   private priorTurns: number;
   private readonly stopTimeoutMs: number;
+  private readonly stallAfterMs: number;
+  /** The newest adapter stderr, kept to explain a run that went quiet. */
+  private stderrTail = "";
+  /** How a failed turn ended: whether it provably never ran (see `refusedBeforeRun`), and what the error reads as. */
+  private readonly failedTurns = new WeakMap<Turn, { neverRan: boolean; kind: ProviderErrorKind }>();
+  /** Session updates and permission requests seen since the current claim's first prompt was sent (correction turns share it). */
+  private turnActivity = 0;
 
   constructor(opts: StartOptions) {
     this.id = opts.id ?? randomUUID();
     this.priorTurns = opts.priorTurns ?? 0;
     this.stopTimeoutMs = opts.stopTimeoutMs ?? 500;
+    this.stallAfterMs = opts.stallAfterMs ?? DEFAULT_STALL_AFTER_MS;
     this.provider = opts.provider;
     this.cwd = opts.cwd;
     this.model = opts.model;
@@ -207,16 +232,15 @@ export class AgentRun {
     // uses to end this process if this one is killed outright (example-210).
     this.owners?.record(this.id, proc.pid, [invocation.command, ...invocation.args].join(" "));
 
-    let stderrTail = "";
     proc.stderr?.on("data", (d: Buffer) => {
-      stderrTail = (stderrTail + d.toString()).slice(-4000);
+      this.stderrTail = (this.stderrTail + d.toString()).slice(-4000);
     });
     proc.on("error", (e) => this.fail(`adapter process error: ${e.message}`));
     proc.on("exit", (code, signal) => {
       const exitedAt = new Date();
       if (this.state !== "stopped") {
         this.fail(
-          `adapter process exited (code=${code} signal=${signal}). stderr tail: ${stderrTail.slice(-800)}`,
+          `adapter process exited (code=${code} signal=${signal}). stderr tail: ${redactedTail(this.stderrTail, 800)}`,
         );
         // It exited on its own, so nothing ran to take its children with it: on Windows
         // taskkill can no longer link them to a dead parent (example-211).
@@ -480,6 +504,7 @@ export class AgentRun {
     if (this.state === "stopped" || this.state === "failed") return;
     this.state = "failed";
     this.error = message;
+    this.lastError = { kind: "adapter_failed", message, at: new Date().toISOString() };
     this.push("error", message);
     const t = this.activeTurn;
     if (t) {
@@ -545,6 +570,8 @@ export class AgentRun {
       resources.length ? { resources } : undefined,
     );
 
+    // A correction turn runs under the first turn's claim, so what that turn did still counts.
+    if (correctionOf === undefined) this.turnActivity = 0;
     void this.ctx!
       .request(AGENT_METHODS.session_prompt, {
         sessionId: this.sessionId,
@@ -553,10 +580,26 @@ export class AgentRun {
       .then((res: any) => {
         turn.stopReason = res?.stopReason ?? "end_turn";
         turn.usage = res?.usage;
+        // The provider is working again: what went wrong earlier is history, not status.
+        this.lastError = undefined;
+        this.stderrTail = "";
       })
       .catch((e: unknown) => {
-        turn.error = e instanceof Error ? e.message : String(e);
+        const detail = redactSecrets(e instanceof Error ? e.message : String(e));
+        const { code, data } = (e ?? {}) as { code?: unknown; data?: unknown };
+        const kind = classifyProviderError(detail, data);
+        turn.error =
+          kind === "auth_required"
+            ? `provider "${this.provider}" rejected its credentials (${detail}). Sign in to it again, ` +
+              `then dispatch or resume the agent.`
+            : kind === "rate_limited"
+              ? `provider "${this.provider}" reported a usage or rate limit (${detail}). ` +
+                `Wait for the limit to reset, or use another provider.`
+              : detail;
         turn.stopReason = "failed";
+        this.lastError = { kind, message: turn.error, at: new Date().toISOString() };
+        // Only a structured refusal before any activity proves the turn never ran; text never does.
+        this.failedTurns.set(turn, { kind, neverRan: refusedBeforeRun(code, data, this.turnActivity > 0) });
       })
       .finally(() => {
         turn.endedAt = new Date().toISOString();
@@ -564,8 +607,13 @@ export class AgentRun {
         // turn end only published, once the structured result is settled.
         if (structured && this.settleStructured(turn, structured, correctionOf ?? turn.index)) return;
         if (this.state === "running" || this.state === "awaiting_permission") {
-          this.state = turn.error ? "failed" : "idle";
-          if (turn.error) this.error = turn.error;
+          // A usage limit, or a request refused as malformed, leaves the adapter and session intact, so
+          // the agent can take its next turn (the session's claim may still hold it back; see
+          // TurnGate.settle). Bad credentials do not.
+          const failure = this.failedTurns.get(turn);
+          const intact = failure !== undefined && (failure.neverRan || failure.kind === "rate_limited") && failure.kind !== "auth_required";
+          this.state = turn.error && !intact ? "failed" : "idle";
+          if (turn.error && !intact) this.error = turn.error;
         }
         this.activeTurn = null;
         this.emitTurnEnd(turn);
@@ -715,23 +763,56 @@ export class AgentRun {
       const last = this.turns[this.turns.length - 1];
       return Promise.resolve(last ? { agentId: this.id, turn: last, state: this.state } : null);
     }
+    if (signal?.aborted) return Promise.resolve(null);
     return new Promise((resolve) => {
       const giveUp = () => {
-        clearTimeout(timer);
+        cancelTimer();
         signal?.removeEventListener("abort", giveUp);
         this.waiters = this.waiters.filter((w) => w !== waiter);
         resolve(null);
       };
       const waiter = (r: TurnEndPayload | null) => {
-        clearTimeout(timer);
+        cancelTimer();
         signal?.removeEventListener("abort", giveUp);
         resolve(r);
       };
-      const timer = setTimeout(giveUp, timeoutMs);
+      // Wall clock, not setTimeout: a suspended machine must not stretch the timeout.
+      const cancelTimer = wallClockTimeout(timeoutMs, giveUp);
       // Lets a wait on several agents drop the losers' waiters once one has answered.
       signal?.addEventListener("abort", giveUp);
       this.waiters.push(waiter);
     });
+  }
+
+  /**
+   * When a running turn went quiet, if it has been quiet longer than `stallAfterMs`. The
+   * adapter says nothing while it retries a failing API call (Claude's api_retry reaches
+   * clients only if they speak the JetBrains AIR extension), so silence is the only
+   * signal the hub has. It is a hint, not a verdict: a long tool call is silent too.
+   */
+  get stalledSince(): string | undefined {
+    if (this.state !== "running") return undefined;
+    return Date.now() - Date.parse(this.lastActivityAt) > this.stallAfterMs ? this.lastActivityAt : undefined;
+  }
+
+  /** What an orchestrator needs to tell a slow agent from a stuck or failing one. */
+  health(opts: { stderr?: boolean } = {}): {
+    stalledSince?: string;
+    quietForS?: number;
+    lastError?: LastError;
+    adapterStderr?: string;
+  } {
+    const stalledSince = this.stalledSince;
+    // Redacted: adapters echo request headers and environment into stderr.
+    const stderr = opts.stderr ? redactedTail(this.stderrTail, 600) : "";
+    return {
+      ...(stalledSince
+        ? { stalledSince, quietForS: Math.round((Date.now() - Date.parse(stalledSince)) / 1000) }
+        : {}),
+      ...(this.lastError ? { lastError: this.lastError } : {}),
+      // Only when something is wrong; otherwise a chatty adapter would bloat every status.
+      ...(stderr && (stalledSince || this.lastError) ? { adapterStderr: stderr } : {}),
+    };
   }
 
   /** Whether wait() would return at once, because no turn is in flight. */
@@ -769,7 +850,8 @@ export class AgentRun {
 
   private emitTurnEnd(turn: Turn) {
     // Before waking anyone, so a caller's next turn finds the session already free.
-    this.gate?.settle(this.sessionId, this.totalTurns, turn.error);
+    const failure = this.failedTurns.get(turn);
+    this.gate?.settle(this.sessionId, this.totalTurns, turn.error, failure && { release: failure.neverRan, kind: failure.kind });
     const payload: TurnEndPayload = { agentId: this.id, turn, state: this.state };
     this.push("turn_end", `stopReason=${turn.stopReason ?? "unknown"}`, { usage: turn.usage });
     this.flushWaiters(payload);
@@ -800,6 +882,7 @@ export class AgentRun {
   }
 
   private handleSessionUpdate(params: SessionNotification) {
+    this.turnActivity += 1;
     const u = params.update as any;
     const kind: string = u?.sessionUpdate ?? "unknown";
     const turn = this.activeTurn;
@@ -853,6 +936,7 @@ export class AgentRun {
   private handlePermission(
     params: RequestPermissionRequest,
   ): Promise<RequestPermissionResponse> {
+    this.turnActivity += 1;
     const options = ((params as any).options ?? []) as {
       optionId: string;
       name: string;

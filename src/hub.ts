@@ -17,6 +17,7 @@ import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } fr
 import type { RecoveryOutcome } from "./adapter-owners.js";
 import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from "./nesting.js";
 import type { AgentRun, TurnEndPayload } from "./agent-run.js";
+import { wallClockTimeout } from "./wall-clock.js";
 import type { TranscriptEvent, Turn } from "./types.js";
 import { structuredRequest } from "./structured.js";
 import { CONTEXT_LIMITS, describeContext, loadContext, renderContext, type LoadedContext } from "./context.js";
@@ -60,6 +61,19 @@ function fail(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
 
+/**
+ * Snake-cased `AgentRun.health()`: present only when the agent is stalled or has failed. The
+ * adapter's stderr (redacted) is offered by agent_status; agent_wait leaves it out unless asked.
+ */
+function healthFields(run: AgentRun, withStderr: boolean) {
+  const h = run.health({ stderr: withStderr });
+  return {
+    ...(h.stalledSince ? { stalled_since: h.stalledSince, quiet_for_s: h.quietForS } : {}),
+    ...(h.lastError ? { last_error: h.lastError } : {}),
+    ...(h.adapterStderr ? { adapter_stderr: h.adapterStderr } : {}),
+  };
+}
+
 function summary(run: AgentRun) {
   const last = run.turns[run.turns.length - 1];
   // Only worth showing when it blocks new turns: one that is merely this agent's running turn is not news.
@@ -83,6 +97,7 @@ function summary(run: AgentRun) {
     created_at: run.createdAt,
     last_activity_at: run.lastActivityAt,
     error: run.error,
+    ...healthFields(run, true),
     pending_permissions: [...run.pendingPermissions.values()].map((p) => ({
       request_id: p.requestId,
       tool_call: p.toolCall,
@@ -125,6 +140,15 @@ function heartbeat(
       .catch(() => undefined);
   }, 10_000);
   return () => clearInterval(timer);
+}
+
+/** A progress line for a long wait; says so when the agent has gone quiet. */
+function runProgress(run: AgentRun): string {
+  const h = run.health();
+  return (
+    `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}` +
+    (h.quietForS !== undefined ? `, quiet for ${h.quietForS}s` : "")
+  );
 }
 
 /**
@@ -1030,7 +1054,11 @@ server.registerTool(
 // 6. wait — the orchestrator's pause
 // ---------------------------------------------------------------------------
 /** One agent's agent_wait result: its latest turn, and whether the wait ran out first. */
-function waitResult(run: AgentRun, result: TurnEndPayload | null, includeThoughts?: boolean) {
+function waitResult(
+  run: AgentRun,
+  result: TurnEndPayload | null,
+  opts: { thoughts?: boolean; stderr?: boolean } = {},
+) {
   const last = result?.turn ?? run.turns[run.turns.length - 1];
   return {
     agent_id: run.id,
@@ -1040,10 +1068,11 @@ function waitResult(run: AgentRun, result: TurnEndPayload | null, includeThought
     turn_index: last?.index,
     stop_reason: last?.stopReason,
     ...replyFields(run, last),
-    ...(includeThoughts ? { reasoning: last?.thought ?? "" } : {}),
+    ...(opts.thoughts ? { reasoning: last?.thought ?? "" } : {}),
     tool_calls: last?.toolCalls ?? [],
     usage: last?.usage,
     error: last?.error ?? run.error,
+    ...healthFields(run, opts.stderr === true),
     pending_permissions: [...run.pendingPermissions.values()].map((p) => ({
       request_id: p.requestId,
       options: p.options,
@@ -1076,9 +1105,16 @@ server.registerTool(
         .describe("With agent_ids: all = wait for every agent, any = return when the first finishes."),
       timeout_s: z.number().min(1).max(3600).default(300).describe("Max seconds to block. Default 300."),
       include_thoughts: z.boolean().optional(),
+      include_adapter_stderr: z
+        .boolean()
+        .optional()
+        .describe("Add the adapter's recent stderr (secrets redacted) to a stalled or failed agent's result."),
     },
   },
   async (args, extra) => {
+    const opts = { thoughts: args.include_thoughts, stderr: args.include_adapter_stderr };
+    // The client cancelled the call (or its connection closed): stop waiting and free the timer.
+    const cancelled = (extra as { signal?: AbortSignal }).signal;
     if ((args.agent_id === undefined) === (args.agent_ids === undefined)) {
       return fail("pass exactly one of agent_id or agent_ids");
     }
@@ -1090,9 +1126,9 @@ server.registerTool(
       } catch (e) {
         return fail(e instanceof Error ? e.message : String(e));
       }
-      const stop = heartbeat(extra as never, () => `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}`);
+      const stop = heartbeat(extra as never, () => runProgress(run));
       try {
-        return json(waitResult(run, await run.wait(args.timeout_s * 1000), args.include_thoughts));
+        return json(waitResult(run, await run.wait(args.timeout_s * 1000, cancelled), opts));
       } finally {
         stop();
       }
@@ -1110,15 +1146,18 @@ server.registerTool(
     }
 
     let done = 0;
-    const stop = heartbeat(extra as never, () => `${done}/${runs.length} done`);
+    const stop = heartbeat(
+      extra as never,
+      () => `${done}/${runs.length} done` + runs.filter((r) => r.stalledSince).map((r) => `; ${runProgress(r)}`).join(""),
+    );
     const timeoutMs = args.timeout_s * 1000;
     try {
       if (args.mode === "all") {
         const results = await Promise.all(
           runs.map(async (run) => {
-            const r = await run.wait(timeoutMs);
+            const r = await run.wait(timeoutMs, cancelled);
             if (r) done += 1;
-            return waitResult(run, r, args.include_thoughts);
+            return waitResult(run, r, opts);
           }),
         );
         return json({ mode: "all", done, timed_out: done < runs.length, results });
@@ -1126,22 +1165,25 @@ server.registerTool(
 
       type Finisher = { run: AgentRun; r: TurnEndPayload } | null;
       const abort = new AbortController();
-      let timer: NodeJS.Timeout | undefined;
+      let cancelDeadline: (() => void) | undefined;
       // A wait that times out must not win the race; only the shared deadline ends it empty.
       const finishers = runs.map((run) =>
         run.wait(timeoutMs, abort.signal).then((r) => (r ? { run, r } : new Promise<Finisher>(() => undefined))),
       );
+      // Wall clock, so a suspended machine cannot stretch the wait (see wallClockTimeout).
       const deadline = new Promise<Finisher>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
+        cancelDeadline = wallClockTimeout(timeoutMs, () => resolve(null));
+        if (cancelled?.aborted) resolve(null);
+        else cancelled?.addEventListener("abort", () => resolve(null), { once: true });
       });
       const first = await Promise.race([...finishers, deadline]);
-      clearTimeout(timer);
+      cancelDeadline?.();
       abort.abort();
       if (first) done = 1;
       return json({
         mode: "any",
         timed_out: first === null,
-        result: first ? waitResult(first.run, first.r, args.include_thoughts) : null,
+        result: first ? waitResult(first.run, first.r, opts) : null,
         still_running: runs.filter((r) => r !== first?.run && !r.settled).map((r) => r.id),
       });
     } finally {
@@ -1558,8 +1600,9 @@ server.registerTool(
     description:
       "A turn whose outcome is unknown — the provider errored mid-turn, the adapter died, or the hub " +
       "exited during it — leaves its provider session claimed, and every new turn on that session is " +
-      "refused with claim_pending so nothing is sent twice by accident. Once you have checked what the " +
-      "provider actually did, release the claim with the claim_id shown as pending_claim in " +
+      "refused with claim_pending so nothing is sent twice by accident; the refusal carries the likely " +
+      "cause (a usage limit, an authentication failure) and the exact call to make. Once you have checked " +
+      "what the provider actually did, release the claim with the claim_id shown as pending_claim in " +
       "agent_status. Nothing is sent. The unknown turn still counts toward expected_completed_turns.",
     inputSchema: {
       agent_id: z.string().describe("Agent id or name."),

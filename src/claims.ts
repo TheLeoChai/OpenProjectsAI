@@ -42,6 +42,8 @@ export interface Claim {
   holder: string;
   claimed_at: string;
   error?: string;
+  /** What `error` most likely means (auth_required, rate_limited), guessed from its text; advisory only. */
+  error_kind?: string;
 }
 
 /** Write via a synced temp file, so a reader never sees a half-written record. */
@@ -268,20 +270,33 @@ export class TurnGate {
         `session ${sessionId} is mid-turn in another hub (pid ${held.pid}, claim ${held.claim_id})`,
       );
     }
+    const cause =
+      held?.error_kind === "rate_limited"
+        ? " It looks like a usage or rate limit, so the turn may not have run; that is a reading of the error text, not proof."
+        : held?.error_kind === "auth_required"
+          ? " It looks like an authentication failure, so the turn may not have run; that is a reading of the error text, not proof."
+          : "";
+    const release = held
+      ? ` Check what the provider did, then release deliberately with agent_release_claim(${JSON.stringify({ agent_id: held.agent_id, claim_id: held.claim_id })}).`
+      : "";
     return new TurnRefused(
       "claim_pending",
       `session ${sessionId} has an unresolved claim ${held?.claim_id ?? "(vanished; retry)"}` +
         (held?.turn_index !== undefined ? ` for turn ${held.turn_index}` : "") +
         (held?.error ? ` (${held.error})` : "") +
-        ". Its outcome is unknown, so nothing is sent until it is checked and released with agent_release_claim",
+        `.${cause} Its outcome is unknown, so nothing is sent until it is checked and released.${release}`,
     );
   }
 
   /**
    * The claimed turn (and any correction turns it ran) ended. A clean end frees the session; an
    * error leaves the claim pending, since the provider may or may not have acted on the prompt.
+   * `failure.release` is set only when it is provable the provider never ran the turn (see
+   * `refusedBeforeRun`): the claim is then released, because resending cannot do the work twice.
+   * Every other error stays unknown, with `failure.kind` recorded so the refusal that follows can
+   * say what it probably was, and a person releases it after checking.
    */
-  settle(sessionId: string, totalTurns: number, error?: string): void {
+  settle(sessionId: string, totalTurns: number, error?: string, failure?: { release: boolean; kind?: string }): void {
     const claim = this.claim;
     if (!claim) return;
     this.claim = null;
@@ -293,11 +308,16 @@ export class TurnGate {
       reason ??= `could not record the turn count: ${(e as Error).message}`;
     }
     try {
-      if (reason === undefined) {
+      if (reason === undefined || (failure?.release && error !== undefined && reason === error)) {
         this.claims.remove(sessionId, claim.claim_id);
         return;
       }
-      this.claims.rewrite({ ...claim, status: "unknown", error: reason });
+      this.claims.rewrite({
+        ...claim,
+        status: "unknown",
+        error: reason,
+        ...(failure?.kind && failure.kind !== "turn_failed" ? { error_kind: failure.kind } : {}),
+      });
     } catch (e) {
       console.error(`[agent-hub] could not settle claim ${claim.claim_id} on session ${sessionId}:`, e);
     }

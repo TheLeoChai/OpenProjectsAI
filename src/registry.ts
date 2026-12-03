@@ -283,6 +283,7 @@ export class AgentRegistry {
       resumeSessionId: opts.resumeSessionId,
       priorTurns: opts.priorTurns,
       stopTimeoutMs: this.config.stopTimeoutMs,
+      stallAfterMs: this.config.stallAfterMs,
       owners: this.owners,
     };
 
