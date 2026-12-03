@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 import { exitGuard, killTree, waitGone } from "./fixtures/codex-sandbox.mjs";
-import { agySignedIn, checkAgyNotify, createAntigravityChannels, resolveAgyLaunch } from "../dist/channels/antigravity.js";
+import { agySignedIn, agyUsageVerdict, checkAgyNotify, createAntigravityChannels, resolveAgyLaunch } from "../dist/channels/antigravity.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeAgy = path.join(here, "fixtures", "fake-agy.mjs");
@@ -321,3 +321,10 @@ test("real agy: `agy acp` initialize advertises load/resume/close and NO steerin
 // ---------------------------------------------------------------- BLOCKED
 
 test("BLOCKED: agy live tests need a signed-in agy (\"Authentication required\")", { skip: "BLOCKED (not signed in): agy 1.5.22 answers `agy usage` with \"Please sign in\". Not passed. After a person runs `agy acp --login`, run: (1) `agy -p \"say APPLE\" --output-format stream-json` with the hook installed (scripts/sync-cli-configs.mjs --hooks --apply) and check the Stop hook fired and posted turn_end; (2) `agy --conversation <id> -p \"<msg>\"` continues the same conversation id (`agy conversations list` shows one); (3) agent_ask(provider: \"antigravity\") round trip." }, () => {});
+
+test("agy usage that printed nothing, or failed without asking for a sign-in, checked nothing (resume side)", () => {
+  assert.deepEqual(agyUsageVerdict("", 1), { signedIn: false, checked: false, detail: "agy usage exited 1 and printed nothing" });
+  assert.equal(agyUsageVerdict("panic: boom", 2).checked, false);
+  assert.deepEqual(agyUsageVerdict("Error: Please sign in to view account usage.", 1), { signedIn: false, checked: true, detail: "Error: Please sign in to view account usage." });
+  assert.equal(agyUsageVerdict("You are signed in. Quota: 100%", 0).signedIn, true, "\"signed in\" is not a request to sign in");
+});

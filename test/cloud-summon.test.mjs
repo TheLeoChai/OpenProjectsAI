@@ -15,7 +15,7 @@ import { buildLanePrompt, cloudChannels, cloudProviders, startCloudLane, withClo
 import { accountIdForDir, claudeAccountDirs, claudeEnvToScrub, claudeFolderTrust, claudeStateFile, claudeTrustCommand, classifyClaudeScreen, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
 import { CODEX_ENV_KEY, codexEnvMissing, loadCloudSettings } from "../dist/cloud/config.js";
 import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-cloud.js";
-import { antigravityDeliverArgs, antigravityStartArgs, parseAntigravityOutput } from "../dist/cloud/antigravity-remote.js";
+import { agySignInCheck, antigravityDeliverArgs, antigravityStartArgs, parseAntigravityOutput } from "../dist/cloud/antigravity-remote.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
 import { renderScreen, runCli, runInPty, stripTerminal } from "../dist/cloud/exec.js";
 
@@ -476,4 +476,24 @@ test("runInPty gives a program a real terminal even though this test's own stdou
   const gone = await runInPty("definitely-not-a-real-binary-xyz", [], { timeoutMs: 20_000 });
   assert.equal(gone.notFound, true);
   assert.equal(stripTerminal("\x1b[31mred\x1b[0m\x1b[3Cgap\r"), "red gap\n");
+});
+
+test("the agy sign-in check says signed out only when agy usage asks for a sign-in; a refused, crashed or silent run could not check", async () => {
+  const check = (r) => agySignInCheck(async () => ({ stdout: "", stderr: "", timedOut: false, notFound: false, code: 0, ...r }), "agy");
+  // What the runner answers for an agy.cmd first on PATH (src/cloud/exec.ts): nothing ran.
+  const refused = await check({ code: 126, stderr: "C:\\bin\\agy.cmd is a .cmd or .bat file. The hub does not run those through cmd.exe" });
+  const crashed = await check({ code: 3221225477 });
+  const silent = await check({ code: 1, stdout: "\n" });
+  const exitedWithText = await check({ code: 2, stderr: "panic: runtime error" });
+  for (const r of [refused, crashed, silent, exitedWithText]) {
+    assert.equal(r.ok, false);
+    assert.match(r.detail, /^could not check the agy sign-in/);
+    assert.doesNotMatch(r.detail, /not signed in/);
+  }
+  const out = await check({ code: 1, stdout: "Please sign in to view account usage. Launch the CLI without arguments to sign in." });
+  assert.equal(out.ok, false);
+  assert.match(out.detail, /^agy is not signed in/);
+  const ok = await check({ stdout: "Gemini 4 Argon: 100% remaining\nFlash: 100% remaining\n" });
+  assert.equal(ok.ok, true);
+  assert.match(ok.detail, /signed in \(agy usage lists 2 quota lines\)/);
 });

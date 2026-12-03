@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveAntigravityCommand } from "../config.js";
+import { agyUsageVerdict } from "../channels/antigravity.js";
 import { brief, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
@@ -63,14 +64,12 @@ const NOT_SIGNED_IN = /sign in|signed in|log ?in|authenticat/i;
 export async function agySignInCheck(run: CliRunner = runCli, command: string = agyCommand()): Promise<{ ok: boolean; notFound: boolean; detail: string }> {
   const r = await run(command, ["usage"], { timeoutMs: 30_000 });
   if (r.notFound) return { ok: false, notFound: true, detail: brief(r) };
-  const text = (r.stdout + r.stderr).trim();
   if (r.timedOut) return { ok: false, notFound: false, detail: "agy usage did not answer within 30 s" };
-  const lines = text.split(/\r?\n/).filter(Boolean);
-  if (!text || NOT_SIGNED_IN.test(text) || r.code !== 0) {
-    const said = lines[0]?.slice(0, 120) || `exit ${r.code}`;
-    return { ok: false, notFound: false, detail: `agy is not signed in (agy usage: ${said}): run agy once without arguments and sign in, then summon again` };
-  }
-  return { ok: true, notFound: false, detail: `signed in (agy usage lists ${lines.length} quota lines)` };
+  const text = r.stdout + r.stderr;
+  const v = agyUsageVerdict(text, r.code);
+  if (!v.checked) return { ok: false, notFound: false, detail: `could not check the agy sign-in (agy usage: ${v.detail.slice(0, 120)})` };
+  if (!v.signedIn) return { ok: false, notFound: false, detail: `agy is not signed in (agy usage: ${v.detail.slice(0, 120)}): run agy once without arguments and sign in, then summon again` };
+  return { ok: true, notFound: false, detail: `signed in (agy usage lists ${text.split(/\r?\n/).filter((l) => l.trim()).length} quota lines)` };
 }
 
 export function antigravityRemote(run: CliRunner = runCli, command: string | (() => string) = agyCommand, pty: CliRunner = runInPty): CloudProvider {

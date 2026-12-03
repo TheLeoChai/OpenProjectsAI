@@ -63,6 +63,22 @@ function agyEnv(opts: AntigravityChannelOptions): NodeJS.ProcessEnv {
   return { ...process.env, ...(opts.env ?? {}) };
 }
 
+/** What `agy usage` prints when it wants a sign-in ("Please sign in to use Antigravity CLI."). Not "signed in". */
+const ASKS_SIGN_IN = /\bsign in\b|not signed in|\blog ?in\b|authenticat/i;
+
+/**
+ * What one `agy usage` run says about the sign-in. Only an answer that asks for a sign-in is "signed out"; quotas with
+ * exit 0 are "signed in"; anything else (no output, another non-zero exit, a runner that refused to start it) checked
+ * nothing, and must not be reported as signed out. Shared by the resume channel, the summon and `doctor`.
+ */
+export function agyUsageVerdict(output: string, exitCode: number | null): { signedIn: boolean; checked: boolean; detail: string } {
+  const text = output.trim();
+  const first = text.split(/\r?\n/).find(Boolean)?.slice(0, 160) ?? "";
+  if (ASKS_SIGN_IN.test(text)) return { signedIn: false, checked: true, detail: first };
+  if (text && exitCode === 0) return { signedIn: true, checked: true, detail: first };
+  return { signedIn: false, checked: false, detail: first || (exitCode === null ? "agy usage printed nothing" : `agy usage exited ${exitCode} and printed nothing`) };
+}
+
 /**
  * Whether agy is signed in, from the cheapest read-only command that needs it (`agy usage`).
  * `agy acp --login` is a person's job, never this module's. `checked: false` means the command did not answer (it
@@ -84,10 +100,9 @@ export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ sig
       clearTimeout(timer);
       resolve({ signedIn: false, checked: false, detail: `agy not runnable: ${e.message}` });
     });
-    child.on("close", () => {
+    child.on("close", (code) => {
       clearTimeout(timer);
-      const text = out.trim();
-      resolve({ signedIn: !/sign in|authentication required|not signed in/i.test(text) && text.length > 0, checked: true, detail: text.slice(0, 160) });
+      resolve(agyUsageVerdict(out, code));
     });
   });
 }
