@@ -24,8 +24,9 @@ async function fakeApi(t) {
     wrap: false, // the live API (3 Dec 2026, 21:21Z) wrapped the resource as {response_shape: {...}}
     unauthorizedOnce: false,
     hits: [],
+    beforeEvents: null, // runs while the events list is being read (a lane stopped mid-pass)
   };
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const auth = req.headers.authorization ?? "";
     state.hits.push({ url: req.url, auth, org: req.headers["x-organization-uuid"] ?? null });
     if (state.unauthorizedOnce && auth === "Bearer old-token") {
@@ -35,6 +36,7 @@ async function fakeApi(t) {
     if (req.url === `/v1/code/sessions/${CLOUD}`) {
       res.writeHead(200, { "content-type": "application/json" }).end(state.raw ?? JSON.stringify(state.wrap ? { response_shape: state.session } : state.session));
     } else if (req.url === `/v1/code/sessions/${CLOUD}/teleport-events`) {
+      if (state.beforeEvents) await state.beforeEvents();
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(state.events));
     } else {
       res.writeHead(404).end("{}");
@@ -248,6 +250,20 @@ test("an ended or stopped lane is not polled", async (t) => {
   await s.poller.tick();
   assert.equal(s.api.state.hits.length, 0);
   assert.equal(s.notices().length, 0);
+});
+
+test("a lane stopped while the API is being read gets no notice and stays stopped", async (t) => {
+  const s = await setup(t);
+  s.api.state.beforeEvents = () => s.c.updateSession("cloud-lane1", { status: "stopped" });
+  await s.poller.tick();
+  assert.ok(s.api.state.hits.some((h) => h.url.endsWith("/teleport-events")), "the pass got as far as the events list");
+  assert.equal(s.notices().length, 0);
+  assert.equal((await s.lane()).status, "stopped");
+  s.api.state.beforeEvents = null;
+  s.advance(60_000);
+  await s.poller.tick();
+  assert.equal(s.notices().length, 0);
+  assert.equal((await s.lane()).status, "stopped");
 });
 
 test("malformed JSON or an unexpected shape is one warning and a 'reply path unavailable' note, never a crash", async (t) => {

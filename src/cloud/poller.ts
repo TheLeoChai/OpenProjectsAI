@@ -152,6 +152,10 @@ export class CloudPoller {
     } catch (e) {
       return this.unavailable(row, st, e);
     }
+    // The lane may have been stopped or ended while the API was read. A notice now would set a stopped lane back to
+    // `idle` (postNotify only keeps `cloud`, `cloud_finished` and `cloud_failed`) and tell its parent about a gone lane.
+    const current = await this.opts.client.getSession(row.session_id);
+    if (current.status !== "cloud" || current.ended_at) return;
     for (const [i, turn] of turns.entries()) {
       // What the session resource says (input wanted, failed) is about its latest turn only; earlier ones finished.
       const latest = i === turns.length - 1;
