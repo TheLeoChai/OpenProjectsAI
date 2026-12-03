@@ -41,6 +41,12 @@ const LEGAL: Record<LiveState, readonly DeliveryOpName[]> = {
 /** The sender of notices the daemon writes itself. */
 export const DAEMON_SENDER = "agent-hub";
 
+/** The delivery lane of every notice (the daemon's own and system messages); other messages are lanes by sender. */
+const NOTICE_LANE = "\u0000notice";
+function laneOf(m: SessionMessage): string {
+  return m.metadata?.system === true || m.from_session_id === DAEMON_SENDER ? NOTICE_LANE : m.from_session_id;
+}
+
 export type Rung = "steer" | "interrupt" | "queue" | "wake" | "resume" | "cloud_push" | "inbox" | "none";
 
 export interface RetryPolicy {
@@ -509,24 +515,44 @@ export class DeliveryEngine {
       }
       return;
     }
+    // Ordering is kept per sender, not per recipient: one message that cannot be delivered must not hold up
+    // what other senders (or the daemon's own notices) wrote to the same recipient. Notices are their own
+    // lane and go first, so a failure notice is never stuck behind somebody's undeliverable message.
+    const lanes = new Map<string, SessionMessage[]>();
     for (const m of this.opts.db.queuedFor(sessionId)) {
-      if (this.stopped) return;
-      if (this.inflight.has(m.msg_id)) continue;
-      const due = force || !m.next_attempt_at || Date.parse(m.next_attempt_at) <= Date.now();
-      if (!due) {
-        if (m.mode === "steer") continue;
-        this.schedule(sessionId, Date.parse(m.next_attempt_at!) - Date.now());
-        return; // The head is waiting for its backoff; nothing behind it may overtake it.
-      }
-      const delivered = await this.process(m);
-      if (!delivered && m.mode !== "steer") {
-        // Say why the rest are not moving, so `status` shows it instead of a bare "queued".
-        for (const later of this.opts.db.queuedFor(sessionId)) {
-          if (later.msg_id !== m.msg_id && later.mode !== "steer" && !this.inflight.has(later.msg_id)) {
-            this.opts.db.noteQueued(later.msg_id, `waiting behind earlier message ${m.msg_id}`);
-          }
+      const key = laneOf(m);
+      const lane = lanes.get(key);
+      if (lane) lane.push(m);
+      else lanes.set(key, [m]);
+    }
+    const order = [...lanes.keys()].sort((x, y) => Number(y === NOTICE_LANE) - Number(x === NOTICE_LANE)); // stable
+    for (const key of order) {
+      for (const m of lanes.get(key)!) {
+        if (this.stopped) return;
+        if (this.inflight.has(m.msg_id)) continue;
+        const due = force || !m.next_attempt_at || Date.parse(m.next_attempt_at) <= Date.now();
+        if (!due) {
+          if (m.mode === "steer") continue;
+          this.schedule(sessionId, Date.parse(m.next_attempt_at!) - Date.now());
+          this.noteBehind(lanes.get(key)!, m);
+          break; // This sender's head is waiting for its backoff; this sender's later messages may not overtake it.
         }
-        return;
+        const delivered = await this.process(m);
+        if (delivered || m.mode === "steer") continue;
+        // A message that failed (waiting for a retry, or parked) holds back the same sender's later
+        // messages: their order is the sender's, and they reach the recipient in order once it can be
+        // reached. Other senders and the notices are other lanes and are not held.
+        this.noteBehind(lanes.get(key)!, m);
+        break;
+      }
+    }
+  }
+
+  /** Say why the rest of a sender's messages are not moving, so `status` shows it instead of a bare "queued". */
+  private noteBehind(lane: SessionMessage[], head: SessionMessage): void {
+    for (const later of lane) {
+      if (later.msg_id !== head.msg_id && later.mode !== "steer" && !this.inflight.has(later.msg_id)) {
+        this.opts.db.noteQueued(later.msg_id, `waiting behind earlier message ${head.msg_id} from the same sender`);
       }
     }
   }
