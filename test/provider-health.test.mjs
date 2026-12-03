@@ -275,6 +275,8 @@ const RULE_CASES = [
   ["gitlab runner token", "glrt-abcdefghij1234567890", ["abcdefghij1234567890"]],
   ["gitlab ci build token", "glcbt-abcdefghij1234567890", ["abcdefghij1234567890"]],
   ["slack app-level token", "xapp-1-A0123BCDEFG-1234567890123-abcdef0123456789", ["A0123BCDEFG", "abcdef0123456789"]],
+  ["slack refresh token", "xoxe-1-My0xLXByb2Qtb2F1dGg4ZXhhbXBsZQ", ["My0xLXByb2Qtb2F1dGg4"]],
+  ["slack rotating user token", "xoxe.xoxp-1-My0xLXByb2Qtb2F1dGg4ZXhhbXBsZQ", ["My0xLXByb2Qtb2F1dGg4"]],
   ["stripe webhook secret", "whsec_abcdefghijklmnop1234", ["abcdefghijklmnop"]],
   ["twilio api key", "SK0123456789abcdef0123456789abcdef", ["0123456789abcdef0123456789abcdef"]],
   ["anthropic", "sk-ant-api03-AbCdEf-ghIJ_kl", ["AbCdEf"]],
@@ -317,6 +319,11 @@ test("ordinary log text is left alone", () => {
     "session_id: 3f2504e0-4f89-11d3-9a0c-0305e82c3301",
     "sessionId=3f2504e0-4f89-11d3-9a0c-0305e82c3301 resumed",
     '{"session id": "3f2504e0-4f89-11d3-9a0c-0305e82c3301"}',
+    "GET http://localhost:3000/@vite/client 200",
+    "fetching https://registry.npmjs.org:443/@scope/pkg failed",
+    '{"max_tokens": 4096, "input_tokens": 1200}',
+    "max_tokens: 4096",
+    "POST /v1/messages?max_tokens=4096",
   ]) {
     assert.equal(redactSecrets(text), text);
   }
@@ -331,6 +338,9 @@ test("redaction is linear: 1 MB of adversarial input takes under 200 ms, and cut
     "ampersand names": "&a-key".repeat(1 << 17),
     "key prefixes": "-----BEGIN A-----".repeat(1 << 16),
     spaces: "secret" + " ".repeat(1 << 20),
+    "jwt starts": " eyJ".repeat(1 << 18),
+    "jwt starts, dashed": "-eyJ".repeat(1 << 18),
+    "words and spaces": "ab cd ".repeat(1 << 18),
   };
   for (const [what, text] of Object.entries(inputs)) {
     const started = performance.now();
@@ -342,6 +352,32 @@ test("redaction is linear: 1 MB of adversarial input takes under 200 ms, and cut
   const started = performance.now();
   redactedTail("-".repeat(1 << 20), 800);
   assert.ok(performance.now() - started < 200, "redactedTail too");
+});
+
+test("a secret split by the 16 KB cap shows none of its kept half", () => {
+  const CAP = 16 * 1024;
+  // Not a run of one character: a long base64-looking line is itself masked.
+  const filler = "ab ".repeat(CAP);
+  const jwt = `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.${"abcdEFGH0123".repeat(5)}`;
+  const tokens = {
+    "postgres url": "postgres://user:Xk9mQ2vL8pR4tW7yZ1nB@h",
+    "redis url, empty user": "redis://:Xk9mQ2vL8pR4tW7yZ1nB@h",
+    github: "ghp_abcdefghijklmnopqrstuvwxyz0123",
+    gitlab: "glpat-abcdefghij1234567890",
+    "stripe webhook": "whsec_abcdefghijklmnop1234",
+    jwt,
+  };
+  for (const [kind, token] of Object.entries(tokens)) {
+    // `kept` characters of the token fall inside the cap, the rest outside it.
+    for (let kept = 0; kept < token.length; kept++) {
+      const out = redactSecrets(`${filler.slice(0, CAP - 1 - kept)} ${token}`);
+      const [shown] = out.split("\n[");
+      assert.match(shown, /^[ab ]+$/, `${kind}, ${kept} kept: ${JSON.stringify(shown.slice(-40))}`);
+    }
+    // Whole inside the cap, it is masked like any other.
+    const whole = redactSecrets(`${filler.slice(0, CAP - 1 - token.length)} ${token} tail`);
+    assert.ok(!whole.includes(token.slice(6, 20)), `${kind}: whole token survived`);
+  }
 });
 
 test("a secret inside the first 16 KB of a long message is still masked, and nothing past it is shown", () => {

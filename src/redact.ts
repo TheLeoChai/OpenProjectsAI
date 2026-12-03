@@ -16,7 +16,7 @@ function entropy(s: string): number {
  */
 const SECRET_NAME =
   "(?:api[\\s_-]?key|access[\\s_-]?key|secret[\\s_-]?key|private[\\s_-]?key|account[\\s_-]?key|" +
-  "shared[\\s_-]?access[\\s_-]?key|token|secret|passw(?:or)?d|pwd|credentials?)";
+  "shared[\\s_-]?access[\\s_-]?key|token(?!s)|secret|passw(?:or)?d|pwd|credentials?)";
 
 /**
  * Longest stretch of name characters allowed on either side of a secret word. Unbounded, `[\w.-]*`
@@ -55,14 +55,15 @@ const RULES: [RegExp, string | ((...m: string[]) => string)][] = [
   ],
   // Credentials in a URL's query string: ?key=..., &access_token=..., &sig=...
   [
-    /([?&;](?:[\w-]{0,64}(?:key|token|secret|signature|password|passwd|credential|auth)[\w-]{0,64}|sig|code)=)[^&\s"'#]+/gi,
+    /([?&;](?:[\w-]{0,64}(?:key|token(?!s)|secret|signature|password|passwd|credential|auth)[\w-]{0,64}|sig|code)=)[^&\s"'#]+/gi,
     `$1${MASK}`,
   ],
   [/\b(sig|signature)=[A-Za-z0-9%+/_-]{8,}/gi, `$1=${MASK}`],
   [/\bbearer\s+[\w.~+/=-]{6,}/gi, `Bearer ${MASK}`],
   // scheme://user:password@host, where the user may be empty (redis://:pw@host) and the password
   // may itself contain a slash. The password is bounded so a run of `://x:` stays linear.
-  [/(:\/\/[^\s/@:]{0,256}:)[^\s@]{1,1024}@/g, `$1${MASK}@`],
+  // A port is not a password: `localhost:3000/@vite/client` and `host:443/@scope/pkg` are paths.
+  [/(:\/\/[^\s/@:]{0,256}:)(?!\d{1,5}(?:[/?#]|\s|$))[^\s@]{1,1024}@/g, `$1${MASK}@`],
   // Provider token formats.
   [/\bsk-ant-[\w-]{6,}/g, MASK], // Anthropic
   [/\bsk-[A-Za-z0-9_-]{6,}/g, MASK], // OpenAI and compatible
@@ -76,7 +77,7 @@ const RULES: [RegExp, string | ((...m: string[]) => string)][] = [
   [/\bhf_[A-Za-z0-9]{20,}/g, MASK], // Hugging Face
   [/\bnpm_[A-Za-z0-9]{20,}/g, MASK], // npm
   [/\bpypi-[A-Za-z0-9_-]{30,}/g, MASK], // PyPI
-  [/\bxox[abposr]-[A-Za-z0-9-]{8,}/g, MASK], // Slack
+  [/\bxox[abposre]-[A-Za-z0-9-]{8,}/g, MASK], // Slack, including xoxe-1- refresh tokens
   [/\bhooks\.slack\.com\/services\/[A-Z0-9/]+[A-Za-z0-9]+/g, MASK],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{12,}/g, MASK], // AWS
   [/\bAIza[0-9A-Za-z_-]{20,}/g, MASK], // Google API key
@@ -84,7 +85,9 @@ const RULES: [RegExp, string | ((...m: string[]) => string)][] = [
   [/\bSG\.[\w-]{16,}\.[\w-]{16,}/g, MASK], // SendGrid
   [/\bdop_v1_[a-f0-9]{32,}/g, MASK], // DigitalOcean
   [/\bshp(?:at|ca|pa|ss)_[a-f0-9]{24,}/g, MASK], // Shopify
-  [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g, MASK], // JWT
+  // JWT. The first two parts are bounded so a run of `eyJ` with no dots costs a constant per start;
+  // the last is not, so a long signature is masked to its end.
+  [/\beyJ[\w-]{8,1024}\.[\w-]{8,4096}\.[\w-]{8,}/g, MASK],
   // A long, high-entropy token right after a key-like word, with no `=` or `:` between them
   // ("secret wJalr...", `Token "dGhp..."`). Entropy keeps ordinary words and paths out.
   [
@@ -105,8 +108,13 @@ export function redactSecrets(text: string): string {
   let out = text;
   let cut = 0;
   if (out.length > MAX_INPUT) {
-    cut = out.length - MAX_INPUT;
-    out = out.slice(0, MAX_INPUT);
+    // A secret split by the cap would keep its first half, and a half no longer matches any rule
+    // (the `@` after a URL password, the length of a token). When the cap falls inside a run of
+    // non-space characters, drop that whole run; a text with no space in it is dropped entirely.
+    let end = MAX_INPUT;
+    if (!/\s/.test(out[end])) while (end > 0 && !/\s/.test(out[end - 1])) end--;
+    cut = out.length - end;
+    out = out.slice(0, end);
   }
   for (const [pattern, replacement] of RULES) out = out.replace(pattern, replacement as never);
   return cut ? `${out}\n[${cut} more characters not shown]` : out;
