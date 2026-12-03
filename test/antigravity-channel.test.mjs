@@ -1,0 +1,270 @@
+// WP4: the Antigravity (`agy`) channels and hook of the communication contract.
+//
+// agy 1.5.22 was NOT signed in when this was written, so everything that needs an account is
+// BLOCKED, not passed (last tests). What runs: the channel table with its declared fallbacks, the
+// sign-in guard, resume and start against a fake `agy`, the ladder through a real daemon, the Stop
+// hook against that daemon, and the one real-binary check that needs no account: `agy acp`
+// `initialize`, whose capabilities the descriptors are set from.
+// Nothing here touches the user's ~/.gemini or agy config: the real binary runs with a sandbox home.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath } from "node:url";
+import { SessionDaemon } from "../dist/session-daemon.js";
+import { SessionClient } from "../dist/session-client.js";
+import { exitGuard, killTree, waitGone } from "./fixtures/codex-sandbox.mjs";
+import { agySignedIn, checkAgyNotify, createAntigravityChannels, resolveAgyLaunch } from "../dist/channels/antigravity.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const fakeAgy = path.join(here, "fixtures", "fake-agy.mjs");
+const stopHook = path.join(here, "..", "hooks", "antigravity", "stop.mjs");
+const TOKEN = "agy-channel-test-token-1234567890";
+exitGuard(after);
+
+/** Remove a temp dir once the processes that had it as their working directory are gone (Windows refuses until then). */
+async function removeDir(dir) {
+  for (let i = 0; i < 40; i++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+}
+
+function sandbox(t, signedIn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-"));
+  const log = path.join(dir, "agy.log");
+  t.after(() => removeDir(dir));
+  const opts = {
+    launch: { command: process.execPath, args: [fakeAgy] },
+    env: { FAKE_AGY_LOG: log, FAKE_AGY_SIGNED_IN: signedIn ? "1" : "0", USERPROFILE: dir, HOME: dir },
+    resumeStartTimeoutMs: 10_000,
+  };
+  const runs = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  return { dir, opts, runs };
+}
+
+async function startDaemon(t, channels) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-daemon-"));
+  const daemon = new SessionDaemon({
+    port: 0,
+    dbPath: path.join(dir, "sessions.db"),
+    token: TOKEN,
+    comms: true,
+    stateDir: dir,
+    channels,
+    retry: { baseMs: 50, maxMs: 200, maxAttempts: 3 },
+    resumeSettleMs: 200,
+  });
+  await daemon.start();
+  t.after(async () => {
+    await daemon.stop();
+    await removeDir(dir);
+  });
+  return { daemon, client: new SessionClient(daemon.address, TOKEN) };
+}
+
+function runScript(script, args, stdin, env) {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [script, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.on("close", (code) => resolve({ code, out }));
+    p.stdin.end(stdin);
+  });
+}
+
+const reg = (client, id, over = {}) => client.registerSession({ session_id: id, cli_type: "fake", provider: "fake", name: id, status: "idle", ...over });
+
+// ---------------------------------------------------------------- the channel table
+
+test("antigravity declares what agy cannot do, with the fallback the ladder follows", () => {
+  const ops = createAntigravityChannels().ops;
+  assert.deepEqual([ops.wake.supported, ops.wake.fallback], [false, "deliver"]);
+  assert.deepEqual([ops.steer.supported, ops.steer.fallback], [false, "deliver"]);
+  assert.deepEqual([ops.deliver.supported, ops.deliver.fallback], [false, "none"]);
+  assert.deepEqual([ops.cloud_push.supported, ops.cloud_push.fallback], [false, "none"]);
+  assert.deepEqual([ops.stop.supported, ops.stop.fallback], [false, "none"]);
+  for (const o of [ops.wake, ops.steer, ops.deliver, ops.cloud_push, ops.stop]) assert.ok(o.reason.length > 10);
+  for (const name of ["start", "resume", "notify"]) {
+    assert.equal(ops[name].supported, true);
+    assert.equal(ops[name].verified, "unverified", `${name} needs a signed-in agy to verify`);
+  }
+});
+
+// ---------------------------------------------------------------- the sign-in guard
+
+test("not signed in: resume and start refuse before spawning anything", async (t) => {
+  const sb = sandbox(t, false);
+  assert.equal((await agySignedIn(sb.opts)).signedIn, false);
+  const ch = createAntigravityChannels(sb.opts);
+  const session = { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir };
+  for (const op of ["resume", "start"]) {
+    const r = await ch.ops[op].run({ session, message: {}, envelope: "hello", mode: "queue" });
+    assert.equal(r.ok, false);
+    assert.match(r.detail, /not signed in/);
+    assert.match(r.detail, /agy acp --login/);
+  }
+  assert.equal(sb.runs().length, 0, "agy -p was never run");
+});
+
+// ---------------------------------------------------------------- resume and start, fake agy
+
+test("resume runs `agy --conversation <id> -p <envelope>` with the envelope intact and reports the pid", async (t) => {
+  const sb = sandbox(t, true);
+  const ch = createAntigravityChannels(sb.opts);
+  const envelope = "[agent-hub] message from peer msg_id=m1\nline two with \"quotes\" and %PATH%\nthree";
+  const out = await ch.ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope, mode: "queue" });
+  assert.equal(out.ok, true, out.detail);
+  assert.ok(out.session.pid > 0);
+  assert.equal(out.session.provider_session_id, "c1");
+  const [run] = sb.runs();
+  assert.deepEqual(run.args.slice(0, 2), ["--conversation", "c1"]);
+  assert.equal(run.args.at(-2), "-p");
+  assert.equal(run.args.at(-1), envelope, "a multi-line envelope survives as one argument");
+  assert.ok(run.args.includes("stream-json"));
+});
+
+test("start runs `agy -p` without a conversation", async (t) => {
+  const sb = sandbox(t, true);
+  const ch = createAntigravityChannels(sb.opts);
+  const out = await ch.ops.start.run({ session: { session_id: "n", cwd: sb.dir }, message: {}, envelope: "first prompt", mode: "queue" });
+  assert.equal(out.ok, true, out.detail);
+  assert.equal(sb.runs()[0].args.includes("--conversation"), false);
+  assert.equal(out.session.provider_session_id, undefined, "the conversation id of a fresh start is only known to the hook");
+});
+
+test("a resume where agy produces no output is ambiguous and its process is killed, not orphaned", async (t) => {
+  const sb = sandbox(t, true);
+  const pids = [];
+  const ch = createAntigravityChannels({ ...sb.opts, env: { ...sb.opts.env, FAKE_AGY_MODE: "hang" }, resumeStartTimeoutMs: 600, onResumeSpawn: (pid) => pids.push(pid) });
+  const r = await ch.ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(r.ok, false);
+  assert.equal(r.ambiguous, true);
+  assert.match(r.detail, /killed pid/);
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const end = Date.now() + 10_000;
+  while (alive(pids[0]) && Date.now() < end) await new Promise((x) => setTimeout(x, 100));
+  assert.equal(alive(pids[0]), false, "the hung agy was killed");
+});
+
+test("checkAgyNotify reads the sandbox home's hooks.json, never the real one", (t) => {
+  const sb = sandbox(t, true);
+  assert.equal(checkAgyNotify(sb.opts).ok, false);
+  fs.mkdirSync(path.join(sb.dir, ".gemini", "config"), { recursive: true });
+  fs.writeFileSync(path.join(sb.dir, ".gemini", "config", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ command: 'node "C:/x/hooks/antigravity/stop.mjs" Stop' }] }] } }));
+  assert.equal(checkAgyNotify(sb.opts).ok, true);
+});
+
+// ---------------------------------------------------------------- the ladder through a daemon
+
+test("a conversation open in the TUI waits in the inbox; the Stop hook delivers it; a stopped one is resumed", async (t) => {
+  const sb = sandbox(t, true);
+  const { daemon, client } = await startDaemon(t, [createAntigravityChannels(sb.opts)]);
+  await reg(client, "peer");
+  const env = { ...process.env, AGENT_HUB_DAEMON_URL: daemon.address, AGENT_HUB_DAEMON_TOKEN: TOKEN, AGENT_HUB_AGENT_ID: "hub-agent" };
+  const conv = "conv-1";
+  await runScript(stopHook, ["SessionStart"], JSON.stringify({ conversationId: conv, cwd: sb.dir }), env);
+  const row = await client.getSession(`agy:${conv}`);
+  assert.equal(row.provider, "antigravity");
+  assert.equal(row.channel_type, "hook_inbox");
+  assert.equal(row.human_attended, false);
+
+  // Idle, in a TUI: wake and deliver are both unsupported, so it waits for the Stop hook. No agy process starts.
+  const sent = await client.sendMessage({ from_session_id: "peer", to_session_id: `agy:${conv}`, kind: "question", body: "hello agy" });
+  assert.equal(sent.delivered, false);
+  assert.equal(sent.rung, "inbox");
+  assert.equal(sb.runs().length, 0);
+
+  const stop = await runScript(stopHook, ["Stop"], JSON.stringify({ conversationId: conv, continuationActive: false }), env);
+  const decision = JSON.parse(stop.out);
+  assert.equal(decision.decision, "continue");
+  assert.match(decision.reason, /hello agy/);
+  // The decision key is not verified on a signed-in agy, so the hook does not ack: a message agy ignored
+  // stays leased to the hook and is delivered again, never marked acked and lost.
+  const m = (await client.getInbox(`agy:${conv}`, false)).messages.find((x) => x.msg_id === sent.message.msg_id);
+  assert.notEqual(m.delivery_status, "acked", "no ack until the continue decision is verified");
+
+  // The message handed over stays leased to the hook until it is acked, so a newer one for the same
+  // conversation does not pass it: the next drain returns nothing.
+  await client.sendMessage({ from_session_id: "peer", to_session_id: `agy:${conv}`, kind: "question", body: "behind the leased one" });
+  const blocked = await runScript(stopHook, ["Stop"], JSON.stringify({ conversationId: conv, continuationActive: false }), env);
+  assert.equal(blocked.out, "");
+
+  // With the key verified (a person sets AGENT_HUB_AGY_STOP_VERIFIED=1 after the live test) it acks.
+  const vconv = "conv-verified";
+  await runScript(stopHook, ["SessionStart"], JSON.stringify({ conversationId: vconv, cwd: sb.dir }), env);
+  await client.sendMessage({ from_session_id: "peer", to_session_id: `agy:${vconv}`, kind: "question", body: "verified path" });
+  const verified = await runScript(stopHook, ["Stop"], JSON.stringify({ conversationId: vconv, continuationActive: false }), { ...env, AGENT_HUB_AGY_STOP_VERIFIED: "1" });
+  assert.match(JSON.parse(verified.out).reason, /verified path/);
+  const acked = (await client.getInbox(`agy:${vconv}`, false)).messages.find((x) => /verified path/.test(x.body));
+  assert.equal(acked.delivery_status, "acked");
+
+  // The continued turn's Stop (continuationActive) drains nothing, so it cannot loop.
+  const sentAgain = await client.sendMessage({ from_session_id: "peer", to_session_id: `agy:${vconv}`, kind: "question", body: "again" });
+  const guarded = await runScript(stopHook, ["Stop"], JSON.stringify({ conversationId: vconv, continuationActive: true }), env);
+  assert.equal(guarded.out, "");
+  assert.equal((await client.getInbox(`agy:${vconv}`, false)).messages.find((x) => x.msg_id === sentAgain.message.msg_id).delivery_status, "queued");
+
+  // A stopped, unattended conversation is resumed by id.
+  await reg(client, "agy:conv-2", { cli_type: "antigravity", provider: "antigravity", provider_session_id: "conv-2", status: "stopped", cwd: sb.dir, human_attended: false });
+  const resumed = await client.sendMessage({ from_session_id: "peer", to_session_id: "agy:conv-2", kind: "question", body: "wake PEAR" });
+  assert.equal(resumed.delivered, true, resumed.detail);
+  assert.equal(resumed.rung, "resume");
+  const last = sb.runs().at(-1);
+  assert.deepEqual(last.args.slice(0, 2), ["--conversation", "conv-2"]);
+  assert.match(last.args.at(-1), /wake PEAR/);
+  assert.ok((await client.getSession("agy:conv-2")).adapter_pid > 0, "the new pid is recorded so it is not resumed twice");
+});
+
+test("a stopped conversation stays queued, with the reason, while agy is not signed in", async (t) => {
+  const sb = sandbox(t, false);
+  const { client } = await startDaemon(t, [createAntigravityChannels(sb.opts)]);
+  await reg(client, "peer");
+  await reg(client, "agy:c9", { cli_type: "antigravity", provider: "antigravity", provider_session_id: "c9", status: "stopped", cwd: sb.dir, human_attended: false });
+  const sent = await client.sendMessage({ from_session_id: "peer", to_session_id: "agy:c9", kind: "question", body: "hi" });
+  assert.equal(sent.delivered, false);
+  assert.match(sent.detail, /not signed in/);
+  assert.equal(sb.runs().length, 0);
+});
+
+// ---------------------------------------------------------------- the real agy binary, no account needed
+
+const REAL_AGY = resolveAgyLaunch();
+const realAgyPresent = REAL_AGY.command !== "agy" && fs.existsSync(REAL_AGY.command);
+
+test("real agy: `agy acp` initialize advertises load/resume/close and NO steering (descriptor source)", { skip: realAgyPresent ? false : "agy is not installed here" }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-home-"));
+  t.after(() => removeDir(home));
+  const child = spawn(REAL_AGY.command, ["acp"], { env: { ...process.env, USERPROFILE: home, HOME: home }, cwd: home, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  child.unref(); // never let the real agy keep the test process alive
+  t.after(async () => {
+    killTree(child.pid);
+    await waitGone(child.pid);
+  });
+  let buf = "";
+  child.stdout.on("data", (d) => (buf += d));
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "agent-hub-test", version: "0" } } }) + "\n");
+  const end = Date.now() + 20_000;
+  while (!buf.includes("\n") && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+  const caps = JSON.parse(buf.split("\n")[0]).result.agentCapabilities;
+  assert.equal(caps.loadSession, true);
+  for (const k of ["resume", "load", "list", "close"]) assert.ok(k in caps.sessionCapabilities, `session/${k} advertised`);
+  assert.equal(caps._meta?.steering, undefined, "no _meta.steering: steering a running turn is unsupported");
+});
+
+// ---------------------------------------------------------------- BLOCKED
+
+test("BLOCKED: agy live tests need a signed-in agy (\"Authentication required\")", { skip: "BLOCKED (not signed in): agy 1.5.22 answers `agy usage` with \"Please sign in\". Not passed. After a person runs `agy acp --login`, run: (1) `agy -p \"say APPLE\" --output-format stream-json` with the hook installed (scripts/sync-cli-configs.mjs --hooks --apply) and check the Stop hook fired and posted turn_end; (2) `agy --conversation <id> -p \"<msg>\"` continues the same conversation id (`agy conversations list` shows one); (3) agent_ask(provider: \"antigravity\") round trip." }, () => {});

@@ -18,16 +18,31 @@ export const codexDescriptor: ProviderDescriptor = defineProvider({
       scope: "hub_started",
       elsewhere: { fallback: "none", reason: "see the alternatives: a thread the hub does not hold is resumed through the CLI" },
       alternatives: [
-        { mechanism: "codex exec resume <SESSION_ID|thread name> \"<prompt>\"; --last", verified: "confirmed", evidence: "VR 3, --help", scope: "any" },
-        { mechanism: "codex queue --thread <uuid|name> --message \"<text>\" --resume; needs the local app-server daemon", verified: "confirmed", evidence: "VR 3 docs", scope: "any" },
+        {
+          mechanism: "codex exec resume <SESSION_ID|thread name> \"<prompt>\" (prompt \"-\" reads stdin)",
+          verified: "confirmed",
+          evidence: "VR 3, --help; WP4 live test continues the same thread id (codex 0.165.0). `codex queue` has no --resume flag in 0.165.0, so a thread that is not loaded is resumed with exec resume, never with queue",
+          scope: "any",
+        },
         { mechanism: "codex fork <id> / codex exec fork", verified: "confirmed", evidence: "VR 3", scope: "any", note: "a new thread, not the same session" },
       ],
     }),
-    wake_idle: ok("codex queue --thread <uuid|name> --message \"<text>\"; queued items start when the thread is idle", "unverified", {
-      evidence: "source PR #28267",
-      test: "start codex in a throwaway dir, let it go idle, run codex queue --thread <id> --message \"reply KIWI\", watch the TUI (0.165.0's app-server schema has thread/queue/changed but no thread/queue/add)",
+    wake_idle: ok("app-server turn/start with threadId on a thread the app-server shows loaded and idle (starts the turn at once)", "confirmed", {
+      evidence:
+        "WP4 live tests, real codex 0.165.0 (test/codex-channel.test.mjs), and a pty run of the real TUI: a TUI launched with `codex --remote ws://127.0.0.1:<port>` against `codex app-server --listen ws://127.0.0.1:<port>` has its threads loaded in that app-server, and a turn/start sent over the same socket woke the idle TUI, which displayed the turn. SessionStart, Stop and notify all fired in that TUI",
+      scope: "hub_started",
+      elsewhere: {
+        fallback: "none",
+        reason:
+          "a plain hand-started `codex` TUI runs its app-server inside its own process, so there is nothing to start a turn in: it cannot be woken while idle. The channel reports 'cannot wake an idle hand-started Codex TUI', the message waits in the inbox and the thread's Stop hook delivers it on its next turn. Launch it attached (`codex --remote`, see docs/reference.md) to make it wakeable",
+      },
       alternatives: [
-        { mechanism: "app-server turn/start with threadId on a loaded thread", verified: "unverified", test: "same test over the app-server websocket", scope: "any" },
+        {
+          mechanism: "codex queue --thread <uuid|name> --message \"<text>\" (the app-server picks it up on its own timer)",
+          verified: "confirmed",
+          evidence: "WP4 live test: starts a turn on an idle loaded thread about 9 s later, but exits 0 and runs nothing when no app-server holds the thread, so the channel does not use it to wake",
+          scope: "any",
+        },
         { mechanism: "ACP session/prompt", verified: "confirmed", evidence: "production use", scope: "hub_started" },
       ],
     }),
@@ -37,7 +52,7 @@ export const codexDescriptor: ProviderDescriptor = defineProvider({
         supported: true,
         mechanism: "ACP _session/steering (the adapter advertises _meta.steering.supported); app-server turn/steer",
         verified: "confirmed",
-        evidence: "code, schema, reference.md Limits",
+        evidence: "code, schema, reference.md Limits; app-server turn/steer exercised live in WP4 (the text reaches the model inside the running turn, which still ends once)",
         scope: "hub_started",
       },
       alternatives: [
@@ -45,7 +60,7 @@ export const codexDescriptor: ProviderDescriptor = defineProvider({
       ],
     }),
     notify: ok("notify = [node, <hook>.mjs] in config.toml, event agent-turn-complete with thread-id, turn-id, cwd, last-assistant-message", "confirmed", {
-      evidence: "VR 3 docs and schema; not yet exercised live",
+      evidence: "VR 3 docs and schema; exercised live in WP4: notify fires under codex exec with thread-id, turn-id and last-assistant-message, and the Stop hook (stdin session_id, stop_hook_active) continues the turn with decision block",
       alternatives: [
         { mechanism: "Stop hook", verified: "confirmed", evidence: "VR 3 docs" },
         { mechanism: "app-server turn/completed notification on a hub-held connection", verified: "confirmed", evidence: "schema", scope: "hub_started" },

@@ -937,7 +937,7 @@ For a worker you started with `agent_dispatch`, `agent_wait` and `agent_send` al
 
 ### Delivery daemon (communication contract, off by default)
 
-**Status: built in the daemon, not yet wired into the hub's tools.** The daemon side of the communication contract (work package 2 in `docs/design/comms-contract.md`) is in place and tested with fake providers. The provider channels that actually wake a Claude, Codex or Antigravity session (work packages 3 and 4), and the hub tools that use the addressing below (work package 6), are not built yet, so today the daemon's ladder only has the channels it provides itself (websocket, OpenCode HTTP, webhook) and the inbox. Nothing changes unless you start the daemon with `AGENT_HUB_COMMS=1`; with it unset the daemon behaves as described above, byte for byte.
+**Status: built in the daemon, not yet wired into the hub's tools.** The daemon side of the communication contract (work package 2 in `docs/design/comms-contract.md`) is in place and tested with fake providers. The Codex and Antigravity channels and hooks (work package 4) are built, see below; the Claude channel (work package 3) and the hub tools that use the addressing below (work package 6) are not built yet, so a Claude session is reached only through the channels the daemon provides itself (websocket, OpenCode HTTP, webhook) and the inbox. Nothing changes unless you start the daemon with `AGENT_HUB_COMMS=1`; with it unset the daemon behaves as described above, byte for byte.
 
 With `AGENT_HUB_COMMS=1` the daemon:
 
@@ -986,6 +986,40 @@ AGENT_HUB_COMMS=1 AGENT_HUB_DAEMON_PORT=18786 AGENT_HUB_SESSIONS_DB=/tmp/sandbox
   AGENT_HUB_DAEMON_TOKEN_FILE=/tmp/sandbox/daemon.token AGENT_HUB_STATE_DIR=/tmp/sandbox/runs \
   node dist/daemon-entry.js
 ```
+
+#### Codex and Antigravity channels and hooks
+
+**Status: built (work package 4), behind the same `AGENT_HUB_COMMS=1` switch.** `src/channels/index.ts` registers them with the daemon (`src/channels/codex.ts`, `src/channels/antigravity.ts`). Their hooks are not installed unless you ask: `node scripts/sync-cli-configs.mjs --hooks` shows what would change in your Codex and Antigravity config, and `--hooks --apply` writes it (with a backup of every file it changes). Every config is read and every hook file merged before the first write, so a malformed `hooks.json` (or any malformed config) stops the run with the file named and nothing written.
+
+**Codex.** What each ladder step does, as measured with codex 0.165.0:
+
+| Recipient | Channel |
+|---|---|
+| idle, loaded | the thread's app-server `turn/start`, which starts the turn at once. It needs the thread's app-server address and the app-server must show the thread loaded and idle; otherwise nothing is sent and the message goes to the inbox. A refused `turn/start` (thread not found) is not delivered, and is not retried through `codex queue`; a timeout or lost connection after it was sent is reported ambiguous, also without a second route, so no duplicate turn is started |
+| running | `turn/steer` into the running turn (the text reaches the model inside that turn, which still ends once); else `codex queue`, which runs behind the turn, used only for a thread the app-server shows loaded and counted as delivered only once a new turn appears on the thread (up to 15 s), otherwise reported ambiguous |
+| stopped, or not loaded by any app-server | `codex exec resume <id> -` with the envelope on stdin, under the ladder's resume claim; the same thread id continues, and the resumed process's pid is recorded so the next message does not resume it again. A resume that shows no turn within the timeout is reported ambiguous and its process is killed, so nothing is left running unowned |
+| not reachable by any of these | the inbox: the Stop hook hands queued messages to Codex as `decision: "block"`, which Codex runs as the next prompt |
+
+`codex queue` has no `--resume` flag in 0.165.0 (the contract assumed one), and it exits 0 even when no app-server holds the thread (the message is then never run: no turn, no notification), so it is only used for a thread shown loaded, and a thread that is not loaded is resumed with `exec resume`, never with `queue`. Without an app-server address the channel cannot show a thread loaded and sends nothing. A thread's app-server address comes from the `app_server` field of its registered `channel_endpoint`, or from `AGENT_HUB_CODEX_APP_SERVER` (`ws://127.0.0.1:<port>`, the port of `codex app-server --listen`). Set `AGENT_HUB_CODEX_BIN` to point at a specific `codex`.
+
+The installer sets `notify = ["node", ".../hooks/codex/notify.mjs"]` in `~/.codex/config.toml` (left alone if you already have a `notify`) and merges `SessionStart`, `Stop` and `PermissionRequest` entries into `~/.codex/hooks.json`, keeping your own hooks. Codex asks you to trust a new hook once. The `Stop` hook and `notify` report the same turn under one event id, so a subscriber is told once. The `Stop` hook acks the messages it hands over in parallel, and every daemon call shares an 11 s budget, inside the 15 s timeout of the installed hook. The hooks read the daemon from `AGENT_HUB_DAEMON_URL` (default `http://127.0.0.1:8786`) and the token from `AGENT_HUB_DAEMON_TOKEN` or `~/.agent-hub/daemon.token`, mark a session as human attended unless `AGENT_HUB_AGENT_ID` is set, and do nothing, silently, when the daemon is down or the contract is off.
+
+**A Codex TUI you start by hand.** A plain `codex` TUI runs its app-server inside its own process. Checked with the real TUI in a pty: there is no listener and no daemon to reach, and the hook registers a pid but no address. So while the TUI is idle there is nothing to start a turn in, and an idle TUI never fires its Stop hook. The channel reports that as a capability gap instead of silence: the send answers on the `inbox` rung with `cannot wake an idle hand-started Codex TUI ... The message will be delivered on its next turn`, and the message stays queued (its Stop hook hands it over at the next turn end; nothing is dropped). To make a TUI wakeable, launch it attached to an app-server you start yourself:
+
+```
+# once, in a terminal that stays open. Pick a free port (the hub uses 8786 to 8788).
+AGENT_HUB_CODEX_APP_SERVER=ws://127.0.0.1:8790 codex app-server --listen ws://127.0.0.1:8790
+# then each TUI you start by hand
+codex --remote ws://127.0.0.1:8790
+```
+
+The hooks run inside that app-server, so they register its address (from `AGENT_HUB_CODEX_APP_SERVER`) and the thread's rollout path, and the thread is then woken (`turn/start`), steered and queued like a hub-started one. Verified with the real TUI: a message sent over that socket woke the idle TUI, which displayed and answered it, and SessionStart, Stop and notify all fired. In that test the hooks ran without a trust prompt; if yours asks you to trust them, approve once. A Codex agent the hub started (ACP) is never reported as a hand-started TUI, and neither is a session whose hook found an address.
+
+**Messages whose delivery was ambiguous.** The daemon never resends one; it asks the provider whether the message arrived (`confirm`, on the provider's turn end and once at the deadline). For Codex the answer is yes when the thread's rollout holds the message's `msg_id` token: the path the SessionStart hook registered, else the rollout under `CODEX_HOME/sessions`, else the app-server's turn list. No evidence is `false`, not a verdict. Antigravity has no `confirm`: no agy conversation could be inspected (it was not signed in), so an ambiguous agy message settles at the deadline as unconfirmed. The channels also stop their work (a spawned `codex exec`, a socket) when the engine's cancellation signal fires.
+
+**Antigravity (`agy` 1.5.22).** `agy acp` advertises `session/load`, `resume`, `list` and `close` and no steering, so: a running or idle conversation open in the terminal has no live channel and its messages wait in the inbox for the `Stop` hook (`decision: "continue"`; the hook does not ack what it hands over until `AGENT_HUB_AGY_STOP_VERIFIED=1` is set after the live test shows agy honours that key, so a message agy ignored is delivered again when the lease runs out instead of being lost, and a newer message waits behind it); a stopped conversation is resumed with `agy --conversation <id> -p "<envelope>"` (`--resume` is an alias); a message to a stopped conversation stays queued, with the reason, while `agy` is not signed in. `agy` was not signed in when this was built: the hook's exact input and output fields and every call that needs an account are UNVERIFIED, and their tests are marked BLOCKED in `test/antigravity-channel.test.mjs`, with the commands to run after `agy acp --login`. Set `AGENT_HUB_AGY_BIN` to point at a specific `agy`.
+
+How it was tested: `test/codex-channel.test.mjs` drives the real `codex` binary (app-server, `queue`, `exec resume`, `notify`, hooks) in a sandbox `CODEX_HOME` against a local mock model (`test/fixtures/mock-responses.mjs`), so it proves the delivery mechanics and nothing about the real model. A turn on the real ChatGPT account is BLOCKED while that account is at its usage limit (until 8 Dec 2026).
 
 ---
 

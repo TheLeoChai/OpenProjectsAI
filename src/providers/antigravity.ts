@@ -16,13 +16,13 @@ export const antigravityDescriptor: ProviderDescriptor = defineProvider({
       evidence: "VR 4 docs",
       test: "agy --remote-agent -p \"print hello\" after sign-in",
     }),
-    resume: ok("agy --conversation <id> (there is no --resume); -c continues the latest", "confirmed", {
-      evidence: "VR 4 docs",
+    resume: ok("agy --conversation <id> (--resume is an alias of it in 1.5.22); -c continues the latest", "confirmed", {
+      evidence: "VR 4 docs; agy 1.5.22 --help lists --resume as an alias of --conversation",
       alternatives: [
         {
           mechanism: "ACP session/load",
-          verified: "unverified",
-          test: "read agentCapabilities.loadSession from agy acp initialize",
+          verified: "confirmed",
+          evidence: "agy 1.5.22 acp initialize (WP4 test, no sign-in needed): loadSession true; sessionCapabilities resume, load, list, close",
           scope: "hub_started",
         },
       ],
@@ -42,9 +42,9 @@ export const antigravityDescriptor: ProviderDescriptor = defineProvider({
       steer: {
         supported: false,
         fallback: "queue",
-        reason: "steering support is advertised per adapter at runtime and has not been read from agy",
-        verified: "unverified",
-        test: "read _meta.steering.supported from agy acp initialize",
+        reason: "agy acp initialize (1.5.22) advertises no _meta.steering, so a running turn cannot be steered; the message waits for the Stop hook",
+        verified: "confirmed",
+        evidence: "WP4 test reads agentCapabilities from a real agy acp initialize",
       },
     }),
     notify: ok("Stop hook POSTs to the daemon", "unverified", {
