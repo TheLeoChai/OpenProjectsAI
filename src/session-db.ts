@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 export type SessionStatus =
@@ -96,6 +96,8 @@ export interface RegisterSessionInput {
   channel_endpoint?: Record<string, unknown> | null;
   account?: string | null;
   human_attended?: boolean;
+  /** Daemon with the contract on: the credential this session will use. Only its hash is stored. */
+  secret?: string;
 }
 
 export interface UpdateSessionPatch {
@@ -167,6 +169,8 @@ export interface EnqueueMessageInput {
    * queue nobody will ever read).
    */
   hold?: boolean;
+  /** Set by the daemon, never taken from a client: see Chain. */
+  chain?: Chain;
 }
 
 export interface Subscription {
@@ -183,6 +187,40 @@ export interface SessionTreeResult {
   ancestors: SessionRecord[];
   descendants: SessionRecord[];
   siblings: SessionRecord[];
+}
+
+/** A conversation's causal chain: every message caused by a notice or a reply carries it, one hop deeper. */
+export interface Chain {
+  id: string;
+  hops: number;
+  /** The session to tell when the chain is stopped. */
+  origin: string;
+}
+
+/** How long what was delivered to a session still counts as the cause of what it sends. */
+export const CHAIN_CONTEXT_MS = 15 * 60_000;
+/** How long a chain still counts as a session's cause after the turn it caused has ended. */
+export const CHAIN_GRACE_MS = 5_000;
+
+/** Metadata as stored: a chain only ever comes from the daemon, so one a client wrote is dropped. */
+function withChain(metadata: Record<string, unknown> | null | undefined, chain: Chain | undefined): string | null {
+  const { chain: _client, ...rest } = metadata ?? {};
+  const md = chain ? { ...rest, chain } : rest;
+  return Object.keys(md).length ? JSON.stringify(md) : null;
+}
+
+function hashSecret(secret: string): string {
+  return createHash("sha256").update(secret).digest("hex");
+}
+
+/** Keys of a channel endpoint that are credentials. They are never shown to a client. */
+const SECRET_KEY = /token|secret|authorization|password/i;
+
+/** A session as a client may see it: the channel endpoint without its credentials. */
+export function publicSession<T extends { channel_endpoint: Record<string, unknown> | null }>(s: T): T {
+  if (!s.channel_endpoint) return s;
+  const endpoint = Object.fromEntries(Object.entries(s.channel_endpoint).filter(([k]) => !SECRET_KEY.test(k)));
+  return { ...s, channel_endpoint: endpoint };
 }
 
 function parseJson(raw: unknown): Record<string, unknown> | null {
@@ -367,6 +405,17 @@ export class SessionDb {
     this.ensureColumn("messages", "notified", "TEXT");
     this.ensureColumn("messages", "lease_until", "TEXT");
     this.ensureColumn("sessions", "turn_cause", "TEXT");
+    // Per-session credential (hash only) and the causal chain a session is currently inside.
+    this.ensureColumn("sessions", "secret_hash", "TEXT");
+    this.ensureColumn("sessions", "chain_id", "TEXT");
+    this.ensureColumn("sessions", "chain_hops", "INTEGER");
+    this.ensureColumn("sessions", "chain_origin", "TEXT");
+    this.ensureColumn("sessions", "chain_at", "INTEGER");
+    this.db.exec(`CREATE TABLE IF NOT EXISTS chains_stopped (
+      chain_id TEXT PRIMARY KEY,
+      origin TEXT NOT NULL,
+      stopped_at TEXT NOT NULL
+    )`);
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {
@@ -674,7 +723,7 @@ export class SessionDb {
         input.to_session_id,
         input.kind,
         input.body,
-        input.metadata ? JSON.stringify(input.metadata) : null,
+        withChain(input.metadata, input.chain),
         input.reply_to_msg_id ?? null,
         now,
         input.mode === "steer" ? "steer" : "queue",
@@ -723,6 +772,61 @@ export class SessionDb {
 
   setTurnCause(sessionId: string, cause: "notice" | "message" | null): void {
     this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
+  }
+
+  // ---------------------------------------------------------------- per-session credentials
+
+  /** Store the hash of a session's secret. The secret itself is never kept. */
+  setSecret(sessionId: string, secret: string): void {
+    this.db.prepare("UPDATE sessions SET secret_hash = ? WHERE session_id = ?").run(hashSecret(secret), sessionId);
+  }
+
+  /** The session a secret belongs to, or null. */
+  sessionForSecret(secret: string): string | null {
+    const row = this.db.prepare("SELECT session_id FROM sessions WHERE secret_hash = ?").get(hashSecret(secret)) as
+      | { session_id: string }
+      | undefined;
+    return row ? row.session_id : null;
+  }
+
+  // ---------------------------------------------------------------- causal chains
+
+  /** The chain a session is inside because of what was delivered to it, if that is recent enough to still be its cause. */
+  getChain(sessionId: string, maxAgeMs = CHAIN_CONTEXT_MS): Chain | null {
+    const row = this.db
+      .prepare("SELECT chain_id, chain_hops, chain_origin, chain_at FROM sessions WHERE session_id = ?")
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row || !row.chain_id) return null;
+    if (Date.now() - Number(row.chain_at ?? 0) > maxAgeMs) return null;
+    return { id: String(row.chain_id), hops: Number(row.chain_hops ?? 0), origin: String(row.chain_origin) };
+  }
+
+  /** Delivered messages say what the next turn is part of; the deepest chain wins when several arrive. */
+  noteChain(sessionId: string, chain: Chain): void {
+    const cur = this.getChain(sessionId);
+    if (cur && cur.hops > chain.hops) return;
+    this.db
+      .prepare("UPDATE sessions SET chain_id = ?, chain_hops = ?, chain_origin = ?, chain_at = ? WHERE session_id = ?")
+      .run(chain.id, chain.hops, chain.origin, Date.now(), sessionId);
+  }
+
+  /**
+   * The turn that was part of the chain is over. What it sent a moment after reporting its end (a send
+   * and a turn-end report race) is still its doing, so the chain stays the session's context for a short
+   * grace, then lapses. Without the grace a loop could shed its chain by sending just after its turn.
+   */
+  endChain(sessionId: string, graceMs = CHAIN_GRACE_MS): void {
+    this.db
+      .prepare("UPDATE sessions SET chain_at = ? WHERE session_id = ? AND chain_id IS NOT NULL")
+      .run(Date.now() - CHAIN_CONTEXT_MS + graceMs, sessionId);
+  }
+
+  /** True the first time a chain is stopped, so its originator is told once. */
+  markChainStopped(chainId: string, origin: string): boolean {
+    const r = this.db
+      .prepare("INSERT OR IGNORE INTO chains_stopped (chain_id, origin, stopped_at) VALUES (?, ?, ?)")
+      .run(chainId, origin, new Date().toISOString());
+    return Number(r.changes) > 0;
   }
 
   /**

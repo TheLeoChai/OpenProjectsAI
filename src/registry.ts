@@ -1,6 +1,6 @@
 import path from "node:path";
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { AgentRun, type StartOptions } from "./agent-run.js";
 import { hubMcpServer, orchestrationRefusal, uplinkMcpServer, type SessionLinkEnv } from "./nesting.js";
 import { publishTurnEnd } from "./hooks.js";
@@ -98,6 +98,24 @@ export class AgentRegistry {
   }
 
   /** The agent's turn start, to the daemon: its recorded state is what the ladder routes on. */
+  private lifeSeq = 0;
+
+  /** The agent died while idle, or is parked on a permission: the daemon tells whoever watches it. */
+  private reportLifecycle(run: AgentRun, event: "failed" | "waiting_input" | "completed", detail?: string): Promise<unknown> {
+    return (
+      this.sessionClient
+        ?.notify({
+          event,
+          session_id: run.id,
+          agent_id: run.id,
+          ...(event === "failed" && detail ? { error: detail } : {}),
+          ...(detail && event === "waiting_input" ? { last_assistant_message: detail } : {}),
+          event_id: `${run.id}:${event}:${++this.lifeSeq}`,
+        })
+        .catch(() => undefined) ?? Promise.resolve()
+    );
+  }
+
   private reportTurnStart(run: AgentRun): void {
     void this.sessionClient
       ?.notify({ event: "turn_start", session_id: run.id, agent_id: run.id })
@@ -255,6 +273,8 @@ export class AgentRegistry {
     // the mcpServers list is built rather than being minted inside the run.
     const id = opts.id ?? randomUUID();
 
+    // This agent's own credential for the daemon (contract on): the uplink gets it instead of the daemon token.
+    const secret = this.inbox ? randomBytes(24).toString("hex") : undefined;
     const sessionLink: SessionLinkEnv | undefined =
       !opts.ephemeral && this.sessionClient && this.parentSessionId
         ? {
@@ -264,6 +284,7 @@ export class AgentRegistry {
             selfSessionId: id,
             clientCli: `acp-${key}`,
             comms: this.inbox !== null,
+            uplinkToken: secret,
           }
         : undefined;
 
@@ -375,7 +396,10 @@ export class AgentRegistry {
       }
     };
 
-    if (this.comms) run.onTurnStart = () => this.reportTurnStart(run);
+    if (this.comms) {
+      run.onTurnStart = () => this.reportTurnStart(run);
+      run.onLifecycle = (e) => this.reportLifecycle(run, e.event, e.detail);
+    }
 
     try {
       await run.start(start);
@@ -410,6 +434,7 @@ export class AgentRegistry {
             : { status: "active" as const, channel_type: "mcp_poll" as const }),
           hub_pid: process.pid,
           host: os.hostname(),
+          ...(secret ? { secret } : {}),
         })
         .catch(() => undefined);
       // With the contract on, an agent is addressable by name the moment spawn returns.
@@ -425,6 +450,8 @@ export class AgentRegistry {
   async remove(ref: string): Promise<{ worktree?: WorktreeRelease }> {
     const run = this.get(ref);
     await run.stop();
+    // Stopped on purpose: whoever watches it is told it is done, before the session row says stopped.
+    if (this.comms) await this.reportLifecycle(run, "completed", "stopped");
     this.agents.delete(run.id);
     this.store.markStopped(run.id);
     if (this.sessionClient) {

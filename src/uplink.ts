@@ -134,10 +134,12 @@ if (process.env.AGENT_HUB_COMMS === "1") {
 server.registerTool(
   "parent_inbox",
   {
-    title: "Read messages sent to you",
+    title: process.env.AGENT_HUB_COMMS === "1" ? "Read messages sent to you" : "Read messages from your parent session",
     description:
-      "Read messages addressed to this session: replies and instructions from your parent, and messages " +
-      "or event notices from other agents (peer_send, agent_notify). Unread only by default.",
+      process.env.AGENT_HUB_COMMS === "1"
+        ? "Read messages addressed to this session: replies and instructions from your parent, and messages " +
+          "or event notices from other agents (peer_send). Unread only by default."
+        : "Check for replies or new instructions sent by your parent session.",
     inputSchema: {
       unread_only: z.boolean().optional().describe("Default true: return only unacknowledged messages."),
       ack: z.boolean().optional().describe("When true, acknowledge returned messages."),

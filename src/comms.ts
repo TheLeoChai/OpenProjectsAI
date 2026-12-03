@@ -141,13 +141,18 @@ export async function sendByName(client: SessionClient, a: SendByNameArgs): Prom
   const target = await resolveTarget(client, a.to);
   if (target.session_id === a.from) throw new Error("that address is this session itself; nothing was sent");
   const events = toNotifyEvents(a.notifyOn ?? DEFAULT_SEND_NOTIFY);
+  // What the recipient does later (turn end, done, failure, waiting for input) is a subscription on the recipient.
+  // It is made before the send, so a recipient that fails at once is still reported. The message's own
+  // "notify" only carries `failed`, the notice that the delivery itself failed.
+  const watched = events.filter((e) => e === "turn_end" || e === "completed" || e === "failed" || e === "waiting_input");
+  if (watched.length) await client.subscribe({ subscriber: a.from, session: target.session_id, events: watched });
   const sent = await client.sendMessage({
     from_session_id: a.from,
     to_session_id: target.session_id,
     kind: a.replyTo ? "reply" : (a.kind ?? "question"),
     body: a.message,
     ...(a.replyTo ? { reply_to_msg_id: a.replyTo } : {}),
-    notify: events,
+    notify: events.includes("failed") ? ["failed"] : [],
   });
   return {
     ok: true,
@@ -285,18 +290,22 @@ export const COMMS_INSTRUCTIONS = [
   "- Tell another agent something, or ask it: agent_send with `to` (a name, name@provider, or session:<id>). It wakes the agent if it is idle and queues behind its turn if it is running. Nothing to poll: the reply comes back to you as a message.",
   "- Get told when another agent finishes, waits for input or fails, without sending it anything: agent_notify. It subscribes you; each event reaches you through the same delivery path.",
   "- Push finished turns of hub agents into an OpenCode session or a URL: agent_wake. That is for an orchestrator outside the hub; it is not agent-to-agent.",
-  "- A notice you receive is information, not a request. A turn started only by notices sends none back, so two agents that watch each other do not loop.",
+  "- A notice you receive is information, not a request. Do not answer one with a message unless you have something to add. Loops between agents are capped, not impossible: a chain of messages and notices caused by replies or notices stops after 12 hops (AGENT_HUB_MAX_CHAIN_HOPS), the send is refused with an error, and whoever started the chain is told once.",
 ].join("\n");
 
 export const AGENT_SEND_COMMS_TEXT =
   " To message ANY registered agent by name instead (any provider, including sessions the hub did not start), " +
   "pass `to` (name, name@provider[:account], or session:<id>) instead of agent_id. The hub never creates a queue for an unknown name: " +
   "it errors and lists the nearest names. An idle recipient is woken, a running one gets the message at its next turn end, a stopped " +
-  "one is resumed or reported unreachable. `reply_to` answers a message by its msg_id. `notify_on` (turn_end, done, failure) says which " +
-  "of the recipient's events should be delivered back to you as messages; the default is turn_end and failure. mode, wait and the other fields below apply only to agent_id.";
+  "one is resumed or reported unreachable. `reply_to` answers a message you were sent, by its msg_id (refused otherwise). `notify_on` (turn_end, done, failure) says which " +
+  "of the recipient's events should be delivered back to you as messages; the default is turn_end and failure. mode, wait and the other fields below apply only to agent_id. " +
+  "A chain of messages caused by replies or notices stops after 12 hops: the send is refused, nothing is delivered on that chain, and whoever started it is told once. " +
+  "At most 20 messages a minute go from one session to one other.";
 
 export const AGENT_NOTIFY_TEXT =
   "Subscribe this session to another agent's events: turn_end, waiting_for_input, done, failed. Each one is delivered to you as a " +
   "message through the delivery path: a wake if you are idle, queued behind your turn if you are running. Nothing polls. Use it when you want to be told " +
   "without sending the agent anything; agent_send(notify_on) does the same while sending. Subscriptions expire (default 12 hours; ttl_s up to 7 days). " +
-  "A turn you start only because of a notice does not notify anyone back. action 'list' shows yours, 'cancel' removes one by subscription_id.";
+  "turn_end: it finished a turn. failed: a turn errored or its process died. done: it was stopped on purpose. waiting_for_input: it is parked on a permission request or waiting for a reply. " +
+  "A turn you start only because of a notice sends no notice back, but a message you send from it still counts toward the hop limit of the chain (12; then the chain stops and its starter is told once). " +
+  "action 'list' shows yours, 'cancel' removes one by subscription_id.";

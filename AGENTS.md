@@ -76,8 +76,9 @@ agent_send(to: "reviewer", message: "...", notify_on: ["done"])   // wakes it if
 agent_notify(agent: "reviewer", events: ["done", "failed"])       // be told, without sending anything
 ```
 
-An unknown name is an error with the nearest names. A notice you get is information, not a request, and a turn
-started only by notices sends none back. From inside a dispatched agent use `peer_send` (same arguments).
+An unknown name is an error with the nearest names. A notice you get is information, not a request. A chain of
+messages caused by replies or notices stops after 12 hops (the send is refused, its starter is told once), so do
+not answer a notice unless you have something to add. From inside a dispatched agent use `peer_send` (same arguments).
 
 ### Letting an agent run its own agents
 

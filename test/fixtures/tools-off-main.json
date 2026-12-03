@@ -1,0 +1,958 @@
+{
+  "hub": {
+    "instructions": "agent-hub runs other AI agents (Codex, Claude, Antigravity, Cursor, Gemini) as background sessions you can talk to.\nPick the tool by job:\n- Talk to a model or get a second opinion: agent_ask. One call is one exchange; reuse the same `agent` name to continue. Tools are off by default.\n- Hand off real work (build, review, research): agent_dispatch, then agent_wait for the reply. Dispatch returns at once (wait defaults to false), so you can start several and agent_wait with agent_ids.\n- Follow up on an agent: agent_send (mode 'turn' for a new turn once it is idle, 'steer' to redirect a running turn).\n- List agents and their state: agent_status. Read what was said: agent_transcript.\n- Finished with an agent: agent_stop. Each one holds a live process; do not leave them running.\nProviders: codex is the default. `claude` is Claude on the main account, `example` is Claude on the second account (use it to spread load). agent_models lists models for a provider.\nParallel builders that edit files: pass isolation: 'worktree' so each gets its own git worktree and branch; an untouched worktree is removed on agent_stop.\nA dispatched agent cannot see your conversation. Put what it needs in the prompt, prompt_file or context, and cap reply length.\nA busy agent refuses agent_ask and agent_send(mode 'turn'). agent_wait for it, or steer it.\nAdvanced options (agent_type presets, output_schema, orchestration, tool allowlists, pinned sends, wake-ups, session_* messaging) are in the README, section 'Tool reference'.",
+    "tools": [
+      {
+        "name": "agent_ask",
+        "title": "Ask an agent and wait for the reply",
+        "description": "One call = one exchange. Sends a message to a named agent, blocks until it answers, and returns just the reply text. If no agent with that name exists yet it is created first, so a whole debate is a sequence of agent_ask calls with the same `agent` name — no ids to thread, no separate dispatch/wait pair. This is the tool to use when you want to think something through with another model: state your position, read the reply, form your own response, ask again. Defaults to discussion mode (the agent argues instead of editing files); pass allow_tools=true if you want it to actually inspect the repo.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string",
+              "description": "Handle for this conversation partner, e.g. 'gpt' or 'critic'. Reused across calls."
+            },
+            "run_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Creation-time only. Any id you choose for one run of your plan. agent_status(run_id) later lists every agent tagged with it — live, resumable or stopped, including after a hub restart — with each one's last finished reply. With run_id, `agent` is only matched against that run's agents, so a name reused from an earlier run starts a fresh agent instead of continuing it."
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "description": "What to say to the agent this round. Or message_file."
+            },
+            "message_file": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Absolute path of a UTF-8 file whose contents are sent as the message, byte for byte — no trimming or normalisation. Instead of `message`, for large prepared text you should not have to re-type. Capped at 256 KiB (messageFileMaxBytes). The turn records prompt_source {path, sha256, bytes} so delivery can be checked against the file. persona, context and output_schema still add their own text around it, as they do for an inline message."
+            },
+            "strip_trailing_newline": {
+              "type": "boolean",
+              "description": "With a file: drop one trailing newline (\\n or \\r\\n) from it. Default false."
+            },
+            "persona": {
+              "type": "string",
+              "description": "Only used when the agent is first created. e.g. 'a skeptical staff engineer'."
+            },
+            "provider": {
+              "type": "string",
+              "description": "Only used on creation. Defaults to codex."
+            },
+            "model": {
+              "type": "string",
+              "description": "Only used on creation, e.g. 'gpt-5.6-sol[high]' for a harder-thinking opponent."
+            },
+            "cwd": {
+              "type": "string",
+              "description": "Only used on creation."
+            },
+            "effort": {
+              "type": "string",
+              "description": "Creation-time only. Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max; Antigravity: low|medium|high). Codex instead carries it inside the model id, e.g. \"gpt-6-astra[high]\" — passing effort there is ignored. agent_models lists what a provider offers."
+            },
+            "allow_tools": {
+              "type": "boolean",
+              "description": "Let the agent read/edit files instead of only discussing. Creation-time only."
+            },
+            "orchestration": {
+              "type": "boolean",
+              "description": "Creation-time only. Expose agent-hub's own tools inside this agent's session so it can dispatch agents of its own. Implies allow_tools, since a tool-denied agent could not call them."
+            },
+            "isolation": {
+              "type": "string",
+              "enum": [
+                "worktree"
+              ],
+              "description": "Creation-time only. \"worktree\" runs the agent in a git worktree of its own, on a new branch cut from the current HEAD of the repo `cwd` is in, so parallel builders cannot overwrite each other. agent_stop removes the worktree and branch if the agent changed nothing, and otherwise keeps both and reports where they are. Fails if cwd is not inside a git repository."
+            },
+            "tools": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ],
+              "description": "Creation-time only. Like agent_dispatch's `tools`; a non-empty list implies allow_tools."
+            },
+            "agent_type": {
+              "type": "string",
+              "description": "Creation-time only. Name of an agent definition (a preset: persona, provider, model, effort, tools, ...) from <cwd>/.agent-hub/agents, ~/.agent-hub/agents or <cwd>/.claude/agents. Parameters passed explicitly on this call override the definition. agent_types lists them."
+            },
+            "output_schema": {
+              "type": "object",
+              "additionalProperties": {},
+              "description": "This turn only. A JSON Schema the reply must end with a matching object for (in a fenced ```json block). The object is parsed and validated and returned as `structured`; if it does not match, the agent is sent one correction turn with the errors (structuredRetries in the config), and `structured_error` lists them if it still fails. `reply` keeps the full text."
+            },
+            "context": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "description": "A brief, placed before the first prompt."
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Text files (relative to cwd) whose contents are attached to the first prompt — as ACP embedded resources where the adapter takes them, inline otherwise."
+                },
+                "from_agent": {
+                  "type": "string",
+                  "description": "Id or name of a live agent whose turn history (prompt and reply per turn) is passed on."
+                }
+              },
+              "additionalProperties": false,
+              "description": "Creation-time only. Seed the new agent instead of restating context by hand. Capped at 64 KiB of text, 64 KiB per file and 256 KiB of files in all, and 64 KiB of transcript (most recent turns kept); the result reports what was cut as context_truncated."
+            },
+            "timeout_s": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 3600,
+              "description": "Default 300."
+            },
+            "include_reasoning": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "agent"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_auth",
+        "title": "Authenticate a provider",
+        "description": "Run a provider's ACP authenticate flow. Omit method_id to list what the provider offers (e.g. 'chat-gpt' for ChatGPT subscription OAuth, 'api-key' for an API key). Choosing an OAuth method opens a browser flow owned by the provider's adapter; credentials are stored by that vendor CLI, never by this server.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "description": "Provider key to authenticate. Defaults to the configured default."
+            },
+            "method_id": {
+              "type": "string",
+              "description": "Auth method from the list this tool returns, e.g. 'chat-gpt' or 'api-key'. Omit to list methods."
+            },
+            "cwd": {
+              "type": "string",
+              "description": "Working directory for the throwaway session. Defaults to the server cwd."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_dispatch",
+        "title": "Dispatch an AI agent",
+        "description": "Start a new external AI agent session with an initial prompt and return its agent_id. Use this for work you hand off (build, review, research) and collect with agent_wait; use agent_ask to converse. Optionally pick provider (codex | claude | example | antigravity | cursor | gemini | any configured), model, and reasoning variant (e.g. 'gpt-5.6-sol[high]'). Give it a `name` to address it by that name afterwards. Other options: agent_type (named preset), context (seed files/text/another agent's history), tools (limit tool kinds), run_id (group agents into one run), output_schema (JSON result). Set chat_mode=true for discussion/debate (no tool use, plan posture). By default the call returns immediately and the agent runs in the background — block on agent_wait, poll agent_status, or subscribe to the event bus (see agent_events). Set wait=true to block for the first reply. For a conversation, prefer agent_ask. Set orchestration=true to let the agent dispatch agents of its own, and isolation=\"worktree\" to give it a git worktree of its own so parallel builders do not edit the same tree.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "prompt": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Initial instruction for the agent. Or prompt_file."
+            },
+            "prompt_file": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Absolute path of a UTF-8 file whose contents are sent as the prompt, byte for byte — no trimming or normalisation. Instead of `prompt`, for large prepared text you should not have to re-type. Capped at 256 KiB (messageFileMaxBytes). The turn records prompt_source {path, sha256, bytes} so delivery can be checked against the file. persona, context and output_schema still add their own text around it, as they do for an inline message."
+            },
+            "strip_trailing_newline": {
+              "type": "boolean",
+              "description": "With a file: drop one trailing newline (\\n or \\r\\n) from it. Default false."
+            },
+            "provider": {
+              "type": "string",
+              "description": "Provider key. Defaults to the configured default (codex)."
+            },
+            "model": {
+              "type": "string",
+              "description": "Model id including variant, e.g. 'gpt-5.6-sol[high]'. Use agent_models to list."
+            },
+            "cwd": {
+              "type": "string",
+              "description": "Working directory the agent operates in. Defaults to the server cwd."
+            },
+            "name": {
+              "type": "string",
+              "description": "Friendly handle. Every other tool accepts it in place of agent_id."
+            },
+            "run_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Creation-time only. Any id you choose for one run of your plan. agent_status(run_id) later lists every agent tagged with it — live, resumable or stopped, including after a hub restart — with each one's last finished reply."
+            },
+            "persona": {
+              "type": "string",
+              "description": "Role to hold for the whole conversation, e.g. 'a skeptical staff engineer who argues against the proposal'."
+            },
+            "effort": {
+              "type": "string",
+              "description": "Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max; Antigravity: low|medium|high). Codex instead carries it inside the model id, e.g. \"gpt-6-astra[high]\" — passing effort there is ignored. agent_models lists what a provider offers."
+            },
+            "chat_mode": {
+              "type": "boolean",
+              "description": "Discussion mode: refuse tool calls and use the provider's plan posture. Use for debates."
+            },
+            "permission_mode": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "deny",
+                "ask"
+              ],
+              "description": "auto = approve tool calls, deny = refuse them, ask = park them for agent_permission."
+            },
+            "mcp_servers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": {}
+              },
+              "description": "ACP McpServer entries to expose to the spawned agent."
+            },
+            "orchestration": {
+              "type": "boolean",
+              "description": "Make this agent a sub-orchestrator: agent-hub's own tools (agent_dispatch, agent_ask, agent_wait, ...) are exposed inside its session, so it can run builders and reviewers of its own. Off by default. Needs permission_mode auto or ask. Its agents are private to it and die with it, and it cannot nest a further level."
+            },
+            "isolation": {
+              "type": "string",
+              "enum": [
+                "worktree"
+              ],
+              "description": "Creation-time only. \"worktree\" runs the agent in a git worktree of its own, on a new branch cut from the current HEAD of the repo `cwd` is in, so parallel builders cannot overwrite each other. agent_stop removes the worktree and branch if the agent changed nothing, and otherwise keeps both and reports where they are. Fails if cwd is not inside a git repository."
+            },
+            "tools": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ],
+              "description": "Creation-time only. Tool-call kinds the agent may use: read, edit, delete, move, search, execute, think, fetch, other, or the shorthands \"read-only\" (read, search, think, fetch) and \"all\". Permission requests for any other kind are denied and logged. Adapters run some tools without asking, so the result reports tools_enforcement: full or partial, with the reasons."
+            },
+            "agent_type": {
+              "type": "string",
+              "description": "Creation-time only. Name of an agent definition (a preset: persona, provider, model, effort, tools, ...) from <cwd>/.agent-hub/agents, ~/.agent-hub/agents or <cwd>/.claude/agents. Parameters passed explicitly on this call override the definition. agent_types lists them."
+            },
+            "output_schema": {
+              "type": "object",
+              "additionalProperties": {},
+              "description": "This turn only. A JSON Schema the reply must end with a matching object for (in a fenced ```json block). The object is parsed and validated and returned as `structured`; if it does not match, the agent is sent one correction turn with the errors (structuredRetries in the config), and `structured_error` lists them if it still fails. `reply` keeps the full text."
+            },
+            "context": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "description": "A brief, placed before the first prompt."
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Text files (relative to cwd) whose contents are attached to the first prompt — as ACP embedded resources where the adapter takes them, inline otherwise."
+                },
+                "from_agent": {
+                  "type": "string",
+                  "description": "Id or name of a live agent whose turn history (prompt and reply per turn) is passed on."
+                }
+              },
+              "additionalProperties": false,
+              "description": "Creation-time only. Seed the new agent instead of restating context by hand. Capped at 64 KiB of text, 64 KiB per file and 256 KiB of files in all, and 64 KiB of transcript (most recent turns kept); the result reports what was cut as context_truncated."
+            },
+            "wait": {
+              "type": "boolean",
+              "description": "Block until the first turn completes."
+            },
+            "timeout_s": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 3600,
+              "description": "Timeout when wait=true. Default 300."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_events",
+        "title": "Event bus address and wake-up recipes",
+        "description": "Return the local event bus endpoints and the exact invocations that make this session wake up when a background agent finishes, instead of polling for it. Call this once before dispatching long-running agents you do not want to block on.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_models",
+        "title": "List models and auth methods for a provider",
+        "description": "Start a throwaway session against a provider to report its available models (including reasoning variants), its authentication methods, and its capabilities. Also usable on a live agent_id without spawning anything.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "description": "Provider key, e.g. codex, claude, example. Defaults to the configured default."
+            },
+            "agent_id": {
+              "type": "string",
+              "description": "Inspect an existing agent instead of spawning one."
+            },
+            "cwd": {
+              "type": "string",
+              "description": "Working directory for the throwaway session. Defaults to the server cwd."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_permission",
+        "title": "Resolve a parked permission request",
+        "description": "Answer a tool-call permission request that an agent running with permission_mode='ask' is blocked on. Pass option_id to allow, or omit it to cancel the tool call.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "description": "Agent id or name that is blocked (state awaiting_permission)."
+            },
+            "request_id": {
+              "type": "string",
+              "description": "The pending request's id, as agent_status reports it."
+            },
+            "option_id": {
+              "type": "string",
+              "description": "Omit to deny/cancel."
+            }
+          },
+          "required": [
+            "agent_id",
+            "request_id"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_release_claim",
+        "title": "Release a session's unresolved turn claim",
+        "description": "A turn whose outcome is unknown — the provider errored mid-turn, the adapter died, or the hub exited during it — leaves its provider session claimed, and every new turn on that session is refused with claim_pending so nothing is sent twice by accident. Once you have checked what the provider actually did, release the claim with the claim_id shown as pending_claim in agent_status. Nothing is sent. The unknown turn still counts toward expected_completed_turns.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "description": "Agent id or name."
+            },
+            "claim_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The pending claim's id, as agent_status reports it."
+            }
+          },
+          "required": [
+            "agent_id",
+            "claim_id"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_resume",
+        "title": "Resume an agent from its provider session",
+        "description": "Reattach to an agent's conversation after the hub restarted or the agent was stopped. Agents are recorded on disk (<state_dir>/agents.json), so any tool given a lost agent's name or id resumes it automatically; this tool is the explicit path, and the only one that brings back an agent removed with agent_stop. Pass `agent` to resume a recorded agent, or `session_id` + `provider` (+ `cwd`) to adopt any provider session id, e.g. one listed under agent_status's `resumable` or in <state_dir>/<agent_id>/latest.json.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string",
+              "description": "Name or agent_id of a recorded agent."
+            },
+            "session_id": {
+              "type": "string",
+              "description": "Provider session id to reattach to directly."
+            },
+            "provider": {
+              "type": "string",
+              "description": "Provider owning session_id. Defaults to the recorded one, then the default provider."
+            },
+            "cwd": {
+              "type": "string",
+              "description": "Working directory the session was created in."
+            },
+            "name": {
+              "type": "string",
+              "description": "Handle for the resumed agent when adopting a raw session_id."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_send",
+        "title": "Send further instructions to an agent",
+        "description": "Continue the conversation with a running agent. mode='steer' injects the message into the in-flight turn without killing it (the agent picks it up at its next step); mode='interrupt' cancels the current turn first and then sends the message; mode='turn' requires the agent to be idle and starts a fresh turn. Use agent_ask instead for a plain back-and-forth. With mode='turn', expected_session_id and expected_completed_turns pin the send: it is refused unless the agent is on that session with exactly that many turns taken, checked and reserved atomically across every hub sharing the state dir. Refusals start with a code — session_mismatch, turn_mismatch, busy, claim_pending, claim_failed — and send nothing.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "description": "Agent id, id prefix, or name."
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Or message_file."
+            },
+            "message_file": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Absolute path of a UTF-8 file whose contents are sent as the message, byte for byte — no trimming or normalisation. Instead of `message`, for large prepared text you should not have to re-type. Capped at 256 KiB (messageFileMaxBytes). The turn records prompt_source {path, sha256, bytes} so delivery can be checked against the file. persona, context and output_schema still add their own text around it, as they do for an inline message."
+            },
+            "strip_trailing_newline": {
+              "type": "boolean",
+              "description": "With a file: drop one trailing newline (\\n or \\r\\n) from it. Default false."
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "steer",
+                "interrupt",
+                "turn"
+              ],
+              "default": "steer",
+              "description": "steer = inject mid-turn, interrupt = cancel then send, turn = new turn (agent must be idle)."
+            },
+            "output_schema": {
+              "type": "object",
+              "additionalProperties": {},
+              "description": "For the new turn this message starts (not with steer into a running turn). This turn only. A JSON Schema the reply must end with a matching object for (in a fenced ```json block). The object is parsed and validated and returned as `structured`; if it does not match, the agent is sent one correction turn with the errors (structuredRetries in the config), and `structured_error` lists them if it still fails. `reply` keeps the full text."
+            },
+            "expected_session_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "mode='turn' only. Refuse (session_mismatch) unless the agent is on this provider session."
+            },
+            "expected_completed_turns": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "mode='turn' only. Refuse (turn_mismatch) unless exactly this many turns have been sent on the session — i.e. the new turn would get this index. A turn whose outcome is unknown counts as sent."
+            },
+            "wait": {
+              "type": "boolean",
+              "description": "Block until the agent finishes replying."
+            },
+            "timeout_s": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 3600,
+              "description": "Timeout when wait=true. Default 300."
+            }
+          },
+          "required": [
+            "agent_id"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_status",
+        "title": "Check agent status",
+        "description": "Report the state of one agent, or of every live agent when agent_id is omitted. States: starting, idle, running, awaiting_permission, completed, failed, stopped. The list also shows `resumable` agents: known from a previous hub process, reattachable with agent_resume. With run_id, lists every agent dispatched with that run_id (live, resumable or stopped) and each one's last finished turn, read from disk — nothing is resumed to answer.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "description": "Agent id or name. Omit to list all live agents."
+            },
+            "run_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "List the agents tagged with this run_id by agent_dispatch/agent_ask, with their last results."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_stop",
+        "title": "Stop an agent",
+        "description": "Cancel any in-flight turn, close the ACP session, and terminate the adapter process. For an agent dispatched with isolation: \"worktree\", the worktree and its branch are removed if the agent changed nothing; otherwise they are kept and reported under `worktree`.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "description": "Agent id or name."
+            }
+          },
+          "required": [
+            "agent_id"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_transcript",
+        "title": "Read an agent transcript",
+        "description": "Return the conversation of a dispatched agent: the whole transcript, just the latest reply, just the turn list, or everything since a sequence number. mode='turns' is the debate record.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "description": "Agent id, id prefix, or the name given at dispatch."
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "latest",
+                "full",
+                "turns",
+                "since"
+              ],
+              "default": "latest",
+              "description": "latest = last agent reply; full = every event; turns = per-turn summaries; since = events after since_seq."
+            },
+            "since_seq": {
+              "type": "integer",
+              "description": "Required when mode='since'."
+            },
+            "include_raw": {
+              "type": "boolean",
+              "description": "Include raw ACP payloads. Verbose."
+            },
+            "include_thoughts": {
+              "type": "boolean",
+              "description": "Include reasoning chunks in 'latest'."
+            }
+          },
+          "required": [
+            "agent_id"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_types",
+        "title": "List agent definitions",
+        "description": "List the named agent definitions (presets) that agent_dispatch/agent_ask accept as `agent_type`: Markdown files with YAML frontmatter in <cwd>/.agent-hub/agents, ~/.agent-hub/agents and <cwd>/.claude/agents, searched in that order — the first file defining a name wins. Files that fail to parse are listed under `errors`.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "cwd": {
+              "type": "string",
+              "description": "Project directory to search from. Defaults to the server cwd."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_update",
+        "title": "Check for or install newer provider adapters",
+        "description": "Update the provider adapter packages so newer models become visible. action='check' compares installed against the npm registry; action='apply' installs the newest adapters. No restart is needed: the next agent spawned uses the new one. Run agent_models afterwards to see what appeared. (The model list comes from the adapter, so an out-of-date adapter hides models that already exist.)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "check",
+                "apply"
+              ],
+              "default": "check",
+              "description": "check = report only, apply = install newest adapters."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_wait",
+        "title": "Wait for one or several agents to reply",
+        "description": "Block until the agent finishes its current turn, then return the reply. This is how the orchestrator pauses and is woken by the agent: the tool call returns the moment the agent responds. Returns immediately with the last reply if the agent is already idle. On timeout it returns timed_out=true and the agent keeps running — call again to keep waiting. Pass agent_ids instead of agent_id to wait on several: mode='all' (default) returns every result once the slowest finishes or the timeout runs out; mode='any' returns the first to finish plus the ids still running.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "description": "Agent id or name. Give this or agent_ids."
+            },
+            "agent_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "Several agent ids or names to wait on together. Give this or agent_id."
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "all",
+                "any"
+              ],
+              "default": "all",
+              "description": "With agent_ids: all = wait for every agent, any = return when the first finishes."
+            },
+            "timeout_s": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 3600,
+              "default": 300,
+              "description": "Max seconds to block. Default 300."
+            },
+            "include_thoughts": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "agent_wake",
+        "title": "Register where finished turns should be pushed",
+        "description": "Point completed agent turns at an orchestrator that accepts inbound messages, so it is woken instead of polling. Use kind='opencode' with the base URL of `opencode serve` and a session id: every turn end is POSTed to /session/:id/prompt_async and lands in that session as a new message. kind='webhook' POSTs the same payload anywhere else. Claude Code has no inbound channel — it can only listen outward, so there use Monitor({ws:{url}}) from agent_events instead. action='list' shows registrations and the last delivery result, which is where a misconfigured URL shows up. Registrations persist across hub restarts and are shared by every hub using the same state directory. A failed delivery is retried with backoff, then queued on disk and retried until it lands (see `last_delivery` and `queued`), and an OpenCode server that restarted on a new port is found again automatically — on the next turn end and at hub startup.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "register",
+                "unregister",
+                "list"
+              ],
+              "default": "list",
+              "description": "list = show registrations and delivery results (default), register = add or replace one, unregister = remove by id."
+            },
+            "id": {
+              "type": "string",
+              "description": "Name for this registration. Defaults to 'default'. Required to unregister."
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "opencode",
+                "webhook"
+              ],
+              "description": "Required when registering."
+            },
+            "url": {
+              "type": "string",
+              "description": "opencode: base URL of `opencode serve`, e.g. http://127.0.0.1:4096. webhook: the full URL."
+            },
+            "session_id": {
+              "type": "string",
+              "description": "OpenCode session id to inject into. Required for kind='opencode'."
+            },
+            "agent": {
+              "type": "string",
+              "description": "OpenCode agent to attribute the injected message to."
+            },
+            "model": {
+              "type": "string",
+              "description": "OpenCode model override for the injected message."
+            },
+            "only_agent_id": {
+              "type": "string",
+              "description": "Only wake for this agent. Omit to wake for all."
+            },
+            "token": {
+              "type": "string",
+              "description": "Bearer token, if the target requires one."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "child_reply",
+        "title": "Reply to a subagent message or send a message to a child session",
+        "description": "Deliver a reply to a subagent that messaged you (waking it if it called parent_message with wait_for_reply: true) or send an instruction to a child session's inbox.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "to_session_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Target child session_id."
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Reply or instruction body."
+            },
+            "reply_to_msg_id": {
+              "type": "string",
+              "description": "msg_id being answered, to wake a waiting child."
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "reply",
+                "steer",
+                "progress"
+              ],
+              "description": "Default: reply."
+            }
+          },
+          "required": [
+            "to_session_id",
+            "message"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "hub_version",
+        "title": "Which hub build is running",
+        "description": "Report the build this hub process is running — version, git commit, build time — and whether it is stale: a newer build is in dist/ than the one loaded, or its commit is behind origin/main. Use it to check that a feature has been deployed before relying on it. Also reports what the startup self-update did (startup_update). A stale hub picks up the new build when the client reconnects the MCP server.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "fetch": {
+              "type": "boolean",
+              "default": false,
+              "description": "Fetch origin/main first (bounded to 15s) instead of comparing against the last fetch."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "parent_message",
+        "title": "Send a message to this session's parent",
+        "description": "When running inside a spawned subagent or nested sub-orchestrator, send a structured update, question, blocker, or result back to the parent session.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "progress",
+                "question",
+                "blocker",
+                "result"
+              ],
+              "default": "progress",
+              "description": "What this message is. Default progress."
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Message body for the parent."
+            },
+            "wait_for_reply": {
+              "type": "boolean",
+              "description": "Block until the parent answers with child_reply. Default false."
+            },
+            "timeout_s": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1800,
+              "description": "Timeout when wait_for_reply=true. Default 120."
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "session_inbox",
+        "title": "Read inbound messages from subagents or parent sessions",
+        "description": "Read messages routed to this session (or a specified session_id) via the cross-CLI session daemon, such as progress updates, blockers, questions, or results sent via parent_message.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string",
+              "description": "Defaults to this hub's session."
+            },
+            "unread_only": {
+              "type": "boolean",
+              "description": "Default true: return only unacknowledged messages."
+            },
+            "ack": {
+              "type": "boolean",
+              "description": "When true, mark returned messages as acknowledged."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "session_list",
+        "title": "List sessions across all CLIs",
+        "description": "Query the persistent cross-CLI session registry (Claude Code, Codex, Antigravity, Cursor, OpenCode, and spawned ACP subagents) by status, cli_type, root_only, or run_id.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "description": "Filter by status: active, idle, awaiting_reply, stopped, archived."
+            },
+            "cli_type": {
+              "type": "string",
+              "description": "Filter by CLI type, e.g. claude-code, codex, antigravity, acp-codex."
+            },
+            "root_only": {
+              "type": "boolean",
+              "description": "When true, return only top-level human sessions."
+            },
+            "parent_session_id": {
+              "type": "string",
+              "description": "Filter by direct parent_session_id."
+            },
+            "run_id": {
+              "type": "string",
+              "description": "Filter by run_id."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "description": "Maximum sessions to return."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "session_tree",
+        "title": "Inspect the cross-CLI parent/child session tree",
+        "description": "Return the persistent parent/child session hierarchy (ancestors, siblings, and descendants) for this session or a specified session_id across all CLIs on this machine.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string",
+              "description": "Session id to inspect. Defaults to this hub's session."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      }
+    ]
+  },
+  "uplink": {
+    "instructions": null,
+    "tools": [
+      {
+        "name": "parent_inbox",
+        "title": "Read messages from your parent session",
+        "description": "Check for replies or new instructions sent by your parent session.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "unread_only": {
+              "type": "boolean",
+              "description": "Default true: return only unacknowledged messages."
+            },
+            "ack": {
+              "type": "boolean",
+              "description": "When true, acknowledge returned messages."
+            }
+          },
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "parent_message",
+        "title": "Send a message to your parent session",
+        "description": "Send a structured update, question, blocker, or final result back to the parent session that spawned you. Set wait_for_reply: true to pause until your parent replies.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "progress",
+                "question",
+                "blocker",
+                "result"
+              ],
+              "default": "progress",
+              "description": "Message type: progress, question, blocker, or result."
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Message content to deliver to your parent session."
+            },
+            "wait_for_reply": {
+              "type": "boolean",
+              "description": "When true, wait until the parent responds via child_reply (up to timeout_s)."
+            },
+            "timeout_s": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1800,
+              "description": "Max seconds to wait for a reply when wait_for_reply is true (default 120)."
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
+        "name": "session_whoami",
+        "title": "Inspect this subagent's session identity and parent hierarchy",
+        "description": "Returns this subagent's session_id, parent_session_id, and ancestor chain.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      }
+    ]
+  }
+}

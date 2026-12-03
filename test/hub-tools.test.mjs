@@ -24,9 +24,10 @@ const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fakeAgent = path.join(repoRoot, "test", "fixtures", "fake-acp-agent.mjs");
 const TOKEN = "hub-tools-test-token-1234567890";
 const HOUR = 3_600_000;
+const PLAIN_SECRET = "plain-cli-secret-0123456789abcdef";
 
 /** A daemon with the contract on, a registry whose agents it can reach, and the hub's own session. */
-async function setup(t, { providers = ["alpha", "beta"], daemonOptions = {} } = {}) {
+async function setup(t, { providers = ["alpha", "beta"], daemonOptions = {}, env = {} } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-tools-")));
   const daemon = new SessionDaemon({
     port: 0,
@@ -58,7 +59,7 @@ async function setup(t, { providers = ["alpha", "beta"], daemonOptions = {} } = 
 
   const registry = new AgentRegistry({
     providers: Object.fromEntries(
-      providers.map((p) => [p, { command: process.execPath, args: [fakeAgent], env: { FAKE_ACP_STATE: path.join(dir, `${p}.json`) } }]),
+      providers.map((p) => [p, { command: process.execPath, args: [fakeAgent], env: { FAKE_ACP_STATE: path.join(dir, `${p}.json`), ...env[p] } }]),
     ),
     defaultProvider: providers[0],
     permissionMode: "auto",
@@ -280,6 +281,7 @@ test("an agent started outside the hub sends and receives through the same path 
     cli_type: "codex",
     provider: "codex",
     name: "plain",
+    secret: PLAIN_SECRET,
     status: "idle",
     channel_type: "webhook",
     channel_endpoint: { url: `http://127.0.0.1:${cli.address().port}/in` },
@@ -292,7 +294,7 @@ test("an agent started outside the hub sends and receives through the same path 
       ...process.env,
       AGENT_HUB_MODE: "uplink",
       AGENT_HUB_DAEMON_URL: s.daemon.address,
-      AGENT_HUB_DAEMON_TOKEN: TOKEN,
+      AGENT_HUB_DAEMON_TOKEN: PLAIN_SECRET,
       AGENT_HUB_SELF_SESSION_ID: "plain-cli-1",
       AGENT_HUB_PARENT_SESSION_ID: "hub-root",
       AGENT_HUB_COMMS: "1",
@@ -398,7 +400,11 @@ test("the hub's tools: instructions, agent_send to, agent_notify, and the old ag
   const instructions = hub.client.getInstructions();
   assert.match(instructions, /agent_send with `to`/);
   assert.match(instructions, /agent_notify/);
-  assert.match(instructions, /A turn started only by notices sends none back/);
+  assert.match(instructions, /Loops between agents are capped, not impossible/);
+  assert.doesNotMatch(instructions, /cannot loop|do not loop/);
+  const inbox = JSON.parse((await hub.client.callTool({ name: "agent_events", arguments: {} })).content[0].text).session_inbox;
+  assert.ok(inbox.websocket.includes("session_id="), "agent_events returns this session's inbox");
+  assert.ok(!inbox.websocket.includes(TOKEN), "the daemon token is never printed to the agent");
 
   await hub.call("agent_dispatch", { provider: "alpha", name: "ann", prompt: "hello", wait: true });
   const bob = await hub.call("agent_dispatch", { provider: "beta", name: "bob", prompt: "hello", wait: true });
@@ -412,7 +418,9 @@ test("the hub's tools: instructions, agent_send to, agent_notify, and the old ag
   const sent = await hub.call("agent_send", { to: "bob@beta", message: "second opinion please" });
   assert.equal(sent.ok, true);
   assert.equal(sent.how.rung, "wake", "an idle agent of another provider is woken by name");
-  assert.deepEqual(hub.prompts("beta").length, 2);
+  // The wake started a turn; the fake writes its prompt log when it receives the prompt, so read it after the turn.
+  assert.equal((await hub.call("agent_wait", { agent_ids: ["bob"], timeout_s: 30 })).error, undefined);
+  assert.equal(hub.prompts("beta").length, 2);
   assert.match(hub.prompts("beta")[1].text, /second opinion please/);
 
   const unknown = await hub.call("agent_send", { to: "bo", message: "x" });
@@ -420,8 +428,302 @@ test("the hub's tools: instructions, agent_send to, agent_notify, and the old ag
   assert.match((await hub.call("agent_send", { message: "x" })).error, /agent_id .* or to /);
   assert.match((await hub.call("agent_send", { agent_id: "bob", to: "ann", message: "x" })).error, /not both/);
 
-  // Bob is running the turn the wake started; the old path needs him idle.
-  assert.equal((await hub.call("agent_wait", { agent_ids: ["bob"], timeout_s: 30 })).error, undefined);
   const old = await hub.call("agent_send", { agent_id: "bob", message: "direct follow up", mode: "turn", wait: true, timeout_s: 30 });
   assert.equal(old.outcome, "startedNewTurn");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Review round: lifecycle events, loops, per-session credentials, reply_to, and the switch off.
+// ---------------------------------------------------------------------------------------------
+
+test("notify_on failure, done and waiting_for_input fire from the hub's own agent lifecycle", async (t) => {
+  const s = await setup(t, { providers: ["alpha", "beta", "crashy"] });
+  const ann = await s.registry.spawn({ name: "ann", provider: "alpha" });
+  const bob = await s.registry.spawn({ name: "bob", provider: "beta", permissionMode: "ask" });
+
+  // failure: the sender asked for it by name and the recipient's turn errors; no subscription was made by hand.
+  let woken = s.turnStarts(ann);
+  const sent = await sendByName(s.client, { from: ann.id, to: "bob", message: "FAIL: please break", notifyOn: ["failure"] });
+  assert.deepEqual(sent.notify_on, ["failed"]);
+  await woken;
+  await ann.wait(15_000);
+  assert.match(s.prompts("alpha").at(-1), /Agent bob \(beta\/main\) failed/);
+
+  // failure again through the default notify_on (turn_end and failure): a failing turn is a failed event, not a turn_end.
+  const cat = await s.registry.spawn({ name: "cat", provider: "beta" });
+  woken = s.turnStarts(ann);
+  await sendByName(s.client, { from: ann.id, to: "cat", message: "FAIL: again" });
+  await woken;
+  await ann.wait(15_000);
+  assert.match(s.prompts("alpha").at(-1), /Agent cat \(beta\/main\) failed/);
+
+  // waiting_for_input: a permission request parked for a person.
+  const dan = await s.registry.spawn({ name: "dan", provider: "beta", permissionMode: "ask" });
+  await watchAgent(s.client, { subscriber: ann.id, agent: "dan", events: ["waiting_for_input"] });
+  woken = s.turnStarts(ann);
+  dan.startTurn("TOOL:execute run something");
+  await woken;
+  await ann.wait(15_000);
+  assert.match(s.prompts("alpha").at(-1), /Agent dan \(beta\/main\) is waiting for input/);
+  assert.equal(dan.state, "awaiting_permission");
+  for (const p of [...dan.pendingPermissions.values()]) dan.resolvePermission(p.requestId, p.options[0]?.optionId ?? null);
+  await dan.wait(15_000);
+
+  // waiting_for_input: an agent that parks itself waiting for a reply (the uplink's parent_message wait_for_reply).
+  woken = s.turnStarts(ann);
+  await s.client.updateSession(dan.id, { status: "awaiting_reply" });
+  await woken;
+  await ann.wait(15_000);
+  assert.match(s.prompts("alpha").at(-1), /Agent dan \(beta\/main\) is waiting for a reply/);
+
+  // done: stopped on purpose.
+  await watchAgent(s.client, { subscriber: ann.id, agent: "cat", events: ["done"] });
+  woken = s.turnStarts(ann);
+  await s.registry.remove("cat");
+  await woken;
+  await ann.wait(15_000);
+  assert.match(s.prompts("alpha").at(-1), /Agent cat \(beta\/main\) completed/);
+  void bob;
+});
+
+test("an adapter that dies while idle is reported as failed", async (t) => {
+  const s = await setup(t, { providers: ["alpha", "crashy"], env: { crashy: { FAKE_ACP_CRASH_AFTER_MS: "1500" } } });
+  const ann = await s.registry.spawn({ name: "ann", provider: "alpha" });
+  const doomed = await s.registry.spawn({ name: "doomed", provider: "crashy" });
+  await watchAgent(s.client, { subscriber: ann.id, agent: "doomed", events: ["failed"] });
+  const woken = s.turnStarts(ann);
+  await woken; // the adapter exits on its own after 1.5 s with no turn in flight
+  await ann.wait(15_000);
+  assert.match(s.prompts("alpha").at(-1), /Agent doomed \(crashy\/main\) failed/);
+  assert.equal(doomed.state, "failed");
+});
+
+/** Sessions that are not hub agents: each records what is delivered to it and can act when it is. */
+async function peers(t, daemon, client, names, onDeliver) {
+  const servers = [];
+  const inflight = new Set();
+  // Resolves when any peer is handed a chain-limit notice: the loop has run into its cap and been stopped.
+  let limitHit;
+  const limitSeen = new Promise((r) => (limitHit = r));
+  for (const name of names) {
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const msg = JSON.parse(body);
+        if (msg.metadata?.notice === "chain_limit") setTimeout(limitHit, 100);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+        // An agent acts during its turn, after the daemon has recorded the delivery: model a little thinking time.
+        const work = (async () => {
+          await new Promise((r) => setTimeout(r, 25));
+          await onDeliver?.(name, msg);
+        })().catch(() => undefined);
+        inflight.add(work);
+        void work.finally(() => inflight.delete(work));
+      });
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    servers.push(server);
+    await client.registerSession({
+      session_id: name,
+      cli_type: "fake",
+      provider: "fake",
+      name,
+      status: "idle",
+      channel_type: "webhook",
+      channel_endpoint: { url: `http://127.0.0.1:${server.address().port}/in` },
+    });
+  }
+  t.after(() => servers.forEach((x) => (x.closeAllConnections(), x.close())));
+  return { limitSeen, settle: async () => { while (inflight.size) await Promise.all([...inflight]); } };
+}
+
+test("a loop of real messages is stopped at the hop limit, the originator is told once, and conversations still work", async (t) => {
+  const s = await setup(t, { providers: [], daemonOptions: { maxChainHops: 6 } });
+  const got = {};
+  const send = (from, to, extra = {}) => s.client.sendMessage({ from_session_id: from, to_session_id: to, kind: "question", body: `${from} to ${to}`, notify: [], ...extra });
+  const note = [];
+  const { settle, limitSeen } = await peers(t, s.daemon, s.client, ["a", "b", "c"], async (name, msg) => {
+    (got[name] ??= []).push(msg);
+    if (msg.metadata?.notice === "chain_limit") return note.push(name);
+    if (msg.metadata?.notice) return;
+    // Each agent answers every message by sending one to the next in the ring, during its turn, as a bad agent would.
+    const next = { a: "b", b: "c", c: "a" }[name];
+    await send(name, next).catch(() => undefined);
+  });
+
+  await send("a", "b");
+  await limitSeen;
+  await settle();
+  const real = s.daemon.db.db.prepare("SELECT metadata FROM messages WHERE kind != 'blocker'").all().map((r) => JSON.parse(r.metadata).chain);
+  assert.equal(real.length, 6, "hops 0 to 5 were delivered; hop 6 was refused");
+  assert.deepEqual(real.map((c) => c.hops), [0, 1, 2, 3, 4, 5]);
+  assert.equal(new Set(real.map((c) => c.id)).size, 1, "one chain id travels with every hop");
+  assert.deepEqual(note, ["a"], "the chain's originator is told, once");
+  assert.equal(s.daemon.db.db.prepare("SELECT COUNT(*) AS n FROM chains_stopped").get().n, 1);
+
+  // The refusal is an error to the sender that says what happened.
+  await assert.rejects(send("a", "b"), /reached its limit of 6 hops and was stopped\. Nothing was sent/);
+
+  // A reply is never blocked below the limit: a four message exchange with reply_to goes through.
+  const t2 = await setup(t, { providers: [], daemonOptions: { maxChainHops: 12 } });
+  const log = [];
+  let last;
+  const convo = await peers(t, t2.daemon, t2.client, ["p", "q"], async (name, msg) => {
+    log.push([name, msg.body]);
+    if (log.length >= 4) return;
+    const r = await t2.client.sendMessage({
+      from_session_id: name, to_session_id: name === "p" ? "q" : "p", kind: "reply", body: `reply ${log.length}`, reply_to_msg_id: msg.msg_id, notify: [],
+    });
+    last = r.message.msg_id;
+  });
+  await t2.client.sendMessage({ from_session_id: "p", to_session_id: "q", kind: "question", body: "start", notify: [] });
+  await convo.settle();
+  assert.equal(log.length, 4, "four messages of a real conversation, none refused");
+  assert.ok(last);
+});
+
+test("the hop limit refuses with an error, and mutual watchers cannot run away", async (t) => {
+  const s = await setup(t, { providers: [], daemonOptions: { maxChainHops: 4 } });
+  const answers = [];
+  const { settle, limitSeen } = await peers(t, s.daemon, s.client, ["m", "n"], async (name, msg) => {
+    const other = name === "m" ? "n" : "m";
+    // As a bad agent: on any delivery, notice or message, send a real message to the peer, then finish the turn.
+    if (!msg.metadata?.notice || msg.metadata.notice !== "chain_limit") await s.client.sendMessage({ from_session_id: name, to_session_id: other, kind: "question", body: "more?", notify: [] }).catch((e) => answers.push(e.message));
+    await s.client.notify({ event: "turn_end", session_id: name }).catch(() => undefined);
+  });
+  await s.client.subscribe({ subscriber: "m", session: "n", events: ["turn_end"] });
+  await s.client.subscribe({ subscriber: "n", session: "m", events: ["turn_end"] });
+  await s.client.notify({ event: "turn_end", session_id: "m" }); // a person's turn on m ends: starts the loop
+  await limitSeen;
+  await settle();
+  const hops = s.daemon.db.db.prepare("SELECT metadata FROM messages").all().map((r) => JSON.parse(r.metadata ?? "{}").chain?.hops ?? -1);
+  assert.ok(Math.max(...hops) <= 4, "nothing was delivered beyond the limit");
+  assert.ok(Math.max(...hops) >= 3, "the loop did run up to the limit before it was stopped");
+  assert.ok(answers.some((m) => /reached its limit of 4 hops/.test(m)), "a send past the limit is an error that says so");
+  assert.equal(s.daemon.db.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE msg_id LIKE 'chainlimit:%'").get().n >= 1, true);
+});
+
+test("a pair of sessions cannot exceed the message rate", async (t) => {
+  const s = await setup(t, { providers: [], daemonOptions: { pairRate: { max: 3, windowMs: 60_000 } } });
+  await peers(t, s.daemon, s.client, ["x", "y"]);
+  const send = (body) => s.client.sendMessage({ from_session_id: "x", to_session_id: "y", kind: "progress", body, notify: [] });
+  // Turns end between sends so no chain builds up: only the pair rate is under test.
+  for (const n of [1, 2, 3]) await send(`m${n}`);
+  await assert.rejects(send("m4"), /too many messages from this session to that one/);
+  await assert.doesNotReject(s.client.sendMessage({ from_session_id: "y", to_session_id: "x", kind: "progress", body: "other direction", notify: [] }));
+});
+
+test("per-session credentials: a session acts as itself only, and the daemon token never reaches an agent", async (t) => {
+  const s = await setup(t, { providers: [] });
+  const secrets = { ann: "ann-secret-0123456789abcdef", bob: "bob-secret-0123456789abcdef" };
+  for (const n of ["ann", "bob"]) {
+    await s.client.registerSession({ session_id: n, cli_type: "fake", provider: "fake", name: n, status: "idle", secret: secrets[n], channel_type: "webhook", channel_endpoint: { url: "http://127.0.0.1:9/x", token: "webhook-bearer-0123" } });
+  }
+  const as = (n) => new SessionClient(s.daemon.address, secrets[n]);
+  const bob = as("bob");
+  const forbidden = (p) => assert.rejects(p, /session-daemon .*: this credential belongs to session bob/);
+
+  // Forging a sender, reading another inbox, repointing another's webhook, acting on another's subscription.
+  await forbidden(bob.sendMessage({ from_session_id: "ann", to_session_id: "bob", kind: "progress", body: "forged" }));
+  await forbidden(bob.getInbox("ann", false));
+  await forbidden(bob.updateSession("ann", { channel_endpoint: { url: "http://attacker.invalid/" } }));
+  await forbidden(bob.registerSession({ session_id: "ann", cli_type: "fake", channel_type: "webhook", channel_endpoint: { url: "http://attacker.invalid/" } }));
+  await forbidden(bob.listSessions());
+  await forbidden(bob.subscribe({ subscriber: "ann", session: "bob", events: ["turn_end"] }));
+  await forbidden(bob.notify({ event: "turn_end", session_id: "ann" }));
+  await assert.rejects(
+    bob.sendMessage({ from_session_id: "bob", to_session_id: "ann", kind: "progress", body: "x", metadata: { system: true } }),
+    /system messages are the daemon's own/,
+  );
+  // Another session's message cannot be acked or waited on by someone who is not its recipient or sender.
+  const m = await s.client.sendMessage({ from_session_id: "ann", to_session_id: "ann", kind: "progress", body: "private", notify: [] });
+  await forbidden(bob.ackMessage(m.message.msg_id));
+  assert.equal(s.daemon.db.getSession("ann").channel_endpoint.url, "http://127.0.0.1:9/x", "ann's webhook was not repointed");
+  assert.equal(s.daemon.db.getInbox("bob", { unreadOnly: false }).some((x) => x.body === "forged"), false);
+
+  // What its own credential does allow.
+  const sent = await bob.sendMessage({ from_session_id: "bob", to_session_id: "ann", kind: "progress", body: "hello", notify: [] });
+  assert.equal(sent.message.from_session_id, "bob");
+  assert.deepEqual((await bob.getInbox("bob", false)).messages, []);
+  assert.equal((await bob.getSession("bob")).session_id, "bob");
+  await assert.doesNotReject(bob.updateSession("bob", { status: "running" }));
+  assert.equal((await bob.subscribe({ subscriber: "bob", session: "ann", events: ["turn_end"] })).subscriber_session_id, "bob");
+  await assert.rejects(new SessionClient(s.daemon.address, "not-a-secret-0123456789").getSession("bob"), /unauthorized/);
+
+  // No client sees a channel credential: not through the list, a get, a resolve, the tree or a broadcast.
+  const listed = (await s.client.listSessions()).sessions;
+  assert.ok(listed.length >= 2);
+  for (const x of listed) assert.equal(x.channel_endpoint?.token, undefined, "token redacted from /v1/sessions");
+  assert.equal((await s.client.getSession("ann")).channel_endpoint.token, undefined);
+  assert.equal((await s.client.resolveAddress("ann")).session.channel_endpoint.token, undefined);
+  assert.equal((await s.client.getTree("ann")).session.channel_endpoint.token, undefined);
+  assert.equal(JSON.stringify(await s.client.listSessions()).includes("webhook-bearer-0123"), false);
+  assert.equal(s.daemon.db.getSession("ann").channel_endpoint.token, "webhook-bearer-0123", "the daemon itself still has it, to deliver");
+});
+
+test("a session credential opens its own websocket inbox and nothing else", async (t) => {
+  const s = await setup(t, { providers: [] });
+  const WebSocket = (await import("ws")).default;
+  for (const n of ["ann", "bob"]) {
+    await s.client.registerSession({ session_id: n, cli_type: "fake", provider: "fake", name: n, status: "idle", secret: `${n}-secret-0123456789abcdef`, channel_type: "ws_monitor" });
+  }
+  const open = (query) =>
+    new Promise((resolve) => {
+      const ws = new WebSocket(`${s.daemon.address.replace("http", "ws")}/v1/events?${query}`);
+      const frames = [];
+      ws.on("message", (d) => frames.push(JSON.parse(String(d))));
+      let settled = false;
+      const done = (v) => !settled && ((settled = true), resolve(v));
+      // The server accepts the upgrade and closes a socket it rejects, so "open" alone proves nothing.
+      ws.on("open", () => setTimeout(() => done({ ws, frames, closed: false }), 200));
+      ws.on("close", (code) => done({ ws, frames, closed: true, code }));
+    });
+  const own = await open("session_id=bob&token=bob-secret-0123456789abcdef");
+  assert.equal(own.closed, false);
+  const wrongSession = await open("session_id=ann&token=bob-secret-0123456789abcdef");
+  assert.equal(wrongSession.closed, true, "bob's credential cannot listen for ann");
+  const everything = await open("token=bob-secret-0123456789abcdef");
+  assert.equal(everything.closed, true, "a credential cannot watch every session");
+  t.after(() => own.ws.close());
+
+  // ann's events and the bus's broadcast do not reach bob; a message to bob does.
+  await s.client.notify({ event: "turn_end", session_id: "ann", last_assistant_message: "ANN-SECRET-TURN" });
+  await s.client.sendMessage({ from_session_id: "ann", to_session_id: "ann", kind: "progress", body: "SECRET-FOR-ANN-ONLY", notify: [] });
+  const arrived = new Promise((r) => own.ws.once("message", () => r()));
+  await s.client.sendMessage({ from_session_id: "ann", to_session_id: "bob", kind: "progress", body: "for bob", notify: [] });
+  await arrived;
+  const seen = JSON.stringify(own.frames);
+  assert.ok(seen.includes("for bob"));
+  assert.ok(!seen.includes("SECRET-FOR-ANN-ONLY") && !seen.includes("ANN-SECRET-TURN"));
+});
+
+test("reply_to must name a message that exists and was sent to the replier", async (t) => {
+  const s = await setup(t, { providers: [] });
+  await peers(t, s.daemon, s.client, ["ann", "bob", "cat"]);
+  const q = await sendByName(s.client, { from: "ann", to: "bob", message: "question?" });
+
+  await assert.rejects(sendByName(s.client, { from: "bob", to: "ann", message: "x", replyTo: "no-such-msg-id" }), /reply_to "no-such-msg-id": no message has that id/);
+  // cat was never asked: her "reply" is refused, so ann's wait on the question is not answered by a stranger.
+  await assert.rejects(sendByName(s.client, { from: "cat", to: "ann", message: "I know!", replyTo: q.msg_id }), /was not addressed to you/);
+  assert.equal(s.daemon.db.getReplies(q.msg_id).length, 0);
+  const ok = await sendByName(s.client, { from: "bob", to: "ann", message: "answer", replyTo: q.msg_id });
+  assert.equal(ok.ok, true);
+  assert.equal(s.daemon.db.getReplies(q.msg_id).length, 1);
+});
+
+test("with the switch off the hub advertises exactly what main does", async () => {
+  const { dumpTools } = await import("./fixtures/dump-tools.mjs");
+  const now = await dumpTools(repoRoot);
+  const main = JSON.parse(fs.readFileSync(path.join(repoRoot, "test", "fixtures", "tools-off-main.json"), "utf8"));
+  assert.deepEqual(now.hub.tools.map((x) => x.name), main.hub.tools.map((x) => x.name), "same hub tool names");
+  for (const tool of main.hub.tools) {
+    assert.deepEqual(now.hub.tools.find((x) => x.name === tool.name), tool, `hub tool ${tool.name} is unchanged`);
+  }
+  assert.equal(now.hub.instructions, main.hub.instructions, "same MCP instructions");
+  assert.deepEqual(now.uplink, main.uplink, "the uplink is unchanged: its tools, titles, descriptions and schemas");
+  const send = now.hub.tools.find((x) => x.name === "agent_send");
+  assert.deepEqual(send.inputSchema.required, ["agent_id"], "agent_id stays required");
+  assert.equal(send.inputSchema.properties.to, undefined);
 });

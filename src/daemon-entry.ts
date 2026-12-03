@@ -15,7 +15,20 @@ const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 
 const token = loadOrCreateDaemonToken(tokenFile);
 const channels = comms ? await loadChannels() : [];
-const daemon = new SessionDaemon({ port, host, dbPath, token, comms, stateDir, channels });
+// Loop limits for messages caused by notices or replies (docs/reference.md, "Agents talking to each other").
+const maxChainHops = Number(process.env.AGENT_HUB_MAX_CHAIN_HOPS ?? 12);
+const pairRateMax = Number(process.env.AGENT_HUB_PAIR_RATE_MAX ?? 20);
+const daemon = new SessionDaemon({
+  port,
+  host,
+  dbPath,
+  token,
+  comms,
+  stateDir,
+  channels,
+  ...(maxChainHops > 0 ? { maxChainHops } : {}),
+  ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000 } } : {}),
+});
 
 const stop = () => {
   void daemon.stop().finally(() => process.exit(0));

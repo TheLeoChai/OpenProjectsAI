@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -41,6 +41,8 @@ const config = loadConfig();
 let bus: EventBus | null = null;
 let sessionClient: SessionClient | null = null;
 const hubSessionId = config.selfSessionId ?? randomUUID();
+/** This hub session's own credential for the daemon (contract on); the daemon token stays with the hub process. */
+const hubSecret = randomBytes(24).toString("hex");
 /** Filled in by a background check at startup; surfaced through agent_status. */
 let updateReport: UpdateReport | null = null;
 /** What startup orphan recovery did, for agent_status. Null until it has run. */
@@ -879,27 +881,35 @@ server.registerTool(
       "session_mismatch, turn_mismatch, busy, claim_pending, claim_failed — and send nothing." +
       (commsOn ? AGENT_SEND_COMMS_TEXT : ""),
     inputSchema: {
-      agent_id: z
-        .string()
-        .optional()
-        .describe("Agent id, id prefix, or name of an agent THIS hub started. Or `to` for any registered agent."),
-      to: z
-        .string()
-        .optional()
-        .describe(
-          commsOn
-            ? "Any registered agent, any provider: a name, name@provider, name@provider:account or session:<id>. Instead of agent_id."
-            : "Needs AGENT_HUB_COMMS=1; refused while it is off.",
-        ),
-      reply_to: z.string().optional().describe("With `to`: the msg_id of the message this answers."),
-      notify_on: z
-        .array(z.enum(SEND_NOTIFY))
-        .optional()
-        .describe("With `to`: which of the recipient's events come back to you as messages. Default: turn_end and failure."),
-      kind: z
-        .enum(["question", "progress", "result", "blocker"])
-        .optional()
-        .describe("With `to`: what the message is. Default question (reply when reply_to is set)."),
+      // With the switch off this is main's schema, field for field: agent_id required, nothing added.
+      agent_id: commsOn
+        ? z
+            .string()
+            .optional()
+            .describe("Agent id, id prefix, or name of an agent THIS hub started. Or `to` for any registered agent.")
+        : z.string().describe("Agent id, id prefix, or name."),
+      ...(commsOn
+        ? {
+            to: z
+              .string()
+              .optional()
+              .describe(
+                "Any registered agent, any provider: a name, name@provider, name@provider:account or session:<id>. Instead of agent_id.",
+              ),
+            reply_to: z
+              .string()
+              .optional()
+              .describe("With `to`: the msg_id of a message you were sent, which this answers. Refused if it does not exist or was not sent to you."),
+            notify_on: z
+              .array(z.enum(SEND_NOTIFY))
+              .optional()
+              .describe("With `to`: which of the recipient's events come back to you as messages. Default: turn_end and failure."),
+            kind: z
+              .enum(["question", "progress", "result", "blocker"])
+              .optional()
+              .describe("With `to`: what the message is. Default question (reply when reply_to is set)."),
+          }
+        : {}),
       message: z.string().min(1).optional().describe("Or message_file."),
       message_file: fileSchema("message"),
       strip_trailing_newline: STRIP_TRAILING_NEWLINE_SCHEMA,
@@ -928,7 +938,13 @@ server.registerTool(
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
   },
-  async (args, extra) => {
+  async (rawArgs, extra) => {
+    const args = rawArgs as typeof rawArgs & {
+      to?: string;
+      reply_to?: string;
+      notify_on?: readonly (typeof SEND_NOTIFY)[number][];
+      kind?: "question" | "progress" | "result" | "blocker";
+    };
     if (args.to !== undefined) {
       if (args.agent_id !== undefined) return fail("pass either agent_id (an agent this hub started) or to (any registered agent), not both");
       let text: string;
@@ -1046,6 +1062,8 @@ if (commsOn) {
         if (args.action === "list") return json(await client.listSubscriptions(hubSessionId));
         if (args.action === "cancel") {
           if (!args.subscription_id) return fail("subscription_id is required to cancel");
+          const mine = (await client.listSubscriptions(hubSessionId)).subscriptions;
+          if (!mine.some((s) => s.sub_id === args.subscription_id)) return fail("that is not one of your subscriptions");
           return json(await client.unsubscribe(args.subscription_id));
         }
         if (!args.agent) return fail("agent is required to subscribe");
@@ -1060,7 +1078,7 @@ if (commsOn) {
           ...out,
           note:
             "Each event is delivered to you as a message, by wake if you are idle. Nothing polls. " +
-            "A turn you start only because of a notice sends no notice back.",
+            "A turn you start only because of a notice sends no notice back. Messages you send from it still count toward the chain's hop limit.",
         });
       } catch (e) {
         return fail(e instanceof Error ? e.message : String(e));
@@ -1280,24 +1298,28 @@ server.registerTool(
     inputSchema: {},
   },
   async () => {
+    // With the contract on, a session with no bus still has an inbox: its own secret opens it, never the daemon token.
+    const sessionInbox =
+      hubInbox && sessionClient
+        ? {
+            session_inbox: {
+              websocket: `${sessionClient.url.replace("http://", "ws://")}/v1/events?session_id=${encodeURIComponent(hubSessionId)}&token=${hubSecret}`,
+              how: "Monitor({ws:{url}, persistent: true}) on this wakes the session when a peer's message or notice arrives.",
+            },
+          }
+        : {};
     if (!bus) {
       return json({
         enabled: false,
         reason: "eventsPort is 0 or the port could not be bound; see server stderr.",
+        ...sessionInbox,
       });
     }
     const wsUrl = bus.address.replace("http://", "ws://") + "/events";
     return json({
       enabled: true,
       address: bus.address,
-      ...(commsOn && sessionClient
-        ? {
-            session_inbox: {
-              websocket: `${sessionClient.url.replace("http://", "ws://")}/v1/events?session_id=${encodeURIComponent(hubSessionId)}&token=${sessionClient.authToken}`,
-              how: "Monitor({ws:{url}, persistent: true}) on this wakes the session when a peer's message or notice arrives.",
-            },
-          }
-        : {}),
+      ...sessionInbox,
       endpoints: {
         websocket: wsUrl,
         long_poll: `${bus.address}/wait?agent_id=<id>&timeout_s=600`,
@@ -1340,8 +1362,9 @@ server.registerTool(
   {
     title: "Register where finished turns should be pushed",
     description:
-      "Wake an orchestrator OUTSIDE the hub (not agent-to-agent: that is agent_send with `to` and " +
-      "agent_notify, which need AGENT_HUB_COMMS=1). " +
+      (commsOn
+        ? "Wake an orchestrator OUTSIDE the hub (not agent-to-agent: that is agent_send with `to` and agent_notify). "
+        : "") +
       "Point completed agent turns at an orchestrator that accepts inbound messages, so it is " +
       "woken instead of polling. Use kind='opencode' with the base URL of `opencode serve` and a " +
       "session id: every turn end is POSTed to /session/:id/prompt_async and lands in that " +
@@ -2140,6 +2163,7 @@ async function main() {
         host: os.hostname(),
         channel_type: bus ? "ws_monitor" : "mcp_poll",
         channel_endpoint: bus ? { events_url: bus.address } : null,
+        ...(hubInbox ? { secret: hubSecret } : {}),
       })
       .catch((e) => console.error("[agent-hub] session registration failed:", e));
     registry.setSessionContext(sessionClient, hubSessionId);

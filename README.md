@@ -111,7 +111,11 @@ In progress, and off unless you start the daemon and the hub with `AGENT_HUB_COM
 - `agent_notify(agent: "name", events: [...])` tells you when another agent finishes a turn, finishes, fails or waits for input, without sending it anything.
 - `agent_wake` is the older, different tool: it points finished turns at an orchestrator outside the hub, such as an OpenCode session or a URL.
 
-A notice is information, not a request. A turn that was started only by notices sends none back, so two agents that watch each other do not loop.
+A notice is information, not a request. Two things limit loops between agents, and neither makes a loop impossible. A turn that was started only by notices sends no notice back. And every message or notice caused by a reply or a notice carries a chain id and a hop count: after 12 hops (`AGENT_HUB_MAX_CHAIN_HOPS`) the send is refused with an error, nothing more is delivered on that chain, and the session that started it is told once. A pair of sessions is also held to 20 messages a minute. Ordinary replies are not blocked below the limit, so agents can still hold a real conversation.
+
+`failure`, `done` and `waiting_for_input` come from the hub's own agents: `failure` is a turn that errored or an adapter that died, `done` is `agent_stop`, and `waiting_for_input` is a permission request waiting for a person, or an agent parked on `parent_message(wait_for_reply)`.
+
+Each session has its own secret, issued at registration. The daemon token is for the hub itself and is never shown to an agent: an agent's uplink and its inbox websocket use only that agent's secret, which lets it send as itself, read its own inbox and nothing else.
 
 What works today: agents the hub started (`agent_dispatch`, `agent_ask`) are fully addressable, by name, across providers. Their messages are delivered through a small loopback inbox the hub serves, which starts a turn in an idle agent. Sessions the hub did not start (your own Claude Code, Codex or Antigravity session) can send today through the hub's tools or the uplink's `peer_send`, and receive today through a channel they register with the daemon. Waking such a session in place needs the per-CLI channels and hooks (Claude's socket, Codex's queue, Antigravity's hooks), which are in progress and not in this change.
 
