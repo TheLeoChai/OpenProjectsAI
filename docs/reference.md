@@ -800,6 +800,15 @@ under an MCP server named `agent-hub`, and `agent_dispatch` reports back what it
 | **No event bus** | The wake-up channel stays with the top-level hub; the child blocks on `agent_wait` instead |
 | **Needs tool permission** | `permission_mode` must be `auto` or `ask`. Under `deny` — which `chat_mode` implies — the child would see the tools and have every call refused, so the dispatch fails with that reason instead |
 
+**Which MCP servers a dispatched agent has.** The hub passes a worker its uplink (`agent-hub-uplink`, when the
+daemon is on) and an orchestrator also the `agent-hub` server above. What else it loads depends on the vendor:
+
+| Vendor | The profile's own MCP servers | How |
+|---|---|---|
+| Claude (every account, `claude`, `example`, ...) | **Not loaded.** Only the servers the hub passes | The hub sends `_meta.claudeCode.options.strictMcpConfig: true` on `session/new`, `session/resume` and `session/load`, so Claude Code ignores the profile's user, project, local and plugin servers (which may include another agent-hub). A resumed session gets the same rule with `--strict-mcp-config` (see [Claude channel and hooks](#claude-channel-and-hooks-both-accounts)) |
+| Codex | Loaded, beside the hub's | `codex-acp` 2.13.0 adds the client's servers to the `mcp_servers` of `~/.codex/config.toml` and has no strict switch. To keep one out of hub agents, turn it off in the Codex config (`enabled = false` under `[mcp_servers.<name>]`), which affects every Codex session of that profile |
+| Antigravity | Loaded, beside the hub's (UNVERIFIED: no server was configured to test with) | `agy acp` (1.5.23) has no flag to ignore its own servers. `agy mcp list` shows them, and `agy mcp disable <name>` turns one off for every agy session |
+
 `agent_status` (no arguments) reports the policy in force under `orchestration`, including *why*
 nesting is unavailable when it is — a parent that has to dispatch everything itself should be able
 to read the reason rather than infer it from missing tools.

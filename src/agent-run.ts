@@ -72,6 +72,21 @@ function buildEnv(cfg: ProviderConfig): NodeJS.ProcessEnv {
 /** Set on every adapter the hub spawns; hooks/claude/lib.mjs skips a session that carries it. */
 export const HUB_OWNED_ENV = "AGENT_HUB_OWNED_SESSION";
 
+/**
+ * `_meta` for session/new, resume and load. The Claude adapter spreads `_meta.claudeCode.options` into the Agent SDK
+ * options, and without `strictMcpConfig` Claude Code adds every MCP server of the profile (user, project and local
+ * settings, plugins) to the ones the hub passes: a worker on a machine with agent-hub installed would get the hub's
+ * whole tool set beside its uplink. Strict keeps it to the servers in `mcpServers`, the same rule the resume path
+ * applies with `--strict-mcp-config` (src/channels/claude-channel.ts).
+ */
+export function adapterSessionMeta(provider: string, cfg: ProviderConfig): Record<string, unknown> | undefined {
+  const claude =
+    !!cfg.env?.CLAUDE_CONFIG_DIR ||
+    /^claude(-|$)/i.test(provider) ||
+    [cfg.command, ...(cfg.args ?? [])].some((a) => /claude-agent-acp/i.test(a));
+  return claude ? { claudeCode: { options: { strictMcpConfig: true } } } : undefined;
+}
+
 /** A running turn with no adapter output for this long is reported as stalled. */
 const DEFAULT_STALL_AFTER_MS = 120_000;
 
@@ -344,6 +359,7 @@ export class AgentRun {
             : ((await ctx.request(AGENT_METHODS.session_new, {
                 cwd: opts.cwd,
                 mcpServers: (opts.mcpServers ?? []) as never,
+                ...this.sessionMeta(opts),
               } as never)) as Record<string, any>);
 
           this.sessionId = opts.resumeSessionId ?? session.sessionId;
@@ -425,6 +441,11 @@ export class AgentRun {
     await ready.promise;
   }
 
+  private sessionMeta(opts: StartOptions): { _meta?: Record<string, unknown> } {
+    const meta = adapterSessionMeta(opts.provider, opts.providerConfig);
+    return meta ? { _meta: meta } : {};
+  }
+
   /**
    * `session/resume` reattaches without replaying history; `session/load` replays it as
    * session updates. Prefer the quiet one, and use whichever the adapter advertises.
@@ -438,6 +459,7 @@ export class AgentRun {
       sessionId: opts.resumeSessionId,
       cwd: opts.cwd,
       mcpServers: (opts.mcpServers ?? []) as never,
+      ...this.sessionMeta(opts),
     };
     if (caps.sessionCapabilities?.resume) {
       return ((await ctx.request(AGENT_METHODS.session_resume, params as never)) ?? {}) as Record<string, any>;

@@ -203,7 +203,7 @@ rl?.on("line", async (line) => {
     return;
   }
   let state = load();
-  state.calls.push({ method, sessionId: params?.sessionId, cwd: params?.cwd, modelId: params?.modelId, mcpServers: params?.mcpServers });
+  state.calls.push({ method, sessionId: params?.sessionId, cwd: params?.cwd, modelId: params?.modelId, mcpServers: params?.mcpServers, ...(params?._meta !== undefined ? { meta: params._meta } : {}) });
   let result;
   switch (method) {
     case "initialize":
