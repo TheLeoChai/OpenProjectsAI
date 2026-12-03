@@ -20,6 +20,7 @@ const maxChainHops = Number(process.env.AGENT_HUB_MAX_CHAIN_HOPS ?? 8);
 const maxChainMessages = Number(process.env.AGENT_HUB_MAX_CHAIN_MESSAGES ?? 24);
 const pairRateMax = Number(process.env.AGENT_HUB_PAIR_RATE_MAX ?? 6);
 const pairRateHourly = Number(process.env.AGENT_HUB_PAIR_RATE_HOURLY ?? 60);
+const pairRateDaily = Number(process.env.AGENT_HUB_PAIR_RATE_DAILY ?? 200);
 // Hosts or origins (comma separated) a session credential may point a channel URL at, besides the hub's own inbox.
 const webhookAllow = (process.env.AGENT_HUB_WEBHOOK_ALLOW ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 const daemon = new SessionDaemon({
@@ -32,7 +33,7 @@ const daemon = new SessionDaemon({
   channels,
   ...(maxChainHops > 0 ? { maxChainHops } : {}),
   ...(maxChainMessages > 0 ? { maxChainMessages } : {}),
-  ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000, hourly: pairRateHourly > 0 ? pairRateHourly : Infinity } } : {}),
+  ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000, hourly: pairRateHourly > 0 ? pairRateHourly : Infinity, daily: pairRateDaily > 0 ? pairRateDaily : Infinity } } : {}),
   webhookAllow,
 });
 
