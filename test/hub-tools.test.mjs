@@ -245,7 +245,7 @@ test("agent_notify events: failed, waiting_for_input and done reach the subscrib
   await ann.wait(15_000);
   assert.match(s.prompts("alpha").at(-1), /is waiting for input/);
 
-  assert.deepEqual(toNotifyEvents(["done", "failure", "turn_end", "nonsense"]), ["completed", "failed", "turn_end"]);
+  assert.deepEqual(toNotifyEvents(["done", "failure", "turn_end", "nonsense"]), ["turn_end", "completed", "failed"]);
   assert.deepEqual(nearestNames("buidler", ["reviewer", "builder", "zeta"]).slice(0, 1), ["builder"]);
   const listed = await s.client.listSubscriptions(ann.id);
   assert.equal(listed.subscriptions.length, 1);
@@ -485,6 +485,25 @@ test("notify_on failure, done and waiting_for_input fire from the hub's own agen
   await ann.wait(15_000);
   assert.match(s.prompts("alpha").at(-1), /Agent cat \(beta\/main\) completed/);
   void bob;
+});
+
+test("done fires when a turn of a hub-held agent ends normally, not only when it is stopped (real registry path)", async (t) => {
+  const s = await setup(t, { providers: ["alpha", "beta"] });
+  const ann = await s.registry.spawn({ name: "ann", provider: "alpha" });
+  const bob = await s.registry.spawn({ name: "bob", provider: "beta" });
+  const watch = await watchAgent(s.client, { subscriber: ann.id, agent: "bob", events: ["done"] });
+  assert.deepEqual([...watch.subscription.events].sort(), ["completed", "turn_end"]);
+  const woken = s.turnStarts(ann);
+  bob.startTurn("finish the task");
+  await woken;
+  await ann.wait(15_000);
+  assert.match(s.prompts("alpha").at(-1), /Agent bob \(beta\/main\) finished a turn/);
+  // A turn that errors is `failed`, never `done`.
+  const before = s.prompts("alpha").length;
+  bob.startTurn("FAIL: break");
+  await bob.wait(15_000);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(s.prompts("alpha").length, before, "a failed turn must not be reported as done");
 });
 
 test("an adapter that dies while idle is reported as failed", async (t) => {

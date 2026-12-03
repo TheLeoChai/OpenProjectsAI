@@ -12,23 +12,28 @@ import { providerKey } from "./session-db.js";
  * thin client of the daemon's ladder; it decides nothing about wake, steer or queue.
  */
 
-/** The `notify_on` words `agent_send` takes. The daemon's names are `completed` and `failed`. */
+/**
+ * The `notify_on` words `agent_send` takes. The daemon's names are `turn_end`, `completed` and `failed`.
+ * `done` is the one an orchestrator needs: the worker finished its task, meaning a turn ended normally and it is
+ * idle (a failed turn is `failure`, a turn parked for input is `waiting_for_input`), or it was stopped on purpose.
+ */
 export const SEND_NOTIFY = ["turn_end", "done", "failure"] as const;
 /** The event words `agent_notify` takes. */
 export const WATCH_EVENTS = ["turn_end", "waiting_for_input", "done", "failed"] as const;
 
-const EVENT_OF: Record<string, NotifyEvent> = {
-  turn_end: "turn_end",
-  done: "completed",
-  failure: "failed",
-  failed: "failed",
-  waiting_for_input: "waiting_input",
+const EVENT_OF: Record<string, readonly NotifyEvent[]> = {
+  turn_end: ["turn_end"],
+  // `completed` alone is reported only when an agent is stopped, so on its own it never fires at the end of a task.
+  done: ["turn_end", "completed"],
+  failure: ["failed"],
+  failed: ["failed"],
+  waiting_for_input: ["waiting_input"],
 };
 
 const DEFAULT_SEND_NOTIFY = ["turn_end", "failure"] as const;
 
 export function toNotifyEvents(words: readonly string[]): NotifyEvent[] {
-  return [...new Set(words.map((w) => EVENT_OF[w]).filter((e): e is NotifyEvent => e !== undefined))];
+  return [...new Set(words.flatMap((w) => EVENT_OF[w] ?? []))];
 }
 
 /** Whether the hub should use the daemon's contract: the same switch the daemon reads. */
@@ -325,7 +330,7 @@ export const AGENT_NOTIFY_TEXT =
   "Subscribe this session to another agent's events: turn_end, waiting_for_input, done, failed. Each one is delivered to you as a " +
   "message through the delivery path: a wake if you are idle, queued behind your turn if you are running. Nothing polls. Use it when you want to be told " +
   "without sending the agent anything; agent_send(notify_on) does the same while sending. Subscriptions expire (default 12 hours; ttl_s up to 7 days). " +
-  "turn_end: it finished a turn. failed: a turn errored or its process died. done: it was stopped on purpose. waiting_for_input: it is parked on a permission request or waiting for a reply. " +
+  "turn_end: it finished a turn. failed: a turn errored or its process died. done: it finished its task, meaning a turn ended normally and it is idle (not failed, not waiting for input), or it was stopped on purpose; this is the one to ask for when you dispatched a worker and want to know it is finished. waiting_for_input: it is parked on a permission request or waiting for a reply. " +
   "A turn you start only because of a notice sends no notice back, but a message you send from it still counts toward the hop limit of the chain (8 hops or 24 messages; then the chain stops and its starter is told once). " +
   "Several permission requests in one turn are one notice, then one summary with the count when the turn ends. " +
   "action 'list' shows yours, 'cancel' removes one by subscription_id.";

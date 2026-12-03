@@ -49,6 +49,8 @@ Each operation is a method on the adapter. If the provider has no mechanism, the
 | `status(session)` | | state (1.2), liveness evidence, last turn summary | state plus evidence |
 | `stop(session)` | | the process ends; the transcript stays resumable | confirmed stopped |
 
+The hub tools (`agent_send` `notify_on`, `agent_notify` `events`) name these events with the words `turn_end`, `done`, `failure`/`failed` and `waiting_for_input`. `done` means what an orchestrator needs: the worker finished its task, that is, a turn ended normally and the agent is idle and not waiting for input (a turn that errored is `failed`, a turn parked for input is `waiting_input`), or the agent was stopped on purpose. The hub stores it as the daemon events `turn_end` and `completed`; `completed` alone fires only when an agent is stopped, so mapping `done` to it alone never fired at the end of a task.
+
 Rules that bind all of them:
 
 1. One session, one process. `resume` is only ever issued to a `stopped` session. The daemon checks liveness first and, when uncertain, uses `deliver(queue)` plus the Stop-hook drain, which cannot duplicate anything. Reason: `claude --bg --resume` against a running session makes a copy (confirmed by live test in the verification report, item 2), which is the duplicate example's example forbids.
