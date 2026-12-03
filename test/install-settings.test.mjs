@@ -243,6 +243,48 @@ test("the command line: --compact is a dry run without --apply, and --undo --app
   for (const [rel, text] of Object.entries(before)) assert.equal(after[rel], text, rel);
 });
 
+// Audit round 9 P-a: Cursor's ~/.cursor/mcp.json was read with readJson, so a 0-byte file (as Cursor leaves one) or a
+// whitespace-only one stopped the whole install with "not valid JSON, nothing was changed".
+test("an empty or whitespace-only Cursor mcp.json is an empty config, and --undo puts it back byte for byte", () => {
+  for (const original of ["", "  \r\n\t\n"]) {
+    const { home, profiles } = sandbox();
+    const cursor = path.join(home, ".cursor", "mcp.json");
+    fs.mkdirSync(path.dirname(cursor), { recursive: true });
+    fs.writeFileSync(cursor, original);
+    const label = JSON.stringify(original);
+
+    const dry = syncCliConfigs({ home, claudeProfiles: profiles });
+    assert.equal(dry.find((r) => r.target === "cursor").status, "would_update", label);
+    assert.equal(fs.readFileSync(cursor, "utf8"), original, `${label}: a dry run writes nothing`);
+
+    syncCliConfigs({ home, apply: true, claudeProfiles: profiles });
+    assert.equal(JSON.parse(fs.readFileSync(cursor, "utf8")).mcpServers["agent-hub"].env.AGENT_HUB_CLIENT_CLI, "cursor", label);
+
+    undoLastRun({ home, apply: true });
+    assert.deepEqual(fs.readFileSync(cursor), Buffer.from(original, "utf8"), `${label}: restored byte for byte`);
+  }
+});
+
+// Audit round 9 P-a: `--help` is not a flag, and it ran a dry run against the real home. Unknown arguments, and a value
+// flag with nothing after it (which fell back to the real home for --home), now print the usage and exit non-zero
+// before anything runs. The command-line case passes a sandbox --home, so even the old script never read the real home.
+test("an unknown argument or a value flag without its value prints the usage and runs nothing", async () => {
+  const { home } = sandbox();
+  const before = snapshot(home);
+  for (const args of [["--help"], ["-h"], ["--compact", "--aply"], ["stray"]]) {
+    const r = spawnSync(process.execPath, [script, ...args, "--home", home], { encoding: "utf8" });
+    assert.notEqual(r.status, 0, `${args.join(" ")}: exits non-zero`);
+    assert.equal(r.stdout, "", `${args.join(" ")}: no dry run report`);
+    assert.match(r.stderr, /unknown argument: .*\n.*usage: node scripts\/sync-cli-configs\.mjs/s);
+  }
+  assert.deepEqual(snapshot(home), before);
+  const { badArgument } = await import("../scripts/sync-cli-configs.mjs");
+  assert.equal(badArgument(["--compact", "--home"]), "--home needs a value");
+  assert.equal(badArgument(["--home", "--apply"]), "--home needs a value");
+  assert.equal(badArgument(["--claude-profile", "a", "--claude-profile", "b", "--apply", "--home", "x"]), null);
+  assert.equal(badArgument(["--undo", "--apply", "--home", "x"]), null);
+});
+
 // Audit round 8, I1: with CODEX_HOME set (and no --home), the Codex MCP entry goes where the hooks and the compaction
 // limit go, not to ~/.codex.
 test("CODEX_HOME moves the Codex MCP entry with the hooks and the compaction limit", () => {

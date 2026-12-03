@@ -184,6 +184,78 @@ test("Claude: the trust check follows Claude's own rule: exact folder, a folder 
   }
 });
 
+// Audit round 9 N1: Claude resolves junctions and symbolic links in its working directory before it looks up trust,
+// and the hub did not, so a trusted link path passed the hub's check (Claude then showed its dialog) and a trusted
+// target path was refused by the hub forever, even after the user ran the refusal's own command. Each case below was
+// run against the real CLI (Claude Code 2.1.336, throwaway CLAUDE_CONFIG_DIR, no credentials) first.
+test("Claude: the trust check resolves links in the working directory as Claude does, and the refusal names the folder Claude stores", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trust-link-"));
+  const link = (target, at) => fs.symlinkSync(target, at, process.platform === "win32" ? "junction" : "dir");
+  try {
+    const file = path.join(dir, ".claude.json");
+    const write = (...folders) => fs.writeFileSync(file, JSON.stringify({ projects: Object.fromEntries(folders.map((f) => [claudeKey(f), { hasTrustDialogAccepted: true }])) }));
+    const real = path.join(dir, "real");
+    fs.mkdirSync(path.join(real, "x"), { recursive: true });
+    const jn = path.join(dir, "jn");
+    link(real, jn);
+
+    write(jn);
+    assert.equal(claudeFolderTrust(file, path.join(jn, "x")), "untrusted", "a key for the link path does not count: Claude shows its dialog");
+    write(path.join(jn, "x"));
+    assert.equal(claudeFolderTrust(file, path.join(jn, "x")), "untrusted", "nor one for the folder written through the link");
+    write(real);
+    assert.equal(claudeFolderTrust(file, path.join(jn, "x")), "trusted", "a key for the target counts: Claude shows no dialog");
+
+    // A repository and a worktree reached through a link are found from the resolved folder.
+    const repo = path.join(dir, "repo");
+    const wt = path.join(dir, "wt");
+    gitRepo(repo, wt);
+    fs.mkdirSync(path.join(repo, "a"));
+    fs.mkdirSync(path.join(wt, "a"));
+    const jrepo = path.join(dir, "jrepo");
+    const jwt = path.join(dir, "jwt");
+    link(repo, jrepo);
+    link(wt, jwt);
+    write(repo);
+    assert.equal(claudeFolderTrust(file, path.join(jrepo, "a")), "trusted", "the real repository root covers a folder reached through a link to it");
+    assert.equal(claudeFolderTrust(file, path.join(jwt, "a")), "trusted", "and the real main checkout covers a worktree reached through a link");
+    write(jrepo);
+    assert.equal(claudeFolderTrust(file, path.join(jrepo, "a")), "untrusted", "a key for the link to the repository does not count");
+    write(jwt);
+    assert.equal(claudeFolderTrust(file, path.join(jwt, "a")), "untrusted", "nor one for the link to the worktree");
+    write(wt);
+    assert.equal(claudeFolderTrust(file, path.join(jwt, "a")), "trusted", "the real worktree root counts");
+
+    // The main checkout root read from a worktree's `.git` file is compared as written, not resolved (live: Claude
+    // trusts a key for the link path written there, and not one for its target). Resolving it would make the hub looser.
+    const wtGit = path.join(wt, ".git");
+    const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(wtGit, "utf8"))[1];
+    fs.rmSync(wtGit); // git marks it hidden, and Windows refuses to overwrite a hidden file in place
+    fs.writeFileSync(wtGit, `gitdir:${path.join(jrepo, path.relative(repo, path.resolve(gitdir))).replace(/\\/g, "/")}\n`);
+    write(repo);
+    assert.equal(claudeFolderTrust(file, path.join(wt, "a")), "untrusted", "a worktree whose .git names its repository through a link is not covered by the real root");
+    write(jrepo);
+    assert.equal(claudeFolderTrust(file, path.join(wt, "a")), "trusted", "it is covered by the root as its .git file writes it");
+
+    // The refusal tells the user to open the folder Claude stores, so running it makes the next check pass.
+    const cfg = path.join(dir, ".claude-x");
+    const { message } = classifyClaudeScreen("Quick safety check", { account: "x", configDir: cfg, cwd: path.join(jn, "x") });
+    assert.ok(message.includes(claudeTrustCommand("x", cfg, path.join(real, "x"))), message);
+    assert.ok(!message.includes(`cd "${path.join(jn, "x")}"`), "the command does not send the user to the link");
+    write(path.join(real, "x"));
+    assert.equal(claudeFolderTrust(file, path.join(jn, "x")), "trusted", "the key that command makes Claude write is the one the hub accepts");
+
+    if (process.platform === "win32") {
+      // Only links are resolved: a working directory given in lower case is kept as given, as Claude keeps it.
+      const lower = path.join(real, "x").toLowerCase();
+      fs.writeFileSync(file, JSON.stringify({ projects: { [claudeKey(lower)]: { hasTrustDialogAccepted: true } } }));
+      assert.equal(claudeFolderTrust(file, lower), "trusted", "lower-case cwd with a lower-case key: Claude shows no dialog");
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
 test("Claude: the trust check reads the account's state file and never writes it", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trust-"));
   try {
@@ -660,7 +732,9 @@ test("doctor reports the switch, callers, relay secret and what it cannot check 
     assert.match(by("agy sign-in").detail, /not signed in/);
     assert.equal(by("agy remote agents").status, "UNVERIFIED");
     assert.equal(by("agy reply path").status, "WARN", "no tunnel configured here");
-    assert.equal(by("agy reply path").detail, AGY_NO_REPLY_PATH);
+    // Audit round 9 N3: the line printed "agy reply path: reply path: none ...".
+    const line = `${by("agy reply path").name}: ${by("agy reply path").detail}`;
+    assert.equal(line, "agy reply path: none without a tunnel; agy cannot read remote conversations yet");
   }
   assert.equal(by("remote callers").status, "FAIL", "on, with no valid caller: the lane could never authenticate");
   assert.equal(by("github relay secret").status, "WARN");

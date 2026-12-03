@@ -147,12 +147,34 @@ export async function releaseWorktree(info: WorktreeInfo): Promise<WorktreeRelea
   if (commits > 0 || dirty) return { ...kept, commits, uncommitted_changes: dirty };
 
   try {
-    await git(info.repo, "worktree", "remove", "--force", info.path);
+    await removeWorktreeDir(info);
     await git(info.repo, "branch", "-D", info.branch);
   } catch (e) {
     return { ...kept, commits, uncommitted_changes: dirty, note: `cleanup failed: ${stderrOf(e)}` };
   }
   return { path: info.path, branch: info.branch, removed: true };
+}
+
+/** git's words for a folder or file another process still has open (Windows), as opposed to a refusal such as a locked worktree. */
+const HELD = /Permission denied|Device or resource busy|being used by another process|Directory not empty|Invalid argument/i;
+
+/**
+ * `git worktree remove --force`, allowing for a folder that Windows still holds for a moment: the agent's adapter was
+ * killed just before (its cwd was in the worktree), or a scanner or the indexer has a new file open. git then fails
+ * with "Permission denied" after it has already deleted what it could and unregistered the worktree, so running it
+ * again only says "not a working tree". What is left is the same untouched checkout git was deleting, so it is removed
+ * here with bounded retries (Node retries EBUSY, EPERM and ENOTEMPTY itself, about 5.5 s in all, without blocking the
+ * event loop), then pruned. Any other failure, or a folder still held after that, is thrown as before.
+ */
+async function removeWorktreeDir(info: WorktreeInfo): Promise<void> {
+  try {
+    await git(info.repo, "worktree", "remove", "--force", info.path);
+    return;
+  } catch (e) {
+    if (!HELD.test(stderrOf(e)) || !fs.existsSync(info.path)) throw e;
+  }
+  await fs.promises.rm(info.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await git(info.repo, "worktree", "prune");
 }
 
 function stderrOf(e: unknown): string {
