@@ -10,7 +10,7 @@ import type { ProviderConfig } from "../types.js";
  *
  * Descriptors are plain data on purpose, so `agent_status` can print them and a config file
  * can carry one. They hold no executors: the functions that perform an operation are the `run`
- * of the delivery ladder's channels (`ProviderChannels` in wake.ts, PR #31), which `channels.ts`
+ * of the delivery ladder's channels (`ProviderChannels` in wake.ts), which `channels.ts`
  * lines up with these declarations. Declaring an operation here changes no behaviour.
  */
 

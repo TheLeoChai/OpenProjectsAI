@@ -265,24 +265,40 @@ test("the config switch is off unless the environment or config.json turns it on
   assert.equal(loadSwitch({ AGENT_HUB_COMMS: "0" }, { comms: true }), "false");
 });
 
-test("the channel view maps descriptor operations onto the delivery ladder's shape", () => {
+test("the channel view maps descriptor operations onto the delivery ladder's v2 op set", () => {
+  const LADDER = ["cloud_push", "deliver", "interrupt", "notify", "resume", "start", "steer", "stop", "wake"];
   const claude = channelView(DESCRIPTORS.claude, { hubStarted: false });
   assert.equal(claude.key, "claude");
-  assert.deepEqual(Object.keys(claude.ops).sort(), ["cloud_push", "deliver", "resume", "wake"]);
+  assert.deepEqual(Object.keys(claude.ops).sort(), LADDER);
   assert.match(claude.ops.wake.mechanism, /inbox socket/);
   assert.equal(claude.ops.wake.verified, "unverified");
   assert.match(claude.ops.deliver.mechanism, /socket message/);
+  assert.match(claude.ops.start.mechanism, /ACP/);
+  assert.match(claude.ops.notify.mechanism, /Stop hook/);
+  assert.match(claude.ops.stop.mechanism, /claude stop/);
   // resume of a session the hub does not hold goes through the CLI, not ACP
   assert.match(claude.ops.resume.mechanism, /--bg --resume/);
   assert.match(claude.ops.cloud_push.mechanism, /--cloud/);
   assert.match(channelView(DESCRIPTORS.claude, { hubStarted: true }).ops.resume.mechanism, /ACP session\/resume/);
 
+  // Claude cannot steer; the ladder is told to interrupt, and the hub can only interrupt what it holds
+  assert.deepEqual([claude.ops.steer.supported, claude.ops.steer.fallback], [false, "interrupt"]);
+  assert.deepEqual([claude.ops.interrupt.supported, claude.ops.interrupt.fallback], [false, "deliver"]);
+  const claudeHub = channelView(DESCRIPTORS.claude, { hubStarted: true });
+  assert.equal(claudeHub.ops.interrupt.supported, true);
+  assert.equal(claudeHub.ops.steer.fallback, "interrupt");
+
+  // Codex steers on a held session, and otherwise falls back to deliver
+  assert.equal(channelView(DESCRIPTORS.codex, { hubStarted: true }).ops.steer.supported, true);
+  const codexOut = channelView(DESCRIPTORS.codex, { hubStarted: false });
+  assert.deepEqual([codexOut.ops.steer.supported, codexOut.ops.steer.fallback], [false, "deliver"]);
+
   // Antigravity: ACP wake needs a hub-held session; otherwise the ladder falls back to deliver
-  const agyHub = channelView(DESCRIPTORS.antigravity, { hubStarted: true });
-  assert.equal(agyHub.ops.wake.supported, true);
+  assert.equal(channelView(DESCRIPTORS.antigravity, { hubStarted: true }).ops.wake.supported, true);
   const agyOut = channelView(DESCRIPTORS.antigravity, { hubStarted: false });
   assert.equal(agyOut.ops.wake.supported, false);
   assert.equal(agyOut.ops.wake.fallback, "deliver");
+  assert.equal(agyOut.ops.stop.supported, false);
 
   // A fallback outside the ladder's operations becomes "none", with the reason kept
   const codex = channelView(DESCRIPTORS.codex, { hubStarted: false });
@@ -290,19 +306,24 @@ test("the channel view maps descriptor operations onto the delivery ladder's sha
   assert.equal(codex.ops.cloud_push.fallback, "none");
   assert.match(codex.ops.cloud_push.reason, /new task/);
 
-  // No cloud, no cloud_push
+  // No cloud, no cloud_push; an OpenCode session has no start, no stop, and cannot steer
   const gemini = channelView(DESCRIPTORS.gemini, { hubStarted: true });
-  assert.equal(gemini.ops.cloud_push.supported, false);
-  assert.equal(gemini.ops.cloud_push.fallback, "none");
+  assert.deepEqual([gemini.ops.cloud_push.supported, gemini.ops.cloud_push.fallback], [false, "none"]);
+  const oc = channelView(DESCRIPTORS.opencode, { hubStarted: false });
+  assert.deepEqual([oc.ops.start.supported, oc.ops.stop.supported, oc.ops.steer.supported, oc.ops.wake.supported], [false, false, false, true]);
 
-  // every declaration is JSON and every unsupported fallback is a ladder op the same view supports, or none
+  // every declaration is JSON; every unsupported fallback is a ladder op that is present in the view
   for (const d of ALL) {
     for (const hubStarted of [true, false]) {
       const view = JSON.parse(JSON.stringify(channelView(d, { hubStarted })));
       for (const [name, op] of Object.entries(view.ops)) {
-        if (op.supported) continue;
+        if (op.supported) {
+          assert.ok(op.mechanism, `${d.key}.${name}`);
+          assert.equal("run" in op, false);
+          continue;
+        }
         assert.ok(op.reason, `${d.key}.${name}`);
-        if (op.fallback !== "none" && name !== "cloud_push") assert.ok(view.ops[op.fallback], `${d.key}.${name} -> ${op.fallback}`);
+        if (op.fallback !== "none") assert.ok(view.ops[op.fallback], `${d.key}.${name} -> ${op.fallback}`);
       }
     }
   }
