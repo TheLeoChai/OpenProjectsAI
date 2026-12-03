@@ -24,11 +24,13 @@ import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wa
  * - deliver (running): no steer, no queue. Same declared fallback: the inbox and the Stop hook.
  * - resume (stopped): `agy --conversation <id> -p "<envelope>"`, stdin closed, `--output-format
  *   stream-json`. Needs a signed-in agy; without one this module refuses before spawning anything.
- * - cloud_push: `agy --remote-agent --conversation=<id> -p` is UNVERIFIED (needs sign-in), so it is
- *   declared unsupported until a test shows it queues a message.
+ *   The resumed process has no agent-hub tools, so the turn's final answer (the `result` event's
+ *   `response`) is relayed to the sender, and the envelope says to answer in the final reply.
+ *   Run live on a signed-in agy 1.5.23.
+ * - cloud_push: `agy --remote-agent --conversation=<id> -p` is untested, so it is declared
+ *   unsupported until a test shows it queues a message.
  *
- * Everything that needs a signed-in agy is UNVERIFIED here: `agy` was not signed in when this was
- * written. The unit tests use a fake `agy`; the live tests are skipped as BLOCKED.
+ * The unit tests use a fake `agy` that prints the stream-json events agy 1.5.23 prints.
  */
 
 export interface AgyLaunch {
@@ -120,6 +122,14 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
     });
     let settled = false;
     let stderr = "";
+    // A resumed conversation runs in a process with no agent-hub tools, so its final answer is handed back
+    // as the reply: stream-json ends the turn with a `result` event carrying `response`. Without one (a
+    // crash, an older agy) the streamed text of the last agent step is used.
+    let buf = "";
+    let stepText = "";
+    let lastText: string | null = null;
+    let endReply: (t: string | null) => void = () => undefined;
+    const reply = new Promise<string | null>((r) => (endReply = r));
     const done = (o: ChannelOutcome) => {
       if (settled) return;
       settled = true;
@@ -132,19 +142,50 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
     };
     const offAbort = signal ? onAbortSignal(signal, () => done({ ok: false, ambiguous: true, detail: `${what} was cancelled; killed pid ${child.pid}` })) : () => undefined;
     const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} produced no output within ${waitMs} ms; killed pid ${child.pid}` }), waitMs);
-    child.stdout.on("data", () =>
+    child.stdout.on("data", (d) => {
+      buf += d;
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("{")) continue;
+        try {
+          const ev = JSON.parse(line) as {
+            event?: string;
+            step_update?: { step_type?: string; text_delta?: string; step_index?: number; state?: string };
+            result?: { response?: string; status?: string };
+          };
+          const step = ev.step_update;
+          if (ev.event === "step_update" && step?.step_type === "agent_response") {
+            stepText += step.text_delta ?? "";
+            if (step.state === "DONE") {
+              if (stepText.trim()) lastText = stepText;
+              stepText = "";
+            }
+          }
+          if (ev.event === "result") endReply(typeof ev.result?.response === "string" && ev.result.response.trim() ? ev.result.response : lastText);
+        } catch {
+          // not JSON: ignore
+        }
+      }
       done({
         ok: true,
         mode: "queue",
         detail: `${what} (pid ${child.pid})`,
+        ...(conversation ? { reply } : {}),
         // The pid is what keeps the next message from resuming this conversation a second time.
         // The conversation id of a fresh start is only known to the SessionStart hook.
-        session: { pid: child.pid, ...(conversation ? { provider_session_id: conversation } : {}), channel_type: "hook_inbox", channel_endpoint: { pid: child.pid } },
-      }),
-    );
+        session: {
+          pid: child.pid,
+          ...(conversation ? { provider_session_id: conversation } : {}),
+          channel_type: "hook_inbox",
+          channel_endpoint: { pid: child.pid, ...(conversation ? { reply_relay: true } : {}) },
+        },
+      });
+    });
     child.stderr.on("data", (d) => (stderr += d));
-    child.on("error", (e) => done({ ok: false, detail: `could not start agy: ${e.message}` }));
-    child.on("close", (code) => done({ ok: false, detail: `agy exited ${code} before output: ${stderr.trim().slice(0, 200)}` }));
+    child.on("error", (e) => (endReply(null), done({ ok: false, detail: `could not start agy: ${e.message}` })));
+    child.on("close", (code) => (endReply(lastText ?? (stepText.trim() ? stepText : null)), done({ ok: false, detail: `agy exited ${code} before output: ${stderr.trim().slice(0, 200)}` })));
     if (child.pid) opts.onResumeSpawn?.(child.pid, session);
   });
 }
@@ -199,7 +240,7 @@ export function createAntigravityChannels(opts: AntigravityChannelOptions = {}):
         fallback: "none",
         reason: "agy has no queue; the message waits in the inbox for the Stop hook (decision continue)",
       },
-      resume: { supported: true, mechanism: "agy --conversation <id> -p", verified: "unverified", run: (req) => agyResume(opts, req.session, req.envelope, signalOf(req)) },
+      resume: { supported: true, mechanism: "agy --conversation <id> -p", relaysReply: true, verified: "confirmed", run: (req) => agyResume(opts, req.session, req.envelope, signalOf(req)) },
       cloud_push: {
         supported: false,
         fallback: "none",

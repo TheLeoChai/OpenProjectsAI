@@ -259,6 +259,27 @@ test("uncertain liveness (a pid with no listing) never resumes and never wakes",
   assert.equal(prov.of("resume").length, 0);
 });
 
+test("a message held only by a live pid without a listing moves once that process exits, with no other event", async (t) => {
+  const prov = fakeProvider();
+  prov.ops.deliver = { supported: false, fallback: "none", reason: "no queue" };
+  const { client } = await startDaemon(t, { prov, options: { uncertainRecheckMs: 100 } });
+  const child = (await import("node:child_process")).spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  t.after(() => child.kill());
+  await reg(client, "sender");
+  await reg(client, "held", { status: "idle", adapter_pid: child.pid });
+  const r = await send(client, "sender", "held", "after you finish");
+  assert.equal(r.rung, "inbox");
+  assert.equal(prov.of("resume").length, 0);
+  await new Promise((x) => setTimeout(x, 400));
+  assert.equal(prov.of("resume").length, 0, "never resumed while the pid lives");
+  const before = (await client.getInbox("held", false)).messages[0];
+  child.kill();
+  const end = Date.now() + 5_000;
+  while (prov.of("resume").length === 0 && Date.now() < end) await new Promise((x) => setTimeout(x, 50));
+  assert.equal(prov.of("resume").length, 1, "resumed once the pid exited, without another send or event");
+  assert.ok(before.attempts <= 1, `rechecks are not counted as attempts (attempts ${before.attempts})`);
+});
+
 test("a dead pid is stopped evidence: resume, not wake", async (t) => {
   const { client, prov } = await startDaemon(t);
   await reg(client, "sender");

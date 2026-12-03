@@ -97,6 +97,14 @@ export interface EngineOptions {
    * hub that is starting again to register the agent, short enough not to hold a sender's queue for good.
    */
   unresumableMs?: number;
+  /**
+   * A message queued because the recipient's pid is alive but nothing shows it holds the session (agy resumed in a
+   * process of its own, which has no listing and no Stop hook) is looked at again this often, so it moves once that
+   * process exits instead of waiting for an unrelated event. Default 5 s; 0 turns it off.
+   */
+  uncertainRecheckMs?: number;
+  /** How long after a message was written those rechecks go on; after that only an event moves it. Default 30 min. */
+  uncertainRecheckForMs?: number;
   /** How often the daemon checks whether each registered hub's pid is still alive. Default 30 s; 0 turns the timer off. */
   hubSweepMs?: number;
   /** How long an earlier resume that ended without an answer blocks another one. Default 30 s. */
@@ -136,6 +144,8 @@ export interface AttemptResult {
   retry: boolean;
   /** The channel's result was ambiguous: the message may have arrived. It is not retried; it waits for confirmation. */
   pending?: boolean;
+  /** Look again after this long without counting an attempt: the recipient's live pid is what holds the message back. */
+  recheckMs?: number;
   /** Nothing on this recipient can carry it right now; the sender is told once. The message stays queued. */
   unreachable: boolean;
   /** The provider refused for good: the message is failed now and its sender told why. */
@@ -832,6 +842,12 @@ export class DeliveryEngine {
       if (db.markUndeliverable(m.msg_id, why)) {
         this.tellFinalFailure(m, `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} FAILED: ${why}. Send it again once that is fixed.`);
       }
+      return false;
+    }
+    if (r.recheckMs && !r.retry && !r.unreachable && !r.bounded) {
+      // Not an attempt: nothing was tried that could fail, the recipient's process is still running.
+      db.noteQueued(m.msg_id, `${r.rung}: ${r.detail}`);
+      this.schedule(m.to_session_id, r.recheckMs);
       return false;
     }
     const attempts = m.attempts + 1;
@@ -1553,7 +1569,15 @@ export class DeliveryEngine {
         if (d.kind === "ok") return ok(d, "queue");
         if (d.kind === "failed" && d.ambiguous) return unknown("queue", d.detail);
         if (d.kind === "failed") return inbox(`liveness is uncertain and deliver failed (${d.detail})`, true);
-        return inbox("liveness is uncertain, so the session is not resumed", false);
+        const queued = inbox("liveness is uncertain, so the session is not resumed", false);
+        // A live pid with no listing is all that holds it: once that process exits the session reads as stopped and is
+        // resumed, but nothing may say so (no listing, no Stop hook), so look again.
+        const every = this.opts.uncertainRecheckMs ?? 5_000;
+        const until = Date.parse(m.created_at) + (this.opts.uncertainRecheckForMs ?? 30 * 60_000);
+        if (every > 0 && Date.now() < until && live.evidence.some((e) => e.source === "pid" && / is running$/.test(e.detail))) {
+          return { ...queued, recheckMs: every };
+        }
+        return queued;
       }
 
       case "cloud": {

@@ -49,7 +49,7 @@ function sandbox(t, signedIn) {
   return { dir, opts, runs };
 }
 
-async function startDaemon(t, channels) {
+async function startDaemon(t, channels, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-daemon-"));
   const daemon = new SessionDaemon({
     port: 0,
@@ -60,6 +60,7 @@ async function startDaemon(t, channels) {
     channels,
     retry: { baseMs: 50, maxMs: 200, maxAttempts: 3 },
     resumeSettleMs: 200,
+    ...extra,
   });
   await daemon.start();
   t.after(async () => {
@@ -91,10 +92,10 @@ test("antigravity declares what agy cannot do, with the fallback the ladder foll
   assert.deepEqual([ops.cloud_push.supported, ops.cloud_push.fallback], [false, "none"]);
   assert.deepEqual([ops.stop.supported, ops.stop.fallback], [false, "none"]);
   for (const o of [ops.wake, ops.steer, ops.deliver, ops.cloud_push, ops.stop]) assert.ok(o.reason.length > 10);
-  for (const name of ["start", "resume", "notify"]) {
-    assert.equal(ops[name].supported, true);
-    assert.equal(ops[name].verified, "unverified", `${name} needs a signed-in agy to verify`);
-  }
+  for (const name of ["start", "resume", "notify"]) assert.equal(ops[name].supported, true);
+  for (const name of ["start", "notify"]) assert.equal(ops[name].verified, "unverified", `${name} has not been run live`);
+  // Resume was run live on a signed-in agy 1.5.23 (audit round 5 and the G1 live check).
+  assert.equal(ops.resume.verified, "confirmed");
 });
 
 // ---------------------------------------------------------------- the sign-in guard
@@ -128,6 +129,47 @@ test("resume runs `agy --conversation <id> -p <envelope>` with the envelope inta
   assert.equal(run.args.at(-2), "-p");
   assert.equal(run.args.at(-1), envelope, "a multi-line envelope survives as one argument");
   assert.ok(run.args.includes("stream-json"));
+});
+
+test("a resumed agy run hands its final answer back as the reply (result.response, else the last agent step)", async (t) => {
+  const sb = sandbox(t, true);
+  const ch = createAntigravityChannels({ ...sb.opts, env: { ...sb.opts.env, FAKE_AGY_REPLY: "ALPHA done" } });
+  assert.equal(ch.ops.resume.relaysReply, true, "the envelope must say to answer in the final reply");
+  const out = await ch.ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(out.ok, true, out.detail);
+  assert.equal(out.session.channel_endpoint.reply_relay, true);
+  assert.equal((await out.reply).trim(), "ALPHA done");
+  const noResult = createAntigravityChannels({ ...sb.opts, env: { ...sb.opts.env, FAKE_AGY_REPLY: "from the step", FAKE_AGY_MODE: "noresult" } });
+  const out2 = await noResult.ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
+  assert.equal((await out2.reply).trim(), "from the step");
+  const fresh = await ch.ops.start.run({ session: { session_id: "n", cwd: sb.dir }, message: {}, envelope: "p", mode: "queue" });
+  assert.equal(fresh.reply, undefined, "a fresh start is registered by its hook, not relayed");
+});
+
+test("after its hub exits, three messages to an agy worker are each resumed once and each answer is relayed", async (t) => {
+  const sb = sandbox(t, true);
+  const ch = createAntigravityChannels({ ...sb.opts, env: { ...sb.opts.env, FAKE_AGY_TURN_MS: "800", FAKE_AGY_REPLY: "ANSWERED" } });
+  const { client } = await startDaemon(t, [ch], { uncertainRecheckMs: 150 });
+  await reg(client, "peer");
+  await reg(client, "agy:conv-3", { cli_type: "antigravity", provider: "antigravity", provider_session_id: "conv-3", status: "stopped", cwd: sb.dir, human_attended: false });
+  const sent = [];
+  for (const w of ["ALPHA", "BRAVO", "CHARLIE"]) sent.push((await client.sendMessage({ from_session_id: "peer", to_session_id: "agy:conv-3", kind: "question", body: w })).message.msg_id);
+  const end = Date.now() + 20_000;
+  let relays = [];
+  while (Date.now() < end) {
+    relays = (await client.getInbox("peer", false)).messages.filter((x) => x.msg_id.startsWith("relay:"));
+    if (relays.length >= 3) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const runs = sb.runs();
+  assert.equal(runs.length, 3, `one resume per message: ${JSON.stringify(runs.map((r) => r.args.at(-1).slice(0, 80)))}`);
+  for (const [i, id] of sent.entries()) {
+    assert.equal(runs.filter((r) => r.args.at(-1).includes(id)).length, 1, `${id} resumed exactly once`);
+    assert.match(runs[i].args.at(-1), /put your answer in your final reply/);
+    assert.doesNotMatch(runs[i].args.at(-1), /peer_send/);
+  }
+  assert.deepEqual(relays.map((r) => r.reply_to_msg_id).sort(), [...sent].sort());
+  assert.ok(relays.every((r) => r.body.trim() === "ANSWERED"));
 });
 
 test("start runs `agy -p` without a conversation", async (t) => {
