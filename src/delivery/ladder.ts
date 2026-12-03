@@ -82,8 +82,8 @@ export interface EngineOptions {
   maxChainHops?: number;
   /** Messages and notices one chain may hold in all, however many branches it has. Default 24. */
   maxChainMessages?: number;
-  /** Real messages (not notices) from one session to another: at most `max` per `windowMs`, and `hourly` an hour. Default 6 a minute, 60 an hour. */
-  pairRate?: { max: number; windowMs: number; hourly?: number };
+  /** Real messages (not notices) from one session to another: at most `max` per `windowMs`, `hourly` an hour and `daily` a day. Default 6, 60 and 200. */
+  pairRate?: { max: number; windowMs: number; hourly?: number; daily?: number };
   /** Bounds on stored messages and subscriptions. Defaults: 14 days, 20000 rows, 7 days for a recipient that never registers. */
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
   retry?: Partial<RetryPolicy>;
@@ -280,25 +280,60 @@ export class DeliveryEngine {
 
   /** The chain a message written now by `senderId` is part of: its cause one hop deeper, or a fresh chain. */
   chainForSend(senderId: string): Chain {
-    const cur = this.opts.db.getChain(senderId);
-    return cur ? { id: cur.id, hops: cur.hops + 1, origin: cur.origin } : { id: randomUUID(), hops: 0, origin: senderId };
+    // A session registered by another session's credential continues that session's chain, so a child cannot shed it.
+    let id: string | null = senderId;
+    for (let i = 0; i < 16 && id; i++) {
+      const cur = this.opts.db.getChain(id);
+      if (cur) return { id: cur.id, hops: cur.hops + 1, origin: cur.origin };
+      id = this.opts.db.credParent(id);
+    }
+    return { id: randomUUID(), hops: 0, origin: senderId };
   }
 
-  /** Whether another real message from `from` to `to` fits the pair's rate; counts it when it does. */
-  pairAllowed(from: string, to: string): boolean {
+  /**
+   * Whether another real message from `from` to `to` fits the pair's rate: null if so (and it is counted), else why not.
+   * Counted per pair, with a session registered by another's credential counting as that session, so children do not
+   * multiply it. The daily cap is the ceiling for a slow loop that every other limit lets through; when it is first
+   * hit both sides are told.
+   */
+  pairRefusal(from: string, to: string): string | null {
     const rate = this.opts.pairRate ?? { max: 6, windowMs: 60_000 };
     const hourly = rate.hourly ?? (this.opts.pairRate ? Infinity : 60);
-    const key = `${from}|${to}`;
+    const daily = rate.daily ?? (this.opts.pairRate ? Infinity : 200);
+    const key = `${this.opts.db.limitKey(from)}|${to}`;
     const now = Date.now();
-    const recent = (this.pairLog.get(key) ?? []).filter((t) => now - t < 3_600_000);
-    if (recent.filter((t) => now - t < rate.windowMs).length >= rate.max || recent.length >= hourly) {
-      this.pairLog.set(key, recent);
-      return false;
+    const recent = (this.pairLog.get(key) ?? []).filter((t) => now - t < 86_400_000);
+    this.pairLog.set(key, recent);
+    if (recent.length >= daily) {
+      this.pairCapNotice(from, to, daily, Math.floor(now / 86_400_000));
+      return `this pair of sessions reached its limit of ${daily} messages a day. Nothing was sent, and both sides have been told. If it is a loop, it ends here; otherwise ask a person`;
+    }
+    if (recent.filter((t) => now - t < rate.windowMs).length >= rate.max || recent.filter((t) => now - t < 3_600_000).length >= hourly) {
+      return "too many messages from this session to that one in a short time; wait before sending more";
     }
     recent.push(now);
-    this.pairLog.set(key, recent);
     if (this.pairLog.size > 2000) this.pairLog.delete(this.pairLog.keys().next().value as string);
-    return true;
+    return null;
+  }
+
+  private pairCapNotice(from: string, to: string, daily: number, day: number): void {
+    const db = this.opts.db;
+    const tell = (target: string, who: "sender" | "recipient", body: string) => {
+      if (!db.getSession(target)) return;
+      const { created } = db.enqueueIdempotent({
+        msg_id: `paircap:${day}:${from}|${to}:${who}`,
+        from_session_id: DAEMON_SENDER,
+        to_session_id: target,
+        kind: "blocker",
+        body,
+        metadata: { system: true, notice: "pair_cap" },
+      });
+      if (created) this.onLivenessChange(target, false);
+    };
+    const a = db.getSession(from)?.name ?? from;
+    const b = db.getSession(to)?.name ?? to;
+    tell(from, "sender", `You have sent ${b} ${daily} messages in a day, the daily limit for a pair of sessions, so no more are sent today. If you and ${b} are in a loop, stop. Otherwise ask a person.`);
+    tell(to, "recipient", `${a} has sent you ${daily} messages in a day, the daily limit for a pair of sessions, so no more of theirs reach you today. If you and ${a} are in a loop, stop. Otherwise ask a person.`);
   }
 
   /** The chain reached its cap: nothing more is delivered on it, and its originator hears so, once. */

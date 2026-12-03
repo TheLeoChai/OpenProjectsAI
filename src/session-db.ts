@@ -458,8 +458,12 @@ export class SessionDb {
     this.ensureColumn("sessions", "waiting_n", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("messages", "chain_id", "TEXT");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_messages_chain ON messages(chain_id)");
-    // Origins an admin registered a channel URL for: the only ones a session credential may point a channel at.
-    this.db.exec("CREATE TABLE IF NOT EXISTS trusted_origins (origin TEXT PRIMARY KEY)");
+    // Origins an admin registered a channel URL for, bound to the session that registered it: a session credential
+    // may point a channel only at an origin some live session was registered with, so trust ends with the session.
+    this.db.exec("DROP TABLE IF EXISTS trusted_origins");
+    this.db.exec("CREATE TABLE IF NOT EXISTS channel_trust (origin TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (origin, session_id))");
+    // The session credential that registered a session, so a child cannot be used to shed its parent's limits.
+    this.ensureColumn("sessions", "cred_parent", "TEXT");
     this.db.exec(`CREATE TABLE IF NOT EXISTS chains_stopped (
       chain_id TEXT PRIMARY KEY,
       origin TEXT NOT NULL,
@@ -632,6 +636,9 @@ export class SessionDb {
 
     values.push(sessionId);
     this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE session_id = ?`).run(...values);
+    if (patch.status === "stopped" || patch.status === "archived" || patch.status === "crashed") {
+      this.db.prepare("DELETE FROM channel_trust WHERE session_id = ?").run(sessionId);
+    }
     return this.getSession(sessionId);
   }
 
@@ -774,7 +781,7 @@ export class SessionDb {
         existing.to_session_id !== input.to_session_id ||
         existing.body !== input.body
       ) {
-        throw new Error(`msg_id ${msgId} is already used by a different message`);
+        throw new Error(`msg_id ${msgId} is already used by a different message; choose another msg_id, or leave it out and one is made for you`);
       }
       return { message: existing, created: false };
     }
@@ -973,12 +980,41 @@ export class SessionDb {
     return held[0] ?? null;
   }
 
-  trustOrigin(origin: string): void {
-    this.db.prepare("INSERT OR IGNORE INTO trusted_origins (origin) VALUES (?)").run(origin);
+  trustOrigin(origin: string, sessionId: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO channel_trust (origin, session_id) VALUES (?, ?)").run(origin, sessionId);
   }
 
+  /** Whether a session that has not ended was registered with a channel at this origin. */
   isTrustedOrigin(origin: string): boolean {
-    return this.db.prepare("SELECT 1 AS x FROM trusted_origins WHERE origin = ?").get(origin) !== undefined;
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 AS x FROM channel_trust t JOIN sessions s ON s.session_id = t.session_id
+           WHERE t.origin = ? AND s.status NOT IN ('stopped', 'archived', 'crashed')`,
+        )
+        .get(origin) !== undefined
+    );
+  }
+
+  /** The credential's session that registered this one, when a session credential (not the admin) did. */
+  credParent(sessionId: string): string | null {
+    const row = this.db.prepare("SELECT cred_parent FROM sessions WHERE session_id = ?").get(sessionId) as { cred_parent: string | null } | undefined;
+    return row?.cred_parent ?? null;
+  }
+
+  setCredParent(sessionId: string, parent: string): void {
+    this.db.prepare("UPDATE sessions SET cred_parent = ? WHERE session_id = ? AND cred_parent IS NULL").run(parent, sessionId);
+  }
+
+  /** What rate limits are counted against: the top of a line of sessions that registered one another with session credentials. */
+  limitKey(sessionId: string): string {
+    let id = sessionId;
+    for (let i = 0; i < 16; i++) {
+      const parent = this.credParent(id);
+      if (!parent || parent === id) break;
+      id = parent;
+    }
+    return id;
   }
 
   /** True the first time a chain is stopped, so its originator is told once. */

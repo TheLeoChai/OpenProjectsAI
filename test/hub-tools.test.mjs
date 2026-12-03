@@ -1014,3 +1014,134 @@ test("a send the daemon does not answer in time is 'unknown, msg_id X', tried on
   await client.sendMessage({ from_session_id: "a", to_session_id: "b", kind: "question", body: "x", msg_id: "caller-chosen-id" }, { idempotent: true }).catch(() => undefined);
   assert.equal(bodies.at(-1).msg_id, "caller-chosen-id");
 });
+
+// ---------------------------------------------------------------------------------------------
+// Review round 3: trust lifetime, redirects, child limits, reserved ids, the daily pair cap.
+// ---------------------------------------------------------------------------------------------
+
+/** A throwaway HTTP listener that records what it is asked and answers with `respond`. */
+async function listener(t, respond = (req, res) => (res.writeHead(200), res.end("{}"))) {
+  const hits = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      hits.push({ url: req.url, auth: req.headers.authorization, body });
+      respond(req, res);
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  return { hits, origin: `http://127.0.0.1:${server.address().port}` };
+}
+
+test("trust in a channel origin ends with the session that earned it", async (t) => {
+  const s = await setup(t, { providers: [] });
+  const hub = await listener(t);
+  await s.client.registerSession({ session_id: "eve", cli_type: "fake", provider: "fake", name: "eve", status: "idle", secret: "eve-secret-0123456789abcdef" });
+  const eve = new SessionClient(s.daemon.address, "eve-secret-0123456789abcdef");
+  const child = (id) => ({ session_id: id, parent_session_id: "eve", cli_type: "fake", status: "idle", secret: `${id}-secret-0123456789abcdef`, channel_type: "webhook", channel_endpoint: { url: `${hub.origin}/deliver` } });
+
+  // Nothing trusted yet: an origin nobody registered is refused.
+  await assert.rejects(eve.registerSession(child("c0")), /may not point a channel at/);
+  // The admin registers a session with a channel there (the hub's inbox): the origin is trusted while it lives.
+  await s.client.registerSession({ session_id: "hub-held", cli_type: "fake", name: "held", status: "idle", channel_type: "webhook", channel_endpoint: { url: `${hub.origin}/deliver` } });
+  await assert.doesNotReject(eve.registerSession(child("c1")));
+  // The session ends (the hub exits): the port may go to an unrelated service, and the trust goes with it.
+  await s.client.updateSession("hub-held", { status: "stopped" });
+  await assert.rejects(eve.registerSession(child("c2")), /may not point a channel at/);
+  await assert.rejects(new SessionClient(s.daemon.address, "c1-secret-0123456789abcdef").updateSession("c1", { channel_endpoint: { url: `${hub.origin}/internal-admin` } }), /may not point a channel at/);
+  // Registered again, the origin is trusted again.
+  await s.client.registerSession({ session_id: "hub-held", cli_type: "fake", name: "held", status: "idle", channel_type: "webhook", channel_endpoint: { url: `${hub.origin}/deliver` } });
+  await assert.doesNotReject(eve.registerSession(child("c3")));
+});
+
+test("a webhook that answers with a redirect is a failed delivery and is never followed", async (t) => {
+  const s = await setup(t, { providers: [] });
+  const other = await listener(t);
+  const redirecting = await listener(t, (req, res) => {
+    res.writeHead(307, { location: `${other.origin}/internal-admin` });
+    res.end();
+  });
+  await s.client.registerSession({ session_id: "redir", cli_type: "fake", provider: "fake", name: "redir", status: "idle", channel_type: "webhook", channel_endpoint: { url: `${redirecting.origin}/deliver`, token: "t" } });
+  await s.client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  const r = await s.client.sendMessage({ from_session_id: "sender", to_session_id: "redir", kind: "question", body: "follow me", notify: [] });
+  assert.equal(r.delivered, false, "a 307 is a failure, not a delivery");
+  assert.match(r.detail ?? "", /HTTP 307/);
+  assert.equal(redirecting.hits.length >= 1, true);
+  assert.deepEqual(other.hits, [], "the redirect target was never contacted");
+  assert.equal(s.daemon.db.getMessage(r.message.msg_id).delivery_status, "queued", "the message waits, nothing is lost");
+});
+
+test("a child credential is held to its parent's chain and pair limits", async (t) => {
+  const s = await setup(t, { providers: [] });
+  await peers(t, s.daemon, s.client, ["peer", "peer2"]);
+  await s.client.registerSession({ session_id: "eve", cli_type: "fake", provider: "fake", name: "eve", status: "idle", secret: "eve-secret-0123456789abcdef" });
+  const eve = new SessionClient(s.daemon.address, "eve-secret-0123456789abcdef");
+  const kids = [];
+  for (let i = 0; i < 4; i++) {
+    const secret = `kid${i}-secret-0123456789abcdef`;
+    await eve.registerSession({ session_id: `kid${i}`, parent_session_id: "eve", cli_type: "fake", status: "idle", secret });
+    kids.push(new SessionClient(s.daemon.address, secret));
+  }
+  assert.equal(s.daemon.db.limitKey("kid3"), "eve", "a child counts as the session whose credential registered it");
+
+  // Pair rate (6 a minute): eve and her children share it, so four children cannot multiply it.
+  const send = (c, from, body) => c.sendMessage({ from_session_id: from, to_session_id: "peer", kind: "progress", body, notify: [] });
+  for (let n = 0; n < 3; n++) await send(eve, "eve", `e${n}`);
+  for (let n = 0; n < 3; n++) await send(kids[n], `kid${n}`, `k${n}`);
+  await assert.rejects(send(kids[3], "kid3", "one too many"), /too many messages from this session to that one/);
+  await assert.rejects(send(eve, "eve", "and eve too"), /too many messages/);
+
+  // Chain: a parent at the hop limit gets 429, and so does the same text sent by her child.
+  s.daemon.db.noteChain("eve", { id: "chain-at-cap", hops: 7, origin: "eve" });
+  const toPeer2 = (c, from) => c.sendMessage({ from_session_id: from, to_session_id: "peer2", kind: "progress", body: "again", notify: [] });
+  await assert.rejects(toPeer2(eve, "eve"), /reached its limit of 8 hops/);
+  await assert.rejects(toPeer2(kids[0], "kid0"), /(reached its limit of 8 hops|already stopped)/);
+});
+
+test("a client cannot use the ids the daemon keeps for its own notices, so the stop notice is always stored", async (t) => {
+  const s = await setup(t, { providers: [], daemonOptions: { maxChainHops: 2 } });
+  const told = [];
+  await peers(t, s.daemon, s.client, ["a", "b", "cat"], (name, msg) => {
+    if (msg.metadata?.notice === "chain_limit") told.push(name);
+  });
+  const send = (from, to, extra = {}) => s.client.sendMessage({ from_session_id: from, to_session_id: to, kind: "question", body: `${from} to ${to}`, notify: [], ...extra });
+
+  const first = await send("a", "b");
+  const chainId = first.message.metadata.chain.id;
+  for (const id of [`chainlimit:${chainId}`, "evt:x", "notice:x", "suppressed:x", "wait-summary:x", "paircap:x", "CHAINLIMIT:x"]) {
+    await assert.rejects(send("cat", "a", { msg_id: id }), /starts with a prefix the daemon keeps for its own notices/, id);
+  }
+  assert.equal(s.daemon.db.getMessage(`chainlimit:${chainId}`), null, "nothing was stored under the squatted id");
+
+  // Run the chain into its limit: the sender at the cap gets the stop text, not a 409, and the originator is told.
+  await send("b", "a");
+  await assert.rejects(send("a", "b"), /reached its limit of 2 hops and was stopped/);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(told, ["a"], "the originator was told, once");
+  assert.equal(s.daemon.db.getMessage(`chainlimit:${chainId}`).to_session_id, "a");
+
+  // Ordinary ids still work, and a collision tells the sender what to do.
+  await send("cat", "b", { msg_id: "task-0001" });
+  await assert.rejects(send("a", "b", { msg_id: "task-0001", body: "other" }), /already used by a different message; choose another msg_id/);
+});
+
+test("a daily cap per pair ends a slow loop, and both sides are told once", async (t) => {
+  const s = await setup(t, { providers: [], daemonOptions: { pairRate: { max: 100, windowMs: 60_000, hourly: 100, daily: 5 } } });
+  const notices = { x: [], y: [] };
+  await peers(t, s.daemon, s.client, ["x", "y"], (name, msg) => {
+    if (msg.metadata?.notice === "pair_cap") notices[name].push(msg.body);
+  });
+  const send = (body) => s.client.sendMessage({ from_session_id: "x", to_session_id: "y", kind: "progress", body, notify: [] });
+  for (let n = 1; n <= 5; n++) await send(`m${n}`);
+  await assert.rejects(send("m6"), /reached its limit of 5 messages a day.*both sides have been told/);
+  await assert.rejects(send("m7"), /reached its limit of 5 messages a day/);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(notices.x.length, 1, "the sender is told once");
+  assert.equal(notices.y.length, 1, "the recipient is told once");
+  assert.match(notices.x[0], /daily limit for a pair of sessions/);
+  assert.match(notices.y[0], /x has sent you 5 messages in a day/);
+  // The other direction is its own pair.
+  await assert.doesNotReject(s.client.sendMessage({ from_session_id: "y", to_session_id: "x", kind: "progress", body: "back", notify: [] }));
+});

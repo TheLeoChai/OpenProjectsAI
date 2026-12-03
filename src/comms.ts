@@ -317,7 +317,7 @@ export const AGENT_SEND_COMMS_TEXT =
   "one is resumed or reported unreachable. `reply_to` answers a message you were sent, by its msg_id (refused otherwise). `notify_on` (turn_end, done, failure) says which " +
   "of the recipient's events should be delivered back to you as messages; the default is turn_end and failure. mode, wait and the other fields below apply only to agent_id. " +
   "A chain of messages caused by replies or notices stops after 8 hops or 24 messages: the send is refused, nothing is delivered on that chain, and whoever started it is told once. " +
-  "At most 6 messages a minute and 60 an hour go from one session to one other. " +
+  "At most 6 messages a minute, 60 an hour and 200 a day go from one session to one other (sending a seventh task to one worker within a minute is refused; wait, or batch them into one message). When the daily cap is hit both sides are told once. " +
   "The send returns once the message is stored (up to a second of delivery is waited for); a slow wake continues in the daemon. msg_id is this send's idempotency key, " +
   "made for you if omitted: if a send ends 'unknown, msg_id X', send again with that id and it is stored once.";
 

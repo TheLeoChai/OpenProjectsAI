@@ -64,6 +64,8 @@ interface ReplyWaiter {
 /** Who a request or websocket is: the daemon's own admin token, or one session's credential. */
 type Caller = { admin: true } | { admin: false; session_id: string };
 const ADMIN: Caller = { admin: true };
+/** Prefixes of the msg_ids the daemon gives its own notices (receipts, event notices, chain and cap notices). */
+const RESERVED_MSG_ID = /^(notice|evt|chainlimit|suppressed|wait-summary|paircap|sys):/i;
 
 interface WsSub {
   /** The daemon token. Anything else sees only frames addressed to its own session. */
@@ -114,7 +116,7 @@ export interface SessionDaemonOptions {
   /** Messages and notices one chain may hold in all. Default 24. */
   maxChainMessages?: number;
   /** Real messages from one session to another per window, and per hour. Default 6 a minute, 60 an hour. */
-  pairRate?: { max: number; windowMs: number; hourly?: number };
+  pairRate?: { max: number; windowMs: number; hourly?: number; daily?: number };
   /**
    * Hosts or origins a session credential may point a channel URL at, besides the origins an admin
    * registered a channel for (the hub's own inbox). Default none.
@@ -313,10 +315,22 @@ export class SessionDaemon {
   private readonly callers = new WeakMap<http.IncomingMessage, Caller>();
   private readonly webhookAllow: Set<string>;
 
+  /** An admin registered this session with a channel URL: that origin is trusted for as long as the session lives. */
+  private trustChannel(sessionId: string, endpoint: Record<string, unknown> | null | undefined): void {
+    const raw = endpoint?.url;
+    if (typeof raw !== "string") return;
+    try {
+      this.db.trustOrigin(new URL(raw).origin, sessionId);
+    } catch {
+      // Not a URL: urlChannelDenied already refused it for a session credential; nothing to trust.
+    }
+  }
+
   /**
    * Whether a channel endpoint's URL may be set by this caller. The daemon POSTs to it, so a session credential
-   * (an agent) may only use an origin an admin already registered a channel for (the hub's inbox) or one the
-   * admin allowlisted; any other URL would let an agent make the daemon call a service of its choosing.
+   * (an agent) may only use an origin a live session was registered with by an admin (the hub's inbox) or one the
+   * admin allowlisted; any other URL would let an agent make the daemon call a service of its choosing. Trust ends
+   * with the session that earned it, so a port reused by another service later is not reachable this way.
    */
   private urlChannelDenied(caller: Caller, endpoint: Record<string, unknown> | null | undefined): string | null {
     const raw = endpoint?.url;
@@ -331,10 +345,7 @@ export class SessionDaemon {
     } catch {
       return "channel_endpoint.url must be an http or https URL";
     }
-    if (caller.admin) {
-      this.db.trustOrigin(origin);
-      return null;
-    }
+    if (caller.admin) return null;
     if (this.db.isTrustedOrigin(origin) || this.webhookAllow.has(origin) || this.webhookAllow.has(host)) return null;
     return `a session credential may not point a channel at ${origin}: only the hub's own inbox or an origin the daemon's webhookAllow lists`;
   }
@@ -485,6 +496,7 @@ export class SessionDaemon {
           run: async (req) => {
             const base = String(endpoint.url).replace(/\/$/, "");
             const res = await fetch(`${base}/session/${encodeURIComponent(String(endpoint.session_id))}/prompt_async`, {
+              redirect: "manual",
               method: "POST",
               headers: headers(),
               body: JSON.stringify({ parts: [{ type: "text", text: req.envelope }] }),
@@ -503,7 +515,9 @@ export class SessionDaemon {
           mechanism: "webhook",
           verified: "confirmed",
           run: async (req) => {
+            // A redirect would send the body wherever the target says: it is a failure, never followed.
             const res = await fetch(String(endpoint.url), {
+              redirect: "manual",
               method: "POST",
               headers: headers(),
               body: JSON.stringify({ ...this.db.getMessage(req.message.msg_id), envelope: req.envelope }),
@@ -631,6 +645,11 @@ export class SessionDaemon {
       });
     }
 
+    // Ids the daemon makes for its own notices cannot be chosen by a client: one that squatted such an id
+    // would stop the daemon's notice from being stored.
+    if (body.msg_id && RESERVED_MSG_ID.test(body.msg_id)) {
+      return this.sendJson(res, 400, { error: `msg_id "${body.msg_id}" starts with a prefix the daemon keeps for its own notices; choose another msg_id, or leave it out` });
+    }
     const system = body.metadata?.system === true || body.from_session_id === DAEMON_SENDER;
     if (!caller.admin) {
       if (system) return this.sendJson(res, 403, { error: "system messages are the daemon's own" });
@@ -661,9 +680,8 @@ export class SessionDaemon {
           chain_id: chain.id,
         });
       }
-      if (!engine.pairAllowed(body.from_session_id, to.id)) {
-        return this.sendJson(res, 429, { error: "too many messages from this session to that one in a short time; wait before sending more. Nothing was sent." });
-      }
+      const pairWhy = engine.pairRefusal(body.from_session_id, to.id);
+      if (pairWhy) return this.sendJson(res, 429, { error: `${pairWhy}. Nothing was sent.` });
     }
     const wanted: NotifyEvent[] = system ? [] : body.notify ?? (body.kind === "reply" ? [] : [...DEFAULT_NOTIFY]);
     const enqueued = this.db.enqueueIdempotent({
@@ -1107,6 +1125,10 @@ export class SessionDaemon {
         const { secret, ...input } = body;
         const session = this.db.registerSession(input);
         if (this.comms && secret) this.db.setSecret(session.session_id, secret);
+        if (this.comms) {
+          if (caller.admin) this.trustChannel(session.session_id, session.channel_endpoint);
+          else if (session.session_id !== caller.session_id) this.db.setCredParent(session.session_id, caller.session_id);
+        }
         this.broadcast(session.parent_session_id, { type: "session_registered", session: this.pub(session) });
         // Messages held for this name (sent with hold: true before it existed) are now this session's.
         if (this.engine) this.db.adoptPending(session);
@@ -1168,6 +1190,7 @@ export class SessionDaemon {
           const before = this.db.getSession(id)?.status;
           const updated = this.db.updateSession(id, patch);
           if (!updated) return this.sendJson(res, 404, { error: "session not found" });
+          if (this.comms && patchCaller.admin && patch.channel_endpoint) this.trustChannel(id, patch.channel_endpoint);
           this.broadcast(updated.parent_session_id, { type: "session_updated", session: this.pub(updated) });
           if (SessionDaemon.touchesLiveness(patch)) this.engine?.onLivenessChange(id);
           // An agent that parks itself waiting for a reply is waiting for input: whoever watches it is told.
