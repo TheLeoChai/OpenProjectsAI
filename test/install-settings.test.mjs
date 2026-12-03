@@ -191,6 +191,31 @@ test("--undo puts every file of the newest run back byte for byte and deletes th
   assert.deepEqual(undoLastRun({ home, apply: true }).map((r) => r.status), ["nothing_to_undo"]);
 });
 
+test("a run that fails part way still records what it wrote, and --undo restores that run, not the one before", () => {
+  const { home, profiles, main } = sandbox();
+  syncCliConfigs({ home, apply: true, compact: true, claudeProfiles: profiles });
+  const settings = path.join(main, "settings.json");
+  const changedByHand = '{\n  "env": { "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "50" }\n}\n';
+  fs.writeFileSync(settings, changedByHand);
+  // Cursor comes after the compaction section. A directory where its temp file goes passes the dry run and makes the
+  // write throw, as a renameSync EPERM does on Windows while Cursor holds the file.
+  const cursor = path.join(home, ".cursor", "mcp.json");
+  fs.mkdirSync(path.dirname(cursor), { recursive: true });
+  fs.writeFileSync(cursor, "{}\n");
+  fs.mkdirSync(`${cursor}.${process.pid}.tmp`);
+
+  assert.throws(() => syncCliConfigs({ home, apply: true, compact: true, claudeProfiles: profiles }));
+  assert.match(fs.readFileSync(settings, "utf8"), /"70"/);
+  const names = fs.readdirSync(backupManifestDir(home)).filter((n) => n.endsWith(".json")).sort();
+  assert.equal(names.length, 2);
+  const partial = JSON.parse(fs.readFileSync(path.join(backupManifestDir(home), names[1]), "utf8"));
+  assert.equal(partial.status, "partial");
+  assert.deepEqual(partial.files.map((f) => f.file), [settings]);
+
+  undoLastRun({ home, apply: true });
+  assert.equal(fs.readFileSync(settings, "utf8"), changedByHand);
+});
+
 test("the command line: --compact is a dry run without --apply, and --undo --apply restores", () => {
   const { home } = sandbox();
   const before = snapshot(home);

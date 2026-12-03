@@ -22,7 +22,7 @@ You are installing agent-hub, an MCP server, on this machine. Follow these steps
 
 3. **Ask me once.** Ask: "Apply these changes? A backup is taken of each file first." Wait for my answer. If I say no, stop and change nothing. If I agree to only part of it, rerun the dry run with only the flags I agreed to (`--claude-hooks`, `--hooks`, `--compact`; the MCP entries come with every run) and show me the new list before applying.
 
-4. **Apply.** Run the same command with `--apply` added. Each file is copied to `<file>.bak-<timestamp>` before it is written, and the run records an undo manifest under `~/.agent-hub/install-backups/`. Show me each file with its status and its backup path. If Codex reports `needs_context_window`, do not guess: tell me, and tell me to run it again with `--compact --codex-context-window <tokens>` once I know my model's window.
+4. **Apply.** Run the same command with `--apply` added. Each file is copied to `<file>.bak-<timestamp>` before it is written, and the run records an undo manifest under `~/.agent-hub/install-backups/`, even when it stops on an error part way. If it fails, show me the error and tell me that `--undo --apply` puts back the files it had already changed. Show me each file with its status and its backup path. If Codex reports `needs_context_window`, do not guess: tell me, and tell me to run it again with `--compact --codex-context-window <tokens>` once I know my model's window.
 
 5. **Check.** Run, and show me the result of:
    - `node scripts/sync-cli-configs.mjs --claude-hooks --hooks --compact` again. Every target should now read `unchanged` (or `not_installed` or `no_setting`). Anything else means a change did not take.

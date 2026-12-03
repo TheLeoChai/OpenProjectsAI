@@ -17,7 +17,7 @@ node scripts/sync-cli-configs.mjs --undo --apply                              # 
 
 Without `--apply` nothing is written. The flags are independent: `--compact` is only the compaction trigger, `--claude-hooks` only the Claude hooks, `--hooks` only the Codex and Antigravity hooks. The MCP entries and `~/.agent-hub/config.json` are part of every run.
 
-Before it writes a file, the script copies it to `<file>.bak-<timestamp>`. An applying run also writes `~/.agent-hub/install-backups/<timestamp>.json`, listing each file it wrote and its backup. `--undo --apply` restores the newest such run: each file from its backup, and a file the run created is deleted. It backs up the current file before restoring, then marks the manifest used, so the next `--undo` reaches the run before it.
+Before it writes a file, the script copies it to `<file>.bak-<timestamp>`. An applying run also writes `~/.agent-hub/install-backups/<timestamp>.json`, listing each file it wrote and its backup. The manifest is updated after every write, so a run that stops on an error (a running app holding its config file, say) exits with that error and still leaves a manifest, marked `"status": "partial"`, of the files it had already changed. `--undo --apply` restores the newest such run: each file from its backup, and a file the run created is deleted. It backs up the current file before restoring, then marks the manifest used, so the next `--undo` reaches the run before it.
 
 ## The compaction trigger at 70%
 

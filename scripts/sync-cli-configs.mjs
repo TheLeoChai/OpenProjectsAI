@@ -377,6 +377,17 @@ export function syncCliConfigs({
   // Every file this run writes, with the backup taken first, so --undo can put the run back (journal) and a dry run can
   // show what would change (lastDiff, attached to the result reported right after the write).
   const journal = [];
+  let manifest = null;
+  // Rewritten after every write, not once at the end: a later write can still throw (on Windows a running app holding
+  // its config makes renameSync fail with EPERM or EBUSY), and the files changed before it must stay undoable. Without
+  // this, --undo would pick the previous run's manifest and restore older backups over this run's changes.
+  const recordManifest = (status) => {
+    if (!manifest) {
+      fs.mkdirSync(backupManifestDir(home), { recursive: true });
+      manifest = path.join(backupManifestDir(home), `${timestamp()}.json`);
+    }
+    fs.writeFileSync(manifest, JSON.stringify({ createdAt: new Date().toISOString(), status, files: journal }, null, 2) + "\n", "utf8");
+  };
   let lastDiff = null;
   const write = (file, content) => {
     const existed = fs.existsSync(file);
@@ -386,7 +397,10 @@ export function syncCliConfigs({
       return null;
     }
     const backup = backupAndWrite(file, content, true);
-    if (!journal.some((j) => j.file === file)) journal.push({ file, backup, existed, emptyBefore: existed && !before.length });
+    if (!journal.some((j) => j.file === file)) {
+      journal.push({ file, backup, existed, emptyBefore: existed && !before.length });
+      recordManifest("partial");
+    }
     return backup;
   };
   const push = (r) => {
@@ -683,10 +697,7 @@ export function syncCliConfigs({
   }
 
   if (apply && journal.length) {
-    const dir = backupManifestDir(home);
-    fs.mkdirSync(dir, { recursive: true });
-    const manifest = path.join(dir, `${timestamp()}.json`);
-    fs.writeFileSync(manifest, JSON.stringify({ createdAt: new Date().toISOString(), files: journal }, null, 2) + "\n", "utf8");
+    recordManifest("complete");
     results.push({ target: "undo-manifest", file: manifest, status: "written", note: "node scripts/sync-cli-configs.mjs --undo --apply puts these files back" });
   }
   return results;
