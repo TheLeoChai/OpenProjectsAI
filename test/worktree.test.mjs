@@ -195,11 +195,12 @@ test("a resumed isolated agent is reattached in the same worktree", async (t) =>
 
   // A worktree directory that vanished is checked out again from its branch. The adapter was just killed, so on Windows
   // the folder can still be held for a moment and git stops with "Permission denied" after unregistering it (audit round
-  // 9 T3); the rest of the folder then goes with retries, which is all "vanished" needs.
+  // 9 T3); the rest of the folder then goes with retries, which is all "vanished" needs. shutdown() waits only 500 ms for
+  // taskkill, and under CPU load the adapter held the folder for more than 5 s, so the retries run up to about 21 s.
   try {
     git(repo, "worktree", "remove", "--force", worktree.path);
   } catch {
-    fs.rmSync(worktree.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await fs.promises.rm(worktree.path, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
   assert.ok(!fs.existsSync(worktree.path));
   const third = new AgentRegistry(hubConfig(dir));

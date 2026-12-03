@@ -163,8 +163,10 @@ const HELD = /Permission denied|Device or resource busy|being used by another pr
  * killed just before (its cwd was in the worktree), or a scanner or the indexer has a new file open. git then fails
  * with "Permission denied" after it has already deleted what it could and unregistered the worktree, so running it
  * again only says "not a working tree". What is left is the same untouched checkout git was deleting, so it is removed
- * here with bounded retries (Node retries EBUSY, EPERM and ENOTEMPTY itself, about 5.5 s in all, without blocking the
- * event loop), then pruned. Any other failure, or a folder still held after that, is thrown as before.
+ * here with bounded retries (Node retries EBUSY, EPERM and ENOTEMPTY itself with a linear backoff, about 12 s in all,
+ * without blocking the event loop), then pruned. Any other failure, or a folder still held after that, is thrown as before.
+ * Why that long: stopping an agent waits only 500 ms for taskkill (killTree), and under CPU load the killed adapter was
+ * seen holding its cwd for more than 5 s.
  */
 async function removeWorktreeDir(info: WorktreeInfo): Promise<void> {
   try {
@@ -173,7 +175,7 @@ async function removeWorktreeDir(info: WorktreeInfo): Promise<void> {
   } catch (e) {
     if (!HELD.test(stderrOf(e)) || !fs.existsSync(info.path)) throw e;
   }
-  await fs.promises.rm(info.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await fs.promises.rm(info.path, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   await git(info.repo, "worktree", "prune");
 }
 
