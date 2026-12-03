@@ -4,7 +4,6 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { cmdInvocation, cmdLine } from "../win-cmd.js";
 
 export interface RunResult {
   code: number | null;
@@ -63,23 +62,79 @@ export function resolveOnPath(name: string, pathValue = process.env.PATH ?? ""):
   return null;
 }
 
+export type ShimResolution = { command: string; prefixArgs: string[] } | { refused: string };
+
+const isFile = (p: string) => {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * A `.cmd` or `.bat` file is never run through cmd.exe here. cmd.exe reads the arguments again after they were quoted:
+ * `&`, `|`, `<`, `>`, `^`, `%VAR%`, `!` and a `"` that closes its own quote all become live, so a prompt or an id could
+ * run commands (PR #34 review: `a&echo>%TEMP%\pwned&b` created a file). No quoting rule makes that safe, so the
+ * shim is resolved to what it launches instead.
+ *
+ * npm installs every Node CLI (codex among them) as a `.cmd` whose last line runs `node` on a script beside it:
+ * `"%_prog%" "%dp0%\node_modules\@openai\codex\bin\codex.js" %*`. This reads the script's path out of that line, checks
+ * that it is a plain path to a file that exists, and returns node plus that script, to be started directly with the
+ * arguments as an argv array. A file that is not that shape is refused with a clear error: there is no fallback to cmd.exe.
+ */
+export function resolveShim(file: string): ShimResolution {
+  const refuse = (why: string): ShimResolution => ({
+    refused:
+      `${file} is a .cmd or .bat file. The hub does not run those through cmd.exe, because cmd.exe re-reads &, |, %VAR% and quotes in the arguments ` +
+      `and a prompt could run commands. ${why} Run the real program instead (for an npm CLI, its node script or native binary).`,
+  });
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return refuse("It could not be read.");
+  }
+  const lines = text.split(/\r?\n/);
+  const last = [...lines].reverse().find((l) => l.includes("%*"));
+  if (!last) return refuse("It is not an npm shim (no line forwards its arguments).");
+  const tokens = [...last.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  const token = tokens.find((t) => /\.(c|m)?js$/i.test(t) && /^%~?dp0%?[\\/]/i.test(t));
+  if (!token) return refuse("It does not launch a node script next to itself, so it cannot be resolved to a program.");
+  const rel = token.replace(/^%~?dp0%?[\\/]+/i, "");
+  // Anything but a plain relative path (another variable, a shell metacharacter) means this is not the npm form.
+  if (/[%^&|<>!"]/.test(rel) || path.isAbsolute(rel)) return refuse("The script path in it is not a plain path.");
+  const dir = path.dirname(file);
+  const script = path.resolve(dir, rel);
+  if (!isFile(script)) return refuse(`The script it launches, ${script}, does not exist.`);
+  const beside = path.join(dir, "node.exe");
+  const node = isFile(beside) ? beside : resolveOnPath("node") ?? process.execPath;
+  return { command: node, prefixArgs: [script] };
+}
+
 /**
  * Run a CLI with its arguments as an argv array: no shell string, so a prompt cannot become a command.
- * A `.cmd` shim on Windows goes through cmd.exe with the quoting `win-cmd.ts` proves correct.
+ * A `.cmd` shim on Windows is resolved to the node script it launches (see resolveShim) and never goes through cmd.exe.
  * stdin is closed so a CLI that wants to prompt fails instead of hanging.
  */
 export const runCli: CliRunner = (command, args, opts = {}) =>
   new Promise((resolve) => {
     const file = resolveOnPath(command);
     if (!file) return resolve({ code: null, stdout: "", stderr: `${command} was not found on PATH`, timedOut: false, notFound: true });
-    const shim = WINDOWS && /\.(cmd|bat)$/i.test(file);
-    const inv = shim ? cmdInvocation(cmdLine(file, args)) : null;
-    const child = spawn(inv ? inv.command : file, inv ? inv.args : args, {
+    let program = file;
+    let argv = args;
+    if (WINDOWS && /\.(cmd|bat)$/i.test(file)) {
+      const shim = resolveShim(file);
+      if ("refused" in shim) return resolve({ code: 126, stdout: "", stderr: shim.refused, timedOut: false, notFound: false });
+      program = shim.command;
+      argv = [...shim.prefixArgs, ...args];
+    }
+    // No shell: the arguments are an argv array, quoted by Node for the Windows C runtime, which reads them back exactly.
+    const child = spawn(program, argv, {
       cwd: opts.cwd,
       env: childEnv(opts),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
-      ...(inv ? inv.options : {}),
     });
     let stdout = "";
     let stderr = "";
@@ -136,12 +191,22 @@ export const runInPty: CliRunner = async (command, args, opts = {}) => {
   if (WINDOWS) {
     const shell = resolveOnPath("pwsh") ? "pwsh" : resolveOnPath("powershell") ? "powershell" : null;
     if (!shell) return { code: null, stdout: "", stderr: "no PowerShell found for the pseudo-terminal helper", timedOut: false, notFound: true };
+    // The helper starts the program itself, never through a shell: a .cmd shim is resolved to node plus its script first.
+    let program = command;
+    let programArgs = args;
+    const found = resolveOnPath(command);
+    if (found && /\.(cmd|bat)$/i.test(found)) {
+      const shim = resolveShim(found);
+      if ("refused" in shim) return { code: 126, stdout: "", stderr: shim.refused, timedOut: false, notFound: false };
+      program = shim.command;
+      programArgs = [...shim.prefixArgs, ...args];
+    }
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-pty-"));
     const tag = randomBytes(4).toString("hex");
     const argvFile = path.join(dir, `argv-${tag}.json`);
     const outFile = path.join(dir, `out-${tag}.txt`);
     try {
-      fs.writeFileSync(argvFile, JSON.stringify([command, ...args]));
+      fs.writeFileSync(argvFile, JSON.stringify([program, ...programArgs]));
       const psArgs = ["-NoProfile", "-File", CONPTY_SCRIPT, "-OutFile", outFile, "-ArgvFile", argvFile, "-TimeoutSec", String(Math.ceil(timeoutMs / 1000))];
       if (opts.stopOnMatch) psArgs.push("-StopOnMatch", opts.stopOnMatch);
       if (opts.idleSec) psArgs.push("-IdleSec", String(opts.idleSec));

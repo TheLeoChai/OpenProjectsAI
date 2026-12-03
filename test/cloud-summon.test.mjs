@@ -453,16 +453,3 @@ test("runInPty gives a program a real terminal even though this test's own stdou
   assert.equal(gone.notFound, true);
   assert.equal(stripTerminal("\x1b[31mred\x1b[0m\x1b[3Cgap\r"), "red gap\n");
 });
-
-test("the pseudo terminal helper runs a .cmd shim (how npm installs codex) through cmd.exe and still gives it a terminal (Windows)", { skip: process.platform !== "win32" && "Windows only" }, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shim-"));
-  try {
-    const shim = path.join(dir, "fake-codex.cmd");
-    fs.writeFileSync(shim, `@echo off\r\necho SHIM-OK args=%*\r\n`);
-    const r = await runInPty(shim, ["cloud", "--flag"], { timeoutMs: 40_000, stopOnMatch: "SHIM-OK" });
-    assert.equal(r.code, 0, r.stderr + r.stdout);
-    assert.match(r.stdout, /SHIM-OK args=cloud --flag/);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
-});

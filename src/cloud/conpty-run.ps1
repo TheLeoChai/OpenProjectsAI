@@ -154,11 +154,12 @@ $prog = Get-Command $Cmd[0] -CommandType Application -ErrorAction SilentlyContin
 if (-not $prog) { [Console]::Error.WriteLine("program not found: $($Cmd[0])"); exit 127 }
 $line = (@($prog.Source) + $Cmd[1..($Cmd.Count - 1)] | ForEach-Object { Quote $_ }) -join ' '
 if ($Cmd.Count -eq 1) { $line = Quote $prog.Source }
-# A .cmd or .bat shim (npm installs codex that way) cannot be started directly: it goes through cmd.exe, which keeps the
-# pseudo console, so the terminal the program sees is still real.
+# Never through cmd.exe: cmd.exe re-reads & | < > ^ %VAR% ! and quotes in the arguments, so a prompt could run commands. The
+# caller (runInPty in exec.ts) has already turned an npm .cmd shim into node plus its script. A .cmd or .bat that still
+# arrives here is refused.
 $exe = $prog.Source
 if ($exe -match '\.(cmd|bat)$') {
-  $exe = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
-  $line = '"' + $exe + '" /d /s /c "' + $line + '"'
+  [Console]::Error.WriteLine("refusing to run $exe through cmd.exe: resolve it to its real program first")
+  exit 126
 }
 exit ([ConPtyRun]::Run($exe, $line, $OutFile, $TimeoutSec, $StopOnMatch, $Send, $SendAfterSec, $IdleSec))
