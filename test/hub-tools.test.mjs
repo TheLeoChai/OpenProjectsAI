@@ -809,6 +809,26 @@ test("a chain's message budget bounds a broad loop however many branches it has"
   assert.deepEqual(told, ["p1"], "the originator is told once");
 });
 
+test("one event with more watchers than the chain budget reaches every watcher, and each watcher's chain is still capped on its own", async (t) => {
+  const s = await setup(t, { providers: [] });
+  const watchers = Array.from({ length: 30 }, (_, i) => `w${i}`);
+  await peers(t, s.daemon, s.client, ["src", ...watchers]);
+  const db = s.daemon.db;
+  for (const w of watchers) db.upsertSubscription({ subscriber_session_id: w, session_id: "src", events: ["failed", "turn_end"], ttl_ms: 3_600_000 });
+  const src = db.getSession("src");
+  // A failure is never dropped, and a fan-out wider than the 24-message budget is not cut at the 24th watcher.
+  assert.equal(s.daemon.engine.fanout(src, "failed", "src failed", "e1"), 30);
+  assert.equal(s.daemon.engine.fanout(src, "turn_end", "src turn ended", "e2"), 30);
+  assert.equal(db.db.prepare("SELECT count(*) n FROM chains_stopped").get().n, 0, "no chain was stopped by its own siblings");
+  const chains = db.db.prepare("SELECT chain_id, count(*) n FROM messages WHERE from_session_id = ? GROUP BY chain_id").all("agent-hub");
+  assert.equal(chains.length, 60, "each notice of each event is its own chain, so one watcher's replies do not spend another's budget");
+  // The cap on a loop is per chain: a watcher whose chain has reached the hop limit is refused, the others are not.
+  const w0 = db.db.prepare("SELECT chain_id FROM messages WHERE to_session_id = 'w0' AND from_session_id = 'agent-hub'").get().chain_id;
+  assert.equal(db.chainMessageCount(w0) <= 2, true);
+  assert.equal(s.daemon.engine.chainRefusal({ id: w0, hops: s.daemon.engine.maxHops, origin: "src" }) !== null, true, "the hop limit still stops a chain");
+  assert.equal(s.daemon.engine.chainRefusal({ id: db.db.prepare("SELECT chain_id FROM messages WHERE to_session_id = 'w1' AND from_session_id = 'agent-hub'").get().chain_id, hops: 1, origin: "src" }), null, "another watcher's chain is unaffected");
+});
+
 test("a fan-out of 20 sends from one orchestrator is not blocked by its own delivery receipts", async (t) => {
   const s = await setup(t, { providers: [] });
   const targets = Array.from({ length: 20 }, (_, i) => `w${i}`);

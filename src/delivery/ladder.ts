@@ -588,14 +588,18 @@ export class DeliveryEngine {
     let n = 0;
     const rate = this.opts.noticeRate ?? { max: 10, windowMs: 60_000 };
     const watched = this.opts.db.getChain(session.session_id);
-    // One event is one chain for all its subscribers, so a turn nobody's message caused cannot start a chain
-    // (and a budget) per watcher. Its originator is the session whose turn it was.
-    const fresh: Chain = { id: randomUUID(), hops: 0, origin: session.session_id };
+    // A turn nobody's message caused starts a chain per subscriber, not one for the whole fan-out: every watcher of one
+    // event is a sibling at hop 0, and sharing one chain made the budget count the siblings, so with more than
+    // maxMessages watchers the rest were refused (failed and completed notices among them), and the replies the first
+    // ones sent were refused too. What a watcher does with its notice (its replies, and anything they cause) is capped by
+    // its own chain's hop and message limits, so a loop is still stopped; the originator is the session whose turn it was.
     for (const sub of this.opts.db.activeSubscriptions(session.session_id, event)) {
       // The turn was caused by this subscriber's own notice: telling it back is the echo.
       if (opts.exclude?.has(sub.subscriber_session_id)) continue;
       // A notice caused by a turn that was itself caused by a message or notice is one hop deeper.
-      const chain: Chain = watched ? { id: watched.id, hops: watched.hops + 1, origin: watched.origin } : fresh;
+      const chain: Chain = watched
+        ? { id: watched.id, hops: watched.hops + 1, origin: watched.origin }
+        : { id: randomUUID(), hops: 0, origin: session.session_id };
       if (this.chainRefusal(chain)) continue;
       // Safety net behind the turn-cause rule: however a loop forms, one subscription can only
       // echo so many turn ends a minute. It limits turn_end only; waiting_input, failed and completed
