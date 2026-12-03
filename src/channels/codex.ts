@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
+import { killTree, treeSpawnOptions } from "../process-tree.js";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels } from "../wake.js";
 
@@ -14,16 +15,20 @@ import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, Listing
  *
  * - `codex queue --thread <id> --message <text>` against an idle, loaded thread DOES start a turn. It
  *   is not immediate (the app-server picks the queue up on its own timer, measured ~9 s), and it
- *   reports success whether or not any app-server holds the thread. It has no `--resume` flag in
+ *   exits 0 whether or not any app-server holds the thread (a message queued for a thread nobody
+ *   holds is never run: no turn, no `thread/queue/changed`, verified). It has no `--resume` flag in
  *   this version, so a thread that is not loaded is resumed with `exec resume`, never with `queue`.
  * - the app-server's `turn/start` on an idle loaded thread starts the turn at once, and `turn/steer`
  *   (with the active turn id) puts the text into the running turn: it reaches the model as the next
  *   request of that same turn.
  *
- * So: wake = `turn/start` when this thread's app-server is known, else `codex queue`; deliver
- * (running) = `turn/steer`, else `codex queue` (it runs behind the turn); resume (stopped) =
- * `codex exec resume <id> -` with the envelope on stdin. The Stop hook (hooks/codex/hook.mjs) is the
- * inbox drain for everything the live channels cannot carry.
+ * So: wake = `turn/start` on a thread the app-server shows idle and loaded; deliver (running) =
+ * `turn/steer`, else `codex queue` behind the turn, used only for a thread shown loaded and believed
+ * only once the app-server has taken the message up; resume (stopped, or not loaded) =
+ * `codex exec resume <id> -` with the envelope on stdin, under the ladder's claim. Nothing is sent to
+ * a thread that cannot be shown loaded, and a failed or unknown turn/start is never retried through
+ * `codex queue`. The Stop hook (hooks/codex/hook.mjs) is the inbox drain for everything the live
+ * channels cannot carry.
  */
 
 export interface CodexLaunch {
@@ -64,6 +69,8 @@ export interface CodexChannelOptions {
   resumeStartTimeoutMs?: number;
   /** How long one app-server request may take. */
   requestTimeoutMs?: number;
+  /** How long a `codex queue` has to be taken up by the app-server before it is reported ambiguous. Default 15 s. */
+  queueConfirmMs?: number;
   /** Called with the pid of a resumed `codex exec`, so a caller can own the process (tests stop it). */
   onResumeSpawn?: (pid: number, session: SessionRecord) => void;
 }
@@ -88,32 +95,51 @@ function threadIdOf(s: SessionRecord): string {
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
 
+/** The app-server answered with a JSON-RPC error: the request was refused, nothing happened. */
+export class AppServerRpcError extends Error {}
+
+/**
+ * The connection ended or the answer never came after the request was sent. The request may have
+ * been carried out, so a caller must not retry it by another route.
+ */
+export class AppServerLost extends Error {}
+
+export interface AppServerNotification {
+  method: string;
+  params?: { threadId?: string } & Record<string, unknown>;
+}
+
 /** A minimal JSON-RPC client for `codex app-server --listen ws://...`. One connection per use. */
 export class CodexAppServer {
   private id = 0;
   private readonly pending = new Map<number, Pending>();
+  private readonly listeners = new Set<(n: AppServerNotification) => void>();
 
   private constructor(
     private readonly ws: WebSocket,
     private readonly timeoutMs: number,
   ) {
     ws.on("message", (data) => {
-      let msg: { id?: number; result?: unknown; error?: { message?: string }; method?: string };
+      let msg: { id?: number; result?: unknown; error?: { message?: string }; method?: string; params?: AppServerNotification["params"] };
       try {
         msg = JSON.parse(String(data));
       } catch {
         return;
       }
-      if (msg.id === undefined || msg.method) return; // a notification or a server request: not ours
+      if (msg.method && msg.id === undefined) {
+        for (const l of this.listeners) l({ method: msg.method, params: msg.params });
+        return;
+      }
+      if (msg.id === undefined || msg.method) return; // a server request: not ours
       const p = this.pending.get(msg.id);
       if (!p) return;
       this.pending.delete(msg.id);
       clearTimeout(p.timer);
-      if (msg.error) p.reject(new Error(msg.error.message ?? "app-server error"));
+      if (msg.error) p.reject(new AppServerRpcError(msg.error.message ?? "app-server error"));
       else p.resolve(msg.result);
     });
-    ws.on("close", () => this.failAll(new Error("app-server connection closed")));
-    ws.on("error", (e) => this.failAll(e));
+    ws.on("close", () => this.failAll(new AppServerLost("app-server connection closed")));
+    ws.on("error", (e) => this.failAll(new AppServerLost(e.message)));
   }
 
   static async connect(url: string, token?: string, timeoutMs = 10_000): Promise<CodexAppServer> {
@@ -133,12 +159,23 @@ export class CodexAppServer {
       });
     });
     const client = new CodexAppServer(ws, timeoutMs);
-    await client.request("initialize", {
-      clientInfo: { name: "mcp-agent-hub", version: "1" },
-      capabilities: { experimentalApi: true },
-    });
+    try {
+      await client.request("initialize", {
+        clientInfo: { name: "mcp-agent-hub", version: "1" },
+        capabilities: { experimentalApi: true },
+      });
+    } catch (e) {
+      client.close();
+      throw e;
+    }
     ws.send(JSON.stringify({ method: "initialized" }));
     return client;
+  }
+
+  /** Be told of every notification on this connection until the returned function is called. */
+  onNotification(fn: (n: AppServerNotification) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
   }
 
   request<T = Record<string, unknown>>(method: string, params: Record<string, unknown>): Promise<T> {
@@ -146,7 +183,7 @@ export class CodexAppServer {
       const id = ++this.id;
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`${method} timed out`));
+        reject(new AppServerLost(`${method} timed out`));
       }, this.timeoutMs);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.ws.send(JSON.stringify({ id, method, params }));
@@ -174,6 +211,18 @@ async function withAppServer<T>(url: string, opts: CodexChannelOptions, fn: (c: 
   } finally {
     client.close();
   }
+}
+
+/**
+ * Turn what went wrong with a request into a channel outcome. A refusal (the app-server answered
+ * with an error) or a failure before anything was sent changes nothing, so it is not ambiguous. A
+ * timeout or a close after the request went out may have been carried out: ambiguous, and the
+ * caller must not try another route for the same message.
+ */
+function failed(what: string, e: unknown, sent: boolean): ChannelOutcome {
+  const m = e instanceof Error ? e.message : String(e);
+  if (e instanceof AppServerLost && sent) return { ok: false, ambiguous: true, detail: `${what} outcome unknown: ${m}` };
+  return { ok: false, detail: `${what} failed: ${m}` };
 }
 
 export interface CodexThreadState {
@@ -237,24 +286,86 @@ function runCodex(opts: CodexChannelOptions, args: string[], timeoutMs: number, 
   });
 }
 
-/** `codex queue`: the message runs when the thread is idle, or behind the turn that is running. */
-export async function codexQueue(opts: CodexChannelOptions, threadId: string, text: string): Promise<ChannelOutcome> {
-  const r = await runCodex(opts, ["queue", "--thread", threadId, "--message", text], 30_000);
-  if (r.code === 0) return { ok: true, detail: r.stdout.trim().slice(0, 160), mode: "queue" };
-  return { ok: false, detail: `codex queue exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`, ambiguous: r.timedOut };
-}
-/**
- * `codex exec [resume <id>] -`, prompt on stdin, left running after it has shown a turn starting.
- * Reports the pid and thread id of the process it started, so the engine can write them back (a
- * resumed thread whose row still carries the old, dead pid would be resumed a second time).
- * Ambiguous when it neither failed nor showed a turn in time: it may have started.
- */
 /** Let a started process outlive the call that started it without keeping this process alive for it. */
 export function detach(child: ChildProcess): void {
   child.unref();
   for (const s of [child.stdin, child.stdout, child.stderr]) (s as unknown as { unref?: () => void } | null)?.unref?.();
 }
 
+/**
+ * `codex queue` for a thread that an app-server holds. The CLI exits 0 whether or not anything
+ * holds the thread (a message queued for a thread nobody holds is never run), so it is used only
+ * when `readThreadState` says the thread is loaded, and it is not believed until the app-server
+ * shows the message taken up: a new turn appears on the thread (a queued message runs as its own
+ * turn). A connection of ours is not subscribed to the thread and so receives no notifications for
+ * it, so the turn list is read instead, a few times a second for at most `queueConfirmMs` (15 s).
+ * Without a new turn in that time it is ambiguous: a turn still running may take the message later.
+ */
+export async function codexQueue(opts: CodexChannelOptions, session: SessionRecord, text: string): Promise<ChannelOutcome> {
+  const url = appServerUrlOf(opts, session);
+  const threadId = threadIdOf(session);
+  if (!url) {
+    return { ok: false, detail: "no app-server address for this thread, so it cannot be shown to be loaded; codex queue would be lost if nothing holds it" };
+  }
+  let client: CodexAppServer;
+  try {
+    const token = opts.appServerTokenEnv ? process.env[opts.appServerTokenEnv] : undefined;
+    client = await CodexAppServer.connect(url, token, opts.requestTimeoutMs ?? 10_000);
+  } catch (e) {
+    return failed("connecting to the app-server", e, false);
+  }
+  try {
+    let state: CodexThreadState;
+    try {
+      state = await readThreadState(client, threadId);
+    } catch (e) {
+      return failed("reading the thread state", e, false);
+    }
+    if (state.status === "notLoaded") {
+      return { ok: false, detail: "the thread is not loaded by its app-server, so codex queue would be lost; a stopped thread is resumed with exec resume" };
+    }
+    const latestTurn = async () => (await client.request<{ data?: { id: string }[] }>("thread/turns/list", { threadId, limit: 1 })).data?.[0]?.id;
+    let baseline: string | undefined;
+    try {
+      baseline = await latestTurn();
+    } catch (e) {
+      return failed("reading the thread's turns", e, false);
+    }
+    const r = await runCodex(opts, ["queue", "--thread", threadId, "--message", text], 30_000);
+    if (r.code !== 0) {
+      return { ok: false, detail: `codex queue exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`, ambiguous: r.timedOut };
+    }
+    const wait = opts.queueConfirmMs ?? 15_000;
+    const deadline = Date.now() + wait;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        const now = await latestTurn();
+        if (now !== undefined && now !== baseline) {
+          return { ok: true, mode: "queue", detail: `codex queue; a new turn started on the thread (${r.stdout.trim().slice(0, 120)})` };
+        }
+      } catch {
+        // Keep looking until the deadline: a lost connection here does not undo the queue.
+      }
+    }
+    return {
+      ok: false,
+      ambiguous: true,
+      detail: `codex queue accepted the message but no new turn started within ${wait} ms; it may still run`,
+    };
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * `codex exec [resume <id>] -`, prompt on stdin, left running after it has shown a turn starting.
+ * Reports the pid and thread id of the process it started, so the engine can write them back (a
+ * resumed thread whose row still carries the old, dead pid would be resumed a second time).
+ * Ambiguous when it neither failed nor showed a turn in time: it may have started. The process is
+ * killed then (and when it started a different thread), so nothing is left running that nothing
+ * tracks; the transcript keeps whatever it had done.
+ */
 function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: string, resumeId?: string): Promise<ChannelOutcome> {
   const launch = opts.launch ?? resolveCodexLaunch();
   const args = resumeId
@@ -268,6 +379,7 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
       cwd: session.cwd && fs.existsSync(session.cwd) ? session.cwd : undefined,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      ...treeSpawnOptions,
     });
     let settled = false;
     let buf = "";
@@ -278,9 +390,11 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
       settled = true;
       clearTimeout(timer);
       if (o.ok) detach(child);
+      // An outcome that is not a success must not leave the process running unowned.
+      else void killTree(child, 500);
       resolve(o);
     };
-    const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} showed no turn within ${waitMs} ms (pid ${child.pid})` }), waitMs);
+    const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} showed no turn within ${waitMs} ms; killed pid ${child.pid}` }), waitMs);
     child.stdout.on("data", (d) => {
       buf += d;
       let nl: number;
@@ -316,7 +430,7 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
     });
     child.stderr.on("data", (d) => (stderr += d));
     child.on("error", (e) => done({ ok: false, detail: `could not start codex: ${e.message}` }));
-    child.on("close", (code) => done({ ok: false, detail: `${what} exited ${code} before a turn started: ${stderr.trim().slice(0, 200)}` }));
+    child.on("close", (code) => done({ ok: false, detail: `${what} exited ${code} before a turn started: ${stderr.trim().slice(-300)}` }));
     child.stdin.on("error", () => undefined);
     child.stdin.end(prompt);
     if (child.pid) opts.onResumeSpawn?.(child.pid, session);
@@ -358,58 +472,93 @@ export function checkCodexNotify(opts: CodexChannelOptions): ChannelOutcome {
 
 export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderChannels {
   const text = (req: ChannelRequest) => req.envelope;
-  const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+  /**
+   * Connect, read the thread, and run `fn` only when the thread is in one of the `wanted` states.
+   * Anything else is a plain refusal with the reason: nothing was sent, so nothing is ambiguous and
+   * no other route is tried from here (an unloaded thread is the ladder's `resume`, under its claim).
+   */
+  async function onThread(
+    what: string,
+    session: SessionRecord,
+    wanted: ListingStatus[],
+    fn: (c: CodexAppServer, state: CodexThreadState, threadId: string) => Promise<ChannelOutcome>,
+  ): Promise<ChannelOutcome> {
+    const url = appServerUrlOf(opts, session);
+    if (!url) return { ok: false, detail: `no app-server address for this thread, so ${what} cannot tell whether it is loaded; nothing was sent` };
+    const threadId = threadIdOf(session);
+    let client: CodexAppServer;
+    try {
+      const token = opts.appServerTokenEnv ? process.env[opts.appServerTokenEnv] : undefined;
+      client = await CodexAppServer.connect(url, token, opts.requestTimeoutMs ?? 10_000);
+    } catch (e) {
+      return failed("connecting to the app-server", e, false);
+    }
+    try {
+      let state: CodexThreadState;
+      try {
+        state = await readThreadState(client, threadId);
+      } catch (e) {
+        return failed("reading the thread state", e, false);
+      }
+      if (!wanted.includes(state.status)) {
+        return {
+          ok: false,
+          detail:
+            state.status === "notLoaded"
+              ? `the thread is not loaded by its app-server; ${what} does not apply, and a stopped thread is resumed with exec resume`
+              : `the thread is ${state.status}, not ${wanted.join(" or ")}; ${what} does not apply`,
+        };
+      }
+      return await fn(client, state, threadId);
+    } finally {
+      client.close();
+    }
+  }
+
+  // An idle, loaded thread: turn/start starts the turn at once. A refusal (thread not found) is a
+  // refusal; a timeout or close after the request went out is ambiguous. Neither falls back to
+  // `codex queue`, which would report success for a thread nobody holds or start a second turn.
   const wake: ChannelOp = {
     supported: true,
-    mechanism: "app-server turn/start, else codex queue",
+    mechanism: "app-server turn/start",
     verified: "confirmed",
-    run: async (req) => {
-      const threadId = threadIdOf(req.session);
-      const url = appServerUrlOf(opts, req.session);
-      if (url) {
+    run: (req) =>
+      onThread("turn/start", req.session, ["idle"], async (c, _state, threadId) => {
         try {
-          await withAppServer(url, opts, (c) => c.request("turn/start", { threadId, input: [{ type: "text", text: text(req) }] }));
+          await c.request("turn/start", { threadId, input: [{ type: "text", text: text(req) }] });
           return { ok: true, detail: "turn/start on the thread's app-server", mode: "queue" };
         } catch (e) {
-          // The queue is slower (its app-server picks it up on a timer) but needs no connection of ours.
-          const q = await codexQueue(opts, threadId, text(req));
-          return q.ok ? { ...q, detail: `turn/start failed (${msg(e)}); ${q.detail}` } : q;
+          return failed("turn/start", e, true);
         }
-      }
-      return codexQueue(opts, threadId, text(req));
-    },
+      }),
   };
 
-  // Splice into the running turn. Without an app-server to ask, the engine falls back to `deliver`.
+  // Splice into the running turn. A steer that was refused falls back to `deliver`; one whose
+  // outcome is unknown does not (the ladder keeps it from being queued as well).
   const steer: ChannelOp = {
     supported: true,
     mechanism: "app-server turn/steer",
     verified: "confirmed",
-    run: async (req) => {
-      const threadId = threadIdOf(req.session);
-      const url = appServerUrlOf(opts, req.session);
-      if (!url) return { ok: false, detail: "no app-server is known for this thread, so there is nothing to steer through" };
-      try {
-        const skipped = await withAppServer(url, opts, async (c) => {
-          const state = await readThreadState(c, threadId);
-          if (state.status !== "busy" || !state.activeTurnId) return `thread is ${state.status}, no turn to steer`;
+    run: (req) =>
+      onThread("turn/steer", req.session, ["busy"], async (c, state, threadId) => {
+        if (!state.activeTurnId) return { ok: false, detail: "no turn in progress to steer" };
+        try {
           await c.request("turn/steer", { threadId, expectedTurnId: state.activeTurnId, input: [{ type: "text", text: text(req) }] });
-          return null;
-        });
-        return skipped === null ? { ok: true, detail: "turn/steer into the running turn", mode: "steer" } : { ok: false, detail: skipped };
-      } catch (e) {
-        return { ok: false, detail: `turn/steer failed: ${msg(e)}` };
-      }
-    },
+          return { ok: true, detail: "turn/steer into the running turn", mode: "steer" };
+        } catch (e) {
+          return failed("turn/steer", e, true);
+        }
+      }),
   };
 
-  // Queue behind the running turn (confirmed: it runs when the turn ends).
+  // Queue behind the running turn: only for a thread shown to be loaded, and believed only once the
+  // app-server has taken the message up (see codexQueue).
   const deliver: ChannelOp = {
     supported: true,
-    mechanism: "codex queue",
+    mechanism: "codex queue (thread shown loaded; confirmed by the app-server)",
     verified: "confirmed",
-    run: (req) => codexQueue(opts, threadIdOf(req.session), text(req)),
+    run: (req) => codexQueue(opts, req.session, text(req)),
   };
 
   const resume: ChannelOp = {
@@ -443,7 +592,7 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): ProviderCha
         });
         return { ok: true, detail: note ?? "turn/interrupt sent" };
       } catch (e) {
-        return { ok: false, detail: `turn/interrupt failed: ${msg(e)}` };
+        return failed("turn/interrupt", e, true);
       }
     },
   };

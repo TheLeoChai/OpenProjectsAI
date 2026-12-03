@@ -11,17 +11,18 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
-import { killTree } from "./fixtures/codex-sandbox.mjs";
+import { exitGuard, killTree, waitGone } from "./fixtures/codex-sandbox.mjs";
 import { agySignedIn, checkAgyNotify, createAntigravityChannels, resolveAgyLaunch } from "../dist/channels/antigravity.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeAgy = path.join(here, "fixtures", "fake-agy.mjs");
 const stopHook = path.join(here, "..", "hooks", "antigravity", "stop.mjs");
 const TOKEN = "agy-channel-test-token-1234567890";
+exitGuard(after);
 
 /** Remove a temp dir once the processes that had it as their working directory are gone (Windows refuses until then). */
 async function removeDir(dir) {
@@ -138,6 +139,27 @@ test("start runs `agy -p` without a conversation", async (t) => {
   assert.equal(out.session.provider_session_id, undefined, "the conversation id of a fresh start is only known to the hook");
 });
 
+test("a resume where agy produces no output is ambiguous and its process is killed, not orphaned", async (t) => {
+  const sb = sandbox(t, true);
+  const pids = [];
+  const ch = createAntigravityChannels({ ...sb.opts, env: { ...sb.opts.env, FAKE_AGY_MODE: "hang" }, resumeStartTimeoutMs: 600, onResumeSpawn: (pid) => pids.push(pid) });
+  const r = await ch.ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(r.ok, false);
+  assert.equal(r.ambiguous, true);
+  assert.match(r.detail, /killed pid/);
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const end = Date.now() + 10_000;
+  while (alive(pids[0]) && Date.now() < end) await new Promise((x) => setTimeout(x, 100));
+  assert.equal(alive(pids[0]), false, "the hung agy was killed");
+});
+
 test("checkAgyNotify reads the sandbox home's hooks.json, never the real one", (t) => {
   const sb = sandbox(t, true);
   assert.equal(checkAgyNotify(sb.opts).ok, false);
@@ -170,13 +192,31 @@ test("a conversation open in the TUI waits in the inbox; the Stop hook delivers 
   const decision = JSON.parse(stop.out);
   assert.equal(decision.decision, "continue");
   assert.match(decision.reason, /hello agy/);
+  // The decision key is not verified on a signed-in agy, so the hook does not ack: a message agy ignored
+  // stays leased to the hook and is delivered again, never marked acked and lost.
   const m = (await client.getInbox(`agy:${conv}`, false)).messages.find((x) => x.msg_id === sent.message.msg_id);
-  assert.equal(m.delivery_status, "acked");
+  assert.notEqual(m.delivery_status, "acked", "no ack until the continue decision is verified");
 
-  // The continued turn's Stop (continuationActive) drains nothing.
-  await client.sendMessage({ from_session_id: "peer", to_session_id: `agy:${conv}`, kind: "question", body: "again" });
-  const guarded = await runScript(stopHook, ["Stop"], JSON.stringify({ conversationId: conv, continuationActive: true }), env);
+  // The message handed over stays leased to the hook until it is acked, so a newer one for the same
+  // conversation does not pass it: the next drain returns nothing.
+  await client.sendMessage({ from_session_id: "peer", to_session_id: `agy:${conv}`, kind: "question", body: "behind the leased one" });
+  const blocked = await runScript(stopHook, ["Stop"], JSON.stringify({ conversationId: conv, continuationActive: false }), env);
+  assert.equal(blocked.out, "");
+
+  // With the key verified (a person sets AGENT_HUB_AGY_STOP_VERIFIED=1 after the live test) it acks.
+  const vconv = "conv-verified";
+  await runScript(stopHook, ["SessionStart"], JSON.stringify({ conversationId: vconv, cwd: sb.dir }), env);
+  await client.sendMessage({ from_session_id: "peer", to_session_id: `agy:${vconv}`, kind: "question", body: "verified path" });
+  const verified = await runScript(stopHook, ["Stop"], JSON.stringify({ conversationId: vconv, continuationActive: false }), { ...env, AGENT_HUB_AGY_STOP_VERIFIED: "1" });
+  assert.match(JSON.parse(verified.out).reason, /verified path/);
+  const acked = (await client.getInbox(`agy:${vconv}`, false)).messages.find((x) => /verified path/.test(x.body));
+  assert.equal(acked.delivery_status, "acked");
+
+  // The continued turn's Stop (continuationActive) drains nothing, so it cannot loop.
+  const sentAgain = await client.sendMessage({ from_session_id: "peer", to_session_id: `agy:${vconv}`, kind: "question", body: "again" });
+  const guarded = await runScript(stopHook, ["Stop"], JSON.stringify({ conversationId: vconv, continuationActive: true }), env);
   assert.equal(guarded.out, "");
+  assert.equal((await client.getInbox(`agy:${vconv}`, false)).messages.find((x) => x.msg_id === sentAgain.message.msg_id).delivery_status, "queued");
 
   // A stopped, unattended conversation is resumed by id.
   await reg(client, "agy:conv-2", { cli_type: "antigravity", provider: "antigravity", provider_session_id: "conv-2", status: "stopped", cwd: sb.dir, human_attended: false });
@@ -209,7 +249,11 @@ test("real agy: `agy acp` initialize advertises load/resume/close and NO steerin
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-home-"));
   t.after(() => removeDir(home));
   const child = spawn(REAL_AGY.command, ["acp"], { env: { ...process.env, USERPROFILE: home, HOME: home }, cwd: home, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-  t.after(() => killTree(child.pid));
+  child.unref(); // never let the real agy keep the test process alive
+  t.after(async () => {
+    killTree(child.pid);
+    await waitGone(child.pid);
+  });
   let buf = "";
   child.stdout.on("data", (d) => (buf += d));
   child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "agent-hub-test", version: "0" } } }) + "\n");

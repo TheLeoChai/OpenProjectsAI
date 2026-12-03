@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
+import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { detach } from "./codex.js";
 import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wake.js";
 
@@ -105,6 +106,7 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
       cwd: session.cwd && fs.existsSync(session.cwd) ? session.cwd : undefined,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      ...treeSpawnOptions,
     });
     let settled = false;
     let stderr = "";
@@ -113,9 +115,11 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
       settled = true;
       clearTimeout(timer);
       if (o.ok) detach(child);
+      // A failed or unknown outcome must not leave the process running unowned.
+      else void killTree(child, 500);
       resolve(o);
     };
-    const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} produced no output within ${waitMs} ms (pid ${child.pid})` }), waitMs);
+    const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} produced no output within ${waitMs} ms; killed pid ${child.pid}` }), waitMs);
     child.stdout.on("data", () =>
       done({
         ok: true,

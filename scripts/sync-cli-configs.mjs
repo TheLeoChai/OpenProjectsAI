@@ -39,6 +39,19 @@ function backupAndWrite(file, content, apply) {
   return backup;
 }
 
+/** Parse a JSON config, naming the file when it is malformed (a bare SyntaxError does not say which). */
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    throw new Error(`${file}: not valid JSON, nothing was changed (${e instanceof Error ? e.message : String(e)})`);
+  }
+}
+
+function readJsonOrEmpty(file) {
+  return fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? readJson(file) : {};
+}
+
 const hookMarker = /hooks[\\/](codex|antigravity)[\\/](hook|stop)\.mjs/;
 
 /** A hooks.json template with its `{{HOOKS_DIR}}` filled in for this checkout. */
@@ -50,6 +63,15 @@ function hooksTemplate(provider) {
 
 /** `existing` with the hub's hook entries replaced by the template's; every other hook is kept. */
 export function mergeHooks(existing, template) {
+  if (existing === null || typeof existing !== "object" || Array.isArray(existing)) {
+    throw new Error("hooks file must be a JSON object");
+  }
+  if (existing.hooks !== undefined && (existing.hooks === null || typeof existing.hooks !== "object" || Array.isArray(existing.hooks))) {
+    throw new Error('hooks file: "hooks" must be an object keyed by event');
+  }
+  for (const [event, entries] of Object.entries(existing.hooks ?? {})) {
+    if (!Array.isArray(entries)) throw new Error(`hooks file: "hooks.${event}" must be an array`);
+  }
   const out = { ...existing, hooks: { ...(existing.hooks ?? {}) } };
   for (const [event, entries] of Object.entries(template.hooks)) {
     const kept = (out.hooks[event] ?? []).filter((e) => !(e.hooks ?? []).some((h) => hookMarker.test(String(h.command ?? ""))));
@@ -77,12 +99,17 @@ export function syncCliConfigs({
   // The communication contract's hooks (WP4) are off unless asked for: `--hooks` on the command line.
   hooks = false,
 } = {}) {
+  if (apply) {
+    // A dry run reads and parses every config and merges every hook file without writing. A
+    // malformed one throws here, before the first write, so no failure leaves a partial install.
+    syncCliConfigs({ home, apply: false, archiveDir, daemonPort, hooks });
+  }
   const results = [];
 
   // 1. ~/.agent-hub/config.json
   {
     const file = path.join(home, ".agent-hub", "config.json");
-    const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+    const existing = fs.existsSync(file) ? readJson(file) : {};
     const next = {
       ...existing,
       archiveDir: existing.archiveDir ?? archiveDir,
@@ -98,7 +125,7 @@ export function syncCliConfigs({
   {
     const file = path.join(home, ".claude.json");
     if (fs.existsSync(file)) {
-      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      const data = readJson(file);
       data.mcpServers = data.mcpServers ?? {};
       const prev = data.mcpServers["agent-hub"] ?? {};
       const next = {
@@ -160,7 +187,7 @@ export function syncCliConfigs({
       let data = {};
       if (fs.existsSync(file)) {
         const text = fs.readFileSync(file, "utf8").trim();
-        if (text) data = JSON.parse(text);
+        if (text) data = readJson(file);
       }
       data.mcpServers = data.mcpServers ?? {};
       const prev = data.mcpServers["agent-hub"] ?? {};
@@ -196,7 +223,7 @@ export function syncCliConfigs({
       });
 
       const file = path.join(codexHome, "hooks.json");
-      const prev = fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+      const prev = readJsonOrEmpty(file);
       const next = mergeHooks(prev, hooksTemplate("codex"));
       const hooksChanged = JSON.stringify(prev) !== JSON.stringify(next);
       const hooksBackup = hooksChanged ? backupAndWrite(file, JSON.stringify(next, null, 2) + "\n", apply) : null;
@@ -207,7 +234,7 @@ export function syncCliConfigs({
 
     if (fs.existsSync(path.join(home, ".gemini"))) {
       const file = path.join(home, ".gemini", "config", "hooks.json");
-      const prev = fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+      const prev = readJsonOrEmpty(file);
       const next = mergeHooks(prev, hooksTemplate("antigravity"));
       const changed = JSON.stringify(prev) !== JSON.stringify(next);
       const backup = changed ? backupAndWrite(file, JSON.stringify(next, null, 2) + "\n", apply) : null;
@@ -221,7 +248,7 @@ export function syncCliConfigs({
   {
     const file = path.join(home, ".cursor", "mcp.json");
     if (fs.existsSync(file)) {
-      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      const data = readJson(file);
       data.mcpServers = data.mcpServers ?? {};
       const prev = data.mcpServers["agent-hub"] ?? {};
       const next = {
@@ -242,7 +269,7 @@ export function syncCliConfigs({
   {
     const file = path.join(home, ".config", "opencode", "opencode.json");
     if (fs.existsSync(file)) {
-      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      const data = readJson(file);
       data.mcp = data.mcp ?? {};
       const prev = data.mcp["agent-hub"] ?? {};
       const next = {

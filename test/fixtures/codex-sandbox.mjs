@@ -29,6 +29,40 @@ export const freePort = () =>
     });
   });
 
+/**
+ * A safety net for test files that start real processes. Once every test has finished it waits a
+ * few seconds and, if something still keeps the process alive (a child whose kill raced its start),
+ * names what is left on stderr and exits, instead of leaving the runner waiting for it. A failing
+ * test is reported by the runner before this fires, so it hides no failure.
+ */
+export function exitGuard(after) {
+  after(() => {
+    setTimeout(() => {
+      const left = process._getActiveHandles().filter((h) => h !== process.stdout && h !== process.stderr && h !== process.stdin);
+      if (left.length) console.error(`[exit-guard] ${left.length} handle(s) still open after the tests: ${left.map((h) => h.constructor.name + (h.pid ? ":pid" + h.pid : "")).join(", ")}`);
+      process.exit(process.exitCode ?? 0);
+    }, 5000).unref();
+  });
+}
+
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** Wait (up to `ms`) for a killed process to be gone, so a test that reuses its state does not race it. */
+export async function waitGone(pid, ms = 10_000) {
+  const end = Date.now() + ms;
+  while (alive(pid) && Date.now() < end) {
+    killTree(pid);
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
 export function killTree(pid) {
   try {
     if (process.platform === "win32") execFileSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
@@ -60,6 +94,7 @@ export async function createSandbox({ slowMs = 4000, topLevel = "" } = {}) {
         windowsHide: true,
       });
       pids.add(child.pid);
+      child.unref(); // its handle must never keep the test process alive; cleanup kills it
       for (let i = 0; i < 80; i++) {
         try {
           if ((await fetch(`http://127.0.0.1:${port}/readyz`)).ok) break;
@@ -119,14 +154,17 @@ export async function createSandbox({ slowMs = 4000, topLevel = "" } = {}) {
           notes.length = 0;
           return thread;
         },
-        close() {
+        /** Closes the socket and kills the app-server's process tree, returning once the process is really gone. */
+        async close() {
           ws.close();
           killTree(child.pid);
+          await waitGone(child.pid);
         },
       };
     },
     async cleanup() {
       for (const pid of pids) killTree(pid);
+      await Promise.all([...pids].map((pid) => waitGone(pid)));
       await mock.close();
       // The app-server holds sqlite files open until its process is really gone; a leftover temp dir is not a failure.
       await new Promise((r) => setTimeout(r, 700));

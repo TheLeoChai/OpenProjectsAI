@@ -8,7 +8,16 @@
 // UNVERIFIED on the CLI (needs a signed-in agy; see docs/design/comms-contract.md 2.3): the exact
 // stdin field names and the decision key. The reader below accepts the spellings the docs and the
 // Gemini lineage use, and the fail-open rule means a mismatch costs a delivery, never the session.
-import { daemonCall, isAttended, parseJson, readStdin } from "../codex/daemon-client.mjs";
+import { daemonCall as call, HOOK_BUDGET_MS, isAttended, parseJson, readStdin } from "../codex/daemon-client.mjs";
+
+const deadline = Date.now() + HOOK_BUDGET_MS;
+const daemonCall = (method, route, body) => call(method, route, body, { deadline });
+
+// The `"continue"` decision key is documented but not yet seen working on a signed-in agy. Until it
+// is (set AGENT_HUB_AGY_STOP_VERIFIED=1 after the live test in test/antigravity-channel.test.mjs),
+// the hook does NOT ack what it hands over: a message agy ignored then stays leased to this hook and
+// is delivered again when the lease runs out, instead of being marked acked and lost.
+const ackVerified = process.env.AGENT_HUB_AGY_STOP_VERIFIED === "1";
 
 const event = process.argv[2] ?? "Stop";
 const input = parseJson(await readStdin()) ?? {};
@@ -55,7 +64,7 @@ if (skip) {
     if (messages.length) {
       const reason = messages.map((m) => m.envelope).join("\n\n");
       await new Promise((resolve) => process.stdout.write(JSON.stringify({ decision: "continue", reason }), resolve));
-      for (const m of messages) await daemonCall("POST", `/v1/messages/${encodeURIComponent(m.msg_id)}/ack`, {});
+      if (ackVerified) await Promise.all(messages.map((m) => daemonCall("POST", `/v1/messages/${encodeURIComponent(m.msg_id)}/ack`, {})));
     }
   }
 }

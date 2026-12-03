@@ -9,7 +9,11 @@
 //
 // The thread id is the daemon's session id for a Codex session, so the drain route needs no lookup.
 // Fail open: whatever goes wrong, print nothing and exit 0.
-import { daemonCall, isAttended, parseJson, readStdin } from "./daemon-client.mjs";
+import { daemonCall as call, HOOK_BUDGET_MS, isAttended, parseJson, readStdin } from "./daemon-client.mjs";
+
+// Every call shares one deadline, so the whole hook ends inside its 15 s timeout whatever the daemon does.
+const deadline = Date.now() + HOOK_BUDGET_MS;
+const daemonCall = (method, route, body) => call(method, route, body, { deadline });
 
 const event = process.argv[2];
 const input = parseJson(await readStdin()) ?? {};
@@ -69,8 +73,9 @@ if (skip) {
     if (messages.length) {
       const reason = messages.map((m) => m.envelope).join("\n\n");
       await new Promise((resolve) => process.stdout.write(JSON.stringify({ decision: "block", reason }), resolve));
-      // The hook has handed them to Codex; confirm so the daemon marks them acked.
-      for (const m of messages) await daemonCall("POST", `/v1/messages/${encodeURIComponent(m.msg_id)}/ack`, {});
+      // The hook has handed them to Codex; confirm so the daemon marks them acked. In parallel, so
+      // N messages cost one round trip, not N, and bounded by the shared deadline.
+      await Promise.all(messages.map((m) => daemonCall("POST", `/v1/messages/${encodeURIComponent(m.msg_id)}/ack`, {})));
     }
   }
 }

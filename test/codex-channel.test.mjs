@@ -11,15 +11,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 import { checkCodexNotify, createCodexChannels, resolveCodexLaunch } from "../dist/channels/codex.js";
 import { mergeHooks, syncCliConfigs, withCodexNotify } from "../scripts/sync-cli-configs.mjs";
-import { codexUnavailable, createSandbox, killTree } from "./fixtures/codex-sandbox.mjs";
+import { codexUnavailable, createSandbox, exitGuard, killTree } from "./fixtures/codex-sandbox.mjs";
+import { startFakeAppServer } from "./fixtures/fake-app-server.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "..");
@@ -27,6 +29,7 @@ const hookScript = path.join(repo, "hooks", "codex", "hook.mjs");
 const notifyScript = path.join(repo, "hooks", "codex", "notify.mjs");
 const TOKEN = "codex-channel-test-token-1234567890";
 const NO_CODEX = codexUnavailable();
+exitGuard(after);
 
 async function until(pred, ms = 30_000, what = "condition") {
   const end = Date.now() + ms;
@@ -302,22 +305,233 @@ test("live-binary: an idle thread is woken by another agent's message, no pollin
   assert.match(notice.body, /reached codex-idle via/);
 });
 
-test("live-binary: an idle thread is also woken through `codex queue` alone (no app-server address), and that is the measured behaviour", { skip: NO_CODEX ?? false }, async (t) => {
+// ---------------------------------------------------------------- review fixes: nothing is delivered that was not
+
+const SPY = { command: process.execPath, args: [path.join(here, "fixtures", "spy-codex.mjs")] };
+
+/** Route the spy codex's call log to a file this test owns. */
+function spyLog(t, mode) {
+  const log = path.join(os.tmpdir(), `agent-hub-spy-${process.pid}-${Math.random().toString(36).slice(2)}.log`);
+  process.env.SPY_LOG = log;
+  if (mode) process.env.SPY_MODE = mode;
+  t.after(() => {
+    delete process.env.SPY_LOG;
+    delete process.env.SPY_MODE;
+    fs.rmSync(log, { force: true });
+  });
+  return { calls: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []) };
+}
+
+const THREAD = "019a0000-0000-7000-8000-0000000000aa";
+const sessionOf = (url, over = {}) => ({ session_id: THREAD, provider_session_id: THREAD, cwd: os.tmpdir(), channel_endpoint: { app_server: url }, ...over });
+const request = (session, mode = "queue") => ({ session, message: { msg_id: "m1", kind: "question", body: "b", from_session_id: "s" }, envelope: "env KIWI", mode });
+
+test("regression: `codex queue` exits 0 for a thread no app-server holds, and that is NOT reported delivered", async (t) => {
+  const spy = spyLog(t);
+  const app = await startFakeAppServer({ loaded: [] }); // the thread exists on disk somewhere, but nothing loaded it
+  t.after(() => app.close());
+  const ch = createCodexChannels({ launch: SPY, requestTimeoutMs: 1000 });
+  for (const op of ["deliver", "wake", "steer"]) {
+    const r = await ch.ops[op].run(request(sessionOf(app.url), op === "steer" ? "steer" : "queue"));
+    assert.equal(r.ok, false, `${op} must not report delivered`);
+    assert.match(r.detail, /not loaded/);
+    assert.notEqual(r.ambiguous, true);
+  }
+  assert.equal(spy.calls().length, 0, "codex queue was never run for an unloaded thread");
+  assert.equal(app.sent("turn/start"), 0);
+  assert.equal(app.sent("turn/steer"), 0);
+
+  // With no app-server address at all, the thread cannot be shown loaded either: refused, nothing sent.
+  const none = await ch.ops.deliver.run(request({ session_id: THREAD, provider_session_id: THREAD, channel_endpoint: null }));
+  assert.equal(none.ok, false);
+  assert.match(none.detail, /no app-server address/);
+  assert.equal(spy.calls().length, 0);
+});
+
+test("regression, real binary: a thread on disk that no app-server holds gets no turn and is not reported delivered", { skip: NO_CODEX ?? false }, async (t) => {
   const sb = await createSandbox();
+  t.after(() => sb.cleanup());
+  const a = await sb.startAppServer();
+  const thread = await a.newIdleThread("hello");
+  await a.close(); // the thread now exists only in the sandbox home
+  await new Promise((r) => setTimeout(r, 500));
+  const b = await sb.startAppServer(); // another app-server: up, but it did not load this thread
+  t.after(() => b.close());
+  const ch = createCodexChannels({ codexHome: sb.home, requestTimeoutMs: 5000 });
+  const before = sb.mock.requests.length;
+  const session = { session_id: thread, provider_session_id: thread, cwd: sb.work, channel_endpoint: { app_server: b.url } };
+  for (const op of ["deliver", "wake"]) {
+    const r = await ch.ops[op].run(request(session));
+    assert.equal(r.ok, false, `${op} must not report delivered`);
+  }
+  await new Promise((r) => setTimeout(r, 3000));
+  assert.equal(sb.mock.requests.length, before, "the model got no request");
+});
+
+test("a queued message that the app-server never takes up is ambiguous, not delivered", async (t) => {
+  const spy = spyLog(t);
+  const app = await startFakeAppServer({ loaded: [THREAD], status: "idle" });
+  t.after(() => app.close());
+  const ch = createCodexChannels({ launch: SPY, requestTimeoutMs: 1000, queueConfirmMs: 400 });
+  const r = await ch.ops.deliver.run(request(sessionOf(app.url)));
+  assert.equal(r.ok, false);
+  assert.equal(r.ambiguous, true, "it may still run later, so the ladder must not treat it as lost or as delivered");
+  assert.match(r.detail, /no new turn started/);
+  assert.equal(spy.calls().length, 1);
+  assert.deepEqual(spy.calls()[0].args.slice(0, 3), ["queue", "--thread", THREAD]);
+});
+
+test("live-binary: a message queued behind a running turn is confirmed once the app-server takes it up, and runs", { skip: NO_CODEX ?? false }, async (t) => {
+  const sb = await createSandbox({ slowMs: 4000 });
   t.after(() => sb.cleanup());
   const app = await sb.startAppServer();
   t.after(() => app.close());
   const thread = await app.newIdleThread("hello");
-  const channels = createCodexChannels({ codexHome: sb.home });
-  const before = sb.mock.requests.length;
-  // Call the wake op directly: with no app-server address it must go through the queue. The thread's
-  // own app-server picks the queued message up on its own timer (about 9 s measured), so this waits.
-  const session = { session_id: thread, provider_session_id: thread, cwd: sb.work, channel_endpoint: null };
-  const out = await channels.ops.wake.run({ session, message: { msg_id: "m", kind: "question", body: "b", from_session_id: "s" }, envelope: "queued KIWI", mode: "queue" });
+  const ch = createCodexChannels({ codexHome: sb.home });
+  await app.rpc("turn/start", { threadId: thread, input: [{ type: "text", text: "SLOW work" }] });
+  await app.waitNote((n) => n.method === "turn/started");
+  const out = await ch.ops.deliver.run(request({ session_id: thread, provider_session_id: thread, cwd: sb.work, channel_endpoint: { app_server: app.url } }));
   assert.equal(out.ok, true, out.detail);
-  assert.match(out.detail, /Queued message/);
-  await until(() => sb.mock.requests.length > before, 60_000, "the queued message to start a turn");
-  assert.equal(sb.mock.requests.at(-1).latest, "queued KIWI");
+  assert.equal(out.mode, "queue");
+  await until(() => sb.mock.requests.some((r) => r.latest === "env KIWI"), 30_000, "the queued message to reach the model");
+});
+
+test("regression: turn/start refused (thread not found) is not delivered, and does not fall back to codex queue", async (t) => {
+  const spy = spyLog(t);
+  const app = await startFakeAppServer({ loaded: [THREAD], status: "idle", turnStart: "not-found" });
+  t.after(() => app.close());
+  const ch = createCodexChannels({ launch: SPY, requestTimeoutMs: 1000 });
+  const r = await ch.ops.wake.run(request(sessionOf(app.url)));
+  assert.equal(r.ok, false);
+  assert.notEqual(r.ambiguous, true, "a refusal changed nothing");
+  assert.match(r.detail, /thread not found/);
+  assert.equal(app.sent("turn/start"), 1);
+  assert.equal(spy.calls().length, 0, "no codex queue fallback");
+});
+
+test("regression: a turn/start that times out or loses the connection is ambiguous, and never retried through codex queue", async (t) => {
+  const spy = spyLog(t);
+  for (const turnStart of ["silent", "hangup"]) {
+    const app = await startFakeAppServer({ loaded: [THREAD], status: "idle", turnStart });
+    const ch = createCodexChannels({ launch: SPY, requestTimeoutMs: 400 });
+    const r = await ch.ops.wake.run(request(sessionOf(app.url)));
+    await app.close();
+    assert.equal(r.ok, false, turnStart);
+    assert.equal(r.ambiguous, true, `${turnStart}: the turn may have started`);
+    assert.match(r.detail, /outcome unknown/);
+  }
+  assert.equal(spy.calls().length, 0, "no second route, so no duplicate turn");
+});
+
+test("through the daemon: a refused turn/start leaves the message queued with the reason, not delivered", async (t) => {
+  const spy = spyLog(t);
+  const app = await startFakeAppServer({ loaded: [THREAD], status: "idle", turnStart: "not-found" });
+  t.after(() => app.close());
+  const { client } = await startDaemon(t, [createCodexChannels({ launch: SPY, requestTimeoutMs: 1000 })]);
+  await client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  await client.registerSession({
+    session_id: THREAD,
+    cli_type: "codex",
+    provider: "codex",
+    provider_session_id: THREAD,
+    name: "codex-x",
+    status: "idle",
+    channel_type: "codex_queue",
+    channel_endpoint: { app_server: app.url },
+    human_attended: true,
+  });
+  const sent = await client.sendMessage({ from_session_id: "sender", to_session_id: "codex-x", kind: "question", body: "hello" });
+  assert.equal(sent.delivered, false);
+  assert.equal(sent.rung, "inbox");
+  assert.match(sent.detail, /thread not found/);
+  assert.equal(spy.calls().length, 0);
+  const row = (await client.getInbox(THREAD, false)).messages.find((m) => m.msg_id === sent.message.msg_id);
+  assert.equal(row.delivery_status, "queued");
+});
+
+test("a resume that shows no turn in time is ambiguous and its process is killed, not orphaned", async (t) => {
+  spyLog(t, "hang");
+  const pids = [];
+  const ch = createCodexChannels({ launch: SPY, resumeStartTimeoutMs: 600, onResumeSpawn: (pid) => pids.push(pid) });
+  const r = await ch.ops.resume.run(request({ session_id: THREAD, provider_session_id: THREAD, cwd: os.tmpdir() }));
+  assert.equal(r.ok, false);
+  assert.equal(r.ambiguous, true);
+  assert.match(r.detail, /killed pid/);
+  assert.equal(pids.length, 1);
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  await until(() => !alive(pids[0]), 10_000, "the hung codex exec to be killed");
+});
+
+test("the Stop hook acks in parallel and ends inside its 15 s timeout even when the daemon is slow", async (t) => {
+  const acks = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const reply = (obj, delay = 0) => setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(obj)), delay);
+      if (req.url === "/v1/notify") return reply({ ok: true });
+      if (/\/drain$/.test(req.url)) {
+        return reply({ messages: Array.from({ length: 8 }, (_, i) => ({ msg_id: `m${i}`, envelope: `envelope ${i}` })) });
+      }
+      const m = /\/messages\/([^/]+)\/ack$/.exec(req.url);
+      if (m) {
+        acks.push(m[1]);
+        return reply({ ok: true }, 2500); // sequential: 8 x 2.5 s = 20 s, past the hook timeout
+      }
+      reply({});
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => (server.closeAllConnections?.(), server.close(r))));
+  const env = { ...process.env, AGENT_HUB_DAEMON_URL: `http://127.0.0.1:${server.address().port}`, AGENT_HUB_DAEMON_TOKEN: TOKEN };
+  const started = Date.now();
+  const out = await runScript(hookScript, ["Stop"], JSON.stringify({ session_id: THREAD, turn_id: "t", stop_hook_active: false }), env);
+  const took = Date.now() - started;
+  assert.equal(out.code, 0);
+  assert.equal(JSON.parse(out.out).decision, "block");
+  assert.equal(acks.length, 8, "every message was acked");
+  assert.ok(took < 9000, `the hook took ${took} ms; acks must run in parallel`);
+});
+
+test("installer: a malformed config anywhere means nothing is written anywhere", () => {
+  const make = () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-install-bad-"));
+    fs.mkdirSync(path.join(home, ".codex"));
+    fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".codex", "config.toml"), 'model = "x"\n');
+    return home;
+  };
+  const snapshot = (home) => {
+    const out = {};
+    const walk = (d) =>
+      fs.readdirSync(d, { withFileTypes: true }).forEach((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : (out[path.relative(home, path.join(d, e.name))] = fs.readFileSync(path.join(d, e.name), "utf8"))));
+    walk(home);
+    return out;
+  };
+  const cases = [
+    ["codex hooks.json is malformed JSON", (h) => fs.writeFileSync(path.join(h, ".codex", "hooks.json"), "{ not json")],
+    ["antigravity hooks.json is malformed JSON", (h) => fs.writeFileSync(path.join(h, ".gemini", "config", "hooks.json"), "{ not json")],
+    ["codex hooks.json has the wrong shape", (h) => fs.writeFileSync(path.join(h, ".codex", "hooks.json"), JSON.stringify({ hooks: [] }))],
+    ["an unrelated config (mcp_config.json) is malformed", (h) => fs.writeFileSync(path.join(h, ".gemini", "config", "mcp_config.json"), "{ nope")],
+  ];
+  for (const [name, breakIt] of cases) {
+    const home = make();
+    try {
+      breakIt(home);
+      const before = snapshot(home);
+      assert.throws(() => syncCliConfigs({ home, apply: true, hooks: true }), /hooks file|not valid JSON/, name);
+      assert.deepEqual(snapshot(home), before, `${name}: no file was written, no backup made`);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
 });
 
 test("live-binary: a running turn receives a message (steer), and the turn still ends once", { skip: NO_CODEX ?? false }, async (t) => {
@@ -358,8 +572,8 @@ test("live-binary: a stopped thread is resumed under the same thread id, and a s
   t.after(() => sb.cleanup());
   const app = await sb.startAppServer();
   const thread = await app.newIdleThread("hello");
-  app.close(); // nothing holds the thread any more: it is stopped
-  await new Promise((r) => setTimeout(r, 1500));
+  await app.close(); // nothing holds the thread any more: it is stopped
+  await new Promise((r) => setTimeout(r, 500));
 
   const spawned = [];
   t.after(() => spawned.forEach((pid) => killTree(pid)));

@@ -21,10 +21,20 @@ export function daemonConfig(env = process.env) {
   return { url, token };
 }
 
-/** POST/GET JSON to the daemon. Returns `{ status, json }`, or null when it could not be reached. */
-export async function daemonCall(method, route, body, { timeoutMs = 3000, env = process.env } = {}) {
+/**
+ * The time a hook gives itself in total, kept under the 15 s the installed hooks.json allows, so a
+ * slow daemon can never get the hook killed halfway through its output or its acks.
+ */
+export const HOOK_BUDGET_MS = 11_000;
+
+/** POST/GET JSON to the daemon. Returns `{ status, json }`, or null when it could not be reached. `deadline` is an epoch ms the call may not run past. */
+export async function daemonCall(method, route, body, { timeoutMs = 3000, env = process.env, deadline } = {}) {
   const { url, token } = daemonConfig(env);
   if (!token) return null;
+  if (deadline !== undefined) {
+    timeoutMs = Math.min(timeoutMs, deadline - Date.now());
+    if (timeoutMs <= 0) return null;
+  }
   try {
     const res = await fetch(`${url}${route}`, {
       method,

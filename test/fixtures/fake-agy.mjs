@@ -9,6 +9,8 @@ if (args[0] === "usage") {
   else console.log("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.");
 } else {
   if (process.env.FAKE_AGY_LOG) fs.appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ args, pid: process.pid }) + "\n");
+  // FAKE_AGY_MODE=hang: a run that never produces output (a wedged agy).
+  if (process.env.FAKE_AGY_MODE === "hang") await new Promise((r) => setTimeout(r, 60_000));
   console.log(JSON.stringify({ type: "result", text: "ok" }));
   // Stay alive briefly like a real turn, so the channel has to leave the process running.
   await new Promise((r) => setTimeout(r, 300));
