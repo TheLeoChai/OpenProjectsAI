@@ -22,6 +22,15 @@ import type {
 import type { WorktreeInfo } from "./worktree.js";
 import { killTree, treeSpawnOptions } from "./process-tree.js";
 import { cmdInvocation, cmdLine } from "./win-cmd.js";
+import {
+  ASYNC_TASKS_CLIENT_META,
+  BackgroundTasks,
+  isAutonomousTurn,
+  isTerminalState,
+  signalOfUpdate,
+  tapAsyncTaskUpdates,
+  type AsyncTaskSignal,
+} from "./background-wake.js";
 import { sweepCrashedAdapterChildren, type AdapterOwners } from "./adapter-owners.js";
 import {
   correctionPrompt,
@@ -106,6 +115,14 @@ export interface StartOptions {
   owners?: AdapterOwners;
   /** See HubConfig.stallAfterMs. */
   stallAfterMs?: number;
+  /**
+   * Wake the agent with the result when its own background task finishes while it is idle
+   * (src/background-wake.ts). Defaults to on when the communication contract is on (AGENT_HUB_COMMS=1).
+   * `graceMs` is how long to wait for the adapter to start a turn of its own before the hub does; `maxChain` (default 3)
+   * caps wake turns in a row without a turn from an orchestrator, so an agent that always starts more background work
+   * cannot loop; `retryMs` is the first delay before a wake the hub could not send is tried again (three tries, tripling).
+   */
+  backgroundWake?: boolean | { graceMs?: number; maxChain?: number; retryMs?: number };
 }
 
 export interface SessionConfigOptionInfo {
@@ -187,12 +204,24 @@ export class AgentRun {
   private readonly failedTurns = new WeakMap<Turn, { neverRan: boolean; kind: ProviderErrorKind }>();
   /** Session updates and permission requests seen since the current claim's first prompt was sent (correction turns share it). */
   private turnActivity = 0;
+  private readonly bgWake: { graceMs: number; maxChain: number; retryMs: number } | null;
+  /** Wake turns in a row (the hub's re-prompts and the adapter's own) with no turn from an orchestrator between them. */
+  private wakeChain = 0;
+  private wakeRetries = 0;
+  private firingWake = false;
+  private readonly background = new BackgroundTasks();
+  private bgTimer: NodeJS.Timeout | null = null;
+  /** The turn the adapter started on its own and has not yet reported finished. */
+  private selfTurn: Turn | null = null;
 
   constructor(opts: StartOptions) {
     this.id = opts.id ?? randomUUID();
     this.priorTurns = opts.priorTurns ?? 0;
     this.stopTimeoutMs = opts.stopTimeoutMs ?? 500;
     this.stallAfterMs = opts.stallAfterMs ?? DEFAULT_STALL_AFTER_MS;
+    const bg = opts.backgroundWake ?? process.env.AGENT_HUB_COMMS === "1";
+    const o = typeof bg === "object" ? bg : {};
+    this.bgWake = bg ? { graceMs: o.graceMs ?? 3000, maxChain: o.maxChain ?? 3, retryMs: o.retryMs ?? 5000 } : null;
     this.provider = opts.provider;
     this.cwd = opts.cwd;
     this.model = opts.model;
@@ -251,7 +280,9 @@ export class AgentRun {
 
     const stream = ndJsonStream(
       Writable.toWeb(proc.stdin!) as WritableStream<Uint8Array>,
-      Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>,
+      this.bgWake
+        ? tapAsyncTaskUpdates(Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>)
+        : (Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>),
     );
 
     const app = client({ name: "mcp-agent-hub" })
@@ -276,6 +307,7 @@ export class AgentRun {
             clientCapabilities: {
               fs: { readTextFile: false, writeTextFile: false },
               terminal: false,
+              ...(this.bgWake ? { _meta: ASYNC_TASKS_CLIENT_META } : {}),
             },
           } as never)) as Record<string, any>;
 
@@ -448,6 +480,8 @@ export class AgentRun {
    */
   async stop(): Promise<void> {
     this.state = "stopped";
+    if (this.bgTimer) clearTimeout(this.bgTimer);
+    this.bgTimer = null;
     try {
       if (this.ctx && this.sessionId && process.platform !== "win32") {
         let timer: NodeJS.Timeout | undefined;
@@ -526,6 +560,7 @@ export class AgentRun {
    */
   startTurn(text: string, structured?: StructuredRequest, resources?: unknown[], expect?: TurnExpectation): Turn {
     if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
+    if (!this.firingWake) this.wakeChain = 0;
     if (this.state === "running" || this.state === "awaiting_permission") {
       throw new TurnRefused("busy", `agent ${this.id} is mid-turn (${this.state}); use mode "steer" or "interrupt"`);
     }
@@ -856,6 +891,118 @@ export class AgentRun {
     this.push("turn_end", `stopReason=${turn.stopReason ?? "unknown"}`, { usage: turn.usage });
     this.flushWaiters(payload);
     this.onTurnEnd?.(payload);
+    // A task that finished while this turn was running and could not be told about it yet.
+    if (this.background.hasPending()) this.scheduleBackgroundWake();
+  }
+
+  /**
+   * A background task of the agent started or stopped (reported by the adapter, see
+   * background-wake.ts). One that stops while no turn is in flight wakes the agent with its result.
+   */
+  private onAsyncTask(sig: AsyncTaskSignal) {
+    if (isAutonomousTurn(sig.id)) {
+      if (sig.kind === "spawned") this.beginSelfStartedTurn(sig.description ?? sig.name);
+      else if (isTerminalState(sig.state)) this.endSelfStartedTurn(sig.state);
+      return;
+    }
+    const idle = this.state === "idle" && !this.activeTurn;
+    const finished = this.background.apply(sig, idle);
+    if (sig.kind === "spawned") this.push("background_task_started", sig.description ?? sig.name ?? sig.id, sig);
+    else if (finished) {
+      this.push("background_task_finished", `${finished.label}: ${finished.state}`, finished);
+      if (idle) this.scheduleBackgroundWake();
+    }
+  }
+
+  /**
+   * The adapter started a turn on its own (it reports that as an `autonomous-turn-*` task): the
+   * agent is awake and was told about its finished work, so the hub records the turn, and its
+   * end wakes the orchestrator like any other turn end. A turn the hub is already running
+   * absorbs it.
+   */
+  private beginSelfStartedTurn(why: string | undefined) {
+    if (this.state !== "idle" || this.activeTurn || !this.ctx) return;
+    try {
+      const taken = this.gate?.acquire(this.id, this.sessionId, this.totalTurns);
+      if (taken !== undefined) this.priorTurns += taken - this.totalTurns;
+    } catch {
+      return; // another hub holds this session mid-turn: the turn is theirs to record
+    }
+    const turn: Turn = {
+      index: this.priorTurns + this.turns.length,
+      prompt: `(started by the agent itself${why ? `: ${why}` : ""})`,
+      startedAt: new Date().toISOString(),
+      text: "",
+      thought: "",
+      toolCalls: [],
+      selfStarted: true,
+    };
+    this.turns.push(turn);
+    this.activeTurn = turn;
+    this.selfTurn = turn;
+    this.state = "running";
+    this.wakeChain++;
+    this.background.clearPending();
+    this.push("self_started_turn", turn.prompt);
+  }
+
+  private endSelfStartedTurn(state: string) {
+    const turn = this.selfTurn;
+    if (!turn || this.activeTurn !== turn) return;
+    this.selfTurn = null;
+    turn.stopReason = state === "completed" ? "end_turn" : state;
+    turn.endedAt = new Date().toISOString();
+    if (this.state === "running") this.state = "idle";
+    this.activeTurn = null;
+    this.emitTurnEnd(turn);
+  }
+
+  private scheduleBackgroundWake() {
+    if (!this.bgWake || this.bgTimer) return;
+    // The adapter may start a turn of its own when it is able to; give it the grace period first.
+    this.bgTimer = setTimeout(() => {
+      this.bgTimer = null;
+      this.fireBackgroundWake();
+    }, this.bgWake.graceMs);
+    this.bgTimer.unref();
+  }
+
+  private fireBackgroundWake() {
+    if (!this.bgWake || this.state === "stopped" || this.state === "failed") return;
+    // Mid-turn: the turn end schedules this again.
+    if (this.state !== "idle" || this.activeTurn) return;
+    if (this.wakeChain >= this.bgWake.maxChain) {
+      const dropped = this.background.takePrompt();
+      if (dropped) this.push("background_wake_capped", `${this.wakeChain} wake turns in a row without a turn from an orchestrator; not prompting again for: ${dropped.text.split("\n").slice(1, 4).join(" ")}`);
+      return;
+    }
+    const wake = this.background.takePrompt();
+    if (!wake) return;
+    this.firingWake = true;
+    try {
+      this.startTurn(wake.text);
+      this.wakeChain++;
+      this.wakeRetries = 0;
+      this.push("background_wake", wake.text);
+    } catch (e) {
+      this.background.restore(wake.done);
+      const why = e instanceof Error ? e.message : String(e);
+      if (this.wakeRetries < 3) {
+        const delay = this.bgWake.retryMs * 3 ** this.wakeRetries++;
+        this.push("background_wake_failed", `${why}; trying again in ${delay} ms`);
+        this.bgTimer = setTimeout(() => {
+          this.bgTimer = null;
+          this.fireBackgroundWake();
+        }, delay);
+        this.bgTimer.unref();
+      } else {
+        this.background.clearPending();
+        this.wakeRetries = 0;
+        this.push("background_wake_failed", `${why}; gave up after 3 tries`);
+      }
+    } finally {
+      this.firingWake = false;
+    }
   }
 
   private flushWaiters(payload: TurnEndPayload | null) {
@@ -884,6 +1031,8 @@ export class AgentRun {
   private handleSessionUpdate(params: SessionNotification) {
     this.turnActivity += 1;
     const u = params.update as any;
+    const signal = this.bgWake ? signalOfUpdate(u) : null;
+    if (signal) return this.onAsyncTask(signal);
     const kind: string = u?.sessionUpdate ?? "unknown";
     const turn = this.activeTurn;
 

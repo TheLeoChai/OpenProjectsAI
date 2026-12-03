@@ -17,6 +17,11 @@
 // Every prompt received is appended to `<FAKE_ACP_STATE>.prompts`, one JSON line each: append
 // survives several adapters sharing the state file, which their read-modify-write does not.
 //
+// `BGTASK:<ms>:<label>` starts a background task during the turn and finishes it <ms> after the reply,
+// reported as `async_task_*` session updates to a client that advertised the `asyncTasks` capability
+// (claude-agent-acp 0.114.0). Like that adapter it never starts a turn of its own afterwards. Add `REPEAT` to publish the
+// terminal state twice more, `MONITOR` to make it a monitor, `CHAIN` to start another such task after every hub wake prompt.
+//
 // Process-lifetime knobs, for the shutdown tests: FAKE_ACP_PID_DIR records `<pid>.json`
 // there (with the grandchild's pid, if any); FAKE_ACP_GRANDCHILD=1 starts a child process
 // of its own that never exits; FAKE_ACP_HANG_CLOSE=1 never answers session/close;
@@ -156,6 +161,9 @@ const modeOption = (current) => ({
   options: modes.map((value) => ({ value, name: value })),
 });
 
+let asyncTasks = false;
+/** Set by a BGTASK prompt that also says CHAIN: every hub wake prompt after it starts another such task. */
+let chain = null;
 let nextRequestId = 1000;
 const pending = new Map();
 /** Ask the client something and wait for its answer, as an adapter's permission check does. */
@@ -197,6 +205,7 @@ rl?.on("line", async (line) => {
   let result;
   switch (method) {
     case "initialize":
+      asyncTasks = params?.clientCapabilities?._meta?.jetbrains?.air?.capabilities?.includes("asyncTasks") === true;
       result = {
         protocolVersion: 1,
         agentCapabilities: {
@@ -300,6 +309,31 @@ rl?.on("line", async (line) => {
         },
       });
       result = { stopReason: "end_turn" };
+      let bg = /BGTASK:(\d+):(.*)$/m.exec(text);
+      if (bg && /CHAIN/.test(text)) chain = { ms: bg[1], label: bg[2] };
+      if (!bg && chain && /^\[agent-hub\] (A background task|\d+ background tasks)/.test(text)) bg = [null, chain.ms, chain.label];
+      const taskType = /MONITOR/.test(text) ? "monitor" : "shell";
+      const repeat = /REPEAT/.test(text);
+      if (bg && asyncTasks) {
+        const taskId = `task_${Math.random().toString(36).slice(2, 8)}`;
+        const note = (update) => send({ method: "session/update", params: { sessionId: params.sessionId, update } });
+        note({ sessionUpdate: "async_task_spawned", asyncTaskId: taskId, name: bg[2], taskType, description: bg[2], showInTranscript: false, canStop: true });
+        const autonomous = /AUTONOMOUS:(.*)$/m.exec(text);
+        setTimeout(() => {
+          note({ sessionUpdate: "async_task_state_update", asyncTaskId: taskId, state: "completed", summary: `${bg[2]} done`, outputFilePath: `/tmp/${taskId}.output` });
+          if (repeat) {
+            // The adapter republishes a corrected terminal state on purpose: the same task, completed again and then stopped.
+            note({ sessionUpdate: "async_task_state_update", asyncTaskId: taskId, state: "completed", summary: `${bg[2]} done` });
+            note({ sessionUpdate: "async_task_state_update", asyncTaskId: taskId, state: "stopped" });
+          }
+          if (!autonomous) return;
+          // As 0.114.0 does: the notification starts a turn of its own, reported as an autonomous-turn task.
+          const turnId = `autonomous-turn-${Math.random().toString(36).slice(2, 10)}`;
+          note({ sessionUpdate: "async_task_spawned", asyncTaskId: turnId, name: "Claude is working", taskType: "agent", description: `Background command "${bg[2]}" completed`, showInTranscript: false, canStop: false });
+          note({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: autonomous[1] } });
+          note({ sessionUpdate: "async_task_state_update", asyncTaskId: turnId, state: "completed" });
+        }, Number(bg[1]));
+      }
       break;
     }
     case "session/close":

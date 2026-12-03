@@ -1,0 +1,1009 @@
+// The Claude channel of the delivery ladder and its hooks (WP3, comms-contract.md 2.1), against the real
+// daemon with a stand-in `claude` command (test/fixtures/fake-claude.mjs) and a stand-in inbox socket.
+// Nothing here starts a Claude session or touches the live hub, its state, its ports, or any real settings.
+// The tests that run real Claude Code processes are in claude-channel.live.test.mjs.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { SessionDaemon } from "../dist/session-daemon.js";
+import { SessionClient } from "../dist/session-client.js";
+import { createClaudeChannels, wireRefusal, parseClaudeVersion } from "../dist/channels/claude-channel.js";
+import { createHash } from "node:crypto";
+import { sendToInbox, inboxPayload, fitEnvelope, pruneSpill, spillFileName } from "../dist/channels/claude-socket.js";
+import { messageIdPresent } from "../dist/channels/claude-transcript.js";
+import { parseBackgrounded, accountOfConfigDir } from "../dist/channels/claude-cli.js";
+import { syncCliConfigs, installClaudeHooks, removeClaudeHooks } from "../scripts/sync-cli-configs.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, "..");
+const fakeClaude = path.join(here, "fixtures", "fake-claude.mjs");
+const hooksDir = path.join(repoRoot, "hooks", "claude");
+const TOKEN = "claude-channel-test-token-123456";
+
+const rand = () => Math.random().toString(36).slice(2, 10);
+
+/**
+ * A stand-in inbox: records every connection's lines as Claude Code's socket would receive them, and, like a session that
+ * took the message, appends it to a transcript file (what the channel looks for). Claude Code sends no receipt.
+ * `consume: false` is a peer that reads the line and does nothing with it; `reply` writes a line back.
+ */
+async function inboxServer(t, { consume = true, reply, delayMs = 0, compact = false, prefill = "" } = {}) {
+  const socket = process.platform === "win32" ? `\\\\.\\pipe\\wp3-test-${rand()}` : path.join(os.tmpdir(), `wp3-${rand()}.sock`);
+  const transcript = path.join(os.tmpdir(), `wp3-transcript-${rand()}.jsonl`);
+  fs.writeFileSync(transcript, prefill);
+  const received = [];
+  const server = net.createServer((c) => {
+    let buf = "";
+    c.on("data", (d) => (buf += d));
+    c.on("end", () => {
+      const lines = buf.trim().split("\n").map((l) => JSON.parse(l));
+      received.push(lines);
+      const take = () => {
+        // A compaction replaces the file with a shorter one before the message lands in it.
+        if (compact) fs.writeFileSync(transcript, JSON.stringify({ type: "summary", summary: "compacted" }) + "\n");
+        fs.appendFileSync(transcript, JSON.stringify({ type: "queue-operation", content: lines.at(-1)?.message?.content }) + "\n");
+      };
+      if (consume) delayMs ? setTimeout(take, delayMs).unref() : take();
+    });
+    if (reply) c.write(reply + "\n");
+    c.on("error", () => {});
+  });
+  await new Promise((r) => server.listen(socket, r));
+  t.after(async () => {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(transcript, { force: true });
+  });
+  return { socket, received, transcript, endpoint: (extra = {}) => ({ socket, token: "tok", transcript_path: transcript, ...extra }) };
+}
+
+/** The fake `claude`: its state file, the calls it recorded, and a ClaudeCommand pointing at it. */
+function fakeCli(dir, state = {}) {
+  const file = path.join(dir, "fake-claude.json");
+  const write = (patch) => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), ...patch }));
+  fs.writeFileSync(file, JSON.stringify({ listing: [], ...state }));
+  return {
+    command: { command: process.execPath, args: [fakeClaude, file] },
+    set: write,
+    calls: () => (fs.existsSync(`${file}.calls`) ? fs.readFileSync(`${file}.calls`, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []),
+    callsOf: (first) => (fs.existsSync(`${file}.calls`) ? fs.readFileSync(`${file}.calls`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((c) => c.args[0] === first) : []),
+  };
+}
+
+async function start(t, { cli, channelOptions = {}, options = {} } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-chan-"));
+  const fake = cli ?? fakeCli(dir);
+  const channel = createClaudeChannels({
+    command: fake.command,
+    profiles: () => [{ account: "main", configDir: null }],
+    pidWaitMs: 300,
+    ...channelOptions,
+  });
+  const daemon = new SessionDaemon({
+    port: 0,
+    dbPath: path.join(dir, "sessions.db"),
+    token: TOKEN,
+    comms: true,
+    stateDir: dir,
+    channels: [channel],
+    statusTtlMs: 0,
+    retry: { baseMs: 20, maxMs: 80, maxAttempts: 4 },
+    resumeSettleMs: 100,
+    ...options,
+  });
+  await daemon.start();
+  const client = new SessionClient(daemon.address, TOKEN);
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  return { dir, daemon, client, fake, channel };
+}
+
+const reg = (client, id, extra = {}) =>
+  client.registerSession({ session_id: id, cli_type: "claude-code", provider: "claude", name: id, status: "active", ...extra });
+const send = (client, from, to, body, extra = {}) => client.sendMessage({ from_session_id: from, to_session_id: to, kind: "progress", body, ...extra });
+const entry = (sessionId, status, extra = {}) => ({ pid: process.pid, sessionId, id: sessionId.slice(0, 8), kind: "interactive", status, name: sessionId, cwd: os.tmpdir(), ...extra });
+
+// ------------------------------------------------------------------------------------ the socket
+
+test("the inbox line is the auth line then a user message, and no auth line without a token", async (t) => {
+  const inbox = await inboxServer(t);
+  const r = await sendToInbox({ socket: inbox.socket, token: "tok-1" }, "hello\nworld");
+  assert.equal(r.ok, true);
+  const noAuth = await sendToInbox({ socket: inbox.socket }, "bare");
+  assert.equal(noAuth.ok, true);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(inbox.received[0], [
+    { type: "auth", token: "tok-1" },
+    { type: "user", message: { role: "user", content: "hello\nworld" } },
+  ]);
+  assert.deepEqual(inbox.received[1], [{ type: "user", message: { role: "user", content: "bare" } }]);
+  assert.equal(inboxPayload({ socket: "x", token: "t" }, "m").split("\n").length, 3, "two lines and the final newline");
+});
+
+test("a socket that is not there is a failure with its error code, not a hang", async () => {
+  const missing = process.platform === "win32" ? `\\\\.\\pipe\\wp3-absent-${rand()}` : path.join(os.tmpdir(), `absent-${rand()}.sock`);
+  const r = await sendToInbox({ socket: missing, token: "t" }, "x", { timeoutMs: 2000 });
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /ENOENT|ECONNREFUSED/);
+});
+
+test("claude's `--bg` output is parsed, including the note that it started a copy", () => {
+  assert.deepEqual(parseBackgrounded("backgrounded \u00b7 efb6e5de\n  claude agents  list sessions"), { shortId: "efb6e5de" });
+  assert.deepEqual(parseBackgrounded("note: session 7a6db765 is already running in the background, so this started a copy as 3077957d."), {
+    copyOf: "7a6db765",
+    copyId: "3077957d",
+  });
+  assert.deepEqual(parseBackgrounded("Workspace not trusted."), { shortId: undefined });
+});
+
+test("account labels: ~/.claude is main, ~/.claude-example is example", () => {
+  const home = path.join(os.tmpdir(), "h");
+  assert.equal(accountOfConfigDir(null, home), "main");
+  assert.equal(accountOfConfigDir(path.join(home, ".claude"), home), "main");
+  assert.equal(accountOfConfigDir(path.join(home, ".claude-example"), home), "example");
+});
+
+// ------------------------------------------------------------------------------------ the ladder
+
+test("idle session: the message is written to its inbox socket (wake), once, with the envelope", async (t) => {
+  const { client, fake, daemon } = await start(t);
+  const inbox = await inboxServer(t);
+  fake.set({ listing: [entry("sess-idle-0001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "napper", { provider_session_id: "sess-idle-0001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const r = await send(client, "sender", "napper", "wake up please");
+  assert.equal(r.delivered, true);
+  assert.equal(r.rung, "wake");
+  assert.equal(r.state, "idle");
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(inbox.received.length, 1);
+  const [auth, msg] = inbox.received[0];
+  assert.equal(auth.token, "tok");
+  assert.match(msg.message.content, /\[agent-hub\] message from sender/);
+  assert.match(msg.message.content, /wake up please/);
+  assert.match(msg.message.content, new RegExp(`msg_id=${r.message.msg_id}`));
+  assert.equal(daemon.db.getMessage(r.message.msg_id).delivered_by, "claude inbox socket");
+  assert.equal(fake.callsOf("--bg").length, 0, "an idle session is never resumed");
+});
+
+test("busy session: the message goes to the socket mid-turn, and a steer is reported as a steer", async (t) => {
+  const { client, fake } = await start(t);
+  const inbox = await inboxServer(t);
+  fake.set({ listing: [entry("sess-busy-0001", "busy")] });
+  await reg(client, "sender");
+  await reg(client, "worker", { provider_session_id: "sess-busy-0001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const q = await send(client, "sender", "worker", "when you can");
+  assert.equal(q.state, "running");
+  assert.equal(q.mode_used, "queue");
+  const s = await send(client, "sender", "worker", "change course", { mode: "steer" });
+  assert.equal(s.mode_used, "steer");
+  assert.equal(s.rung, "steer");
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(inbox.received.length, 2);
+});
+
+test("a session with no registered socket queues the message for the Stop-hook drain and says why", async (t) => {
+  const { client, fake } = await start(t);
+  fake.set({ listing: [entry("sess-nosock-01", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "plain", { provider_session_id: "sess-nosock-01" });
+  const r = await send(client, "sender", "plain", "hello");
+  assert.equal(r.delivered, false);
+  assert.equal(r.rung, "inbox");
+  assert.match(r.detail, /no inbox socket registered/);
+});
+
+test("a session in bypass mode with no human at it is not sent a socket message Claude Code would hold", async (t) => {
+  const { client, fake } = await start(t);
+  const inbox = await inboxServer(t);
+  fake.set({ listing: [entry("sess-bypass-01", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "hands-off", {
+    provider_session_id: "sess-bypass-01",
+    channel_type: "claude_socket",
+    channel_endpoint: inbox.endpoint({ permission_mode: "bypassPermissions" }),
+  });
+  const r = await send(client, "sender", "hands-off", "hi");
+  assert.equal(r.delivered, false);
+  assert.match(r.detail, /bypasses permission prompts/);
+  assert.equal(inbox.received.length, 0);
+});
+
+test("stopped session: resumed once with `--bg --resume <id>` in its own cwd, and the handle is written back", async (t) => {
+  const { client, fake, daemon } = await start(t);
+  await reg(client, "sender");
+  await reg(client, "sleeper", {
+    provider_session_id: "sess-stopped-01",
+    status: "stopped",
+    cwd: os.tmpdir(),
+    channel_type: "claude_socket",
+    channel_endpoint: { socket: "gone", token: "old", config_dir: null },
+  });
+  fake.set({ listing: [], short: "feed0001" });
+  // Once resumed, the listing shows it with a live pid.
+  const r = await send(client, "sender", "sleeper", "get up");
+  assert.equal(r.rung, "resume");
+  assert.equal(r.delivered, true);
+  const calls = fake.callsOf("--bg");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args.slice(0, 3), ["--bg", "--resume", "sess-stopped-01"]);
+  assert.match(calls[0].args[3], /get up/);
+  assert.equal(fs.realpathSync(calls[0].cwd), fs.realpathSync(os.tmpdir()));
+  const row = daemon.db.getSession("sleeper");
+  assert.equal(row.channel_type, "claude_socket");
+  assert.equal(row.channel_endpoint.short_id, "feed0001");
+  assert.equal(row.channel_endpoint.socket, null, "the old process's socket is forgotten until the resumed session registers its own");
+});
+
+test("a lagging listing right after a resume does not cause a second resume: the resumed session is live from the moment its process exists", async (t) => {
+  const { client, fake, daemon } = await start(t);
+  const inbox = await inboxServer(t);
+  await reg(client, "sender");
+  await reg(client, "sleeper", { provider_session_id: "sess-lag-000001", status: "stopped", cwd: os.tmpdir() });
+  fake.set({ listing: [], short: "lag00001" }); // claude --bg returned, but `claude agents` does not list it yet
+
+  const first = await send(client, "sender", "sleeper", "first");
+  assert.equal(first.rung, "resume");
+  // Two more messages while the listing still lags: neither may resume, and neither is lost.
+  const second = await send(client, "sender", "sleeper", "second");
+  const third = await send(client, "sender", "sleeper", "third");
+  assert.notEqual(second.rung, "resume");
+  assert.notEqual(third.rung, "resume");
+  assert.equal(second.state, "running", "reported live, not 'not loaded'");
+  assert.equal(fake.callsOf("--bg").length, 1, "exactly one resume");
+  assert.equal(daemon.db.getMessage(second.message.msg_id).delivery_status, "queued", "no socket yet: waits for the resumed session's hook");
+
+  // The resumed session's SessionStart hook registers its socket: the waiting messages are delivered, in order, still without a resume.
+  fake.set({ listing: [entry("sess-lag-000001", "busy")] });
+  await client.updateSession("sleeper", { channel_endpoint: inbox.endpoint({ token: "tok2", config_dir: null }), status: "idle" });
+  for (let i = 0; i < 100 && inbox.received.length < 2; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(fake.callsOf("--bg").length, 1);
+  const bodies = inbox.received.map(([, m]) => m.message.content);
+  assert.equal(bodies.length, 2);
+  assert.match(bodies[0], /second/);
+  assert.match(bodies[1], /third/);
+});
+
+test("a listing that comes and goes while the resumed process is alive still reads as live, and a dead process ends the hint", async (t) => {
+  const { client, fake, channel } = await start(t, { channelOptions: { liveHintMs: 60_000 } });
+  await reg(client, "sender");
+  await reg(client, "sleeper", { provider_session_id: "sess-flap-000001", status: "stopped", cwd: os.tmpdir() });
+  fake.set({ listing: [], short: "flap0001" });
+  // The listing shows the process once (so the channel learns its pid), then stops showing it.
+  const live = (async () => {
+    while (fake.callsOf("--bg").length === 0) await new Promise((r) => setTimeout(r, 10));
+    fake.set({ listing: [entry("sess-flap-000001", "busy")] }); // it shows up once the process has been started
+  })();
+  const first = await send(client, "sender", "sleeper", "first");
+  await live;
+  assert.equal(first.rung, "resume");
+  fake.set({ listing: [] });
+  const listed = await channel.list();
+  assert.equal(listed.get("sess-flap-000001")?.state, "busy", "its pid is alive, so it is live even though the listing dropped it");
+  assert.equal(listed.get("sess-flap-000001")?.pid, process.pid);
+});
+
+test("resume that finds the session already running: the copy claude started is stopped and nothing is duplicated", async (t) => {
+  const { client, fake } = await start(t);
+  await reg(client, "sender");
+  await reg(client, "sleeper", { provider_session_id: "sess-copy-000001", status: "stopped", cwd: os.tmpdir() });
+  fake.set({ listing: [], resume: "copy" });
+  const r = await send(client, "sender", "sleeper", "hello");
+  assert.equal(r.delivered, false);
+  assert.match(r.detail, /already running; the copy claude started \(3077957d\) was stopped/);
+  assert.deepEqual(fake.callsOf("stop")[0].args, ["stop", "3077957d"]);
+});
+
+test("resume in an untrusted workspace is refused with claude's own words, not retried as a hang", async (t) => {
+  const { client, fake } = await start(t);
+  await reg(client, "sender");
+  await reg(client, "sleeper", { provider_session_id: "sess-untrust-001", status: "stopped", cwd: os.tmpdir() });
+  fake.set({ listing: [], resume: "untrusted" });
+  const r = await send(client, "sender", "sleeper", "hello");
+  assert.equal(r.delivered, false);
+  assert.match(r.detail, /Workspace not trusted/);
+});
+
+test("list(): every profile's sessions in one map, entries whose process is gone are left out, and a failing read throws instead of caching 'nothing'", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-list-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const main = path.join(dir, ".claude");
+  const example = path.join(dir, ".claude-example");
+  const cli = fakeCli(dir, {
+    listings: {
+      "": [entry("main-session-0001", "idle")],
+      [example]: [entry("example-session-001", "waiting"), entry("ghost-session-001", "idle", { pid: 2_000_000_000 })],
+    },
+  });
+  const channel = createClaudeChannels({
+    command: cli.command,
+    profiles: () => [
+      { account: "main", configDir: null },
+      { account: "example", configDir: example },
+    ],
+  });
+  void main;
+  const all = await channel.list();
+  assert.equal(all.get("main-session-0001").state, "idle");
+  assert.equal(all.get("example-session-001").state, "waiting");
+  assert.equal(all.has("ghost-session-001"), false);
+  assert.deepEqual(
+    cli.callsOf("agents").map((c) => c.configDir).sort((x, y) => String(x).localeCompare(String(y))),
+    [null, example].sort((x, y) => String(x).localeCompare(String(y))),
+    "each profile is read under its own CLAUDE_CONFIG_DIR, and the default one under none",
+  );
+
+  const broken = createClaudeChannels({ command: { command: process.execPath, args: ["-e", "process.exit(3)"] }, profiles: () => [{ account: "main", configDir: null }] });
+  await assert.rejects(() => broken.list(), /exited 3/);
+});
+
+test("a background session that is blocked on a human reads as waiting, not idle", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-blocked-"));
+  try {
+    const cli = fakeCli(dir, { listing: [entry("blocked-session-01", "idle", { state: "blocked" }), entry("done-session-0001", "idle", { state: "done" }), entry("working-session-01", "busy", { state: "working" })] });
+    const all = await createClaudeChannels({ command: cli.command, profiles: () => [{ account: "main", configDir: null }] }).list();
+    assert.equal(all.get("blocked-session-01").state, "waiting");
+    assert.equal(all.get("blocked-session-01").waitingFor, "blocked");
+    assert.equal(all.get("done-session-0001").state, "idle");
+    assert.equal(all.get("working-session-01").state, "busy");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("the descriptor: every op the contract names for Claude is declared, and the status read is the batch list", async (t) => {
+  const { channel } = await start(t);
+  assert.equal(channel.key, "claude");
+  for (const op of ["wake", "deliver", "resume", "start", "stop", "cloud_push", "notify"]) {
+    assert.equal(channel.ops[op]?.supported, true, op);
+    assert.ok(channel.ops[op].mechanism);
+  }
+  assert.equal(typeof channel.list, "function");
+  assert.equal(channel.ops.deliver.verified, "confirmed");
+});
+
+test("notify op: reports which hooks a profile lacks and the command that installs them", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-notify-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const profile = path.join(dir, ".claude-example");
+  fs.mkdirSync(profile);
+  fs.writeFileSync(path.join(profile, "settings.json"), "{}");
+  const channel = createClaudeChannels({ command: fakeCli(dir).command, profiles: () => [{ account: "example", configDir: profile }], home: dir });
+  const session = { account: "example", channel_endpoint: { config_dir: profile } };
+  const before = await channel.ops.notify.run({ session });
+  assert.equal(before.ok, false);
+  assert.match(before.detail, /lacks hooks: session-start.mjs, stop.mjs, notification.mjs/);
+  fs.writeFileSync(path.join(profile, "settings.json"), JSON.stringify(installClaudeHooks({}, {})));
+  assert.equal((await channel.ops.notify.run({ session })).ok, true);
+});
+
+// ------------------------------------------------------------------------------------ the hooks
+
+function runHook(file, input, env, args = []) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.join(hooksDir, file), ...args], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+async function hookEnv(t, { comms = true } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-hook-"));
+  const daemon = new SessionDaemon({ port: 0, dbPath: path.join(dir, "sessions.db"), token: TOKEN, comms, stateDir: dir, statusTtlMs: 0 });
+  await daemon.start();
+  const tokenFile = path.join(dir, "daemon.token");
+  fs.writeFileSync(tokenFile, TOKEN);
+  const client = new SessionClient(daemon.address, TOKEN);
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const example = path.join(dir, ".claude-example");
+  const env = {
+    AGENT_HUB_HOME: dir,
+    AGENT_HUB_DAEMON_URL: daemon.address,
+    AGENT_HUB_DAEMON_TOKEN_FILE: tokenFile,
+    CLAUDE_CONFIG_DIR: example,
+    CLAUDE_CODE_MESSAGING_SOCKET: "\\\\.\\pipe\\LOCAL\\cc-msg-test",
+    CLAUDE_CODE_MESSAGING_TOKEN: "hook-token",
+    CLAUDE_CODE_SESSION_ATTENDED: "1",
+    CLAUDE_PID: String(process.pid),
+    CLAUDE_CODE_ENTRYPOINT: "cli",
+    // The name lookup runs `claude agents --json`; point it at the stand-in so no real claude is started.
+    AGENT_HUB_CLAUDE_BIN: process.execPath,
+    AGENT_HUB_CLAUDE_BIN_ARGS: JSON.stringify([fakeClaude, path.join(dir, "fake-claude.json")]),
+  };
+  fs.writeFileSync(path.join(dir, "fake-claude.json"), JSON.stringify({ listing: [{ pid: process.pid, sessionId: "cc-sess-0001", name: "my-interactive", status: "idle" }] }));
+  return { dir, daemon, client, env, example };
+}
+
+test("SessionStart hook: registers the session with its socket, token, pid, account and attendance", async (t) => {
+  const { client, env, daemon } = await hookEnv(t);
+  const r = await runHook("session-start.mjs", { session_id: "cc-sess-0001", cwd: os.tmpdir(), source: "startup" }, env);
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout, "", "a SessionStart hook's stdout would become model context");
+  const row = daemon.db.getSession("cc-cc-sess-0001");
+  assert.equal(row.provider, "claude");
+  assert.equal(row.account, "example");
+  assert.equal(row.name, "my-interactive");
+  assert.equal(row.human_attended, true);
+  assert.equal(row.channel_type, "claude_socket");
+  assert.equal(row.channel_endpoint.token, "hook-token");
+  assert.equal(row.channel_endpoint.pid, process.pid);
+  assert.equal(row.provider_session_id, "cc-sess-0001");
+  // Registering again (a resume) updates the same row.
+  await runHook("session-start.mjs", { session_id: "cc-sess-0001", cwd: os.tmpdir(), source: "resume" }, { ...env, CLAUDE_CODE_MESSAGING_SOCKET: "\\\\.\\pipe\\LOCAL\\cc-msg-new" });
+  assert.equal((await client.listSessions({ cli_type: "claude-code" })).sessions.length, 1);
+  assert.equal(daemon.db.getSession("cc-cc-sess-0001").channel_endpoint.socket, "\\\\.\\pipe\\LOCAL\\cc-msg-new");
+});
+
+test("hooks do nothing for a hub-run (Agent SDK) session, with the switch off, or with no daemon", async (t) => {
+  const on = await hookEnv(t);
+  await runHook("session-start.mjs", { session_id: "sdk-1", cwd: os.tmpdir() }, { ...on.env, CLAUDE_CODE_ENTRYPOINT: "sdk-ts" });
+  assert.equal(on.daemon.db.getSession("cc-sdk-1"), null, "the hub registers its own agents");
+
+  const off = await hookEnv(t, { comms: false });
+  const r = await runHook("session-start.mjs", { session_id: "off-1", cwd: os.tmpdir() }, off.env);
+  assert.equal(r.code, 0);
+  assert.equal(off.daemon.db.getSession("cc-off-1"), null, "the daemon's switch is off");
+
+  const gone = await runHook("stop.mjs", { session_id: "x" }, { ...on.env, AGENT_HUB_DAEMON_URL: "http://127.0.0.1:1" });
+  assert.equal(gone.code, 0, "an unreachable daemon never fails a session");
+  assert.equal(gone.stdout, "");
+});
+
+test("Stop hook: drains queued messages as a block decision, acks them, and drains nothing when stop_hook_active", async (t) => {
+  const { client, env, daemon } = await hookEnv(t);
+  await runHook("session-start.mjs", { session_id: "cc-sess-0001", cwd: os.tmpdir() }, env);
+  await reg(client, "sender");
+  // Not a deliverable channel: the daemon queues it for the drain.
+  await client.updateSession("cc-cc-sess-0001", { channel_type: "hook_inbox", channel_endpoint: { socket: null } });
+  const sent = await send(client, "sender", "cc-cc-sess-0001", "please look at the failing test");
+  assert.equal(sent.delivered, false);
+
+  const active = await runHook("stop.mjs", { session_id: "cc-sess-0001", stop_hook_active: true, cwd: os.tmpdir() }, env);
+  assert.equal(active.stdout, "", "no drain while Claude Code is already continuing because of a stop hook");
+  assert.equal(daemon.db.getMessage(sent.message.msg_id).delivery_status, "queued");
+
+  const r = await runHook("stop.mjs", { session_id: "cc-sess-0001", stop_hook_active: false, cwd: os.tmpdir() }, env);
+  const decision = JSON.parse(r.stdout);
+  assert.equal(decision.decision, "block");
+  assert.match(decision.reason, /\[agent-hub\] message from sender/);
+  assert.match(decision.reason, /please look at the failing test/);
+  assert.equal(daemon.db.getMessage(sent.message.msg_id).delivery_status, "acked");
+  const again = await runHook("stop.mjs", { session_id: "cc-sess-0001", stop_hook_active: false, cwd: os.tmpdir() }, env);
+  assert.equal(again.stdout, "", "an acked message is never drained twice");
+});
+
+test("Stop hook: a turn end with nothing queued is reported (status idle, subscribers told); an unregistered session registers itself first", async (t) => {
+  const { client, env, daemon } = await hookEnv(t);
+  await reg(client, "watcher");
+  // The session started before the hooks were installed, so no SessionStart hook ran for it.
+  assert.equal(daemon.db.getSession("cc-cc-sess-0001"), null);
+  await runHook("stop.mjs", { session_id: "cc-sess-0001", cwd: os.tmpdir(), stop_hook_active: false, prompt_id: "p1", last_assistant_message: "all done" }, env);
+  const row = daemon.db.getSession("cc-cc-sess-0001");
+  assert.ok(row, "registered by the Stop hook");
+  // A subscriber asked to be told when it ends a turn.
+  await client.subscribe({ subscriber: "watcher", session: "cc-cc-sess-0001", events: ["turn_end"] });
+  await runHook("stop.mjs", { session_id: "cc-sess-0001", cwd: os.tmpdir(), stop_hook_active: false, prompt_id: "p2", last_assistant_message: "second turn" }, env);
+  assert.equal(daemon.db.getSession("cc-cc-sess-0001").status, "idle");
+  const inbox = daemon.db.getInbox("watcher");
+  const notices = inbox.filter((m) => m.metadata?.notice === "turn_end");
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].body, /second turn/);
+  // The same turn end reported twice (a hook retried) is one notice.
+  await runHook("stop.mjs", { session_id: "cc-sess-0001", cwd: os.tmpdir(), stop_hook_active: false, prompt_id: "p2", last_assistant_message: "second turn" }, env);
+  assert.equal(daemon.db.getInbox("watcher").filter((m) => m.metadata?.notice === "turn_end").length, 1);
+});
+
+test("Notification hook: a permission prompt is waiting_input; an idle prompt is not", async (t) => {
+  const { env, daemon } = await hookEnv(t);
+  await runHook("session-start.mjs", { session_id: "cc-sess-0001", cwd: os.tmpdir() }, env);
+  await runHook("notification.mjs", { session_id: "cc-sess-0001", notification_type: "idle_prompt", message: "Claude is waiting for your input" }, env);
+  assert.notEqual(daemon.db.getSession("cc-cc-sess-0001").status, "waiting_input");
+  await runHook("notification.mjs", { session_id: "cc-sess-0001", notification_type: "permission_prompt", message: "Claude needs permission to use Bash" }, env);
+  assert.equal(daemon.db.getSession("cc-cc-sess-0001").status, "waiting_input");
+});
+
+// ------------------------------------------------------------------------------ the installer
+
+test("sync-cli-configs: hooks are installed only when asked, into every profile, idempotently, keeping foreign hooks", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-sync-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const main = path.join(home, ".claude");
+  const example = path.join(home, ".claude-example");
+  fs.mkdirSync(main);
+  fs.mkdirSync(example);
+  const foreign = { type: "command", command: "node my-own-hook.mjs" };
+  fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ theme: "dark", hooks: { Stop: [{ hooks: [foreign] }] } }));
+  fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({ mcpServers: {} }));
+  fs.writeFileSync(path.join(example, ".claude.json"), JSON.stringify({ mcpServers: {} }));
+  const archiveDir = path.join(home, "archive");
+
+  // Without the flag: no hooks anywhere.
+  const plain = syncCliConfigs({ home, apply: true, archiveDir });
+  assert.ok(!plain.some((r) => r.target.endsWith("-hooks")));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(main, "settings.json"), "utf8")).hooks.Stop.length, 1);
+  // The second account gets the hub's MCP entry too (it used to be skipped).
+  assert.equal(JSON.parse(fs.readFileSync(path.join(example, ".claude.json"), "utf8")).mcpServers["agent-hub"].env.AGENT_HUB_CLIENT_CLI, "claude-code");
+
+  // A dry run reports and writes nothing.
+  const before = fs.readFileSync(path.join(main, "settings.json"), "utf8");
+  const dry = syncCliConfigs({ home, apply: false, archiveDir, claudeHooks: true });
+  assert.ok(dry.filter((r) => r.target.endsWith("-hooks")).every((r) => r.status === "would_update"));
+  assert.equal(fs.readFileSync(path.join(main, "settings.json"), "utf8"), before);
+
+  const opts = { home, apply: true, archiveDir, claudeHooks: true, daemonUrl: "http://127.0.0.1:19999", tokenFile: path.join(home, "t.token") };
+  const applied = syncCliConfigs(opts);
+  const hookResults = applied.filter((r) => r.target.endsWith("-hooks"));
+  assert.deepEqual(hookResults.map((r) => r.target).sort(), ["claude-code-hooks", "claude-code:example-hooks"]);
+  for (const dir of [main, example]) {
+    const s = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8"));
+    for (const [event, file] of [["SessionStart", "session-start.mjs"], ["Stop", "stop.mjs"], ["Notification", "notification.mjs"]]) {
+      const ours = s.hooks[event].flatMap((g) => g.hooks).filter((h) => h.command.includes(`hooks/claude/${file}`));
+      assert.equal(ours.length, 1, `${event} in ${dir}`);
+      assert.match(ours[0].command, /--url "http:\/\/127\.0\.0\.1:19999"/);
+    }
+  }
+  const mainSettings = JSON.parse(fs.readFileSync(path.join(main, "settings.json"), "utf8"));
+  assert.equal(mainSettings.theme, "dark");
+  assert.ok(mainSettings.hooks.Stop.flatMap((g) => g.hooks).some((h) => h.command === foreign.command), "the user's own Stop hook is kept");
+
+  // Again: nothing changes. With a moved repo (stale command) it is replaced, not duplicated.
+  assert.ok(syncCliConfigs(opts).filter((r) => r.target.endsWith("-hooks")).every((r) => r.status === "unchanged"));
+  const stale = JSON.parse(fs.readFileSync(path.join(example, "settings.json"), "utf8"));
+  stale.hooks.Stop[0].hooks[0].command = '"node" "C:/old-place/hooks/claude/stop.mjs" --agent-hub-hook';
+  fs.writeFileSync(path.join(example, "settings.json"), JSON.stringify(stale));
+  syncCliConfigs(opts);
+  const fixed = JSON.parse(fs.readFileSync(path.join(example, "settings.json"), "utf8"));
+  const stops = fixed.hooks.Stop.flatMap((g) => g.hooks).filter((h) => h.command.includes("hooks/claude/stop.mjs"));
+  assert.equal(stops.length, 1);
+  assert.ok(!stops[0].command.includes("old-place"));
+});
+
+// -------------------------------------------------------------- installer: ownership, uninstall, bad JSON
+
+function sandboxHome(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-inst-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const main = path.join(home, ".claude");
+  const example = path.join(home, ".claude-example");
+  fs.mkdirSync(main);
+  fs.mkdirSync(example);
+  return { home, main, example, archiveDir: path.join(home, "archive"), read: (dir) => JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) };
+}
+
+test("installer: a user's own hook that merely names our script is never changed or removed, only the hub's marked entries are", (t) => {
+  const { home, main, example, archiveDir, read } = sandboxHome(t);
+  // The review's repro: another checkout's copy of the script, run by the user's own hook.
+  const mine = { type: "command", command: "node C:/other/repo/hooks/claude/stop.mjs --mine" };
+  const echo = { type: "command", command: "echo user-stop" };
+  fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [mine, echo] }] } }));
+  const opts = { home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main, example] };
+  syncCliConfigs(opts);
+  syncCliConfigs(opts);
+  const stop = read(main).hooks.Stop.flatMap((g) => g.hooks);
+  assert.ok(stop.some((h) => h.command === mine.command), "kept");
+  assert.ok(stop.some((h) => h.command === echo.command));
+  assert.equal(stop.filter((h) => h.command.includes("--agent-hub-hook")).length, 1, "ours is there once");
+
+  const marked = installClaudeHooks({}, {});
+  assert.ok(Object.values(marked.hooks).every((g) => g[0].hooks[0].command.includes("--agent-hub-hook")));
+});
+
+test("installer --uninstall: removes only the hub's hooks, prunes what it leaves empty, is idempotent and honours a dry run", (t) => {
+  const { home, main, example, archiveDir, read } = sandboxHome(t);
+  const foreign = { type: "command", command: "node my-own-hook.mjs" };
+  fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ theme: "dark", hooks: { Stop: [{ hooks: [foreign] }], PreToolUse: [{ matcher: "Bash", hooks: [foreign] }] } }));
+  const opts = { home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main, example] };
+  syncCliConfigs(opts);
+  assert.ok(read(example).hooks.SessionStart, "installed in the second account too");
+
+  const dry = syncCliConfigs({ ...opts, apply: false, uninstall: true }).filter((r) => r.target.endsWith("-hooks"));
+  assert.ok(dry.every((r) => r.status === "would_update"));
+  assert.ok(read(main).hooks.SessionStart, "a dry run changes nothing");
+
+  const removed = syncCliConfigs({ ...opts, uninstall: true }).filter((r) => r.target.endsWith("-hooks"));
+  assert.ok(removed.every((r) => r.status === "updated" && r.backup), "each changed file is backed up first");
+  assert.deepEqual(read(main), { theme: "dark", hooks: { Stop: [{ hooks: [foreign] }], PreToolUse: [{ matcher: "Bash", hooks: [foreign] }] } }, "exactly the user's settings are left");
+  assert.deepEqual(read(example), {}, "a profile that only had ours ends with no hooks key at all");
+  assert.ok(syncCliConfigs({ ...opts, uninstall: true }).filter((r) => r.target.endsWith("-hooks")).every((r) => r.status === "unchanged"), "again: nothing to do");
+  assert.deepEqual(removeClaudeHooks({ hooks: { Stop: [{ hooks: [foreign] }] } }), { hooks: { Stop: [{ hooks: [foreign] }] } });
+});
+
+test("installer --uninstall --restore-backup: puts back the settings.json that predates the hooks", (t) => {
+  const { home, main, archiveDir } = sandboxHome(t);
+  const original = JSON.stringify({ theme: "light", hooks: { Stop: [{ hooks: [{ type: "command", command: "echo mine" }] }] } });
+  fs.writeFileSync(path.join(main, "settings.json"), original);
+  const opts = { home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main] };
+  syncCliConfigs(opts);
+  // The user then adds something of their own after the install; a restore replaces the file, and says which backup it used.
+  const dry = syncCliConfigs({ ...opts, apply: false, uninstall: true, restoreBackup: true }).find((r) => r.target.endsWith("-hooks"));
+  assert.equal(dry.status, "would_restore");
+  const r = syncCliConfigs({ ...opts, uninstall: true, restoreBackup: true }).find((x) => x.target.endsWith("-hooks"));
+  assert.equal(r.status, "restored");
+  assert.match(r.restoredFrom, /settings\.json\.bak-/);
+  assert.equal(fs.readFileSync(path.join(main, "settings.json"), "utf8"), original);
+  assert.ok(r.backup, "what was replaced is backed up too");
+  // With no clean backup (none was ever taken) it refuses rather than guess.
+  const bare = sandboxHome(t);
+  fs.writeFileSync(path.join(bare.main, "settings.json"), "{}");
+  assert.equal(syncCliConfigs({ home: bare.home, apply: true, archiveDir: bare.archiveDir, claudeHooks: true, uninstall: true, restoreBackup: true, claudeProfiles: [bare.main] }).find((x) => x.target.endsWith("-hooks")).status, "no_clean_backup");
+});
+
+test("installer: a profile whose settings.json is not valid JSON is skipped and named; the others are still done and the bad file is untouched", (t) => {
+  const { home, main, example, archiveDir, read } = sandboxHome(t);
+  const commented = '{\n  // my notes\n  "theme": "dark"\n}\n';
+  fs.writeFileSync(path.join(main, "settings.json"), commented);
+  fs.writeFileSync(path.join(home, ".claude.json"), "{ not json");
+  const results = syncCliConfigs({ home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main, example] });
+  const bad = results.filter((r) => r.status === "skipped_invalid_json");
+  assert.deepEqual(bad.map((r) => r.target).sort(), ["claude-code", "claude-code-hooks"], "both unreadable files of the main profile are named");
+  assert.ok(bad.every((r) => r.error));
+  assert.equal(fs.readFileSync(path.join(main, "settings.json"), "utf8"), commented, "not clobbered");
+  assert.ok(read(example).hooks.Stop, "the second profile was still done");
+});
+
+// -------------------------------------------- delivery needs evidence: the socket sends no receipt
+
+test("a peer that answers with an error line is a failed send, not a delivery", async (t) => {
+  const inbox = await inboxServer(t, { reply: JSON.stringify({ type: "error", message: "unknown message type" }) });
+  const r = await sendToInbox({ socket: inbox.socket, token: "tok" }, "hi");
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /answered with an error/);
+  const junk = await inboxServer(t, { reply: "not json at all" });
+  assert.equal((await sendToInbox({ socket: junk.socket, token: "tok" }, "hi")).ok, false);
+});
+
+test("written is not delivered: a peer that reads the line and does nothing with it leaves the message queued, and the detail says why", async (t) => {
+  const { client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 300 } });
+  const inbox = await inboxServer(t, { consume: false });
+  fake.set({ listing: [entry("sess-ignore-0001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "deaf", { provider_session_id: "sess-ignore-0001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const r = await send(client, "sender", "deaf", "are you there");
+  assert.equal(r.delivered, false, "never reported delivered without evidence");
+  assert.equal(r.rung, "inbox", "the ladder fell back to the Stop-hook inbox");
+  assert.match(r.detail, /did not appear in the session's transcript within/);
+  assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "queued");
+  assert.equal(inbox.received.length >= 1, true, "it was written, which is exactly why this is ambiguous and not a plain failure");
+});
+
+test("a session whose transcript is unknown cannot confirm anything: ambiguous, queued", async (t) => {
+  const { client, fake } = await start(t, { channelOptions: { confirmMs: 200, home: path.join(os.tmpdir(), "no-such-home-wp3") } });
+  const inbox = await inboxServer(t);
+  fake.set({ listing: [entry("sess-notrans-001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "blind", { provider_session_id: "sess-notrans-001", channel_type: "claude_socket", channel_endpoint: { socket: inbox.socket, token: "tok" } });
+  const r = await send(client, "sender", "blind", "hello");
+  assert.equal(r.delivered, false);
+  assert.match(r.detail, /transcript is unknown/);
+});
+
+test("a peer that closes the moment it is connected is not a delivery", async (t) => {
+  const { client, fake } = await start(t, { channelOptions: { confirmMs: 200 } });
+  const socket = process.platform === "win32" ? `\\\\.\\pipe\\wp3-closer-${rand()}` : path.join(os.tmpdir(), `wp3-closer-${rand()}.sock`);
+  const server = net.createServer((c) => c.destroy());
+  await new Promise((r) => server.listen(socket, r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const transcript = path.join(os.tmpdir(), `wp3-closer-${rand()}.jsonl`);
+  fs.writeFileSync(transcript, "");
+  t.after(() => fs.rmSync(transcript, { force: true }));
+  fake.set({ listing: [entry("sess-closer-0001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "slammer", { provider_session_id: "sess-closer-0001", channel_type: "claude_socket", channel_endpoint: { socket, token: "tok", transcript_path: transcript } });
+  const r = await send(client, "sender", "slammer", "hello");
+  assert.equal(r.delivered, false);
+});
+
+test("a megabyte message is cut to a safe size, the whole of it goes to a file the model is pointed at, and it is still delivered with evidence", async (t) => {
+  const spillDir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-spill-"));
+  t.after(() => fs.rmSync(spillDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const { client, fake } = await start(t, { channelOptions: { spillDir } });
+  const inbox = await inboxServer(t);
+  fake.set({ listing: [entry("sess-big-000001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "reader", { provider_session_id: "sess-big-000001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const body = "BEGIN " + "x".repeat(1_000_000) + " END";
+  const r = await send(client, "sender", "reader", body);
+  assert.equal(r.delivered, true, r.detail);
+  const wire = inbox.received[0].at(-1).message.content;
+  assert.ok(wire.length <= 32_000, `sent ${wire.length} characters`);
+  assert.match(wire, new RegExp(`msg_id=${r.message.msg_id}`), "the header survives the cut");
+  const file = /Read the whole of it from (\S+\.txt)/.exec(wire)?.[1];
+  assert.ok(file, "the text says where the rest is");
+  const full = fs.readFileSync(file, "utf8");
+  assert.ok(full.includes("BEGIN ") && full.includes(" END") && full.length > 1_000_000, "the file holds the whole message");
+  assert.match(r.detail, /seen in the session's transcript; \d+ characters, the rest is in/);
+});
+
+test("socket support is gated on the Claude Code versions whose line format is known: a newer or older one goes to the fallback", async (t) => {
+  assert.deepEqual(parseClaudeVersion("2.1.335 (Claude Code)"), [2, 1, 335]);
+  assert.equal(wireRefusal([2, 1, 335]), null);
+  assert.equal(wireRefusal([2, 1, 999]), null, "new patch releases of a known minor are fine");
+  assert.match(wireRefusal([2, 2, 0]), /newer than 2\.1\.x.*last exercised on 2\.1\.335/);
+  assert.match(wireRefusal([3, 0, 1]), /newer than/);
+  assert.match(wireRefusal([2, 1, 233]), /older than 2\.1\.234/);
+
+  for (const [version, expected] of [["2.2.0", /newer than 2\.1\.x/], ["2.1.100", /older than 2\.1\.234/]]) {
+    const { client, fake } = await start(t);
+    const inbox = await inboxServer(t);
+    fake.set({ version, listing: [entry("sess-version-001", "idle")] });
+    await reg(client, "sender");
+    await reg(client, "guarded", { provider_session_id: "sess-version-001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+    const r = await send(client, "sender", "guarded", "hello");
+    assert.equal(r.delivered, false, version);
+    assert.match(r.detail, expected);
+    assert.equal(inbox.received.length, 0, "nothing was written to a socket whose format is unknown");
+  }
+});
+
+// ------------------------------------------------ a resume that never shows up does not strand the session
+
+test("a resumed process that is never seen and then dies does not leave the session uncertain for good: after the window it is released and the next message resumes it", async (t) => {
+  const { client, fake, daemon } = await start(t, { channelOptions: { liveHintMs: 1500, pidWaitMs: 50 } });
+  await reg(client, "sender");
+  await reg(client, "ghost", { provider_session_id: "sess-ghost-00001", status: "stopped", cwd: os.tmpdir() });
+  fake.set({ listing: [], short: "ghost001" }); // claude --bg answers, but no process is ever listed (it died at once)
+
+  const first = await send(client, "sender", "ghost", "first");
+  assert.equal(first.rung, "resume");
+  const within = await send(client, "sender", "ghost", "second, right away");
+  assert.notEqual(within.rung, "resume", "inside the window the session counts as live: no second resume");
+  assert.equal(fake.callsOf("--bg").length, 1);
+
+  await new Promise((r) => setTimeout(r, 1700)); // the window is over; the process never appeared
+  const status = await client.sessionStatus("ghost");
+  assert.equal(status.state, "stopped", `released, not uncertain: ${JSON.stringify(status.evidence)}`);
+  const later = await send(client, "sender", "ghost", "third");
+  // Oldest first: the second message, which was waiting, is the one carried by the new resume; the third queues behind it.
+  assert.equal(fake.callsOf("--bg").length, 2, `resumed again: ${later.detail}`);
+  assert.equal(daemon.db.getMessage(within.message.msg_id).delivered_by, "claude --bg --resume");
+  assert.equal(daemon.db.getMessage(later.message.msg_id).delivery_status, "queued", "in order, behind it");
+});
+
+test("a released session that does show up in the listing later is live again, and one with a known pid is not released while that process runs", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-release-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const cli = fakeCli(dir, { listing: [], short: "rel00001" });
+  const channel = createClaudeChannels({ command: cli.command, profiles: () => [{ account: "main", configDir: null }], liveHintMs: 600, pidWaitMs: 50 });
+  const session = { session_id: "s", provider_session_id: "sess-release-001", cwd: os.tmpdir(), channel_endpoint: {} };
+  const req = { session, message: { msg_id: "m1", kind: "progress", body: "x", from_session_id: "f" }, envelope: "env", mode: "queue" };
+  const r = await channel.ops.resume.run(req);
+  assert.equal(r.ok, true);
+  assert.equal((await channel.list()).get("sess-release-001").state, "busy");
+  await new Promise((res) => setTimeout(res, 700));
+  assert.equal((await channel.list()).get("sess-release-001").state, "notLoaded", "window over, never seen: released");
+  cli.set({ listing: [entry("sess-release-001", "idle")] });
+  assert.equal((await channel.list()).get("sess-release-001").state, "idle", "it came up after all: live again");
+  cli.set({ listing: [] });
+  assert.equal((await channel.list()).has("sess-release-001"), false, "and a session that is simply not listed is unknown again, not stopped");
+
+  // A resumed process whose pid is known stays live while it runs, however long the listing lags.
+  cli.set({ listing: [entry("sess-release-002", "busy")] });
+  const known = await channel.ops.resume.run({ ...req, session: { ...session, provider_session_id: "sess-release-002" } });
+  assert.equal(known.session.pid, process.pid);
+  cli.set({ listing: [] });
+  await new Promise((res) => setTimeout(res, 200));
+  assert.deepEqual((await channel.list()).get("sess-release-002"), { state: "busy", pid: process.pid });
+});
+
+// ------------------------------------- exactly once: an ambiguous write is never socket-written again
+
+const occurrences = (file, id) => (fs.readFileSync(file, "utf8").match(new RegExp(`msg_id=${id}(?![\\w-])`, "g")) ?? []).length;
+
+async function untilDelivered(daemon, msgId, ms = 8000) {
+  for (let i = 0; i < ms / 50; i++) {
+    if (["delivered", "acked"].includes(daemon.db.getMessage(msgId).delivery_status)) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
+
+test("a transcript that is written late is one delivery, not two: the retry looks again and does not write again", async (t) => {
+  const { client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 300, recheckMs: 2000 } });
+  const inbox = await inboxServer(t, { delayMs: 700 });
+  fake.set({ listing: [entry("sess-late-000001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "slowpoke", { provider_session_id: "sess-late-000001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const r = await send(client, "sender", "slowpoke", "hello");
+  assert.equal(r.delivered, false, "the first attempt cannot see it yet");
+  assert.match(r.detail, /not written again/);
+  assert.equal(await untilDelivered(daemon, r.message.msg_id), true, "a retry sees it and marks it delivered");
+  await new Promise((res) => setTimeout(res, 300));
+  assert.equal(inbox.received.length, 1, "written to the socket once");
+  assert.equal(occurrences(inbox.transcript, r.message.msg_id), 1, "one copy in the session");
+});
+
+test("a transcript compacted between the write and the check is searched from its start: one copy, delivered", async (t) => {
+  const { client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 200, recheckMs: 2000 } });
+  // The file is long when the offset is taken, then replaced by a shorter one that the message lands in, late.
+  const inbox = await inboxServer(t, { compact: true, delayMs: 500, prefill: JSON.stringify({ filler: "x".repeat(4000) }) + "\n" });
+  fake.set({ listing: [entry("sess-compact-001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "shrinker", { provider_session_id: "sess-compact-001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const r = await send(client, "sender", "shrinker", "hello");
+  assert.equal(await untilDelivered(daemon, r.message.msg_id), true);
+  await new Promise((res) => setTimeout(res, 300));
+  assert.equal(inbox.received.length, 1, "not the four copies a stale offset used to produce");
+  assert.equal(occurrences(inbox.transcript, r.message.msg_id), 1);
+});
+
+test("a message that is never seen is written once, stays queued through every retry, and the Stop-hook drain hands it over exactly once", async (t) => {
+  const { dir, client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 100, recheckMs: 100 } });
+  const inbox = await inboxServer(t, { consume: false });
+  fake.set({ listing: [entry("sess-never-00001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "cc-never", { session_id: "cc-never-00001", provider_session_id: "never-00001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const r = await send(client, "sender", "cc-never-00001", "please read this");
+  await new Promise((res) => setTimeout(res, 1200)); // every retry the ladder will make
+  assert.equal(inbox.received.length, 1, "four attempts, one socket write");
+  assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "queued");
+
+  const tokenFile = path.join(dir, "hook.token");
+  fs.writeFileSync(tokenFile, TOKEN);
+  const env = { AGENT_HUB_HOME: dir, AGENT_HUB_DAEMON_URL: daemon.address, AGENT_HUB_DAEMON_TOKEN_FILE: tokenFile, CLAUDE_CODE_ENTRYPOINT: "cli" };
+  const hook = await runHook("stop.mjs", { session_id: "never-00001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, env);
+  const decision = JSON.parse(hook.stdout);
+  assert.equal(decision.decision, "block");
+  assert.match(decision.reason, new RegExp(`msg_id=${r.message.msg_id}`));
+  assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "acked");
+  const again = await runHook("stop.mjs", { session_id: "never-00001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, env);
+  assert.equal(again.stdout, "", "handed over once");
+});
+
+test("the drain skips a message the transcript already shows (it arrived late by the socket), acknowledges it, and still hands over the others; ids match as whole tokens", async (t) => {
+  const { dir, client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 100, recheckMs: 100 } });
+  const inbox = await inboxServer(t, { consume: false });
+  fake.set({ listing: [entry("sess-skip-000001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "cc-skip", { session_id: "cc-skip-000001", provider_session_id: "skip-000001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const late = await send(client, "sender", "cc-skip-000001", "arrived late", { msg_id: "q-10" });
+  const other = await send(client, "sender", "cc-skip-000001", "never arrived", { msg_id: "q-1" });
+  await new Promise((res) => setTimeout(res, 2000)); // every retry has been made and the ladder has parked both
+  // The session writes q-10 into its transcript after all. q-1 is a prefix of q-10 and must not be taken for it.
+  fs.appendFileSync(inbox.transcript, JSON.stringify({ content: "[agent-hub] message from sender (claude/main) msg_id=q-10 kind=progress\narrived late" }) + "\n");
+  const tokenFile = path.join(dir, "hook.token");
+  fs.writeFileSync(tokenFile, TOKEN);
+  const env = { AGENT_HUB_HOME: dir, AGENT_HUB_DAEMON_URL: daemon.address, AGENT_HUB_DAEMON_TOKEN_FILE: tokenFile, CLAUDE_CODE_ENTRYPOINT: "cli" };
+  const hook = await runHook("stop.mjs", { session_id: "skip-000001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, env);
+  const reason = JSON.parse(hook.stdout).reason;
+  assert.match(reason, /msg_id=q-1 /);
+  assert.doesNotMatch(reason, /msg_id=q-10/, "already in the session: not sent again");
+  assert.equal(daemon.db.getMessage(late.message.msg_id).delivery_status, "acked", `but acknowledged, so it is not drained forever; ids ${late.message.msg_id} / ${other.message.msg_id}; hook out ${hook.stdout.slice(0, 300)} err ${hook.stderr.slice(0, 300)}; rows ${JSON.stringify(daemon.db.getInbox("cc-skip-000001").map((m) => [m.msg_id, m.delivery_status, m.delivered_by]))}`);
+  assert.equal(daemon.db.getMessage(other.message.msg_id).delivery_status, "acked");
+});
+
+test("a copy already in the transcript is the delivery: a fresh channel (a daemon restart) writes nothing to the socket", async (t) => {
+  const inbox = await inboxServer(t, { prefill: JSON.stringify({ content: "[agent-hub] message from x (claude/main) msg_id=m-already kind=progress" }) + "\n" });
+  const channel = createClaudeChannels({ command: { command: process.execPath, args: ["-e", "0"] }, profiles: () => [] });
+  const out = await channel.ops.wake.run({
+    session: { session_id: "s", account: "main", provider_session_id: "p", channel_endpoint: inbox.endpoint(), human_attended: false },
+    message: { msg_id: "m-already", kind: "progress", body: "x", from_session_id: "x" },
+    envelope: "[agent-hub] message from x (claude/main) msg_id=m-already kind=progress\nx",
+    mode: "queue",
+  });
+  assert.equal(out.ok, true);
+  assert.match(out.detail, /already in the session's transcript/);
+  assert.equal(inbox.received.length, 0);
+});
+
+test("msg_id is matched as a whole token", () => {
+  assert.equal(messageIdPresent("... msg_id=abc-10 kind=progress", "abc-1"), false);
+  assert.equal(messageIdPresent("... msg_id=abc-1 kind=progress", "abc-1"), true);
+  assert.equal(messageIdPresent("... msg_id=abc-1", "abc-1"), true, "at the end of the text");
+  assert.equal(messageIdPresent("msg_id=aXb kind=x", "a.b"), false, "the id is not a pattern");
+  assert.equal(messageIdPresent("msg_id=a.b kind=x", "a.b"), true);
+});
+
+// ------------------------------------------------------------------------ a refused version is loud
+
+test("a refused Claude Code version raises one warning, however many messages follow, and AGENT_HUB_CLAUDE_WIRE_MAX widens the range", async (t) => {
+  const warnings = [];
+  const { client, fake } = await start(t, { channelOptions: { onWarning: (m) => warnings.push(m) } });
+  const inbox = await inboxServer(t);
+  fake.set({ version: "2.2.0", listing: [entry("sess-warn-000001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "careful", { provider_session_id: "sess-warn-000001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  await send(client, "sender", "careful", "one");
+  await send(client, "sender", "careful", "two");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /inbox socket is not being used.*2\.2\.0.*AGENT_HUB_CLAUDE_WIRE_MAX/);
+  assert.equal(inbox.received.length, 0);
+
+  process.env.AGENT_HUB_CLAUDE_WIRE_MAX = "2.2";
+  try {
+    const wide = await start(t);
+    const inbox2 = await inboxServer(t);
+    wide.fake.set({ version: "2.2.0", listing: [entry("sess-wide-000001", "idle")] });
+    await reg(wide.client, "sender");
+    await reg(wide.client, "open", { provider_session_id: "sess-wide-000001", channel_type: "claude_socket", channel_endpoint: inbox2.endpoint() });
+    assert.equal((await send(wide.client, "sender", "open", "hi")).delivered, true);
+  } finally {
+    delete process.env.AGENT_HUB_CLAUDE_WIRE_MAX;
+  }
+});
+
+// ------------------------------------------------------------------------------------ spill files
+
+test("spill files: named by a hash (no two ids share one), owner-only, pruned after seven days, and removed when the Stop hook acks the message", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-spill2-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const big = (c) => c.repeat(500);
+  const a = fitEnvelope(big("A"), 100, "a/b", dir);
+  const b = fitEnvelope(big("B"), 100, "a_b", dir);
+  assert.notEqual(a.spilled, b.spilled, "the old sanitised names collided on these two");
+  assert.match(path.basename(a.spilled), /^[0-9a-f]{32}\.txt$/);
+  assert.equal(path.basename(a.spilled), spillFileName("a/b"));
+  assert.equal(fs.readFileSync(a.spilled, "utf8"), big("A"));
+  assert.equal(fs.readFileSync(b.spilled, "utf8"), big("B"));
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(a.spilled).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(dir).mode & 0o077, 0, "the directory is not readable by others");
+  }
+
+  // Older than seven days is removed the next time one is written; a file that is not ours, or a recent one, is left.
+  const old = path.join(dir, spillFileName("ancient"));
+  fs.writeFileSync(old, "old");
+  const eightDays = (Date.now() - 8 * 86_400_000) / 1000;
+  fs.utimesSync(old, eightDays, eightDays);
+  fs.writeFileSync(path.join(dir, "keep.txt"), "mine");
+  fs.utimesSync(path.join(dir, "keep.txt"), eightDays, eightDays);
+  fitEnvelope(big("C"), 100, "c", dir);
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(fs.existsSync(path.join(dir, "keep.txt")), true);
+  assert.equal(fs.existsSync(a.spilled), true);
+  assert.equal(pruneSpill(dir, 1, Date.now() + 10_000), 3, "with a one-millisecond age every spill file goes, and only those");
+
+  // The Stop hook removes the file of a message it hands over and acks.
+  const { dir: sdir, client, fake, daemon } = await start(t, { channelOptions: { confirmMs: 100, recheckMs: 100, spillDir: dir, socketMaxChars: 200 } });
+  const inbox = await inboxServer(t, { consume: false });
+  fake.set({ listing: [entry("sess-spill-00001", "idle")] });
+  await reg(client, "sender");
+  await reg(client, "cc-spill", { session_id: "cc-spill-00001", provider_session_id: "spill-00001", channel_type: "claude_socket", channel_endpoint: inbox.endpoint() });
+  const r = await send(client, "sender", "cc-spill-00001", "z".repeat(2000));
+  const file = path.join(dir, spillFileName(r.message.msg_id));
+  assert.equal(fs.existsSync(file), true, "spilled when the socket write was attempted");
+  const tokenFile = path.join(sdir, "hook.token");
+  fs.writeFileSync(tokenFile, TOKEN);
+  await runHook("stop.mjs", { session_id: "spill-00001", cwd: os.tmpdir(), transcript_path: inbox.transcript, stop_hook_active: false }, { AGENT_HUB_HOME: sdir, AGENT_HUB_SPILL_DIR: dir, AGENT_HUB_DAEMON_URL: daemon.address, AGENT_HUB_DAEMON_TOKEN_FILE: tokenFile, CLAUDE_CODE_ENTRYPOINT: "cli" });
+  assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "acked");
+  assert.equal(fs.existsSync(file), false, "removed when acked");
+  void createHash;
+});
+
+// ------------------------------------------------------- installer: the old unmarked hooks it wrote itself
+
+test("installer: the unmarked hooks an earlier version of this script wrote are replaced and removed, by exact match only", (t) => {
+  const { home, main, archiveDir, read } = sandboxHome(t);
+  const fwd = (x) => x.replaceAll("\\", "/");
+  const script = fwd(path.join(repoRoot, "hooks", "claude", "stop.mjs"));
+  const legacy = { type: "command", command: `"${fwd(process.execPath)}" "${script}" --url "http://127.0.0.1:8786"` };
+  const legacyBare = { type: "command", command: `"node" "${script}"` };
+  // Look-alikes that are the user's: another checkout, the same script with an extra argument of theirs, an unquoted form.
+  const otherRepo = { type: "command", command: '"node" "C:/other/repo/hooks/claude/stop.mjs"' };
+  const extraArg = { type: "command", command: `"node" "${script}" --mine` };
+  const unquoted = { type: "command", command: `node ${script}` };
+  fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [legacy, legacyBare, otherRepo, extraArg, unquoted] }] } }));
+  const opts = { home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main] };
+  syncCliConfigs(opts);
+  const commands = read(main).hooks.Stop.flatMap((g) => g.hooks).map((h) => h.command);
+  assert.ok(!commands.includes(legacy.command) && !commands.includes(legacyBare.command), "both old forms are gone");
+  for (const mine of [otherRepo, extraArg, unquoted]) assert.ok(commands.includes(mine.command), `kept: ${mine.command}`);
+  assert.equal(commands.filter((c) => c.includes("--agent-hub-hook")).length, 1, "one hook of ours, no duplicate");
+
+  // Uninstall also clears the old forms, still touching nothing else.
+  fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [legacy, extraArg] }] } }));
+  syncCliConfigs({ ...opts, uninstall: true });
+  assert.deepEqual(read(main).hooks.Stop, [{ hooks: [extraArg] }]);
+});

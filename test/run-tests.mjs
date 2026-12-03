@@ -33,7 +33,9 @@ const files = process.argv.slice(2).length
 
 const child = spawn(
   process.execPath,
-  ["--test", `--test-concurrency=${concurrency}`, `--test-timeout=${perTestMs}`, ...files],
+  // --test-force-exit: a file whose tests all passed but left a handle open (a socket, an interval, a child process) must not
+  // keep the whole run waiting for the overall deadline. A hung *test* is still caught by --test-timeout.
+  ["--test", "--test-force-exit", `--test-concurrency=${concurrency}`, `--test-timeout=${perTestMs}`, ...files],
   // Its own process group, so the deadline can take the per-file test processes with it.
   { stdio: "inherit", ...treeSpawnOptions },
 );
