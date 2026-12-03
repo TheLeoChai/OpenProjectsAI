@@ -19,7 +19,10 @@ The first round takes about 5 seconds while the session starts. Later rounds tak
 
 ## Quick start
 
-You need Node.js 22 or newer and an account with at least one provider.
+You need:
+
+- **Node.js 22+** on Windows, Linux or macOS. CI runs the tests on all three with Node 22 and 24.
+- An account with at least one provider.
 
 1. Install and build.
 
@@ -82,7 +85,9 @@ Dispatch as many agents as you like, each with its own name, persona, provider a
 
 ### Keep track of them
 
-`agent_status` lists agents and their state. `agent_transcript` returns the latest reply, the full event stream, per-turn summaries, or only what is new. Every finished turn is also written to `~/.agent-hub/runs/` and can run a shell command or call a webhook. For jobs you do not want to wait on, the hub has a local event bus: a websocket, a long-poll and an inbound webhook that wake the orchestrator when an agent replies. OpenCode can be pushed into directly with `agent_wake`. Claude Code has no inbound channel, so it listens to the bus with its `Monitor` tool. Steps for both are in the [reference](docs/reference.md#using-it-long-jobs-and-being-woken).
+`agent_status` lists agents and their state. `agent_transcript` returns the latest reply, the full event stream, per-turn summaries, or only what is new. Every finished turn is also written to `~/.agent-hub/runs/` and can run a shell command or call a webhook. For jobs you do not want to wait on, the hub has a local event bus: a websocket, a long-poll and an inbound webhook that wake the orchestrator when an agent replies. OpenCode can be pushed into directly with `agent_wake`. Claude Code today listens to the bus with its `Monitor` tool. Steps for both are in the [reference](docs/reference.md#using-it-long-jobs-and-being-woken).
+
+In progress: a provider-neutral communication contract replaces the bus with one delivery path for every CLI, so an idle Claude Code, Codex or Antigravity session is woken directly (Claude's inbox socket, `codex queue`, provider hooks) and agents can message each other by name across providers and accounts. The contract, the capability matrix per CLI and the build plan are in [docs/design/comms-contract.md](docs/design/comms-contract.md).
 
 ### Resume later
 
@@ -135,14 +140,16 @@ Everything in this section is planned. None of it exists yet.
 - Automatic routing. When a session asks for an agent, the hub would search for an existing agent suited to the task, or choose a template to start a new one. If the best agent is busy, the hub would copy its transcript and run the copy on the harness and model the caller chose.
 - A nightly review. Once a day the hub would read each agent's transcripts and add to a template only what clearly belongs there, so that contexts do not fill with noise.
 - Shared owner preferences. One short context, built from how the owner reacts in different situations, would be given to every agent, for example to look for the root cause of a bug rather than patch the symptom.
-- Waking without timers. The hub would start a session from cold, or activate an idle one when an agent finishes, so progress does not depend on polling.
-- Cloud dispatch for every provider. Today the hub starts agents on the local machine. The plan is to dispatch to cloud runners for each provider.
+- Waking without timers. The hub would start a session from cold, or activate an idle one when an agent finishes, so progress does not depend on polling. In progress: designed in [docs/design/comms-contract.md](docs/design/comms-contract.md) (sections 1 and 3), work packages WP2 to WP4.
+- Cloud dispatch for every provider. Today the hub starts agents on the local machine. The plan is to dispatch to cloud runners for each provider and let them call back over a Cloudflare tunnel. In progress: design in [docs/design/comms-contract.md](docs/design/comms-contract.md) section 4; the operator steps are in [docs/cloudflare-setup.md](docs/cloudflare-setup.md), with the parts that wait on work package WP5 marked.
 - Required registration. The hub would expect every CLI on a machine (Claude Code, Codex, Antigravity and others) and every account of a vendor to have the hub registered, with scripts or direct CLI calls to enforce it.
 - A smaller tool surface. [PROPOSAL-tool-surface.md](PROPOSAL-tool-surface.md) suggests cutting the 22 registered tools to about 9 by merging rarely used ones.
 
 ## More
 
 - [docs/reference.md](docs/reference.md): every tool and parameter, provider setup in full, the complete settings table, scripts, tests, troubleshooting and known limits.
+- [docs/design/comms-contract.md](docs/design/comms-contract.md): the communication contract every provider adapter implements, the capability matrix for Claude, Codex, Antigravity and Gemini, and the build plan (in progress).
+- [docs/cloudflare-setup.md](docs/cloudflare-setup.md): exposing the hub to cloud agents through a Cloudflare tunnel, step by step (in progress).
 - [AGENTS.md](AGENTS.md): instructions for AI agents, both for working on this repository and for using the hub in your own project.
 - [docs/design](docs/design) and [docs/cross-platform.md](docs/cross-platform.md): design notes and platform status.
 
