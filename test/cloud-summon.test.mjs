@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 // A real remote.off on this machine must not change what these tests see.
 process.env.AGENT_HUB_REMOTE_OFF_FILE = new URL("./no-such-remote.off", import.meta.url).pathname;
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
