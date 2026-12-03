@@ -34,6 +34,8 @@ export type ChannelType =
 export type MessageKind = "progress" | "question" | "blocker" | "result" | "reply" | "steer";
 export type DeliveryStatus = "queued" | "delivered" | "acked" | "failed";
 export type DeliveryMode = "steer" | "queue";
+/** What a channel actually did: a steer can degrade to a queue, or be done by interrupting the turn. */
+export type ModeUsed = DeliveryMode | "interrupt";
 /** Events a subscriber can ask to be told about (comms-contract.md 1.3, notify). */
 export type NotifyEvent = "delivered" | "reply" | "turn_end" | "completed" | "failed" | "waiting_input";
 
@@ -130,7 +132,7 @@ export interface SessionMessage {
   /** What the sender asked for. */
   mode: DeliveryMode;
   /** What the channel actually did, once delivered. */
-  mode_used: DeliveryMode | null;
+  mode_used: ModeUsed | null;
   /** Events the sender wants to be told about. */
   notify: NotifyEvent[];
   /** Events already told, so each notice is sent once. */
@@ -222,7 +224,7 @@ function toMessage(row: Record<string, unknown>): SessionMessage {
     attempts: Number(row.attempts ?? 0),
     next_attempt_at: row.next_attempt_at ? String(row.next_attempt_at) : null,
     mode: row.mode === "steer" ? "steer" : "queue",
-    mode_used: row.mode_used ? (String(row.mode_used) as DeliveryMode) : null,
+    mode_used: row.mode_used ? (String(row.mode_used) as ModeUsed) : null,
     notify: parseList(row.notify),
     notified: parseList(row.notified),
   };
@@ -695,7 +697,7 @@ export class SessionDb {
    * queued -> delivered, and only from queued: an acked or already delivered message is never
    * rewritten, which is what keeps a late retry from un-acking it. False when it was not queued.
    */
-  markDelivered(msgId: string, by: string, detail: string | null, modeUsed: DeliveryMode | null): boolean {
+  markDelivered(msgId: string, by: string, detail: string | null, modeUsed: ModeUsed | null): boolean {
     const r = this.db
       .prepare(
         `UPDATE messages SET delivery_status = 'delivered', delivered_by = ?, delivery_detail = ?,

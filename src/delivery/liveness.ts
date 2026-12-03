@@ -1,4 +1,4 @@
-import type { ListingStatus } from "../wake.js";
+import type { ListingReport } from "../wake.js";
 import type { SessionRecord } from "../session-db.js";
 
 /**
@@ -15,11 +15,13 @@ export interface Evidence {
 export interface Liveness {
   state: LiveState;
   evidence: Evidence[];
+  /** The provider listing the state came from, when it decided it (carries the pid and what a waiting session waits for). */
+  report?: ListingReport;
 }
 
 export interface LivenessDeps {
   /** The provider's own listing (`claude agents --json`, the Codex app-server...). null = none or unreadable. */
-  listing?: (session: SessionRecord) => Promise<ListingStatus | null>;
+  listing?: (session: SessionRecord) => Promise<ListingReport | null>;
   /** Whether a pid is a live process. Defaults to signal 0. */
   pidAlive?: (pid: number) => boolean;
   /**
@@ -86,10 +88,19 @@ export async function probeLiveness(session: SessionRecord, deps: LivenessDeps =
     try {
       const listed = await deps.listing(session);
       if (listed) {
-        evidence.push({ source: "provider_listing", detail: listed });
+        evidence.push({
+          source: "provider_listing",
+          detail: listed.state + (listed.waitingFor ? ` (waiting for ${listed.waitingFor})` : ""),
+        });
         const state: LiveState =
-          listed === "busy" ? "running" : listed === "waiting" ? "waiting_input" : listed === "idle" ? "idle" : "stopped";
-        return { state, evidence };
+          listed.state === "busy"
+            ? "running"
+            : listed.state === "waiting"
+              ? "waiting_input"
+              : listed.state === "idle"
+                ? "idle"
+                : "stopped";
+        return { state, evidence, report: listed };
       }
       evidence.push({ source: "provider_listing", detail: "no entry" });
     } catch (e) {

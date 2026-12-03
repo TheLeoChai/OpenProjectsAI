@@ -20,15 +20,9 @@ import {
 import { SessionClient } from "./session-client.js";
 import { ClaimStore } from "./claims.js";
 import { EventBus } from "./events.js";
-import { DAEMON_SENDER, DeliveryEngine, type RetryPolicy } from "./delivery/ladder.js";
+import { DAEMON_SENDER, DeliveryEngine, type DeliveryOps, type RetryPolicy } from "./delivery/ladder.js";
 import type { LivenessDeps } from "./delivery/liveness.js";
-import {
-  createChannelRegistry,
-  type ChannelOp,
-  type ChannelRegistry,
-  type LadderOpName,
-  type ProviderChannels,
-} from "./wake.js";
+import { createChannelRegistry, type ChannelRegistry, type ProviderChannels } from "./wake.js";
 
 export const DEFAULT_DAEMON_PORT = 8786;
 
@@ -303,14 +297,14 @@ export class SessionDaemon {
   }
 
   /** The channels the daemon provides itself, chosen by the session's registered channel_type. */
-  private builtinOps(session: SessionRecord): Partial<Record<LadderOpName, ChannelOp>> | undefined {
+  private builtinOps(session: SessionRecord): DeliveryOps | undefined {
     const endpoint = session.channel_endpoint ?? {};
     const headers = (): Record<string, string> => {
       const h: Record<string, string> = { "content-type": "application/json" };
       if (endpoint.token) h.authorization = `Bearer ${String(endpoint.token)}`;
       return h;
     };
-    const both = (op: ChannelOp): Partial<Record<LadderOpName, ChannelOp>> => ({ wake: op, deliver: op });
+    const both = (op: NonNullable<DeliveryOps["wake"]>): DeliveryOps => ({ wake: op, deliver: op });
 
     switch (session.channel_type) {
       case "ws_monitor":

@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./session-daemon.js";
+import { loadChannels } from "./delivery/channels.js";
 
 const baseDir = path.join(os.homedir(), ".agent-hub");
 const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
@@ -13,7 +14,8 @@ const comms = process.env.AGENT_HUB_COMMS === "1";
 const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 
 const token = loadOrCreateDaemonToken(tokenFile);
-const daemon = new SessionDaemon({ port, host, dbPath, token, comms, stateDir });
+const channels = comms ? await loadChannels() : [];
+const daemon = new SessionDaemon({ port, host, dbPath, token, comms, stateDir, channels });
 
 const stop = () => {
   void daemon.stop().finally(() => process.exit(0));

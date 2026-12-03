@@ -1,5 +1,5 @@
 import type { AgentEvent } from "./events.js";
-import type { SessionRecord } from "./session-db.js";
+import type { ChannelType, SessionRecord } from "./session-db.js";
 
 /**
  * Where to push a completed turn so the orchestrator starts thinking again.
@@ -10,13 +10,11 @@ import type { SessionRecord } from "./session-db.js";
  * injected straight into a live session and wake it. Registering a target here
  * is what turns "poll for the reply" into "be told about the reply".
  *
- * `claude_socket`, `codex_queue` and `resume` are the live-wake kinds of the communication
- * contract (comms-contract.md 1.7). Their delivery functions belong to the Claude and Codex
- * channel work packages: they install a handler with `setKindHandler`, and until one is
- * installed a target of that kind reports "no driver" instead of guessing.
+ * The live-wake channels of the communication contract (claude_socket, codex_queue, resume) are not
+ * wake targets: they are ops of a provider's `ProviderChannels` below, used by the delivery ladder.
  */
 export interface WakeTarget {
-  kind: "opencode" | "webhook" | WakeKindWithHandler;
+  kind: "opencode" | "webhook";
   /** Base URL of the orchestrator's server, e.g. http://127.0.0.1:4096 */
   url: string;
   /** OpenCode session to inject into. Required for kind "opencode". */
@@ -37,28 +35,53 @@ export interface WakeResult {
   detail?: string;
 }
 
-export type WakeKindWithHandler = "claude_socket" | "codex_queue" | "resume";
-
-type KindHandler = (target: WakeTarget, event: AgentEvent, prompt: string) => Promise<WakeResult>;
-const kindHandlers = new Map<string, KindHandler>();
-
-/** Install the delivery function for a live-wake target kind (called by the channel work packages). */
-export function setKindHandler(kind: WakeKindWithHandler, handler: KindHandler | null): void {
-  if (handler) kindHandlers.set(kind, handler);
-  else kindHandlers.delete(kind);
-}
-
 // ---------------------------------------------------------------------------
-// Delivery ladder channel interface (comms-contract.md 1.3, 1.8).
+// Delivery ladder channel interface (comms-contract.md 1.3, 1.8), version 2.
 //
-// The shapes mirror the contract's `Op<S>` union so a provider descriptor's ops can be adapted
-// to them one to one: an op is either supported, with a mechanism and a `run`, or it declares
-// `supported: false` with the op the ladder should fall back to. The daemon never names a
-// provider; it asks the registry for the session's provider and reads what that provider declared.
+// The shapes mirror the contract's `Op<S>` union so a provider descriptor's ops adapt to them one
+// to one: an op is either supported, with a mechanism and a `run`, or it declares
+// `supported: false` with the op the ladder should fall back to. A fallback is honoured for EVERY
+// op, not only deliver (for example `steer` unsupported, fallback `interrupt`; `wake` unsupported,
+// fallback `deliver`), but only to an op that is legal for the recipient's state: nothing but
+// `resume` is ever used on a stopped session, and `resume` is never used on a live one.
+//
+// This is the one registry: the daemon asks `ChannelRegistry.forSession` for the provider of a
+// session and never names a provider itself. Provider modules (src/channels/*) export a
+// `ProviderChannels[]` from src/channels/index.ts, which daemon-entry loads (delivery/channels.ts).
 // ---------------------------------------------------------------------------
 
 /** What a provider's own listing says about a session (normalised: busy, waiting, idle, notLoaded). */
 export type ListingStatus = "busy" | "waiting" | "idle" | "notLoaded";
+
+/** One session as the provider's listing reports it (`claude agents --json`, the Codex app-server...). */
+export interface ListingReport {
+  state: ListingStatus;
+  /** The process that holds the session, when the listing says. Written back to the session row. */
+  pid?: number;
+  /** What a `waiting` session is blocked on (a permission, a question). */
+  waitingFor?: string;
+}
+
+/**
+ * What a channel learned about the session it just touched, written back to the session row by the
+ * engine before the claim on a resume is released: the pid and channel of a resumed or started
+ * process are what keep the next message from resuming it again.
+ */
+export interface SessionHandle {
+  pid?: number;
+  /** Start-time identity of the pid, so a reused pid is not mistaken for the session. */
+  pid_identity?: string;
+  provider_session_id?: string;
+  channel_type?: ChannelType;
+  /** Merged into the session's channel_endpoint (socket path, token, URL...). */
+  channel_endpoint?: Record<string, unknown>;
+}
+
+/** Ops that carry a message to a session. `start` carries the first prompt of a new session. */
+export type DeliveryOpName = "wake" | "deliver" | "steer" | "interrupt" | "resume" | "cloud_push" | "start";
+/** Ops that act on the session itself. `notify` installs or checks how this provider reports turn ends. */
+export type ControlOpName = "stop" | "notify";
+export type LadderOpName = DeliveryOpName | ControlOpName;
 
 export interface ChannelRequest {
   session: SessionRecord;
@@ -66,6 +89,10 @@ export interface ChannelRequest {
   /** The provider-neutral envelope the receiving model sees (comms-contract.md 1.3, rule 4). */
   envelope: string;
   mode: "steer" | "queue";
+}
+
+export interface ControlRequest {
+  session: SessionRecord;
 }
 
 export interface ChannelOutcome {
@@ -78,25 +105,46 @@ export interface ChannelOutcome {
    * a spawn). The ladder then holds further resumes for a settle period instead of retrying.
    */
   ambiguous?: boolean;
+  /** pid, handle and channel of the session after the op (required in practice for resume and start). */
+  session?: SessionHandle;
 }
 
-export type ChannelOp =
+export type Op<R> =
   | {
       supported: true;
       mechanism: string;
-      run: (req: ChannelRequest) => Promise<ChannelOutcome>;
+      run: (req: R) => Promise<ChannelOutcome>;
       verified?: "confirmed" | "unverified";
     }
   | { supported: false; fallback: LadderOpName | "none"; reason: string };
 
-export type LadderOpName = "wake" | "deliver" | "resume" | "cloud_push";
+export type ChannelOp = Op<ChannelRequest>;
 
 export interface ProviderChannels {
   /** Provider key as addresses write it: "claude", "codex", "antigravity", "opencode"... */
   key: string;
-  ops: Partial<Record<LadderOpName, ChannelOp>>;
-  /** The provider's own listing for a session; null when it has none or could not be read. */
-  status?: (session: SessionRecord) => Promise<ListingStatus | null>;
+  ops: {
+    start?: Op<ChannelRequest>;
+    wake?: Op<ChannelRequest>;
+    deliver?: Op<ChannelRequest>;
+    /** Splice into the in-flight turn. When absent a steer is tried as `deliver` with mode steer, then queued. */
+    steer?: Op<ChannelRequest>;
+    /** Cancel the current turn and prompt again: the usual fallback of an unsupported steer. */
+    interrupt?: Op<ChannelRequest>;
+    resume?: Op<ChannelRequest>;
+    cloud_push?: Op<ChannelRequest>;
+    stop?: Op<ControlRequest>;
+    notify?: Op<ControlRequest>;
+  };
+  /** One session's listing. The engine caches it per tick and per event; it is not re-run per message. */
+  status?: (session: SessionRecord) => Promise<ListingReport | null>;
+  /**
+   * Every loaded session in one call (`claude agents --json` is one process however many sessions
+   * there are). Preferred over `status`: one call serves every message in a drain. Keyed by the
+   * provider session id, or the daemon session id when the provider has none. A session missing
+   * from the result is "unknown", not "not loaded".
+   */
+  list?: () => Promise<ReadonlyMap<string, ListingReport> | Record<string, ListingReport>>;
 }
 
 export interface ChannelRegistry {
@@ -133,17 +181,6 @@ function renderPrompt(event: AgentEvent): string {
 export async function deliverWake(target: WakeTarget, event: AgentEvent): Promise<WakeResult> {
   if (target.onlyAgentId && event.agent_id !== target.onlyAgentId) {
     return { ok: true, detail: "skipped (different agent)" };
-  }
-
-  if (target.kind !== "opencode" && target.kind !== "webhook") {
-    const handler = kindHandlers.get(target.kind);
-    // 501 is not retryable: waiting will not install a driver.
-    if (!handler) return { ok: false, status: 501, detail: `no driver installed for wake kind ${target.kind}` };
-    try {
-      return await handler(target, event, renderPrompt(event));
-    } catch (e) {
-      return { ok: false, detail: e instanceof Error ? e.message : String(e) };
-    }
   }
 
   const headers: Record<string, string> = { "content-type": "application/json" };

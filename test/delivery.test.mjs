@@ -33,7 +33,12 @@ function fakeProvider(key = "fake") {
     calls,
     listing,
     hooks,
-    status: async (s) => listing.get(s.session_id) ?? null,
+    statusCalls: 0,
+    status: async (s) => {
+      p.statusCalls++;
+      const v = listing.get(s.session_id);
+      return v ? { state: v } : null;
+    },
     ops: {
       wake: op("wake", "fake-wake"),
       deliver: op("deliver", "fake-deliver"),
@@ -253,11 +258,12 @@ test("a dead pid is stopped evidence: resume, not wake", async (t) => {
   const { client, prov } = await startDaemon(t);
   await reg(client, "sender");
   await reg(client, "ghost", { status: "idle", adapter_pid: DEAD_PID });
+  const status = await client.sessionStatus("ghost");
+  assert.equal(status.state, "stopped");
+  assert.ok(status.evidence.some((e) => e.source === "pid" && /not running/.test(e.detail)));
   const r = await send(client, "sender", "ghost", "knock knock");
   assert.equal(r.state, "stopped");
   assert.equal(r.rung, "resume");
-  const status = await client.sessionStatus("ghost");
-  assert.ok(status.evidence.some((e) => e.source === "pid" && /not running/.test(e.detail)));
 });
 
 test("cloud sessions use the provider push, and report unsupported instead of guessing", async (t) => {
@@ -682,7 +688,7 @@ test("probeLiveness: order of evidence is listing, then pid, then last event", a
     session_id: "x", cli_type: "fake", provider: "fake", status: "idle", adapter_pid: null,
     channel_type: null, channel_endpoint: null, human_attended: false,
   };
-  const listed = await probeLiveness(base, { listing: async () => "busy", pidAlive: () => false });
+  const listed = await probeLiveness(base, { listing: async () => ({ state: "busy" }), pidAlive: () => false });
   assert.equal(listed.state, "running"); // the listing beats a pid that looks dead
 
   const dead = await probeLiveness({ ...base, adapter_pid: 4242 }, { pidAlive: () => false });
@@ -816,4 +822,90 @@ test("daemon-entry honours AGENT_HUB_COMMS and a killed daemon's queue survives 
   const drained = await again.client.drainInbox("b");
   assert.deepEqual(drained.messages.map((x) => x.msg_id), [m.message.msg_id]);
   assert.equal((await again.client.drainInbox("b")).messages.length, 0);
+});
+
+// ---------------------------------------------------------------- channel interface v2
+
+test("v2: a fallback is honoured for every op: steer unsupported falls back to interrupt, wake to deliver", async (t) => {
+  const { client, prov } = await startDaemon(t);
+  await reg(client, "sender");
+  await reg(client, "runner");
+  prov.listing.set("runner", "busy");
+  prov.ops.steer = { supported: false, fallback: "interrupt", reason: "adapter cannot splice into a turn" };
+  prov.ops.interrupt = {
+    supported: true,
+    mechanism: "cancel-and-reprompt",
+    run: async (req) => (prov.calls.push({ op: "interrupt", msg_id: req.message.msg_id, mode: req.mode }), { ok: true }),
+  };
+  const r = await send(client, "sender", "runner", "change course", { mode: "steer" });
+  assert.equal(r.delivered, true);
+  assert.equal(r.rung, "interrupt");
+  assert.equal(r.mode_used, "interrupt");
+  assert.equal(prov.of("interrupt").length, 1);
+  assert.equal(prov.of("deliver").filter((c) => c.msg_id === r.message.msg_id).length, 0);
+
+  // A fallback to an op that is illegal for the state is ignored: wake -> resume never happens on a live session.
+  await reg(client, "idler");
+  prov.listing.set("idler", "idle");
+  prov.ops.wake = { supported: false, fallback: "resume", reason: "no live wake" };
+  const held = await send(client, "sender", "idler", "hello");
+  assert.equal(held.delivered, false);
+  assert.equal(held.rung, "inbox");
+  assert.equal(prov.of("resume").length, 0);
+});
+
+test("v2: resume returns a handle, the engine writes it back, and the next message does not resume again", async (t) => {
+  const { client, prov, daemon } = await startDaemon(t);
+  await reg(client, "sender");
+  await reg(client, "sleeper", { status: "stopped", adapter_pid: DEAD_PID, provider_session_id: "prov-s" });
+  prov.hooks.resume = async () => ({
+    ok: true,
+    session: { pid: process.pid, pid_identity: "boot-1", channel_type: "claude_socket", channel_endpoint: { socket: "pipe-x" } },
+  });
+  const r = await send(client, "sender", "sleeper", "get up");
+  assert.equal(r.rung, "resume");
+  const row = daemon.db.getSession("sleeper");
+  assert.equal(row.adapter_pid, process.pid);
+  assert.equal(row.channel_type, "claude_socket");
+  assert.equal(row.channel_endpoint.socket, "pipe-x");
+  assert.equal(row.channel_endpoint.pid_identity, "boot-1");
+  assert.equal(row.status, "running");
+  const next = await send(client, "sender", "sleeper", "again");
+  assert.notEqual(next.rung, "resume");
+  assert.equal(prov.of("resume").length, 1);
+});
+
+test("v2: the provider listing is read once per burst (batched), not once per message", async (t) => {
+  const prov = fakeProvider();
+  let lists = 0;
+  prov.list = async () => (lists++, new Map([["runner", { state: "busy", pid: process.pid }]]));
+  const { client, daemon } = await startDaemon(t, { prov });
+  await reg(client, "sender");
+  await reg(client, "runner");
+  for (let i = 0; i < 5; i++) await send(client, "sender", "runner", `m${i}`);
+  assert.ok(lists <= 2, `listing ran ${lists} times for 5 messages`);
+  assert.equal(prov.of("deliver").filter((c) => c.to === "runner").length, 5);
+  // The pid the listing reported is written back to the row.
+  assert.equal(daemon.db.getSession("runner").adapter_pid, process.pid);
+  assert.equal(prov.statusCalls, 0, "the per-session status is not used when a batch list exists");
+});
+
+test("v2: stop is an op: the engine records the session as stopped and forgets its pid", async (t) => {
+  const prov = fakeProvider();
+  prov.ops.stop = { supported: true, mechanism: "fake-stop", run: async () => ({ ok: true }) };
+  const { daemon, client } = await startDaemon(t, { prov });
+  await reg(client, "victim", { adapter_pid: process.pid });
+  const r = await daemon.engine.stopSession("victim");
+  assert.equal(r.ok, true);
+  const row = daemon.db.getSession("victim");
+  assert.equal(row.status, "stopped");
+  assert.equal(row.adapter_pid, null);
+});
+
+test("v2: loadChannels reports a missing channels module and returns none", async () => {
+  const { loadChannels } = await import("../dist/delivery/channels.js");
+  const logs = [];
+  const channels = await loadChannels((m) => logs.push(m));
+  assert.deepEqual(channels, []);
+  assert.match(logs[0], /no provider channels installed/);
 });

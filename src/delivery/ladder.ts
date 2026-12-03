@@ -4,18 +4,42 @@ import type { Claim, ClaimStore } from "../claims.js";
 import {
   providerKey,
   type DeliveryMode,
+  type ModeUsed,
   type NotifyEvent,
   type SessionDb,
   type SessionMessage,
   type SessionRecord,
+  type UpdateSessionPatch,
 } from "../session-db.js";
-import type { ChannelOp, ChannelOutcome, ChannelRegistry, LadderOpName } from "../wake.js";
+import type {
+  ChannelOp,
+  ChannelOutcome,
+  ChannelRegistry,
+  DeliveryOpName,
+  ListingReport,
+  ProviderChannels,
+} from "../wake.js";
 import { probeLiveness, type Evidence, type LiveState, type LivenessDeps } from "./liveness.js";
+
+/** The delivery ops a channel table can hold; start, stop and notify are control ops, not rungs. */
+export type DeliveryOps = Partial<Record<DeliveryOpName, ChannelOp>>;
+
+const LEGAL_ALL = { start: 1, wake: 1, deliver: 1, steer: 1, interrupt: 1, resume: 1, cloud_push: 1 } as const;
+
+/** Which ops may be used for a recipient in each state. A declared fallback to any other op is ignored. */
+const LEGAL: Record<LiveState, readonly DeliveryOpName[]> = {
+  running: ["deliver", "steer", "interrupt"],
+  uncertain: ["deliver"],
+  idle: ["wake", "deliver"],
+  waiting_input: ["wake", "deliver"],
+  stopped: ["resume"],
+  cloud: ["cloud_push"],
+};
 
 /** The sender of notices the daemon writes itself. */
 export const DAEMON_SENDER = "agent-hub";
 
-export type Rung = "steer" | "queue" | "wake" | "resume" | "cloud_push" | "inbox" | "none";
+export type Rung = "steer" | "interrupt" | "queue" | "wake" | "resume" | "cloud_push" | "inbox" | "none";
 
 export interface RetryPolicy {
   /** First retry delay; doubles each attempt. */
@@ -32,8 +56,10 @@ export interface EngineOptions {
   claims: ClaimStore;
   channels?: ChannelRegistry;
   /** Channels the daemon itself provides (websocket, OpenCode HTTP, webhook), keyed off the session's channel_type. */
-  builtinOps?: (session: SessionRecord) => Partial<Record<LadderOpName, ChannelOp>> | undefined;
+  builtinOps?: (session: SessionRecord) => DeliveryOps | undefined;
   liveness?: LivenessDeps;
+  /** How long a provider listing is reused before it is read again. Events clear it sooner. Default 1 s. */
+  statusTtlMs?: number;
   retry?: Partial<RetryPolicy>;
   /** How long an earlier resume that ended without an answer blocks another one. Default 30 s. */
   resumeSettleMs?: number;
@@ -46,7 +72,7 @@ export interface AttemptResult {
   rung: Rung;
   /** The mechanism that carried it, when delivered. */
   channel: string | null;
-  modeUsed: DeliveryMode | null;
+  modeUsed: ModeUsed | null;
   state: LiveState;
   evidence: Evidence[];
   detail: string;
@@ -57,9 +83,15 @@ export interface AttemptResult {
 }
 
 type Step =
-  | { kind: "ok"; mechanism: string; mode?: DeliveryMode; detail?: string }
-  | { kind: "unsupported"; fallback: LadderOpName | "none"; reason: string }
+  | { kind: "ok"; via: DeliveryOpName; mechanism: string; mode?: DeliveryMode; detail?: string; outcome: ChannelOutcome }
+  | { kind: "unsupported"; fallback: DeliveryOpName | "stop" | "notify" | "none"; reason: string }
   | { kind: "failed"; detail: string; ambiguous: boolean };
+
+interface Ctx {
+  session: SessionRecord;
+  state: LiveState;
+  ops: DeliveryOps;
+}
 
 /** The provider-neutral envelope every receiving model sees (comms-contract.md 1.3, rule 4). */
 export function renderEnvelope(msg: SessionMessage, sender: SessionRecord | null): string {
@@ -102,6 +134,8 @@ export class DeliveryEngine {
   private readonly inflight = new Set<string>();
   private readonly last = new Map<string, AttemptResult>();
   private stopped = false;
+  private readonly batchCache = new Map<string, { at: number; p: Promise<Map<string, ListingReport>> }>();
+  private readonly singleCache = new Map<string, { at: number; p: Promise<ListingReport | null> }>();
 
   constructor(private readonly opts: EngineOptions) {
     this.retry = { ...DEFAULT_RETRY, ...opts.retry };
@@ -136,8 +170,10 @@ export class DeliveryEngine {
   }
 
   /** A recipient's liveness may have changed (registered, status or channel patched, turn ended). */
-  onLivenessChange(sessionId: string): void {
+  onLivenessChange(sessionId: string, changed = true): void {
     if (this.stopped) return;
+    // A notice only gives a recipient something new to read; nothing about any session changed.
+    if (changed) this.invalidateStatus();
     void this.drain(sessionId, { force: true }).catch((e) => this.log(`drain ${sessionId}: ${String(e)}`));
   }
 
@@ -192,7 +228,7 @@ export class DeliveryEngine {
         metadata: { system: true, notice: event, session_id: session.session_id },
       });
       if (created) n++;
-      this.onLivenessChange(sub.subscriber_session_id);
+      this.onLivenessChange(sub.subscriber_session_id, false);
     }
     return n;
   }
@@ -271,10 +307,6 @@ export class DeliveryEngine {
 
     if (r.delivered) {
       const marked = db.markDelivered(m.msg_id, r.channel ?? r.rung, `${r.rung}: ${r.detail}`, r.modeUsed);
-      if (marked && session && (r.rung === "wake" || r.rung === "resume")) {
-        // A new turn is now in flight. Without this the next message would wake an already busy session.
-        db.updateSession(session.session_id, { status: "running" });
-      }
       if (marked) {
         this.tell(db.getMessage(m.msg_id)!, "delivered", `Message ${m.msg_id} reached ${this.nameOf(m.to_session_id)} via ${r.channel ?? r.rung} (${r.rung}).`);
       }
@@ -344,19 +376,87 @@ export class DeliveryEngine {
       body: text,
       metadata: { system: true, notice: event, about_msg_id: m.msg_id },
     });
-    this.onLivenessChange(m.from_session_id);
+    this.onLivenessChange(m.from_session_id, false);
   }
 
   // ---------------------------------------------------------------- the ladder
 
-  private livenessDeps(session: SessionRecord): LivenessDeps {
-    const provider = this.opts.channels?.forSession(session);
-    return { ...this.opts.liveness, listing: this.opts.liveness?.listing ?? provider?.status };
+  /** Forget cached provider listings: something happened that may have changed them. */
+  invalidateStatus(): void {
+    this.batchCache.clear();
+    this.singleCache.clear();
   }
 
-  private opsFor(session: SessionRecord): Partial<Record<LadderOpName, ChannelOp>> {
+  private livenessDeps(session: SessionRecord): LivenessDeps {
+    if (this.opts.liveness?.listing) return this.opts.liveness;
     const provider = this.opts.channels?.forSession(session);
-    return { ...(provider?.ops ?? {}), ...(this.opts.builtinOps?.(session) ?? {}) };
+    return { ...this.opts.liveness, listing: provider ? (s) => this.listing(provider, s) : undefined };
+  }
+
+  /**
+   * The provider's listing for a session, read at most once per ttl and per event however many
+   * messages are in a drain: the batch call (`list`) serves every session of the provider at once,
+   * and a failed read is not cached.
+   */
+  private async listing(provider: ProviderChannels, session: SessionRecord): Promise<ListingReport | null> {
+    const ttl = this.opts.statusTtlMs ?? 1000;
+    const now = Date.now();
+    if (provider.list) {
+      let c = this.batchCache.get(provider.key);
+      if (!c || now - c.at >= ttl) {
+        const p = Promise.resolve(provider.list()).then((r) => (r instanceof Map ? r : new Map(Object.entries(r))));
+        c = { at: now, p };
+        this.batchCache.set(provider.key, c);
+        p.catch(() => {
+          if (this.batchCache.get(provider.key) === c) this.batchCache.delete(provider.key);
+        });
+      }
+      const all = await c.p;
+      return all.get(session.provider_session_id ?? session.session_id) ?? all.get(session.session_id) ?? null;
+    }
+    if (!provider.status) return null;
+    const key = `${provider.key}:${session.session_id}`;
+    let c = this.singleCache.get(key);
+    if (!c || now - c.at >= ttl) {
+      const p = Promise.resolve(provider.status(session));
+      c = { at: now, p };
+      this.singleCache.set(key, c);
+      p.catch(() => {
+        if (this.singleCache.get(key) === c) this.singleCache.delete(key);
+      });
+    }
+    return c.p;
+  }
+
+  private opsFor(session: SessionRecord): DeliveryOps {
+    const provider = this.opts.channels?.forSession(session);
+    const own: DeliveryOps = {};
+    for (const name of Object.keys(LEGAL_ALL) as DeliveryOpName[]) {
+      const op = provider?.ops[name];
+      if (op) own[name] = op;
+    }
+    return { ...own, ...(this.opts.builtinOps?.(session) ?? {}) };
+  }
+
+  /**
+   * Stop a session through its provider's `stop` op. The transcript stays resumable; the row says
+   * stopped and forgets the old pid, so the next message resumes instead of waking a ghost.
+   */
+  async stopSession(sessionId: string): Promise<{ ok: boolean; detail: string }> {
+    const session = this.opts.db.getSession(sessionId);
+    if (!session) return { ok: false, detail: "session not found" };
+    const op = this.opts.channels?.forSession(session)?.ops.stop;
+    if (!op) return { ok: false, detail: "the provider declares no stop op" };
+    if (!op.supported) return { ok: false, detail: `stop unsupported: ${op.reason}` };
+    try {
+      const out = await op.run({ session });
+      if (!out.ok) return { ok: false, detail: out.detail ?? "refused" };
+    } catch (e) {
+      return { ok: false, detail: e instanceof Error ? e.message : String(e) };
+    }
+    this.opts.db.updateSession(sessionId, { status: "stopped", adapter_pid: null });
+    this.invalidateStatus();
+    return { ok: true, detail: op.mechanism };
   }
 
   private result(
@@ -375,22 +475,34 @@ export class DeliveryEngine {
     };
   }
 
-  /** Run one op and classify the outcome. A throw is a failure, never an exception to the caller. */
-  private async step(
-    ops: Partial<Record<LadderOpName, ChannelOp>>,
-    name: LadderOpName,
-    session: SessionRecord,
+  /**
+   * Run one op and classify the outcome, following a declared fallback to any op that is legal for
+   * the recipient's state. A throw is a failure, never an exception to the caller.
+   */
+  private async invoke(
+    ctx: Ctx,
+    name: DeliveryOpName,
     m: SessionMessage,
     mode: DeliveryMode,
     ambiguousOnThrow = false,
+    seen: DeliveryOpName[] = [],
   ): Promise<Step> {
-    const op = ops[name];
+    const op = ctx.ops[name];
     if (!op) return { kind: "unsupported", fallback: "none", reason: `no ${name} channel for this provider` };
-    if (!op.supported) return { kind: "unsupported", fallback: op.fallback, reason: op.reason };
+    if (!op.supported) {
+      const fb = op.fallback;
+      const next = fb as DeliveryOpName;
+      if (fb !== "none" && !seen.includes(next) && next !== name && LEGAL[ctx.state].includes(next)) {
+        const r = await this.invoke(ctx, next, m, mode, ambiguousOnThrow, [...seen, name]);
+        if (r.kind !== "unsupported") return r;
+        return { kind: "unsupported", fallback: r.fallback, reason: `${op.reason}; fallback ${next}: ${r.reason}` };
+      }
+      return { kind: "unsupported", fallback: fb, reason: op.reason };
+    }
     let out: ChannelOutcome;
     try {
       out = await op.run({
-        session,
+        session: ctx.session,
         message: { msg_id: m.msg_id, kind: m.kind, body: m.body, from_session_id: m.from_session_id },
         envelope: renderEnvelope(m, this.opts.db.getSession(m.from_session_id)),
         mode,
@@ -398,8 +510,40 @@ export class DeliveryEngine {
     } catch (e) {
       return { kind: "failed", detail: `${op.mechanism}: ${e instanceof Error ? e.message : String(e)}`, ambiguous: ambiguousOnThrow };
     }
-    if (out.ok) return { kind: "ok", mechanism: op.mechanism, mode: out.mode, detail: out.detail };
+    if (out.ok) return { kind: "ok", via: name, mechanism: op.mechanism, mode: out.mode, detail: out.detail, outcome: out };
     return { kind: "failed", detail: `${op.mechanism}: ${out.detail ?? "refused"}`, ambiguous: out.ambiguous === true };
+  }
+
+  /** The mode a successful step actually used, for the delivery record. */
+  private static modeOf(s: Extract<Step, { kind: "ok" }>, asked: DeliveryMode): ModeUsed {
+    if (s.via === "interrupt") return "interrupt";
+    if (s.via === "steer") return "steer";
+    return s.mode ?? asked;
+  }
+
+  /**
+   * Write back what a channel learned about the session (pid, handle, channel) and set its status.
+   * A resume without a new pid forgets the old one: a dead pid left behind would read as "stopped"
+   * to the next message and resume the session a second time.
+   */
+  private applyOutcome(session: SessionRecord, out: ChannelOutcome, status: UpdateSessionPatch["status"], clearPid: boolean): void {
+    const h = out.session;
+    const patch: UpdateSessionPatch = { status };
+    if (h?.pid !== undefined) patch.adapter_pid = h.pid;
+    else if (clearPid) patch.adapter_pid = null;
+    if (h?.provider_session_id) patch.provider_session_id = h.provider_session_id;
+    if (h?.channel_type) patch.channel_type = h.channel_type;
+    if (h || clearPid) {
+      const endpoint: Record<string, unknown> = { ...(session.channel_endpoint ?? {}), ...(h?.channel_endpoint ?? {}) };
+      if (clearPid) {
+        delete endpoint.pid;
+        delete endpoint.pid_identity;
+      }
+      if (h?.pid_identity) endpoint.pid_identity = h.pid_identity;
+      patch.channel_endpoint = Object.keys(endpoint).length ? endpoint : null;
+    }
+    this.opts.db.updateSession(session.session_id, patch);
+    this.invalidateStatus();
   }
 
   private async attempt(m: SessionMessage, session: SessionRecord | null): Promise<AttemptResult> {
@@ -410,71 +554,85 @@ export class DeliveryEngine {
       });
     }
     const live = await probeLiveness(session, this.livenessDeps(session));
-    const ops = this.opsFor(session);
+    if (live.report?.pid && live.report.pid !== session.adapter_pid && live.state !== "stopped") {
+      // The provider says which process holds the session: keep the row in step with it.
+      session = this.opts.db.updateSession(session.session_id, { adapter_pid: live.report.pid }) ?? session;
+    }
+    const ctx: Ctx = { session, state: live.state, ops: this.opsFor(session) };
     const base = { state: live.state, evidence: live.evidence };
-    const ok = (rung: Rung, s: Extract<Step, { kind: "ok" }>, fallbackMode: DeliveryMode): AttemptResult => ({
-      ...this.result(rung, { ...base, detail: s.detail ?? s.mechanism }),
-      delivered: true,
-      channel: s.mechanism,
-      modeUsed: s.mode ?? fallbackMode,
-    });
+    const ok = (s: Extract<Step, { kind: "ok" }>, asked: DeliveryMode): AttemptResult => {
+      const used = DeliveryEngine.modeOf(s, asked);
+      // A wake starts a turn: without recording that, the next message would wake an already busy
+      // session. A channel that reports the process it touched has that written back too.
+      if (s.via === "wake") this.applyOutcome(session, s.outcome, "running", false);
+      else if (s.via !== "resume" && s.outcome.session) this.applyOutcome(session, s.outcome, undefined, false);
+      const rung: Rung =
+        s.via === "deliver" ? (used === "steer" ? "steer" : "queue") : (s.via as Rung);
+      return {
+        ...this.result(rung, { ...base, detail: s.detail ?? s.mechanism }),
+        delivered: true,
+        channel: s.mechanism,
+        modeUsed: used,
+      };
+    };
     const inbox = (detail: string, retry: boolean): AttemptResult =>
       this.result("inbox", { ...base, detail: `${detail}; queued in the inbox for the session's Stop-hook drain`, retry });
 
     switch (live.state) {
       case "running": {
         let asked: DeliveryMode = m.mode;
-        let s = await this.step(ops, "deliver", session, m, asked);
-        if (asked === "steer" && s.kind !== "ok" && !(s.kind === "failed" && s.ambiguous)) {
-          // The caller asked to steer; fall back to the queue and say so (the mode actually used is returned).
-          asked = "queue";
-          s = await this.step(ops, "deliver", session, m, asked);
+        let s: Step;
+        if (asked === "steer") {
+          // A provider that declares steer separately (with its own fallback) is asked that way;
+          // otherwise a steer is tried as deliver(steer), and a steer nobody can do is queued.
+          s = ctx.ops.steer ? await this.invoke(ctx, "steer", m, "steer") : await this.invoke(ctx, "deliver", m, "steer");
+          if (s.kind !== "ok" && !(s.kind === "failed" && s.ambiguous)) {
+            asked = "queue";
+            s = await this.invoke(ctx, "deliver", m, asked);
+          }
+        } else {
+          s = await this.invoke(ctx, "deliver", m, asked);
         }
-        if (s.kind === "ok") return ok((s.mode ?? asked) === "steer" ? "steer" : "queue", s, asked);
+        if (s.kind === "ok") return ok(s, asked);
         if (s.kind === "failed") return inbox(`deliver failed (${s.detail})`, true);
         return inbox(`deliver unsupported (${s.reason})`, false);
       }
 
       case "idle":
       case "waiting_input": {
-        const w = await this.step(ops, "wake", session, m, "queue");
-        if (w.kind === "ok") return ok("wake", w, "queue");
+        const w = await this.invoke(ctx, "wake", m, "queue");
+        if (w.kind === "ok") return ok(w, "queue");
         if (w.kind === "failed") return inbox(`wake failed (${w.detail})`, true);
-        if (w.fallback === "deliver") {
-          const d = await this.step(ops, "deliver", session, m, "queue");
-          if (d.kind === "ok") return ok("queue", d, "queue");
-          if (d.kind === "failed") return inbox(`deliver failed (${d.detail})`, true);
-        }
         return inbox(`wake unsupported (${w.reason})`, false);
       }
 
       case "uncertain": {
         // A pid or a stale status is not proof the session is loaded: never resume, never wake.
-        const d = await this.step(ops, "deliver", session, m, "queue");
-        if (d.kind === "ok") return ok("queue", d, "queue");
+        const d = await this.invoke(ctx, "deliver", m, "queue");
+        if (d.kind === "ok") return ok(d, "queue");
         if (d.kind === "failed") return inbox(`liveness is uncertain and deliver failed (${d.detail})`, true);
         return inbox("liveness is uncertain, so the session is not resumed", false);
       }
 
       case "cloud": {
-        const c = await this.step(ops, "cloud_push", session, m, "queue");
-        if (c.kind === "ok") return ok("cloud_push", c, "queue");
+        const c = await this.invoke(ctx, "cloud_push", m, "queue");
+        if (c.kind === "ok") return ok(c, "queue");
         if (c.kind === "failed") return this.result("cloud_push", { ...base, detail: `cloud push failed (${c.detail})`, retry: true });
         return this.result("cloud_push", { ...base, detail: `cloud delivery unsupported (${c.reason})`, unreachable: true });
       }
 
       case "stopped":
-        return this.resumeRung(m, session, ops, base, ok);
+        return this.resumeRung(m, ctx, base, ok);
     }
   }
 
   private async resumeRung(
     m: SessionMessage,
-    session: SessionRecord,
-    ops: Partial<Record<LadderOpName, ChannelOp>>,
+    ctx: Ctx,
     base: { state: LiveState; evidence: Evidence[] },
-    ok: (rung: Rung, s: Extract<Step, { kind: "ok" }>, mode: DeliveryMode) => AttemptResult,
+    ok: (s: Extract<Step, { kind: "ok" }>, asked: DeliveryMode) => AttemptResult,
   ): Promise<AttemptResult> {
+    const session = ctx.session;
     if (session.human_attended) {
       // A human is typing in this session's own transcript; a resume would run a second copy beside it.
       return this.result("inbox", {
@@ -482,7 +640,7 @@ export class DeliveryEngine {
         detail: "the session is attended by a human and not running, so it is not resumed; the message waits for its Stop hook or for it to start again",
       });
     }
-    const op = ops.resume;
+    const op = ctx.ops.resume;
     if (!op) {
       return this.result("resume", { ...base, detail: "recipient is stopped and its provider has no resume channel", unreachable: true });
     }
@@ -495,10 +653,17 @@ export class DeliveryEngine {
       return this.result("resume", { ...base, detail: claimed.refused, retry: claimed.retry });
     }
     const key = session.provider_session_id ?? session.session_id;
-    const s = await this.step(ops, "resume", session, m, "queue", true);
+    const s = await this.invoke(ctx, "resume", m, "queue", true);
     if (s.kind === "ok") {
-      this.opts.claims.remove(key, claimed.claim_id);
-      return ok("resume", s, "queue");
+      // The claim is held until the row says the session is running again, under its new pid and
+      // channel: releasing it first would let the next message read the old row (a dead pid, status
+      // stopped) and resume the same session a second time.
+      try {
+        this.applyOutcome(session, s.outcome, "running", true);
+      } finally {
+        this.opts.claims.remove(key, claimed.claim_id);
+      }
+      return ok(s, "queue");
     }
     if (s.kind === "failed" && s.ambiguous) {
       // The provider may have started the session. Keep the claim, stamped now, so no second resume
