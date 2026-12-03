@@ -80,6 +80,8 @@ export interface EngineOptions {
   resumeTimeoutMs?: number;
   /** How long a pid-identity probe may take before it counts as failed (and the recipient as unverifiable). Default 10 s. */
   identityTimeoutMs?: number;
+  /** How long a pid's identity is reused before it is probed again. A pid reused inside the window is very unlikely; a probe costs about a second on Windows. Default 30 s; 0 turns the cache off. */
+  identityTtlMs?: number;
   log?: (message: string) => void;
 }
 
@@ -172,6 +174,8 @@ export class DeliveryEngine {
   private readonly aborts = new Set<AbortController>();
   /** Sessions with a resume op still running (one the engine gave up waiting for included): never a second one. */
   private readonly pendingResume = new Set<string>();
+  private readonly identityCache = new Map<number, { at: number; id: string }>();
+  private readonly identityInflight = new Map<number, Promise<string | null>>();
   private sinceLastPrune = 0;
   private readonly batchCache = new Map<string, { at: number; p: Promise<Map<string, ListingReport>> }>();
   private readonly singleCache = new Map<string, { at: number; p: Promise<ListingReport | null> }>();
@@ -534,7 +538,7 @@ export class DeliveryEngine {
   /** The resume this daemon did for a session, while its process still runs. A dead process ends the record. */
   private async recentResume(
     session: SessionRecord,
-    pidIdentity?: (pid: number) => Promise<string | null>,
+    pidIdentity?: (pid: number, opts?: { fresh?: boolean }) => Promise<string | null>,
   ): Promise<{ pid: number } | null | "unverified"> {
     const r = this.resumed.get(session.session_id);
     if (!r) return null;
@@ -565,16 +569,42 @@ export class DeliveryEngine {
     else this.resumed.delete(sessionId);
   }
 
-  /** The identity probe, bounded: one that hangs is a failed probe, not a hung send. */
-  private boundedProbe(probe: (pid: number) => Promise<string | null>): (pid: number) => Promise<string | null> {
+  /**
+   * The identity probe as the ladder uses it: bounded (one that hangs is a failed probe, not a hung send),
+   * shared (callers asking for the same pid at the same moment wait for one probe) and cached per pid for
+   * `identityTtlMs`, so a burst of sends to one live recipient costs one probe, not one each. Only a
+   * successful reading is cached. `fresh` skips the cache: a pid just returned by a resume may carry an
+   * older process's identity in it.
+   */
+  private boundedProbe(
+    probe: (pid: number, opts?: { fresh?: boolean }) => Promise<string | null>,
+  ): (pid: number, opts?: { fresh?: boolean }) => Promise<string | null> {
     const ms = this.opts.identityTimeoutMs ?? 10_000;
-    return (pid) => {
+    const ttl = this.opts.identityTtlMs ?? 30_000;
+    return (pid, o) => {
+      if (o?.fresh) this.identityCache.delete(pid);
+      else {
+        const hit = this.identityCache.get(pid);
+        if (hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.id);
+        const running = this.identityInflight.get(pid);
+        if (running) return running;
+      }
       let timer: NodeJS.Timeout | undefined;
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(`pid identity probe timed out after ${ms} ms`)), ms);
         timer.unref();
       });
-      return Promise.race([Promise.resolve().then(() => probe(pid)), timeout]).finally(() => clearTimeout(timer));
+      const p: Promise<string | null> = Promise.race([Promise.resolve().then(() => probe(pid, o)), timeout])
+        .then((id) => {
+          if (id) this.identityCache.set(pid, { at: Date.now(), id });
+          return id;
+        })
+        .finally(() => {
+          clearTimeout(timer);
+          if (this.identityInflight.get(pid) === p) this.identityInflight.delete(pid);
+        });
+      this.identityInflight.set(pid, p);
+      return p;
     };
   }
 
@@ -584,7 +614,7 @@ export class DeliveryEngine {
     const pid = out.session?.pid;
     if (!pid || out.session?.pid_identity || !probe) return out;
     try {
-      const identity = await this.boundedProbe(probe)(pid);
+      const identity = await this.boundedProbe(probe)(pid, { fresh: true });
       if (identity) return { ...out, session: { ...out.session, pid_identity: identity } };
     } catch (e) {
       this.log(`could not record the identity of pid ${pid}: ${e instanceof Error ? e.message : String(e)}`);

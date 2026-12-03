@@ -314,6 +314,7 @@ test("R7c acked_msg_ids confirms what was pushed to the reporting session and no
 test("R1c a reused pid is not the resumed process: pid alive, identity different, listing notLoaded -> resumed again", async (t) => {
   let identity = "boot-1";
   const { c, p } = await start(t, {
+    identityTtlMs: 0,
     liveness: { pidAlive: (pid) => pid === process.pid, pidIdentity: async () => identity },
   });
   await reg(c, "A");
@@ -378,6 +379,7 @@ test("R1e an op may declare its own timeoutMs for a cold start that outlasts the
 test("R1f a throwing identity probe fails closed: the message waits, it is neither delivered to a stranger nor resumed again", async (t) => {
   let broken = false;
   const { c, p } = await start(t, {
+    identityTtlMs: 0,
     liveness: {
       pidAlive: (pid) => pid === process.pid,
       pidIdentity: async () => {
@@ -402,6 +404,7 @@ test("R1f a throwing identity probe fails closed: the message waits, it is neith
 test("R1g a hanging identity probe is bounded: send returns, the message waits", async (t) => {
   let hang = false;
   const { c, p } = await start(t, {
+    identityTtlMs: 0,
     identityTimeoutMs: 100,
     liveness: { pidAlive: (pid) => pid === process.pid, pidIdentity: () => (hang ? new Promise(() => {}) : Promise.resolve("boot-1")) },
   });
@@ -464,4 +467,45 @@ test("R1j the engine records the identity of the pid a resume returns, when the 
   p.hooks.resume = async () => ({ ok: true, session: { pid: process.pid } });
   await send(c, "A", "S", "one");
   assert.equal(d.db.getSession("S").channel_endpoint.pid_identity, "start-of-" + process.pid);
+});
+
+test("R1k a burst of 20 sends to one live recipient costs at most one identity probe", async (t) => {
+  let probes = 0;
+  const { c, d, p } = await start(t, {
+    liveness: { pidAlive: (pid) => pid === process.pid, pidIdentity: async () => (probes++, "boot-1") },
+  });
+  await reg(c, "A");
+  p.status = async () => null; // no provider listing: the pid path, where identity decides
+  await reg(c, "B", { status: "running", adapter_pid: process.pid, channel_endpoint: { pid_identity: "boot-1" } });
+  for (let i = 0; i < 10; i++) await send(c, "A", "B", "seq " + i);
+  await Promise.all(Array.from({ length: 10 }, (_, i) => send(c, "A", "B", "burst " + i)));
+  assert.equal(probes, 1, "probes: " + probes);
+  const toB = d.db.db.prepare("SELECT count(*) n FROM messages WHERE to_session_id = 'B' AND delivery_status = 'delivered'").get().n;
+  assert.equal(toB, 20, "all twenty were delivered");
+});
+
+test("R1l the identity cache is per pid and not used right after a resume: the identity recorded is the new process's", async (t) => {
+  let id = "old-process";
+  const { c, d, p } = await start(t, { liveness: { pidIdentity: async () => id } });
+  await reg(c, "A");
+  p.status = async () => null;
+  await reg(c, "B", { status: "running", adapter_pid: process.pid, channel_endpoint: { pid_identity: "old-process" } });
+  await send(c, "A", "B", "primes the cache with the old process's identity");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  p.status = async (s) => p.listing.get(s.session_id) ?? null;
+  id = "new-process"; // the resumed process is a different one under the same pid
+  p.hooks.resume = async () => ({ ok: true, session: { pid: process.pid } });
+  await send(c, "A", "S", "resume me");
+  assert.equal(d.db.getSession("S").channel_endpoint.pid_identity, "new-process");
+});
+
+test("R1m when the provider listing says the session is busy, no identity probe runs", async (t) => {
+  let probes = 0;
+  const { c, p } = await start(t, { liveness: { pidAlive: () => true, pidIdentity: async () => (probes++, "x") } });
+  await reg(c, "A");
+  await reg(c, "B", { status: "running", adapter_pid: process.pid, channel_endpoint: { pid_identity: "x" } });
+  p.listing.set("B", { state: "busy" });
+  for (let i = 0; i < 5; i++) await send(c, "A", "B", "m" + i);
+  assert.equal(probes, 0);
 });

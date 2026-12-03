@@ -187,42 +187,84 @@ async function bsdRows(): Promise<ProcessInfo[]> {
 
 /**
  * The start-time identity of one pid right now, in the same form as `ProcessInfo.identity`, or null
- * when it cannot be read (no such process, or the platform withholds it). Cheaper than `listProcesses`
- * (one process, not the table), and what the delivery daemon records when a resume returns a pid and
- * compares later to tell the resumed process from a stranger that was given the same pid.
+ * when it cannot be read (no such process, or the platform withholds it). What the delivery daemon
+ * records when a resume returns a pid and compares later to tell the resumed process from a stranger
+ * that was given the same pid.
+ *
+ * Lookups made at the same moment share one query (on Windows that is one PowerShell start, about
+ * 0.6 s however many pids). Node has no API for a process's start time, and the hub's process table
+ * is the same PowerShell/`/proc`/`ps` sources, so on Windows this is the cheapest source there is:
+ * `Process.StartTime` is read through .NET (no CIM module load), truncated to the microsecond so it
+ * equals the CIM `CreationDate` the table reports. Linux reads `/proc` directly.
  */
-export async function processIdentity(pid: number): Promise<string | null> {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  if (isWin) {
-    const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const { stdout } = await execFileP(
-      powershell,
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.CreationDate.ToUniversalTime().ToString('o') }`,
-      ],
-      { windowsHide: true, timeout: 30_000 },
-    );
-    return stdout.trim() || null;
-  }
-  if (process.platform === "linux") {
+export function processIdentity(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve(null);
+  if (process.platform === "linux") return Promise.resolve(linuxIdentity(pid));
+  const waiting = pendingIdentity.get(pid);
+  if (waiting) return new Promise((resolve) => waiting.push(resolve));
+  return new Promise((resolve) => {
+    pendingIdentity.set(pid, [resolve]);
+    if (!identityFlush) identityFlush = setTimeout(flushIdentity, 15);
+  });
+}
+
+const pendingIdentity = new Map<number, ((v: string | null) => void)[]>();
+let identityFlush: NodeJS.Timeout | null = null;
+
+function flushIdentity(): void {
+  identityFlush = null;
+  const batch = new Map(pendingIdentity);
+  pendingIdentity.clear();
+  void (async () => {
+    let found = new Map<number, string>();
     try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] || null;
+      found = isWin ? await windowsIdentities([...batch.keys()]) : await bsdIdentities([...batch.keys()]);
     } catch {
-      return null;
+      // Unreadable is null for everyone waiting: callers treat it as "cannot verify", never "gone".
     }
-  }
+    for (const [pid, waiters] of batch) for (const w of waiters) w(found.get(pid) ?? null);
+  })();
+}
+
+function linuxIdentity(pid: number): string | null {
   try {
-    const { stdout } = await execFileP("ps", ["-o", "lstart=", "-p", String(pid)], { timeout: 30_000 });
-    return stdout.trim() || null;
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] || null;
   } catch {
     return null;
   }
+}
+
+async function windowsIdentities(pids: number[]): Promise<Map<number, string>> {
+  const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  // GetProcessById throws for a pid that is gone. Ticks are cut to whole microseconds:
+  // the CIM CreationDate the process table records has 6 fractional digits, .NET has 7.
+  // A pid .NET cannot open (another user's or a protected process) falls back to CIM inside the same
+  // PowerShell start, so an unreadable pid costs one extra query for the whole batch, not one each.
+  const script =
+    `$miss = @(); foreach ($i in @(${pids.join(",")})) { try { $d = [System.Diagnostics.Process]::GetProcessById($i).StartTime.ToUniversalTime(); ` +
+    `"$i " + $d.AddTicks(-($d.Ticks % 10)).ToString('o') } catch { $miss += $i } }; ` +
+    `if ($miss.Count) { Get-CimInstance Win32_Process -Filter (($miss | ForEach-Object { "ProcessId=$_" }) -join ' OR ') | ` +
+    `ForEach-Object { "$($_.ProcessId) " + $_.CreationDate.ToUniversalTime().ToString('o') } }`;
+  const { stdout } = await execFileP(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
+    windowsHide: true,
+    timeout: 30_000,
+  });
+  return parseIdentityLines(stdout);
+}
+
+async function bsdIdentities(pids: number[]): Promise<Map<number, string>> {
+  const { stdout } = await execFileP("ps", ["-o", "pid=,lstart=", "-p", pids.join(",")], { timeout: 30_000 });
+  return parseIdentityLines(stdout);
+}
+
+function parseIdentityLines(stdout: string): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const line of stdout.split("\n")) {
+    const m = /^\s*(\d+)\s+(\S.*?)\s*$/.exec(line);
+    if (m) out.set(Number(m[1]), m[2]);
+  }
+  return out;
 }
 
 /**

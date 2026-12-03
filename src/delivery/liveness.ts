@@ -28,7 +28,7 @@ export interface LivenessDeps {
    * The start-time identity of a pid right now, compared with the one recorded at
    * registration (`channel_endpoint.pid_identity`), so a reused pid is not mistaken for the session.
    */
-  pidIdentity?: (pid: number) => Promise<string | null>;
+  pidIdentity?: (pid: number, opts?: { fresh?: boolean }) => Promise<string | null>;
   /**
    * The engine's own record of a resume it carried out whose process is still running and that no
    * provider listing has shown yet. While it stands, a listing of `notLoaded` is a lagging view, not

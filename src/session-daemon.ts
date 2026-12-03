@@ -87,6 +87,8 @@ export interface SessionDaemonOptions {
   resumeTimeoutMs?: number;
   /** Timeout for a pid-identity probe (see EngineOptions). */
   identityTimeoutMs?: number;
+  /** How long a pid's identity is cached (see EngineOptions). */
+  identityTtlMs?: number;
   /** Engine tuning, mostly for tests: see EngineOptions. */
   leaseMs?: number;
   statusTtlMs?: number;
@@ -157,6 +159,7 @@ export class SessionDaemon {
         opTimeoutMs: opts.opTimeoutMs,
         resumeTimeoutMs: opts.resumeTimeoutMs,
         identityTimeoutMs: opts.identityTimeoutMs,
+        identityTtlMs: opts.identityTtlMs,
         leaseMs: opts.leaseMs,
         statusTtlMs: opts.statusTtlMs,
         noticeRate: opts.noticeRate,
