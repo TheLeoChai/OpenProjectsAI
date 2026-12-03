@@ -1,5 +1,5 @@
 import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActive, loadRemoteConfig } from "../remote/callers.js";
-import { agyCommand, agySignInCheck } from "./antigravity-remote.js";
+import { AGY_NO_REPLY_PATH, agyCommand, agySignInCheck } from "./antigravity-remote.js";
 import { CODEX_ENV_KEY, CODEX_ENV_VAR, loadCloudSettings } from "./config.js";
 import { resolveOnPath } from "./exec.js";
 
@@ -55,6 +55,7 @@ export async function cloudDoctor(
       const auth = await (deps.agySignIn ?? (() => agySignInCheck()))();
       out.push({ status: auth.ok ? "ok" : "WARN", name: "agy sign-in", detail: auth.detail });
       out.push({ status: "UNVERIFIED", name: "agy remote agents", detail: "whether this account has Remote Agents shows only when one starts; a summon reports agy's screen if it does not" });
+      if (!env.AGENT_HUB_PUBLIC_URL) out.push({ status: "WARN", name: "agy reply path", detail: AGY_NO_REPLY_PATH });
     }
   }
 
