@@ -106,9 +106,27 @@ function qualified(c: Candidate): string {
 }
 
 /** The agent an address names, or an error that says what to type instead. Never creates a queue. */
+/** A request that never reached the daemon (refused or reset connection): safe to send again, unlike a timeout or an answer. */
+function isConnectionError(e: unknown): boolean {
+  if (!(e instanceof TypeError)) return false;
+  const code = (e.cause as { code?: unknown } | undefined)?.code;
+  return e.message === "fetch failed" || code === "ECONNREFUSED" || code === "ECONNRESET" || code === "UND_ERR_SOCKET";
+}
+
+/** Tries and pauses for a lookup whose connection failed: a daemon busy accepting connections recovers in well under a second. */
+const LOOKUP_BACKOFF_MS = [100, 300];
+
 export async function resolveTarget(client: SessionClient, address: string): Promise<SessionRecord> {
   try {
-    return (await client.resolveAddress(address)).session;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return (await client.resolveAddress(address)).session;
+      } catch (e) {
+        // A lookup is a read: retrying one that never connected cannot store or send anything twice.
+        if (attempt >= LOOKUP_BACKOFF_MS.length || !isConnectionError(e)) throw e;
+        await new Promise((r) => setTimeout(r, LOOKUP_BACKOFF_MS[attempt]));
+      }
+    }
   } catch (e) {
     if (!(e instanceof DaemonError)) throw e;
     const body = e.body ?? {};
