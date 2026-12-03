@@ -289,7 +289,7 @@ Below, "caller" is whichever session asked; the first path spells out the intera
 
 ### 3.2 codex → cc
 
-1. The caller is a Codex session with the hub MCP (`[mcp_servers.agent-hub]`, tagged `AGENT_HUB_CLIENT_CLI=codex`). Its `SessionStart` hook registered `thread-id`, cwd, pid; channel `codex_queue`.
+1. The caller is a Codex session with the hub MCP (`[mcp_servers.agent-hub]`, tagged `AGENT_HUB_CLIENT_CLI=codex`). Its `SessionStart` hook registered `thread-id`, cwd, pid; channel `codex_queue`. The pid is the Codex process itself, found by walking up from the hook's parent to the nearest process that is `codex` (or `node` running `codex.js`; `AGENT_HUB_CODEX_PID` overrides): the hook's own parent is a short-lived launcher on Windows, and registering it made a live TUI read as `stopped`. When no Codex process is recognised no pid is registered, which reads as unknown (the message waits for the next turn), never as dead.
 2. `agent_send(to: "reviewer@claude")`. Target: hub-spawned Claude → ACP prompt or inbox; an interactive Claude session → its named pipe (new turn if idle, read mid-turn if busy; held for approval if that session bypasses permissions and the daemon's sender identity does not).
 3. Claude's turn ends: Stop hook posts to the daemon (hub-spawned: `onTurnEnd`).
 4. Ladder to the Codex caller: loaded and idle → `codex queue --thread <id> --message "<envelope>"` (or app-server `turn/start` once the daemon holds a websocket to the app-server); running → `codex queue` queues behind the turn, or the Codex `Stop` hook drains the inbox with `decision: "block"`; not loaded → `codex queue --resume` or `codex exec resume <id> "<envelope>"`.

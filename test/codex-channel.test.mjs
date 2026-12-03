@@ -22,6 +22,7 @@ import { checkCodexNotify, createCodexChannels, resolveCodexLaunch } from "../di
 import { mergeHooks, syncCliConfigs, withCodexNotify } from "../scripts/sync-cli-configs.mjs";
 import { codexUnavailable, createSandbox, exitGuard, killTree } from "./fixtures/codex-sandbox.mjs";
 import { startFakeAppServer } from "./fixtures/fake-app-server.mjs";
+import { ancestorChain, codexOwnerPid } from "../hooks/codex/daemon-client.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "..");
@@ -67,6 +68,7 @@ const hookEnv = (daemon, extra = {}) => ({
   AGENT_HUB_DAEMON_URL: daemon.address,
   AGENT_HUB_DAEMON_TOKEN: TOKEN,
   AGENT_HUB_AGENT_ID: "test-hub-agent", // a hub-spawned agent: not human attended
+  AGENT_HUB_CODEX_PID: String(process.pid), // the hook's parent here is the test runner, not codex
   ...extra,
 });
 
@@ -720,6 +722,71 @@ test("through the daemon, the sender of a message to a hand-started TUI is told 
   const row = (await client.getInbox(THREAD, false)).messages.find((m) => m.msg_id === sent.message.msg_id);
   assert.equal(row.delivery_status, "queued", "kept, not dropped: its Stop hook delivers it");
   assert.match(row.delivery_detail, /next turn/);
+});
+
+// ---------------------------------------------------------------- M2: the pid a hook registers
+
+test("the hook registers the Codex process, not the short-lived launcher it runs under (audit round 2, M2)", () => {
+  const chain = [
+    { pid: 111, ppid: 222, name: "cmd.exe", cmd: 'cmd.exe /c node "C:/hooks/codex/hook.mjs" Stop' },
+    { pid: 222, ppid: 333, name: "codex.exe", cmd: "codex.exe" },
+    { pid: 333, ppid: 444, name: "powershell.exe", cmd: "pwsh" },
+  ];
+  assert.equal(codexOwnerPid(chain), 222, "the nearest ancestor that is codex itself");
+  assert.equal(codexOwnerPid([{ pid: 5, ppid: 6, name: "node.exe", cmd: "node C:/npm/node_modules/@openai/codex/bin/codex.js" }, { pid: 6, ppid: 7, name: "cmd.exe", cmd: "" }]), 5, "the npm shim runs codex under node");
+  assert.equal(codexOwnerPid([{ pid: 8, ppid: 9, name: "node.exe", cmd: 'node "C:/repo/hooks/codex/hook.mjs" Stop' }]), null, "the hook itself is not codex");
+  assert.equal(codexOwnerPid([{ pid: 1, ppid: 0, name: "bash", cmd: "bash" }]), null, "no codex in the chain: no pid, which the daemon reads as unknown, not dead");
+  assert.equal(codexOwnerPid([]), null);
+
+  // Reading the chain: one `ps` per hop on POSIX, one PowerShell call on Windows.
+  const ps = { 300: "200 bash -bash", 200: "100 codex /usr/bin/codex --foo", 100: "1 init init" };
+  const posix = ancestorChain(300, { platform: "linux", run: (_cmd, args) => ps[args[3]] ?? "" });
+  assert.deepEqual(posix.map((p) => [p.pid, p.name]), [[300, "bash"], [200, "codex"], [100, "init"]]);
+  assert.equal(codexOwnerPid(posix), 200);
+  const win = ancestorChain(300, { platform: "win32", run: () => ["300|200|cmd.exe|cmd /c x", "200|100|codex.exe|codex.exe", ""].join(String.fromCharCode(13, 10)) });
+  assert.equal(codexOwnerPid(win), 200);
+  assert.deepEqual(ancestorChain(300, { platform: "linux", run: () => { throw new Error("no ps"); } }), [], "an unreadable process table is an empty chain");
+});
+
+test("a hand-started TUI whose hook ran under a launcher that has exited is still live, so its sender is told 'next turn', not 'not running'", async (t) => {
+  spyLog(t);
+  const { daemon, client } = await startDaemon(t, [createCodexChannels({ launch: SPY })]);
+  await client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  // The long-lived process standing for the Codex TUI, and a short-lived launcher that runs the hook and exits.
+  const tui = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore" });
+  t.after(() => tui.kill());
+  const thread = "019a0000-0000-7000-8000-0000000000ee";
+  const env = hookEnv(daemon, { AGENT_HUB_CODEX_PID: String(tui.pid) });
+  delete env.AGENT_HUB_AGENT_ID; // a person's session
+  const launcher = spawn(process.execPath, ["-e", `
+    const { spawnSync } = require("node:child_process");
+    const r = spawnSync(process.execPath, [${JSON.stringify(hookScript)}, "SessionStart"], { input: ${JSON.stringify(JSON.stringify({ session_id: thread, cwd: os.tmpdir() }))}, env: process.env });
+    console.log("launcher pid " + process.pid + " hook exit " + r.status);
+  `], { env, stdio: ["ignore", "pipe", "inherit"] });
+  let launched = "";
+  launcher.stdout.on("data", (d) => (launched += d));
+  await new Promise((r) => launcher.once("exit", r));
+  const launcherPid = Number(/launcher pid (\d+)/.exec(launched)?.[1]);
+  assert.ok(launcherPid > 0 && launcherPid !== tui.pid, launched);
+
+  const row = await client.getSession(thread);
+  assert.equal(row.adapter_pid, tui.pid, "the owning process is registered");
+  assert.equal(row.channel_endpoint.pid, tui.pid);
+  assert.notEqual(row.adapter_pid, launcherPid, "not the launcher, which is gone by now");
+
+  const sent = await client.sendMessage({ from_session_id: "sender", to_session_id: thread, kind: "question", body: "are you there" });
+  assert.equal(sent.delivered, false);
+  assert.notEqual(sent.state, "stopped", "a live TUI is not reported as stopped");
+  assert.match(sent.detail, /delivered on its next turn/);
+  assert.doesNotMatch(sent.detail, /not running/);
+  assert.equal((await client.getInbox(thread, false)).messages.find((m) => m.msg_id === sent.message.msg_id).delivery_status, "queued", "kept for its Stop hook");
+
+  // And with no Codex process recognisable at all, no pid is registered (unknown), never the launcher's.
+  delete env.AGENT_HUB_CODEX_PID;
+  const thread2 = "019a0000-0000-7000-8000-0000000000ef";
+  await runScript(hookScript, ["SessionStart"], JSON.stringify({ session_id: thread2, cwd: os.tmpdir() }), env);
+  const row2 = await client.getSession(thread2);
+  assert.ok(!row2.adapter_pid, "no recognisable codex ancestor: no pid");
 });
 
 test("confirm(): a message is delivered when the thread's rollout holds its msg_id, from the registered path or CODEX_HOME/sessions", async (t) => {

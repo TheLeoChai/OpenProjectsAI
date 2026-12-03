@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 
 /** Where the daemon is, from the environment the installer or a test sets; defaults match the live layout. */
 export function daemonConfig(env = process.env) {
@@ -72,4 +73,65 @@ export function parseJson(text) {
 /** Hub-spawned agents carry AGENT_HUB_AGENT_ID; anything else a person is typing in. */
 export function isAttended(env = process.env) {
   return !env.AGENT_HUB_AGENT_ID;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pid of the Codex process that owns the session.
+//
+// `process.ppid` is the process that started the hook, which under Codex on Windows is a short-lived
+// launcher (a shell the hook command goes through), not Codex: it is gone seconds later, and a daemon that
+// checks the registered pid then reads a live TUI as stopped. So the hook walks up its ancestors to the
+// process that is Codex itself and registers that. Where none is recognised it registers no pid at all, which
+// the daemon reads as "unknown" (the message waits for the next turn), never as a dead process.
+// ---------------------------------------------------------------------------------------------
+
+/** One process of the chain, nearest first: `{ pid, ppid, name, cmd }`. */
+const isCodexProcess = (p) => {
+  const name = String(p.name ?? "").toLowerCase().replace(/\.exe$/, "");
+  if (name === "codex" || /^codex-(?!hook)/.test(name)) return true;
+  // The npm shim runs the CLI under node: `node .../@openai/codex/bin/codex.js`. Not this hook (hook.mjs, notify.mjs).
+  const cmd = String(p.cmd ?? "").replace(/\\/g, "/");
+  return name === "node" && /\/codex\/|codex\.js/i.test(cmd) && !/hooks\/codex\//i.test(cmd);
+};
+
+/** The nearest ancestor (starting at `chain[0]`, the hook's parent) that is Codex itself, or null. */
+export function codexOwnerPid(chain) {
+  const hit = chain.find(isCodexProcess);
+  return hit ? hit.pid : null;
+}
+
+/** The hook's ancestors, nearest first, as far as `maxDepth`. One PowerShell start on Windows, one `ps` per hop elsewhere. */
+export function ancestorChain(startPid = process.ppid, { maxDepth = 8, run = execFileSync, platform = process.platform } = {}) {
+  const chain = [];
+  try {
+    if (platform === "win32") {
+      const script =
+        `$p = ${Number(startPid)}; for ($i = 0; $i -lt ${maxDepth}; $i++) { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$p"; if (-not $c) { break }; ` +
+        `"$($c.ProcessId)|$($c.ParentProcessId)|$($c.Name)|$($c.CommandLine -replace '[\r\n]+',' ')"; $p = $c.ParentProcessId; if (-not $p) { break } }`;
+      const out = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+      for (const line of String(out).split(/\r?\n/)) {
+        const [pid, ppid, name, ...cmd] = line.split("|");
+        if (Number(pid) > 0) chain.push({ pid: Number(pid), ppid: Number(ppid), name, cmd: cmd.join("|") });
+      }
+    } else {
+      let pid = Number(startPid);
+      for (let i = 0; i < maxDepth && pid > 1; i++) {
+        const out = String(run("ps", ["-o", "ppid=,comm=,args=", "-p", String(pid)], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] })).trim();
+        const m = /^(\d+)\s+(\S+)\s*(.*)$/.exec(out);
+        if (!m) break;
+        chain.push({ pid, ppid: Number(m[1]), name: m[2].split("/").pop(), cmd: m[3] });
+        pid = Number(m[1]);
+      }
+    }
+  } catch {
+    // Unreadable process table: whatever was read is used.
+  }
+  return chain;
+}
+
+/** The Codex process that owns this hook, or undefined. `AGENT_HUB_CODEX_PID` overrides (a launcher that knows it). */
+export function ownerPid(env = process.env) {
+  const given = Number(env.AGENT_HUB_CODEX_PID);
+  if (Number.isInteger(given) && given > 0) return given;
+  return codexOwnerPid(ancestorChain()) ?? undefined;
 }

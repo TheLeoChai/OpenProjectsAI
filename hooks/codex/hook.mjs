@@ -9,7 +9,7 @@
 //
 // The thread id is the daemon's session id for a Codex session, so the drain route needs no lookup.
 // Fail open: whatever goes wrong, print nothing and exit 0.
-import { daemonCall as call, HOOK_BUDGET_MS, isAttended, parseJson, readStdin } from "./daemon-client.mjs";
+import { daemonCall as call, HOOK_BUDGET_MS, isAttended, ownerPid, parseJson, readStdin } from "./daemon-client.mjs";
 
 // Every call shares one deadline, so the whole hook ends inside its 15 s timeout whatever the daemon does.
 const deadline = Date.now() + HOOK_BUDGET_MS;
@@ -23,6 +23,8 @@ const threadId = input.session_id;
 const skip = !event || !threadId;
 
 async function register(status) {
+  // Not process.ppid: that is the short-lived launcher the hook runs under. See ownerPid.
+  const pid = ownerPid();
   return daemonCall("POST", "/v1/sessions/register", {
     session_id: threadId,
     provider_session_id: threadId,
@@ -31,13 +33,13 @@ async function register(status) {
     model: input.model ?? null,
     cwd: input.cwd ?? null,
     status,
-    // The hook's parent is the codex process; its pid is what liveness checks when no app-server answers.
-    adapter_pid: process.ppid,
+    // The Codex process itself, which liveness checks when no app-server answers; none registered if it is not found.
+    adapter_pid: pid ?? null,
     host: null,
     channel_type: "codex_queue",
     channel_endpoint: {
       thread_id: threadId,
-      pid: process.ppid,
+      ...(pid ? { pid } : {}),
       // The thread's rollout, so the channel can read it to confirm a message that arrived (codexConfirm).
       ...(typeof input.transcript_path === "string" ? { transcript_path: input.transcript_path } : {}),
       ...(process.env.AGENT_HUB_CODEX_APP_SERVER ? { app_server: process.env.AGENT_HUB_CODEX_APP_SERVER } : {}),
@@ -48,7 +50,7 @@ async function register(status) {
 }
 
 async function notify(eventName, extra = {}) {
-  const body = { event: eventName, provider: "codex", provider_session_id: threadId, pid: process.ppid, ...extra };
+  const body = { event: eventName, provider: "codex", provider_session_id: threadId, ...extra };
   let r = await daemonCall("POST", "/v1/notify", body);
   if (r?.status === 404 && r.json?.error?.startsWith("unknown session")) {
     // The thread started before the hook was installed, or the daemon came up later: register, then report.
