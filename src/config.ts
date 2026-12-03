@@ -18,9 +18,17 @@ const require_ = createRequire(import.meta.url);
  * agent advertises comes from the adapter's own vendor SDK, so a stale adapter shows
  * a stale set of models. Bump these when a new model doesn't appear in agent_models.
  */
-function bundledAdapter(specifier: string, label: string): ProviderConfig | null {
+function bundledAdapter(pkg: string, label: string): ProviderConfig | null {
   try {
-    return { command: process.execPath, args: [require_.resolve(specifier)], label };
+    // Through the manifest's `bin`, not a deep import of dist/index.js: claude-agent-acp
+    // 0.103 added an `exports` map that hides dist/, so the deep path now throws.
+    const manifest = require_.resolve(`${pkg}/package.json`);
+    const { bin } = JSON.parse(fs.readFileSync(manifest, "utf8")) as {
+      bin?: string | Record<string, string>;
+    };
+    const rel = typeof bin === "string" ? bin : Object.values(bin ?? {})[0];
+    if (!rel) return null;
+    return { command: process.execPath, args: [path.resolve(path.dirname(manifest), rel)], label };
   } catch {
     return null;
   }
@@ -121,14 +129,14 @@ function builtinProviders(): Record<string, ProviderConfig> {
   };
 
   providers.codex =
-    bundledAdapter("@agentclientprotocol/codex-acp/dist/index.js", "OpenAI Codex (ChatGPT sub or API key)") ??
+    bundledAdapter("@agentclientprotocol/codex-acp", "OpenAI Codex (ChatGPT sub or API key)") ??
     { command: NPX, args: ["-y", "@agentclientprotocol/codex-acp"], label: "OpenAI Codex" };
 
   // Note the package name: `@zed-industries/claude-code-acp` still exists but has not
   // moved since March and pins an old Agent SDK, so it advertises a stale model list.
   const claudeLabel = "Anthropic Claude (via Claude Agent SDK)";
   providers.claude = bundledAdapter(
-    "@agentclientprotocol/claude-agent-acp/dist/index.js",
+    "@agentclientprotocol/claude-agent-acp",
     claudeLabel,
   ) ?? { command: NPX, args: ["-y", "@agentclientprotocol/claude-agent-acp"], label: claudeLabel };
   providers.claude.unsetEnv = CLAUDE_SESSION_MARKERS;
