@@ -75,9 +75,10 @@ export function resolveCursorCommand(pathValue = process.env.PATH ?? ""): string
 
 /**
  * Probe PATH for the Antigravity CLI binary (`agy`) in PATHEXT order so Windows resolves
- * `agy.exe` or `agy.cmd` directly rather than an extensionless POSIX shim.
+ * `agy.exe` or `agy.cmd` directly rather than an extensionless POSIX shim. On Windows, when PATH has none, the
+ * installer's own folder (agy/bin/agy.exe under %LOCALAPPDATA%) is used if it is there.
  */
-export function resolveAntigravityCommand(pathValue = process.env.PATH ?? ""): string {
+export function resolveAntigravityCommand(pathValue = process.env.PATH ?? "", localAppData = process.env.LOCALAPPDATA): string {
   const exts = pathExtensions();
   const dirs = pathValue.split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
@@ -85,6 +86,11 @@ export function resolveAntigravityCommand(pathValue = process.env.PATH ?? ""): s
       const candidate = path.join(dir, "agy" + ext);
       if (fs.existsSync(candidate)) return candidate;
     }
+  }
+  // Where the Windows installer puts it, which a shell started before the install (or by a service) does not list.
+  if (process.platform === "win32" && localAppData) {
+    const installed = path.join(localAppData, "agy", "bin", "agy.exe");
+    if (fs.existsSync(installed)) return installed;
   }
   return process.platform === "win32" ? "agy.exe" : "agy";
 }
