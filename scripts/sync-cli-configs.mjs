@@ -5,6 +5,9 @@
  * tags its client identity (`AGENT_HUB_CLIENT_CLI`) and connects to the shared SessionDaemon
  * for cross-CLI session trees and subagent-to-parent messaging.
  *
+ * `--hooks` also installs the communication contract's Codex (notify, hooks.json) and Antigravity (hooks.json)
+ * hooks; without it nothing about them changes.
+ *
  * Always creates a timestamped backup (<file>.bak-<ts>) before modifying any existing file.
  */
 import fs from "node:fs";
@@ -36,11 +39,43 @@ function backupAndWrite(file, content, apply) {
   return backup;
 }
 
+const hookMarker = /hooks[\\/](codex|antigravity)[\\/](hook|stop)\.mjs/;
+
+/** A hooks.json template with its `{{HOOKS_DIR}}` filled in for this checkout. */
+function hooksTemplate(provider) {
+  const dir = path.join(repoRoot, "hooks", provider).replace(/\\/g, "/");
+  const text = fs.readFileSync(path.join(repoRoot, "hooks", provider, "hooks.json"), "utf8");
+  return JSON.parse(text.replaceAll("{{HOOKS_DIR}}", dir));
+}
+
+/** `existing` with the hub's hook entries replaced by the template's; every other hook is kept. */
+export function mergeHooks(existing, template) {
+  const out = { ...existing, hooks: { ...(existing.hooks ?? {}) } };
+  for (const [event, entries] of Object.entries(template.hooks)) {
+    const kept = (out.hooks[event] ?? []).filter((e) => !(e.hooks ?? []).some((h) => hookMarker.test(String(h.command ?? ""))));
+    out.hooks[event] = [...kept, ...entries];
+  }
+  return out;
+}
+
+/** `text` (a Codex config.toml) with a top-level `notify` line for the hub, unless one is already set. */
+export function withCodexNotify(text) {
+  const line = `notify = ["node", "${path.join(repoRoot, "hooks", "codex", "notify.mjs").replace(/\\/g, "/")}"]`;
+  const existing = /^[ \t]*notify[ \t]*=.*$/m.exec(text);
+  if (existing) return /notify\.mjs/.test(existing[0]) ? { text: text.replace(existing[0], line), status: "ours" } : { text, status: "foreign" };
+  // A top-level key must come before the first table.
+  const firstTable = /^\[/m.exec(text);
+  const at = firstTable ? firstTable.index : text.length;
+  return { text: text.slice(0, at) + line + "\n" + (firstTable ? "\n" : "") + text.slice(at), status: "added" };
+}
+
 export function syncCliConfigs({
   home = os.homedir(),
   apply = false,
   archiveDir = "example\example",
   daemonPort = 8786,
+  // The communication contract's hooks (WP4) are off unless asked for: `--hooks` on the command line.
+  hooks = false,
 } = {}) {
   const results = [];
 
@@ -144,6 +179,44 @@ export function syncCliConfigs({
     }
   }
 
+  // 4b. Codex and Antigravity hooks for the communication contract (only with `hooks: true`).
+  if (hooks) {
+    const codexHome = process.env.CODEX_HOME && home === os.homedir() ? process.env.CODEX_HOME : path.join(home, ".codex");
+    if (fs.existsSync(codexHome)) {
+      const cfg = path.join(codexHome, "config.toml");
+      const raw = fs.existsSync(cfg) ? fs.readFileSync(cfg, "utf8") : "";
+      const n = withCodexNotify(raw);
+      const changed = n.text !== raw;
+      const backup = changed ? backupAndWrite(cfg, n.text, apply) : null;
+      results.push({
+        target: "codex-notify",
+        file: cfg,
+        status: n.status === "foreign" ? "skipped_existing_notify" : changed ? (apply ? "updated" : "would_update") : "unchanged",
+        backup,
+      });
+
+      const file = path.join(codexHome, "hooks.json");
+      const prev = fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+      const next = mergeHooks(prev, hooksTemplate("codex"));
+      const hooksChanged = JSON.stringify(prev) !== JSON.stringify(next);
+      const hooksBackup = hooksChanged ? backupAndWrite(file, JSON.stringify(next, null, 2) + "\n", apply) : null;
+      results.push({ target: "codex-hooks", file, status: hooksChanged ? (apply ? "updated" : "would_update") : "unchanged", backup: hooksBackup, note: "Codex asks you to trust a new hook once, in the TUI" });
+    } else {
+      results.push({ target: "codex-hooks", file: codexHome, status: "not_installed" });
+    }
+
+    if (fs.existsSync(path.join(home, ".gemini"))) {
+      const file = path.join(home, ".gemini", "config", "hooks.json");
+      const prev = fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+      const next = mergeHooks(prev, hooksTemplate("antigravity"));
+      const changed = JSON.stringify(prev) !== JSON.stringify(next);
+      const backup = changed ? backupAndWrite(file, JSON.stringify(next, null, 2) + "\n", apply) : null;
+      results.push({ target: "antigravity-hooks", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+    } else {
+      results.push({ target: "antigravity-hooks", file: path.join(home, ".gemini"), status: "not_installed" });
+    }
+  }
+
   // 5. Cursor (~/.cursor/mcp.json — only update if file already exists)
   {
     const file = path.join(home, ".cursor", "mcp.json");
@@ -192,6 +265,6 @@ export function syncCliConfigs({
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const apply = process.argv.includes("--apply") && !process.argv.includes("--dry-run");
-  const out = syncCliConfigs({ apply });
+  const out = syncCliConfigs({ apply, hooks: process.argv.includes("--hooks") });
   console.log(JSON.stringify({ mode: apply ? "apply" : "dry-run", results: out }, null, 2));
 }

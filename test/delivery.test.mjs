@@ -907,10 +907,17 @@ test("v2: stop is an op: the engine records the session as stopped and forgets i
   assert.equal(row.adapter_pid, null);
 });
 
-test("v2: loadChannels reports a missing channels module and returns none", async () => {
+test("v2: loadChannels loads src/channels/index.ts, and reports it missing when no provider package has added it", async () => {
   const { loadChannels } = await import("../dist/delivery/channels.js");
+  const installed = fs.existsSync(new URL("../dist/channels/index.js", import.meta.url));
   const logs = [];
   const channels = await loadChannels((m) => logs.push(m));
-  assert.deepEqual(channels, []);
-  assert.match(logs[0], /no provider channels installed/);
+  if (installed) {
+    assert.ok(channels.length > 0);
+    assert.ok(channels.every((c) => typeof c.key === "string" && c.ops));
+    assert.deepEqual(logs, []);
+  } else {
+    assert.deepEqual(channels, []);
+    assert.match(logs[0], /no provider channels installed/);
+  }
 });

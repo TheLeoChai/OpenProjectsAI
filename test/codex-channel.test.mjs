@@ -1,0 +1,455 @@
+// WP4: the Codex channels and hooks of the communication contract.
+//
+// Two kinds of test here, and the report must not blur them:
+//   - unit tests: the channel table, the installer (in a sandbox home), the hook scripts against an
+//     in-process daemon. No CLI.
+//   - live-binary tests: the REAL `codex` binary (app-server, `queue`, `exec resume`, `notify`, hooks)
+//     in a sandbox CODEX_HOME, with a local mock model (test/fixtures/mock-responses.mjs) in place of
+//     ChatGPT. They prove the delivery mechanics. They do not prove anything about the real model;
+//     that test is BLOCKED while the ChatGPT account is at its usage limit (last test in this file).
+// Nothing here touches the user's ~/.codex, the live hub, or ports 8786-8788.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { SessionDaemon } from "../dist/session-daemon.js";
+import { SessionClient } from "../dist/session-client.js";
+import { checkCodexNotify, createCodexChannels, resolveCodexLaunch } from "../dist/channels/codex.js";
+import { mergeHooks, syncCliConfigs, withCodexNotify } from "../scripts/sync-cli-configs.mjs";
+import { codexUnavailable, createSandbox, killTree } from "./fixtures/codex-sandbox.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repo = path.resolve(here, "..");
+const hookScript = path.join(repo, "hooks", "codex", "hook.mjs");
+const notifyScript = path.join(repo, "hooks", "codex", "notify.mjs");
+const TOKEN = "codex-channel-test-token-1234567890";
+const NO_CODEX = codexUnavailable();
+
+async function until(pred, ms = 30_000, what = "condition") {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = await pred();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.fail(`${what} not met in ${ms} ms`);
+}
+
+async function startDaemon(t, channels = []) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-codex-daemon-"));
+  const daemon = new SessionDaemon({
+    port: 0,
+    dbPath: path.join(dir, "sessions.db"),
+    token: TOKEN,
+    comms: true,
+    stateDir: dir,
+    channels,
+    retry: { baseMs: 50, maxMs: 200, maxAttempts: 3 },
+    resumeSettleMs: 200,
+  });
+  await daemon.start();
+  const client = new SessionClient(daemon.address, TOKEN);
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  return { daemon, client };
+}
+
+const hookEnv = (daemon, extra = {}) => ({
+  ...process.env,
+  AGENT_HUB_DAEMON_URL: daemon.address,
+  AGENT_HUB_DAEMON_TOKEN: TOKEN,
+  AGENT_HUB_AGENT_ID: "test-hub-agent", // a hub-spawned agent: not human attended
+  ...extra,
+});
+
+/** Run a hook script with `stdin` and return what it printed. */
+function runScript(script, args, stdin, env) {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [script, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    p.on("close", (code) => resolve({ code, out, err }));
+    p.stdin.end(stdin);
+  });
+}
+
+// ---------------------------------------------------------------- the channel table
+
+test("codex channels declare every op, and the cloud op names its fallback", () => {
+  const c = createCodexChannels();
+  assert.equal(c.key, "codex");
+  for (const op of ["start", "wake", "steer", "deliver", "resume", "stop", "notify"]) {
+    assert.equal(c.ops[op]?.supported, true, `${op} is supported`);
+    assert.ok(c.ops[op].mechanism.length > 0);
+    assert.equal(c.ops[op].verified, "confirmed");
+  }
+  assert.equal(c.ops.cloud_push.supported, false);
+  assert.equal(c.ops.cloud_push.fallback, "none");
+  assert.match(c.ops.cloud_push.reason, /cloud/);
+  // `codex queue` has no --resume in 0.165.0: a stopped thread is resumed with exec resume, never with queue.
+  assert.match(c.ops.resume.mechanism, /exec resume/);
+});
+
+test("without an app-server a steer is refused (the engine then falls back to deliver) and status reads nothing", async () => {
+  const c = createCodexChannels({ codexHome: path.join(os.tmpdir(), "agent-hub-no-such-home") });
+  const session = { session_id: "t1", provider_session_id: "t1", channel_endpoint: null };
+  const r = await c.ops.steer.run({ session, message: {}, envelope: "x", mode: "steer" });
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /no app-server/);
+  assert.equal(await c.status(session), null);
+});
+
+test("checkCodexNotify reports what is missing and what reports", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-codex-notify-"));
+  try {
+    assert.equal(checkCodexNotify({ codexHome: home }).ok, false);
+    fs.writeFileSync(path.join(home, "config.toml"), `notify = ["node", "C:/x/hooks/codex/notify.mjs"]\n`);
+    assert.match(checkCodexNotify({ codexHome: home }).detail, /notify/);
+    fs.writeFileSync(path.join(home, "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ command: 'node "C:/x/hooks/codex/hook.mjs" Stop' }] }] } }));
+    assert.match(checkCodexNotify({ codexHome: home }).detail, /notify, Stop hook/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- the installer
+
+test("installer: off by default, and --hooks installs notify and hooks.json idempotently in a sandbox home", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-install-"));
+  try {
+    const codex = path.join(home, ".codex");
+    fs.mkdirSync(codex);
+    fs.mkdirSync(path.join(home, ".gemini"));
+    const cfg = `model = "x"\n\n[mcp_servers.agent-hub]\ncommand = "node"\n`;
+    fs.writeFileSync(path.join(codex, "config.toml"), cfg);
+    fs.writeFileSync(
+      path.join(codex, "hooks.json"),
+      JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node mine.mjs" }] }] } }),
+    );
+
+    // Without --hooks nothing about hooks changes and no result mentions them.
+    const off = syncCliConfigs({ home, apply: true });
+    assert.equal(off.some((r) => /hooks|notify/.test(r.target)), false);
+    assert.equal(fs.existsSync(path.join(home, ".gemini", "config", "hooks.json")), false);
+
+    // A dry run with --hooks writes nothing.
+    const dry = syncCliConfigs({ home, apply: false, hooks: true });
+    assert.ok(dry.some((r) => r.target === "codex-hooks" && r.status === "would_update"));
+    assert.equal(fs.existsSync(path.join(home, ".gemini", "config", "hooks.json")), false);
+
+    const on = syncCliConfigs({ home, apply: true, hooks: true });
+    assert.ok(on.some((r) => r.target === "codex-notify" && r.status === "updated"));
+    const toml = fs.readFileSync(path.join(codex, "config.toml"), "utf8");
+    assert.match(toml, /^notify = \["node", ".*hooks\/codex\/notify\.mjs"\]$/m);
+    assert.ok(toml.indexOf("notify =") < toml.indexOf("[mcp_servers"), "notify is top level, before the first table");
+    const hooks = JSON.parse(fs.readFileSync(path.join(codex, "hooks.json"), "utf8"));
+    assert.ok(hooks.hooks.Stop.some((e) => e.hooks[0].command === "node mine.mjs"), "the user's own hook is kept");
+    assert.equal(hooks.hooks.Stop.filter((e) => /hook\.mjs/.test(e.hooks[0].command)).length, 1);
+    assert.ok(hooks.hooks.SessionStart && hooks.hooks.PermissionRequest);
+    const agy = JSON.parse(fs.readFileSync(path.join(home, ".gemini", "config", "hooks.json"), "utf8"));
+    assert.match(agy.hooks.Stop[0].hooks[0].command, /antigravity[\\/]stop\.mjs/);
+
+    // A second run changes nothing.
+    const again = syncCliConfigs({ home, apply: true, hooks: true });
+    for (const r of again.filter((x) => /hooks|notify/.test(x.target))) assert.equal(r.status, "unchanged", r.target);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("installer never overwrites a notify program that is not the hub's", () => {
+  const foreign = withCodexNotify(`notify = ["python", "mine.py"]\n[x]\n`);
+  assert.equal(foreign.status, "foreign");
+  assert.match(foreign.text, /mine\.py/);
+  assert.equal(mergeHooks({}, { hooks: { Stop: [1] } }).hooks.Stop.length, 1);
+});
+
+// ---------------------------------------------------------------- the hook scripts against a daemon
+
+test("SessionStart registers the thread; Stop reports the turn end and drains the inbox once", async (t) => {
+  const { daemon, client } = await startDaemon(t);
+  const env = hookEnv(daemon);
+  const thread = "019a0000-0000-7000-8000-000000000001";
+  const cwd = os.tmpdir();
+
+  const start = await runScript(hookScript, ["SessionStart"], JSON.stringify({ session_id: thread, cwd, hook_event_name: "SessionStart", model: "m" }), env);
+  assert.equal(start.code, 0);
+  assert.equal(start.out, "", "SessionStart prints nothing");
+  const s = await client.getSession(thread);
+  assert.equal(s.provider, "codex");
+  assert.equal(s.channel_type, "codex_queue");
+  assert.equal(s.provider_session_id, thread);
+  assert.equal(s.human_attended, false, "AGENT_HUB_AGENT_ID marks a hub-spawned agent");
+  assert.ok(s.adapter_pid > 0);
+
+  await client.registerSession({ session_id: "peer", cli_type: "fake", provider: "fake", name: "peer", status: "idle" });
+  const sent = await client.sendMessage({ from_session_id: "peer", to_session_id: thread, kind: "question", body: "ping from peer" });
+  assert.equal(sent.delivered, false, "no live channel: it waits in the inbox");
+
+  // The Stop hook of a turn: reports turn_end, then hands back the inbox as a block decision.
+  const stopInput = { session_id: thread, turn_id: "turn-1", cwd, hook_event_name: "Stop", stop_hook_active: false, last_assistant_message: "done A" };
+  const stop = await runScript(hookScript, ["Stop"], JSON.stringify(stopInput), env);
+  assert.equal(stop.code, 0);
+  const decision = JSON.parse(stop.out);
+  assert.equal(decision.decision, "block");
+  assert.match(decision.reason, /ping from peer/);
+  assert.match(decision.reason, new RegExp(sent.message.msg_id));
+  const after = (await client.getInbox(thread, false)).messages.find((m) => m.msg_id === sent.message.msg_id);
+  assert.equal(after.delivery_status, "acked");
+  assert.equal(after.delivered_by, "hook_inbox");
+  assert.equal((await client.getSession(thread)).status, "idle");
+
+  // The continued turn's Stop (stop_hook_active) drains nothing, so it cannot loop.
+  await client.sendMessage({ from_session_id: "peer", to_session_id: thread, kind: "question", body: "second" });
+  const again = await runScript(hookScript, ["Stop"], JSON.stringify({ ...stopInput, stop_hook_active: true }), env);
+  assert.equal(again.out, "");
+});
+
+test("the Stop hook registers a thread it has never seen, and PermissionRequest reports waiting_input", async (t) => {
+  const { daemon, client } = await startDaemon(t);
+  const env = hookEnv(daemon);
+  const thread = "019a0000-0000-7000-8000-000000000002";
+  await runScript(hookScript, ["Stop"], JSON.stringify({ session_id: thread, turn_id: "t", stop_hook_active: false, cwd: os.tmpdir() }), env);
+  assert.equal((await client.getSession(thread)).status, "idle");
+  await runScript(hookScript, ["PermissionRequest"], JSON.stringify({ session_id: thread }), env);
+  assert.equal((await client.getSession(thread)).status, "waiting_input");
+});
+
+test("hooks fail open: daemon down, wrong token, and contract off all exit 0 with no output", async (t) => {
+  const input = JSON.stringify({ session_id: "x", turn_id: "t", stop_hook_active: false });
+  const down = await runScript(hookScript, ["Stop"], input, { ...process.env, AGENT_HUB_DAEMON_URL: "http://127.0.0.1:1", AGENT_HUB_DAEMON_TOKEN: "t" });
+  assert.deepEqual([down.code, down.out], [0, ""]);
+
+  const { daemon } = await startDaemon(t);
+  const wrong = await runScript(hookScript, ["Stop"], input, hookEnv(daemon, { AGENT_HUB_DAEMON_TOKEN: "nope" }));
+  assert.deepEqual([wrong.code, wrong.out], [0, ""]);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-codex-off-"));
+  const off = new SessionDaemon({ port: 0, dbPath: path.join(dir, "s.db"), token: TOKEN, comms: false });
+  await off.start();
+  t.after(async () => {
+    await off.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const offRun = await runScript(hookScript, ["Stop"], input, hookEnv(off));
+  assert.deepEqual([offRun.code, offRun.out], [0, ""]);
+
+  const garbage = await runScript(hookScript, ["Stop"], "not json", hookEnv(off));
+  assert.deepEqual([garbage.code, garbage.out], [0, ""]);
+});
+
+test("notify.mjs reports agent-turn-complete as a turn_end, once per turn id, and ignores other events", async (t) => {
+  const { daemon, client } = await startDaemon(t);
+  const env = hookEnv(daemon);
+  const thread = "019a0000-0000-7000-8000-000000000003";
+  await client.registerSession({ session_id: thread, cli_type: "codex", provider: "codex", provider_session_id: thread, name: "codex-a", status: "running" });
+  await client.registerSession({ session_id: "watcher", cli_type: "fake", provider: "fake", name: "watcher", status: "idle" });
+  await client.subscribe({ subscriber: "watcher", session: thread, events: ["turn_end"] });
+
+  const payload = JSON.stringify({ type: "agent-turn-complete", "thread-id": thread, "turn-id": "turn-9", cwd: os.tmpdir(), "last-assistant-message": "KIWI done" });
+  await runScript(notifyScript, [payload], "", env);
+  await runScript(notifyScript, [payload], "", env); // Codex re-running a notify, or notify plus Stop hook
+  await runScript(notifyScript, [JSON.stringify({ type: "something-else", "thread-id": thread })], "", env);
+
+  assert.equal((await client.getSession(thread)).status, "idle");
+  const notices = (await client.getInbox("watcher", false)).messages.filter((m) => /finished a turn/.test(m.body));
+  assert.equal(notices.length, 1, "one notice for one turn id");
+  assert.match(notices[0].body, /KIWI done/);
+});
+
+// ---------------------------------------------------------------- the real codex binary, mock model
+
+test("live-binary: an idle thread is woken by another agent's message, no polling, and the sender is told", { skip: NO_CODEX ?? false }, async (t) => {
+  const sb = await createSandbox();
+  t.after(() => sb.cleanup());
+  const app = await sb.startAppServer();
+  t.after(() => app.close());
+  const thread = await app.newIdleThread("hello");
+  const { client } = await startDaemon(t, [createCodexChannels({ codexHome: sb.home })]);
+  await client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  await client.registerSession({
+    session_id: thread,
+    cli_type: "codex",
+    provider: "codex",
+    provider_session_id: thread,
+    name: "codex-idle",
+    status: "idle",
+    channel_type: "codex_queue",
+    channel_endpoint: { app_server: app.url },
+    human_attended: true,
+  });
+
+  const before = sb.mock.requests.length;
+  const sent = await client.sendMessage({ from_session_id: "sender", to_session_id: "codex-idle", kind: "question", body: "reply KIWI" });
+  assert.equal(sent.delivered, true, sent.detail);
+  assert.equal(sent.rung, "wake");
+  assert.equal(sent.state, "idle");
+  // The message reached the model as a new turn on the same thread.
+  await app.waitNote((n) => n.method === "turn/completed");
+  const seen = sb.mock.requests.slice(before);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0].latest, /\[agent-hub\] message from sender/);
+  assert.match(seen[0].latest, /reply KIWI/);
+  // The sender is told it was delivered.
+  const notice = await until(async () => (await client.getInbox("sender", false)).messages.find((m) => m.metadata?.notice === "delivered"), 5000, "delivered notice");
+  assert.match(notice.body, /reached codex-idle via/);
+});
+
+test("live-binary: an idle thread is also woken through `codex queue` alone (no app-server address), and that is the measured behaviour", { skip: NO_CODEX ?? false }, async (t) => {
+  const sb = await createSandbox();
+  t.after(() => sb.cleanup());
+  const app = await sb.startAppServer();
+  t.after(() => app.close());
+  const thread = await app.newIdleThread("hello");
+  const channels = createCodexChannels({ codexHome: sb.home });
+  const before = sb.mock.requests.length;
+  // Call the wake op directly: with no app-server address it must go through the queue. The thread's
+  // own app-server picks the queued message up on its own timer (about 9 s measured), so this waits.
+  const session = { session_id: thread, provider_session_id: thread, cwd: sb.work, channel_endpoint: null };
+  const out = await channels.ops.wake.run({ session, message: { msg_id: "m", kind: "question", body: "b", from_session_id: "s" }, envelope: "queued KIWI", mode: "queue" });
+  assert.equal(out.ok, true, out.detail);
+  assert.match(out.detail, /Queued message/);
+  await until(() => sb.mock.requests.length > before, 60_000, "the queued message to start a turn");
+  assert.equal(sb.mock.requests.at(-1).latest, "queued KIWI");
+});
+
+test("live-binary: a running turn receives a message (steer), and the turn still ends once", { skip: NO_CODEX ?? false }, async (t) => {
+  const sb = await createSandbox({ slowMs: 6000 });
+  t.after(() => sb.cleanup());
+  const app = await sb.startAppServer();
+  t.after(() => app.close());
+  const thread = await app.newIdleThread("hello");
+  const { client } = await startDaemon(t, [createCodexChannels({ codexHome: sb.home })]);
+  await client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  await client.registerSession({
+    session_id: thread,
+    cli_type: "codex",
+    provider: "codex",
+    provider_session_id: thread,
+    name: "codex-busy",
+    status: "running",
+    channel_type: "codex_queue",
+    channel_endpoint: { app_server: app.url },
+    human_attended: true,
+  });
+
+  await app.rpc("turn/start", { threadId: thread, input: [{ type: "text", text: "SLOW work" }] });
+  await app.waitNote((n) => n.method === "turn/started");
+  const sent = await client.sendMessage({ from_session_id: "sender", to_session_id: "codex-busy", kind: "steer", body: "STEER-ME now", mode: "steer" });
+  assert.equal(sent.delivered, true, sent.detail);
+  assert.equal(sent.state, "running");
+  assert.equal(sent.rung, "steer");
+  assert.equal(sent.mode_used, "steer");
+  await app.waitNote((n) => n.method === "turn/completed");
+  const last = sb.mock.requests.at(-1);
+  assert.ok(last.user.some((u) => /STEER-ME now/.test(u)), "the steered text reached the model inside the running turn");
+  assert.equal(app.notes.filter((n) => n.method === "turn/started").length, 1, "one turn, not a second one");
+});
+
+test("live-binary: a stopped thread is resumed under the same thread id, and a second message does not resume it again", { skip: NO_CODEX ?? false }, async (t) => {
+  const sb = await createSandbox();
+  t.after(() => sb.cleanup());
+  const app = await sb.startAppServer();
+  const thread = await app.newIdleThread("hello");
+  app.close(); // nothing holds the thread any more: it is stopped
+  await new Promise((r) => setTimeout(r, 1500));
+
+  const spawned = [];
+  t.after(() => spawned.forEach((pid) => killTree(pid)));
+  const { client } = await startDaemon(t, [createCodexChannels({ codexHome: sb.home, onResumeSpawn: (pid) => spawned.push(pid) })]);
+  await client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  await client.registerSession({
+    session_id: thread,
+    cli_type: "codex",
+    provider: "codex",
+    provider_session_id: thread,
+    name: "codex-stopped",
+    status: "stopped",
+    cwd: sb.work,
+    channel_type: "codex_queue",
+    human_attended: false,
+  });
+
+  const before = sb.mock.requests.length;
+  const sent = await client.sendMessage({ from_session_id: "sender", to_session_id: "codex-stopped", kind: "question", body: "wake up PEAR" });
+  assert.equal(sent.delivered, true, sent.detail);
+  assert.equal(sent.rung, "resume");
+  assert.equal(sent.state, "stopped");
+  const row = await client.getSession(thread);
+  assert.equal(row.session_id, thread, "same session row");
+  assert.equal(row.provider_session_id, thread, "same thread id");
+  assert.ok(row.adapter_pid > 0, "the resumed process is recorded, so the next message does not resume again");
+
+  await until(() => sb.mock.requests.length > before, 30_000, "the resumed turn to reach the model");
+  assert.match(sb.mock.requests.at(-1).latest, /wake up PEAR/);
+  // The rollout of the original thread now holds the resumed turn: same id, not a copy.
+  const rollouts = [];
+  const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).forEach((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : rollouts.push(path.join(d, e.name))));
+  walk(path.join(sb.home, "sessions"));
+  const mine = rollouts.filter((f) => f.includes(thread));
+  assert.equal(mine.length, 1, "exactly one rollout carries this thread id");
+  await until(() => fs.readFileSync(mine[0], "utf8").includes("wake up PEAR"), 15_000, "the resumed message in the original rollout");
+  assert.equal(rollouts.filter((f) => fs.readFileSync(f, "utf8").includes("wake up PEAR")).length, 1, "no other thread received it");
+});
+
+test("live-binary: notify and the Stop hook report to the daemon, and the Stop hook drains the inbox into the thread", { skip: NO_CODEX ?? false }, async (t) => {
+  const sb = await createSandbox({ topLevel: `notify = ["node", ${JSON.stringify(notifyScript.replace(/\\/g, "/"))}]` });
+  t.after(() => sb.cleanup());
+  const { daemon, client } = await startDaemon(t); // no provider channels: delivery can only be the inbox
+  const hookCmd = (ev) => [{ hooks: [{ type: "command", command: `node "${hookScript.replace(/\\/g, "/")}" ${ev}`, timeout: 30 }] }];
+  fs.writeFileSync(path.join(sb.home, "hooks.json"), JSON.stringify({ hooks: { SessionStart: hookCmd("SessionStart"), Stop: hookCmd("Stop") } }));
+  const env = { ...sb.env, ...hookEnv(daemon) };
+  const spawned = [];
+  t.after(() => spawned.forEach((pid) => killTree(pid)));
+  const codex = (args) =>
+    new Promise((resolve) => {
+      const l = resolveCodexLaunch();
+      const p = spawn(l.command, [...l.args, ...args], { env, cwd: sb.work, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+      spawned.push(p.pid);
+      let out = "";
+      p.stdout.on("data", (d) => (out += d));
+      p.on("close", () => resolve(out));
+      p.stdin.end();
+    });
+
+  // Turn 1: a thread nobody at the hub started. SessionStart registers it; notify and Stop report its turn end.
+  const out1 = await codex(["exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-hook-trust", "say APPLE"]);
+  const thread = JSON.parse(out1.split("\n").find((l) => l.includes("thread.started"))).thread_id;
+  const reg = await until(async () => {
+    const s = await client.getSession(thread).catch(() => null);
+    return s && s.status === "idle" ? s : null;
+  }, 15_000, "the thread to be registered and idle");
+  assert.equal(reg.provider, "codex");
+  assert.equal(reg.channel_type, "codex_queue");
+
+  // A message for it waits in the inbox; a watcher subscribed to its turn ends.
+  await client.registerSession({ session_id: "sender", cli_type: "fake", provider: "fake", name: "sender", status: "idle" });
+  await client.registerSession({ session_id: "watcher", cli_type: "fake", provider: "fake", name: "watcher", status: "idle" });
+  await client.subscribe({ subscriber: "watcher", session: thread, events: ["turn_end"] });
+  const sent = await client.sendMessage({ from_session_id: "sender", to_session_id: thread, kind: "question", body: "inbox PEAR" });
+  assert.equal(sent.delivered, false);
+
+  // Turn 2 (resumed by hand): its Stop hook hands the inbox to Codex as the continuation prompt.
+  const before = sb.mock.requests.length;
+  await codex(["exec", "resume", "--json", "--skip-git-repo-check", "--dangerously-bypass-hook-trust", thread, "continue"]);
+  const seen = sb.mock.requests.slice(before).map((r) => r.latest);
+  assert.ok(seen.some((m) => /inbox PEAR/.test(m) && /hook_prompt/.test(m)), `the drained message reached the model: ${JSON.stringify(seen)}`);
+  const row = (await client.getInbox(thread, false)).messages.find((m) => m.msg_id === sent.message.msg_id);
+  assert.equal(row.delivery_status, "acked");
+  assert.equal(row.delivered_by, "hook_inbox");
+  // notify and the Stop hook both reported that turn, and the watcher heard about it once.
+  await new Promise((r) => setTimeout(r, 1500));
+  const notices = (await client.getInbox("watcher", false)).messages.filter((m) => /finished a turn/.test(m.body));
+  assert.equal(notices.length, 1, `one turn_end notice per turn, got ${notices.length}`);
+});
+
+// ---------------------------------------------------------------- BLOCKED
+
+test("BLOCKED: a Codex turn on the real ChatGPT account (usage limit until 8 Dec 2026)", { skip: "BLOCKED (usage limit): the Codex/ChatGPT account refuses model turns until 8 Dec 2026. Not passed. To run it then: `codex exec --skip-git-repo-check \"say APPLE\"` in a throwaway dir must print thread.started and an agent_message, and the live-binary tests above re-run with the sandbox config pointing at the real provider (copy auth.json into a sandbox CODEX_HOME)." }, () => {});

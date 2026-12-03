@@ -937,7 +937,7 @@ For a worker you started with `agent_dispatch`, `agent_wait` and `agent_send` al
 
 ### Delivery daemon (communication contract, off by default)
 
-**Status: built in the daemon, not yet wired into the hub's tools.** The daemon side of the communication contract (work package 2 in `docs/design/comms-contract.md`) is in place and tested with fake providers. The provider channels that actually wake a Claude, Codex or Antigravity session (work packages 3 and 4), and the hub tools that use the addressing below (work package 6), are not built yet, so today the daemon's ladder only has the channels it provides itself (websocket, OpenCode HTTP, webhook) and the inbox. Nothing changes unless you start the daemon with `AGENT_HUB_COMMS=1`; with it unset the daemon behaves as described above, byte for byte.
+**Status: built in the daemon, not yet wired into the hub's tools.** The daemon side of the communication contract (work package 2 in `docs/design/comms-contract.md`) is in place and tested with fake providers. The Codex and Antigravity channels and hooks (work package 4) are built, see below; the Claude channel (work package 3) and the hub tools that use the addressing below (work package 6) are not built yet, so a Claude session is reached only through the channels the daemon provides itself (websocket, OpenCode HTTP, webhook) and the inbox. Nothing changes unless you start the daemon with `AGENT_HUB_COMMS=1`; with it unset the daemon behaves as described above, byte for byte.
 
 With `AGENT_HUB_COMMS=1` the daemon:
 
@@ -982,6 +982,27 @@ AGENT_HUB_COMMS=1 AGENT_HUB_DAEMON_PORT=18786 AGENT_HUB_SESSIONS_DB=/tmp/sandbox
   AGENT_HUB_DAEMON_TOKEN_FILE=/tmp/sandbox/daemon.token AGENT_HUB_STATE_DIR=/tmp/sandbox/runs \
   node dist/daemon-entry.js
 ```
+
+#### Codex and Antigravity channels and hooks
+
+**Status: built (work package 4), behind the same `AGENT_HUB_COMMS=1` switch.** `src/channels/index.ts` registers them with the daemon (`src/channels/codex.ts`, `src/channels/antigravity.ts`). Their hooks are not installed unless you ask: `node scripts/sync-cli-configs.mjs --hooks` shows what would change in your Codex and Antigravity config, and `--hooks --apply` writes it (with a backup of every file it changes).
+
+**Codex.** What each ladder step does, as measured with codex 0.165.0:
+
+| Recipient | Channel |
+|---|---|
+| idle, loaded | the thread's app-server `turn/start`, which starts the turn at once; without an app-server address, `codex queue --thread <id> --message`, which also starts a turn but about 9 s later (the app-server collects the queue on its own timer) |
+| running | `turn/steer` into the running turn (the text reaches the model inside that turn, which still ends once); without an app-server address, `codex queue`, which runs behind the turn |
+| stopped | `codex exec resume <id> -` with the envelope on stdin; the same thread id continues, and the resumed process's pid is recorded so the next message does not resume it again |
+| not reachable by any of these | the inbox: the Stop hook hands queued messages to Codex as `decision: "block"`, which Codex runs as the next prompt |
+
+`codex queue` has no `--resume` flag in 0.165.0 (the contract assumed one), and it reports success even when no app-server holds the thread, so a thread that is not loaded is resumed with `exec resume`, never with `queue`. A thread's app-server address comes from the `app_server` field of its registered `channel_endpoint`, or from `AGENT_HUB_CODEX_APP_SERVER` (`ws://127.0.0.1:<port>`, the port of `codex app-server --listen`). Set `AGENT_HUB_CODEX_BIN` to point at a specific `codex`.
+
+The installer sets `notify = ["node", ".../hooks/codex/notify.mjs"]` in `~/.codex/config.toml` (left alone if you already have a `notify`) and merges `SessionStart`, `Stop` and `PermissionRequest` entries into `~/.codex/hooks.json`, keeping your own hooks. Codex asks you to trust a new hook once. The `Stop` hook and `notify` report the same turn under one event id, so a subscriber is told once. The hooks read the daemon from `AGENT_HUB_DAEMON_URL` (default `http://127.0.0.1:8786`) and the token from `AGENT_HUB_DAEMON_TOKEN` or `~/.agent-hub/daemon.token`, mark a session as human attended unless `AGENT_HUB_AGENT_ID` is set, and do nothing, silently, when the daemon is down or the contract is off.
+
+**Antigravity (`agy` 1.5.22).** `agy acp` advertises `session/load`, `resume`, `list` and `close` and no steering, so: a running or idle conversation open in the terminal has no live channel and its messages wait in the inbox for the `Stop` hook (`decision: "continue"`); a stopped conversation is resumed with `agy --conversation <id> -p "<envelope>"` (`--resume` is an alias); a message to a stopped conversation stays queued, with the reason, while `agy` is not signed in. `agy` was not signed in when this was built: the hook's exact input and output fields and every call that needs an account are UNVERIFIED, and their tests are marked BLOCKED in `test/antigravity-channel.test.mjs`, with the commands to run after `agy acp --login`. Set `AGENT_HUB_AGY_BIN` to point at a specific `agy`.
+
+How it was tested: `test/codex-channel.test.mjs` drives the real `codex` binary (app-server, `queue`, `exec resume`, `notify`, hooks) in a sandbox `CODEX_HOME` against a local mock model (`test/fixtures/mock-responses.mjs`), so it proves the delivery mechanics and nothing about the real model. A turn on the real ChatGPT account is BLOCKED while that account is at its usage limit (until 8 Dec 2026).
 
 ---
 
