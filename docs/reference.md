@@ -516,7 +516,7 @@ For a second Claude account, define an extra provider (for example `example` wit
 | `agent_transcript` | `mode`: `latest` \| `full` \| `turns` \| `since`. `turns` is the debate record. |
 | `agent_status` | State of one agent, or all of them. Reports `worktree: {path, branch}` for an isolated agent, and `tools` / `tools_enforcement` for one with an allowlist. `run_id` lists one run's agents with their last results instead — see [Resuming a run](#resuming-a-run). |
 | `agent_stop` | Cancel, close the session, kill the adapter process. The agent is retired: it is not auto-resumed later. An isolated agent's worktree is removed if it is untouched, otherwise kept and reported. |
-| `agent_resume` | Reattach to an agent's provider session after a hub restart or `agent_stop` — by `agent` name/id, or by raw `session_id` + `provider`. |
+| `agent_resume` | Reattach to an agent's provider session after a hub restart or `agent_stop` — by `agent` name/id, or by raw `session_id` + `provider`. An agent that failed (its adapter died) is torn down and resumed under the same id, with no `agent_stop` first. |
 | `agent_permission` | Answer a parked tool-call permission request. |
 | `agent_release_claim` | Free a session whose last turn ended with an unknown outcome, once you have checked it. Sends nothing. |
 | `agent_types` | List the agent definitions `agent_type` can name, where each came from, and any files that failed to parse. |

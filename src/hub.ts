@@ -1608,8 +1608,7 @@ server.registerTool(
       "Reattach to an agent's conversation after the hub restarted or the agent was stopped. " +
       "Agents are recorded on disk (<state_dir>/agents.json), so any tool given a lost agent's " +
       "name or id resumes it automatically; this tool is the explicit path, and the only one " +
-      "that brings back an agent removed with agent_stop. An agent that failed (its adapter died) is torn down " +
-      "and resumed under the same id. Pass `agent` to resume a recorded " +
+      "that brings back an agent removed with agent_stop. Pass `agent` to resume a recorded " +
       "agent, or `session_id` + `provider` (+ `cwd`) to adopt any provider session id, e.g. " +
       "one listed under agent_status's `resumable` or in <state_dir>/<agent_id>/latest.json.",
     inputSchema: {
