@@ -75,6 +75,8 @@ export interface EngineOptions {
    * recipient's queue is released, the attempt counts as failed). An op can set its own `timeoutMs`. Default 60 s.
    */
   opTimeoutMs?: number;
+  /** Timeout for `resume` and `start` ops, which can cold-start a CLI and take longer than other ops. An op's own `timeoutMs` wins. Default 180 s. */
+  resumeTimeoutMs?: number;
   log?: (message: string) => void;
 }
 
@@ -157,7 +159,7 @@ export class DeliveryEngine {
   private stopped = false;
   private readonly noticeLog = new Map<string, number[]>();
   /** Resumes this daemon carried out, until a provider listing shows the session loaded or its process ends. */
-  private readonly resumed = new Map<string, { pid: number }>();
+  private readonly resumed = new Map<string, { pid: number; identity?: string }>();
   private readonly aborts = new Set<AbortController>();
   private sinceLastPrune = 0;
   private readonly batchCache = new Map<string, { at: number; p: Promise<Map<string, ListingReport>> }>();
@@ -512,20 +514,44 @@ export class DeliveryEngine {
       : { ...this.opts.liveness, listing: provider ? (s) => this.listing(provider, s) : undefined };
     return {
       ...base,
-      recentResume: (s) => this.recentResume(s),
+      recentResume: (s) => this.recentResume(s, base.pidIdentity),
       listingConfirmed: (s) => void this.resumed.delete(s.session_id),
     };
   }
 
   /** The resume this daemon did for a session, while its process still runs. A dead process ends the record. */
-  private recentResume(session: SessionRecord): { pid: number } | null {
+  private async recentResume(
+    session: SessionRecord,
+    pidIdentity?: (pid: number) => Promise<string | null>,
+  ): Promise<{ pid: number } | null> {
     const r = this.resumed.get(session.session_id);
     if (!r) return null;
-    if (!(this.opts.liveness?.pidAlive ?? pidAlive)(r.pid)) {
+    let holds = (this.opts.liveness?.pidAlive ?? pidAlive)(r.pid);
+    // A live pid is not the resumed process if the pid was reused: compare the start-time identity
+    // the channel recorded with the pid's identity now.
+    if (holds && r.identity && pidIdentity) {
+      const now = await pidIdentity(r.pid).catch(() => null);
+      if (now !== null && now !== r.identity) holds = false;
+    }
+    if (!holds) {
       this.resumed.delete(session.session_id);
       return null;
     }
     return r;
+  }
+
+  private noteResumed(sessionId: string, out: ChannelOutcome): void {
+    const pid = out.session?.pid;
+    if (pid) this.resumed.set(sessionId, { pid, identity: out.session?.pid_identity });
+    else this.resumed.delete(sessionId);
+  }
+
+  /** A resume that returned after the engine gave up on it: record what it did, as if it had returned in time. */
+  private lateResume(session: SessionRecord, out: ChannelOutcome, seq: number): void {
+    if (this.stopped || !out.ok || !out.session?.pid) return;
+    this.applyOutcome(session, out, "running", true, seq);
+    this.noteResumed(session.session_id, out);
+    this.log(`resume of ${session.session_id} finished after its timeout; recorded pid ${out.session.pid}`);
   }
 
   /**
@@ -612,23 +638,40 @@ export class DeliveryEngine {
    * signal fires and this rejects at once, whether or not the op honours the signal: the per-session
    * lock is held by this call, so it must always end. A result the op returns after that is ignored.
    */
-  private async runOp(timeoutMs: number | undefined, run: (signal: AbortSignal) => Promise<ChannelOutcome>): Promise<ChannelOutcome> {
+  private async runOp(
+    timeoutMs: number | undefined,
+    run: (signal: AbortSignal) => Promise<ChannelOutcome>,
+    onLate?: (out: ChannelOutcome) => void,
+  ): Promise<ChannelOutcome> {
     const ms = timeoutMs ?? this.opts.opTimeoutMs ?? 60_000;
     const ac = new AbortController();
     this.aborts.add(ac);
     let timer: NodeJS.Timeout | undefined;
+    let gaveUp = false;
     const abandoned = new Promise<never>((_, reject) => {
       timer = setTimeout(() => ac.abort(new Error(`timed out after ${ms} ms`)), ms);
       timer.unref();
       ac.signal.addEventListener(
         "abort",
-        () => reject(ac.signal.reason instanceof Error ? ac.signal.reason : new Error(String(ac.signal.reason ?? "aborted"))),
+        () => (gaveUp = true, reject(ac.signal.reason instanceof Error ? ac.signal.reason : new Error(String(ac.signal.reason ?? "aborted")))),
         { once: true },
       );
     });
     try {
       const running = Promise.resolve().then(() => run(ac.signal));
-      running.catch(() => undefined); // an op that fails after it was abandoned is not an unhandled rejection
+      // An op that fails after it was abandoned is not an unhandled rejection. One that succeeds after it
+      // was abandoned did its work: `onLate` records it (a resume's pid) instead of losing it.
+      running.then(
+        (out) => {
+          if (!gaveUp || !onLate) return;
+          try {
+            onLate(out);
+          } catch (e) {
+            this.log(`late result: ${String(e)}`);
+          }
+        },
+        () => undefined,
+      );
       return await Promise.race([running, abandoned]);
     } finally {
       clearTimeout(timer);
@@ -679,7 +722,10 @@ export class DeliveryEngine {
     let out: ChannelOutcome;
     const seq = this.opts.db.getSession(ctx.session.session_id)?.status_seq ?? 0;
     try {
-      out = await this.runOp(op.timeoutMs, (signal) =>
+      const long = name === "resume" || name === "start";
+      out = await this.runOp(
+        op.timeoutMs ?? (long ? this.opts.resumeTimeoutMs ?? 180_000 : undefined),
+        (signal) =>
         op.run({
           session: ctx.session,
           message: { msg_id: m.msg_id, kind: m.kind, body: m.body, from_session_id: m.from_session_id },
@@ -687,6 +733,8 @@ export class DeliveryEngine {
           mode,
           signal,
         }),
+        // A resume that finishes after the timeout still started a process: keep its pid.
+        name === "resume" ? (late) => this.lateResume(ctx.session, late, seq) : undefined,
       );
     } catch (e) {
       return { kind: "failed", detail: `${op.mechanism}: ${e instanceof Error ? e.message : String(e)}`, ambiguous: ambiguousOnThrow };
@@ -858,8 +906,7 @@ export class DeliveryEngine {
         this.applyOutcome(session, s.outcome, "running", true, s.seq);
         // First-hand evidence that the session is loaded, kept until a provider listing shows it or its process ends.
         const pid = s.outcome.session?.pid;
-        if (pid) this.resumed.set(session.session_id, { pid });
-        else this.resumed.delete(session.session_id);
+        this.noteResumed(session.session_id, s.outcome);
       } finally {
         this.opts.claims.remove(key, claimed.claim_id);
       }

@@ -83,6 +83,8 @@ export interface SessionDaemonOptions {
   resumeSettleMs?: number;
   /** How long one channel op may run before the engine abandons it (see EngineOptions). */
   opTimeoutMs?: number;
+  /** Timeout for resume and start ops (see EngineOptions). */
+  resumeTimeoutMs?: number;
   /** Engine tuning, mostly for tests: see EngineOptions. */
   leaseMs?: number;
   statusTtlMs?: number;
@@ -151,6 +153,7 @@ export class SessionDaemon {
         retry: opts.retry,
         resumeSettleMs: opts.resumeSettleMs,
         opTimeoutMs: opts.opTimeoutMs,
+        resumeTimeoutMs: opts.resumeTimeoutMs,
         leaseMs: opts.leaseMs,
         statusTtlMs: opts.statusTtlMs,
         noticeRate: opts.noticeRate,
@@ -595,12 +598,13 @@ export class SessionDaemon {
     const turnLevel = event === "turn_end" || event === "completed" || event === "failed";
     const noticeCaused = turnLevel && session.turn_cause === "notice";
     // Only the echo back to whoever's notice caused the turn is held back; anyone else watching this
-    // session (an orchestrator above it in a chain) still hears. A notice with no recorded source
-    // (written before sources were kept) holds everything back, as the rule did.
+    // session (an orchestrator above it in a chain) still hears. Only sources actually recorded are
+    // excluded: a system message with no source_session_id names nobody to hold back, so it must not
+    // silence the session's other subscribers.
     const sources = noticeCaused ? new Set(session.notice_sources) : undefined;
     if (turnLevel) this.db.setTurnCause(updated.session_id, null);
     let notified = 0;
-    if (text[event] && !(noticeCaused && sources!.size === 0)) {
+    if (text[event]) {
       notified = engine.fanout(
         updated,
         event as NotifyEvent,
@@ -616,7 +620,7 @@ export class SessionDaemon {
       session_id: updated.session_id,
       status: updated.status,
       notified,
-      ...(noticeCaused ? { suppressed: "the notice's own sender is not told back; the turn was caused only by notices" } : {}),
+      ...(sources && sources.size > 0 ? { suppressed: "the notice's own sender is not told back; the turn was caused only by notices" } : {}),
     });
   }
 

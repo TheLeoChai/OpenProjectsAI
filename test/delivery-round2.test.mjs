@@ -226,8 +226,10 @@ test("R5b daemon.stop() does not wait for an op that never answers", async (t) =
 });
 
 // ------------------------------------------------------------------ 6. at-least-once on a late ack
+// R6 pins documented behaviour (docs/design/comms-contract.md 1.5). It passes on main as well: it guards the
+// documentation against drifting from the code, it is not a regression test for a fix.
 
-test("R6 a late ack after the lease ran out: the message was handed out twice (same msg_id) and the late ack still settles it", async (t) => {
+test("R6 (documentation test: the behaviour is the same on main) a late ack after the lease ran out: the message was handed out twice (same msg_id) and the late ack still settles it", async (t) => {
   const { c, d } = await start(t, { leaseMs: 80 });
   await reg(c, "A");
   await reg(c, "B", { status: "running", adapter_pid: process.pid });
@@ -294,12 +296,79 @@ test("R7b a cloud lane confirms a push (acked_msg_ids on /v1/notify, or the ack 
   assert.equal(notices.length, 0, "everything was confirmed, nothing to report");
 });
 
-test("R7c acked_msg_ids only confirms messages addressed to the reporting session", async (t) => {
+test("R7c acked_msg_ids confirms what was pushed to the reporting session and nothing addressed to another session", async (t) => {
   const { c, d } = await start(t);
   await reg(c, "A");
   await reg(c, "B");
   await reg(c, "lane-7", { status: "cloud" });
+  const toLane = await send(c, "A", "lane-7", "for the lane");
   const toB = await send(c, "A", "B", "for B");
-  await c.notify({ event: "turn_end", session_id: "lane-7", acked_msg_ids: [toB.message.msg_id] });
-  assert.notEqual(d.db.getMessage(toB.message.msg_id).delivery_status, "acked");
+  assert.equal(d.db.getMessage(toLane.message.msg_id).delivery_status, "delivered");
+  await c.notify({ event: "turn_end", session_id: "lane-7", acked_msg_ids: [toB.message.msg_id, toLane.message.msg_id] });
+  assert.equal(d.db.getMessage(toLane.message.msg_id).delivery_status, "acked", "the lane's own message is confirmed");
+  assert.notEqual(d.db.getMessage(toB.message.msg_id).delivery_status, "acked", "another session's message is not");
+});
+
+// ------------------------------------------------------------------ review of PR #36
+
+test("R1c a reused pid is not the resumed process: pid alive, identity different, listing notLoaded -> resumed again", async (t) => {
+  let identity = "boot-1";
+  const { c, p } = await start(t, {
+    liveness: { pidAlive: (pid) => pid === process.pid, pidIdentity: async () => identity },
+  });
+  await reg(c, "A");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  p.hooks.resume = async () => ({ ok: true, session: { pid: process.pid, pid_identity: "boot-1" } });
+  await send(c, "A", "S", "one");
+  await send(c, "A", "S", "two"); // same identity: the resumed process, the listing lags, no second resume
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 1);
+  identity = "someone-else"; // the resumed process died and the OS gave its pid to another process
+  const three = await send(c, "A", "S", "three");
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 2, "the dead session is resumed again, not 'delivered' to a stranger");
+  assert.equal(three.rung, "resume");
+});
+
+test("R4c a system message with no source_session_id does not silence the session's other subscribers", async (t) => {
+  const { c, d } = await start(t);
+  for (const id of ["O", "R", "X"]) await reg(c, id);
+  await c.subscribe({ subscriber: "O", session: "R", events: ["turn_end"], ttl_s: 60 });
+  await send(c, "X", "R", "system note", { kind: "progress", metadata: { system: true } });
+  await until(() => d.db.getSession("R").turn_cause === "notice");
+  assert.deepEqual(d.db.getSession("R").notice_sources, []);
+  const r = await c.notify({ event: "turn_end", session_id: "R", event_id: "r1" });
+  assert.equal(r.notified, 1, "O is told: nobody was recorded as the sender to hold back");
+});
+
+test("R1d a resume that finishes after its timeout still has its pid recorded, so the session is not resumed twice", async (t) => {
+  const { c, d, p } = await start(t, { resumeTimeoutMs: 80, resumeSettleMs: 400, liveness: { pidAlive: (pid) => pid === process.pid } });
+  await reg(c, "A");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  p.hooks.resume = async () => {
+    await new Promise((r) => setTimeout(r, 160)); // a cold start longer than the timeout
+    return { ok: true, session: { pid: process.pid, pid_identity: "boot-1" } };
+  };
+  const first = await send(c, "A", "S", "wake up");
+  assert.equal(first.delivered, false);
+  assert.match(d.db.getMessage(first.message.msg_id).delivery_detail, /timed out after 80 ms/);
+  await until(() => d.db.getSession("S").adapter_pid === process.pid, 2000); // the late result is recorded
+  assert.equal(d.db.getSession("S").channel_endpoint?.pid_identity, "boot-1");
+  await until(() => d.db.getMessage(first.message.msg_id).delivery_status === "delivered", 4000); // retried after the settle time, to the live session
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 1, "calls: " + p.calls.join(","));
+});
+
+test("R1e an op may declare its own timeoutMs for a cold start that outlasts the engine default", async (t) => {
+  const { c, d, p } = await start(t, { resumeTimeoutMs: 50 });
+  await reg(c, "A");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  p.ops.resume.timeoutMs = 2000;
+  p.hooks.resume = async () => {
+    await new Promise((r) => setTimeout(r, 150));
+    return { ok: true, session: { pid: process.pid } };
+  };
+  const r = await send(c, "A", "S", "slow start");
+  assert.equal(r.delivered, true, "the op's own timeout wins over the engine's resume default");
+  assert.equal(d.db.getSession("S").adapter_pid, process.pid);
 });

@@ -34,7 +34,7 @@ export interface LivenessDeps {
    * provider listing has shown yet. While it stands, a listing of `notLoaded` is a lagging view, not
    * proof the session stopped (it would be resumed a second time). Null when there is none.
    */
-  recentResume?: (session: SessionRecord) => { pid: number } | null;
+  recentResume?: (session: SessionRecord) => Promise<{ pid: number } | null> | { pid: number } | null;
   /** Called when a provider listing shows the session loaded: the listing is current again, so the resume record ends. */
   listingConfirmed?: (session: SessionRecord) => void;
 }
@@ -107,7 +107,7 @@ export async function probeLiveness(session: SessionRecord, deps: LivenessDeps =
           detail: listed.state + (listed.waitingFor ? ` (waiting for ${listed.waitingFor})` : ""),
         });
         if (listed.state !== "notLoaded") deps.listingConfirmed?.(session);
-        const resumed = listed.state === "notLoaded" ? deps.recentResume?.(session) : null;
+        const resumed = listed.state === "notLoaded" ? await deps.recentResume?.(session) : null;
         if (resumed) {
           // The resume this daemon just did is first-hand and its process is alive; the listing has not caught up.
           evidence.push({ source: "channel", detail: `resumed by this daemon, pid ${resumed.pid} is running; the listing does not show it yet` });
