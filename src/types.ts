@@ -45,6 +45,8 @@ export interface Turn {
   correctionOf?: number;
   /** The message body came from a file (message_file / prompt_file). */
   promptSource?: PromptSource;
+  /** The agent started this turn itself, for example when its background task finished (`prompt` says why). */
+  selfStarted?: boolean;
 }
 
 export interface PendingPermission {
