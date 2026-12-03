@@ -164,14 +164,32 @@ export interface ProviderChannels {
 
 export interface ChannelRegistry {
   forSession(session: SessionRecord): ProviderChannels | undefined;
+  /**
+   * The channels that can resume a session whose hub is gone, found through the vendor behind its provider name
+   * ("example" is Claude). Unlike `forSession` it applies to a session a hub still names as its channel
+   * (`webhook`), for which only `resume` is borrowed: the vendor's listing and its wake and steer ops describe
+   * CLI-held sessions and would misread an agent a live hub holds as "not loaded".
+   */
+  forResume?(session: SessionRecord): ProviderChannels | undefined;
 }
 
+/**
+ * `keyOf` is the provider an address names ("example" for a second Claude account the hub started). A session
+ * the hub registered under a configured provider name has no channels of that name, so `vendorOf` (the vendor
+ * behind it, "claude") is tried next: the vendor's channel is the one that can resume or wake it.
+ */
 export function createChannelRegistry(
   providers: ProviderChannels[],
   keyOf: (s: SessionRecord) => string,
+  vendorOf?: (s: SessionRecord) => string,
 ): ChannelRegistry {
   const byKey = new Map(providers.map((p) => [p.key.toLowerCase(), p]));
-  return { forSession: (s) => byKey.get(keyOf(s)) };
+  const vendor = (s: SessionRecord) => (vendorOf ? byKey.get(vendorOf(s)) : undefined);
+  return {
+    // A session the vendor's own channel holds now (it was resumed there: channel_type is no longer `webhook`) is theirs fully.
+    forSession: (s) => byKey.get(keyOf(s)) ?? (s.channel_type !== "webhook" ? vendor(s) : undefined),
+    forResume: (s) => byKey.get(keyOf(s)) ?? vendor(s),
+  };
 }
 
 /** How a turn-end reads when it lands in the orchestrator's session. */

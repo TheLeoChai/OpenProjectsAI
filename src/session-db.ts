@@ -1149,6 +1149,14 @@ export class SessionDb {
     return rows.map(toMessage);
   }
 
+  /** A message that cannot be delivered (the recipient is stopped and its provider cannot resume it) is settled as failed, so the sender's later messages are not held behind it. */
+  markUndeliverable(msgId: string, detail: string): boolean {
+    const r = this.db
+      .prepare("UPDATE messages SET delivery_status = 'failed', delivery_detail = ?, next_attempt_at = NULL WHERE msg_id = ? AND delivery_status = 'queued'")
+      .run(detail, msgId);
+    return Number(r.changes) > 0;
+  }
+
   /** No evidence came in time: the message is settled as failed ("delivery unconfirmed"). It is not sent again. */
   markUnconfirmed(msgId: string, detail: string): boolean {
     const r = this.db

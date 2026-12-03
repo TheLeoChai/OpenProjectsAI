@@ -17,6 +17,7 @@ import {
   type WorktreeRelease,
 } from "./worktree.js";
 import type { HubInbox } from "./comms.js";
+import { accountOfConfigDir } from "./channels/claude-cli.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 import type { ToolKind } from "./tool-kinds.js";
 
@@ -61,6 +62,16 @@ export const CHAT_CONFIG_OPTIONS: Record<string, string | boolean> = {
  * memory; every run is also recorded in an on-disk store so that after a hub restart a
  * reference to it resumes the provider session instead of failing as "unknown agent".
  */
+/** The vendor a configured provider name runs ("example" is Claude), and the Claude account its config dir names. */
+export function vendorOfProvider(key: string, env?: Record<string, string>): { vendor: string; account?: string } {
+  const dir = env?.CLAUDE_CONFIG_DIR;
+  if (dir || /^claude(-|$)/i.test(key)) {
+    const account = dir ? accountOfConfigDir(dir) : undefined;
+    return { vendor: "claude", ...(account && account !== "main" ? { account } : {}) };
+  }
+  return { vendor: key };
+}
+
 export class AgentRegistry {
   private agents = new Map<string, AgentRun>();
   private resuming = new Map<string, Promise<AgentRun>>();
@@ -414,12 +425,17 @@ export class AgentRegistry {
 
     this.agents.set(run.id, run);
     persist();
+    const vendor = vendorOfProvider(key, cfg.env);
     if (sessionLink && this.sessionClient) {
       const registered = this.sessionClient
         .registerSession({
           session_id: run.id,
           parent_session_id: sessionLink.parentSessionId,
-          cli_type: `acp-${run.provider}`,
+          // The vendor behind a configured provider name ("example" is Claude on a second account): the daemon
+          // finds the vendor's channels by it, so a message to this agent after its hub is gone can resume the
+          // session through `claude --bg --resume` under the right account instead of finding no resume channel.
+          cli_type: `acp-${vendor.vendor}`,
+          ...(vendor.account ? { account: vendor.account } : {}),
           provider: run.provider,
           model: run.model ?? null,
           provider_session_id: run.sessionId || null,

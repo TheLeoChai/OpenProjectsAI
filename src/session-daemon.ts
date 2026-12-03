@@ -92,6 +92,7 @@ export interface SessionDaemonOptions {
   liveness?: LivenessDeps;
   retry?: Partial<RetryPolicy>;
   resumeSettleMs?: number;
+  unresumableMs?: number;
   /** How long one channel op may run before the engine abandons it (see EngineOptions). */
   opTimeoutMs?: number;
   /** Timeout for resume and start ops (see EngineOptions). */
@@ -192,7 +193,7 @@ export class SessionDaemon {
     if (this.comms) {
       const stateDir = opts.stateDir ?? path.dirname(opts.dbPath);
       const channels = Array.isArray(opts.channels)
-        ? createChannelRegistry(opts.channels, providerKey)
+        ? createChannelRegistry(opts.channels, providerKey, (s) => s.cli_type.toLowerCase().replace(/^acp-/, "").replace(/-code$/, ""))
         : opts.channels;
       this.engine = new DeliveryEngine({
         db: this.db,
@@ -202,6 +203,7 @@ export class SessionDaemon {
         liveness: opts.liveness,
         retry: opts.retry,
         resumeSettleMs: opts.resumeSettleMs,
+        unresumableMs: opts.unresumableMs,
         opTimeoutMs: opts.opTimeoutMs,
         resumeTimeoutMs: opts.resumeTimeoutMs,
         identityTimeoutMs: opts.identityTimeoutMs,

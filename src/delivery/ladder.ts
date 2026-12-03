@@ -87,6 +87,12 @@ export interface EngineOptions {
   /** Bounds on stored messages and subscriptions. Defaults: 14 days, 20000 rows, 7 days for a recipient that never registers. */
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
   retry?: Partial<RetryPolicy>;
+  /**
+   * How long a message to a stopped session whose provider cannot resume it is kept before it is settled as failed
+   * (its sender is told, and the sender's later messages stop waiting behind it). Default 60 s: long enough for a
+   * hub that is starting again to register the agent, short enough not to hold a sender's queue for good.
+   */
+  unresumableMs?: number;
   /** How long an earlier resume that ended without an answer blocks another one. Default 30 s. */
   resumeSettleMs?: number;
   /**
@@ -725,6 +731,8 @@ export class DeliveryEngine {
         }
         const delivered = await this.process(m);
         if (delivered || m.mode === "steer") continue;
+        // Settled as failed (it can never be delivered): the sender's next message is next in line, not held behind it.
+        if (this.opts.db.getMessage(m.msg_id)?.delivery_status === "failed") continue;
         // A message that failed (waiting for a retry, or parked) holds back the same sender's later
         // messages: their order is the sender's, and they reach the recipient in order once it can be
         // reached. Other senders and the notices are other lanes and are not held.
@@ -774,14 +782,26 @@ export class DeliveryEngine {
     }
     const attempts = m.attempts + 1;
     const exhausted = attempts >= this.retry.maxAttempts;
-    const next = r.retry && !exhausted ? Date.now() + this.backoff(attempts) : null;
+    // A stopped recipient whose provider has no way to resume it: wait a bounded time (a hub may register it again),
+    // then settle the message as failed and tell the sender, so it does not hold the sender's queue for good.
+    const waitEndsAt = r.unreachable && r.rung === "resume" ? Date.parse(m.created_at) + (this.opts.unresumableMs ?? 60_000) : null;
+    if (waitEndsAt !== null && Date.now() >= waitEndsAt) {
+      const why = `${r.detail}; it was not delivered and will not be retried`;
+      if (db.markUndeliverable(m.msg_id, why)) {
+        this.tellFinalFailure(m, `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} FAILED: ${why}. Send it again once the agent is running (agent_resume brings back an agent this hub started).`);
+      }
+      return false;
+    }
+    const next = waitEndsAt !== null ? waitEndsAt : r.retry && !exhausted ? Date.now() + this.backoff(attempts) : null;
     db.recordAttempt(m.msg_id, `${r.rung}: ${r.detail}`, next ? new Date(next).toISOString() : null);
     if (next) this.schedule(m.to_session_id, next - Date.now());
     if (r.unreachable || exhausted) {
       this.tell(
         db.getMessage(m.msg_id) ?? m,
         "failed",
-        `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It stays queued and is retried when the recipient changes state; nothing was dropped.`,
+        waitEndsAt !== null
+          ? `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It is held for up to ${Math.round((this.opts.unresumableMs ?? 60_000) / 1000)} s in case the agent comes back, then it is marked failed and you are told.`
+          : `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} is not delivered yet: ${r.detail}. It stays queued and is retried when the recipient changes state; nothing was dropped.`,
       );
     }
     return false;
@@ -834,6 +854,20 @@ export class DeliveryEngine {
       body: text,
       // A delivery receipt carries no chain: it is not new work, so it must not deepen the sender's own chain.
       metadata: { system: true, notice: event, about_msg_id: m.msg_id, source_session_id: m.to_session_id },
+    });
+    this.onLivenessChange(m.from_session_id, false);
+  }
+
+  /** The sender's last word about a message that will never be delivered. Sent whether or not it asked for notices, and once. */
+  private tellFinalFailure(m: SessionMessage, text: string): void {
+    if (m.metadata?.system === true || m.from_session_id === DAEMON_SENDER) return;
+    this.opts.db.enqueueIdempotent({
+      msg_id: `notice:${m.msg_id}:undeliverable`,
+      from_session_id: DAEMON_SENDER,
+      to_session_id: m.from_session_id,
+      kind: "blocker",
+      body: text,
+      metadata: { system: true, notice: "failed", about_msg_id: m.msg_id, source_session_id: m.to_session_id },
     });
     this.onLivenessChange(m.from_session_id, false);
   }
@@ -1120,6 +1154,11 @@ export class DeliveryEngine {
       const op = provider?.ops[name];
       if (op) own[name] = op;
     }
+    // A hub-held agent (channel `webhook`) whose hub is gone: its vendor's channel can still resume the session.
+    if (!own.resume) {
+      const resume = this.opts.channels?.forResume?.(session)?.ops.resume;
+      if (resume) own.resume = resume;
+    }
     return { ...own, ...(this.opts.builtinOps?.(session) ?? {}) };
   }
 
@@ -1291,8 +1330,13 @@ export class DeliveryEngine {
     else if (clearPid) patch.adapter_pid = null;
     if (h?.provider_session_id) patch.provider_session_id = h.provider_session_id;
     if (h?.channel_type) patch.channel_type = h.channel_type;
+    // A session a hub held and the provider's own channel has resumed is CLI-held now, under the same id: the dead
+    // hub is no longer its owner, or the next probe would read it as a ghost again and resume it a second time.
+    const handedOff = !!h?.channel_type && h.channel_type !== "webhook" && session.channel_type === "webhook";
+    if (handedOff) patch.hub_pid = null;
     if (h || clearPid) {
       const endpoint: Record<string, unknown> = { ...(session.channel_endpoint ?? {}), ...(h?.channel_endpoint ?? {}) };
+      if (handedOff) delete endpoint.url;
       if (clearPid) {
         delete endpoint.pid;
         delete endpoint.pid_identity;

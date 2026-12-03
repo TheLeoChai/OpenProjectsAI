@@ -1,0 +1,150 @@
+// Audit round 2, N1: a message to a hub-held agent whose hub was killed resumes the session through its vendor's own
+// channel (the agent's provider name is "example", the channel is "claude"), and a message no provider can resume is
+// failed after a bounded wait instead of blocking the sender's later messages for good.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { SessionDaemon } from "../dist/session-daemon.js";
+import { SessionClient } from "../dist/session-client.js";
+import { vendorOfProvider } from "../dist/registry.js";
+
+const TOKEN = "unresumable-token-1234567890";
+const DEAD_PORT_URL = "http://127.0.0.1:1/never";
+
+async function start(t, { channels, ...options } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "unresumable-"));
+  const d = new SessionDaemon({ port: 0, dbPath: path.join(dir, "s.db"), token: TOKEN, comms: true, stateDir: dir, channels, retry: { baseMs: 20, maxMs: 80, maxAttempts: 3 }, ...options });
+  await d.start();
+  t.after(async () => {
+    await d.stop().catch(() => undefined);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  return { d, c: new SessionClient(d.address, TOKEN) };
+}
+const reg = (c, id, o = {}) => c.registerSession({ session_id: id, cli_type: "fake", provider: "fake", name: id, status: "idle", ...o });
+const toSession = (d, id) => d.db.db.prepare("SELECT * FROM messages WHERE to_session_id = ?").all(id);
+async function until(pred, ms = 5000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await pred()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.fail("condition not met in time");
+}
+function webhook(t) {
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (x) => (b += x));
+    req.on("end", () => (bodies.push(JSON.parse(b || "{}")), res.end("ok")));
+  });
+  return new Promise((resolve) =>
+    server.listen(0, "127.0.0.1", () => {
+      t.after(() => new Promise((r) => (server.closeAllConnections?.(), server.close(r))));
+      resolve({ url: `http://127.0.0.1:${server.address().port}/inbox`, bodies });
+    }),
+  );
+}
+async function fakeHub(t) {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore" });
+  t.after(() => child.kill());
+  await new Promise((r) => setTimeout(r, 50));
+  return {
+    pid: child.pid,
+    kill: async () => {
+      const exited = new Promise((r) => child.once("exit", r));
+      child.kill("SIGKILL");
+      await exited;
+    },
+  };
+}
+
+/** A stand-in for the Claude channel: it lists no hub-held agent (as `claude agents --json` would not) and resumes into a CLI-held session. */
+function claudeLike() {
+  const calls = [];
+  return {
+    calls,
+    channel: {
+      key: "claude",
+      status: async () => ({ state: "notLoaded" }),
+      ops: {
+        resume: { supported: true, mechanism: "fake claude --bg --resume", run: async (r) => (calls.push(`resume:${r.session.session_id}:${r.session.account}:${r.message.msg_id}`), { ok: true, session: { pid: process.pid, provider_session_id: r.session.provider_session_id, channel_type: "claude_socket", channel_endpoint: { short_id: "abc12345", socket: null, token: null } } }) },
+        wake: { supported: true, mechanism: "fake socket", run: async (r) => (calls.push(`wake:${r.message.msg_id}`), { ok: true }) },
+        deliver: { supported: true, mechanism: "fake socket", run: async (r) => (calls.push(`deliver:${r.message.msg_id}`), { ok: true }) },
+      },
+    },
+  };
+}
+
+test("the hub registers a configured provider by its vendor, and the Claude account its config dir names", () => {
+  assert.deepEqual(vendorOfProvider("example", { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude-example") }), { vendor: "claude", account: "example" });
+  assert.deepEqual(vendorOfProvider("claude"), { vendor: "claude" });
+  assert.deepEqual(vendorOfProvider("work", { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude-work") }), { vendor: "claude", account: "work" });
+  assert.deepEqual(vendorOfProvider("codex"), { vendor: "codex" });
+});
+
+test("N1 a message to a example agent whose hub was killed resumes the session through the Claude channel, once, and it is CLI-held afterwards", async (t) => {
+  const fake = claudeLike();
+  const { d, c } = await start(t, { channels: [fake.channel] });
+  const hook = await webhook(t);
+  const hub = await fakeHub(t);
+  await reg(c, "A");
+  // Registered the way the hub does: provider is the configured name, cli_type the vendor, a webhook channel.
+  await reg(c, "w1", { cli_type: "acp-claude", provider: "example", account: "example", provider_session_id: "claude-sess-0001", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: hook.url, tools: ["parent_message"] } });
+
+  // While the hub lives the vendor's listing ("not loaded") is not consulted and nothing is resumed.
+  const live = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "hello while alive" });
+  assert.equal(live.delivered, true);
+  assert.equal(live.rung, "wake");
+  assert.deepEqual(fake.calls, [], "a live hub-held agent is never resumed");
+
+  await hub.kill();
+  const sent = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "are you there?" });
+  assert.equal(sent.rung, "resume");
+  assert.equal(sent.delivered, true);
+  assert.equal(fake.calls.length, 1);
+  assert.match(fake.calls[0], /^resume:w1:example:/, "the session id and the account reach the channel");
+  const row = d.db.getSession("w1");
+  assert.equal(row.session_id, "w1", "same session id");
+  assert.equal(row.channel_type, "claude_socket");
+  assert.equal(row.hub_pid, null, "the dead hub is no longer its owner");
+  assert.equal(row.channel_endpoint.url, undefined);
+
+  // The next message goes to the resumed session; the dead hub is not read as a ghost again and nothing is resumed twice.
+  const next = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "and again" });
+  assert.equal(next.delivered, true);
+  assert.equal(fake.calls.filter((x) => x.startsWith("resume:")).length, 1);
+});
+
+test("N1 a message no provider can resume is failed after a bounded wait, the sender is told, and its later messages are not blocked", async (t) => {
+  const { d, c } = await start(t, { channels: [], unresumableMs: 400 });
+  const hook = await webhook(t);
+  const hub = await fakeHub(t);
+  await reg(c, "A");
+  await reg(c, "w1", { cli_type: "acp-mystery", provider: "mystery", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL } });
+  await hub.kill();
+
+  const m1 = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "first", notify: ["failed"] });
+  assert.equal(m1.delivered, false);
+  assert.match(m1.detail, /no resume channel/);
+  const m2 = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "second", notify: ["failed"] });
+  assert.equal(d.db.getMessage(m2.message.msg_id).delivery_status, "queued", "inside the wait the second message waits behind the first");
+
+  // After the wait the head is settled as failed, with one clear notice to the sender, and the queue moves on.
+  await until(() => d.db.getMessage(m1.message.msg_id).delivery_status === "failed");
+  assert.match(d.db.getMessage(m1.message.msg_id).delivery_detail, /will not be retried/);
+  const finals = toSession(d, "A").filter((m) => m.msg_id === `notice:${m1.message.msg_id}:undeliverable`);
+  assert.equal(finals.length, 1);
+  assert.match(finals[0].body, /FAILED/);
+  await until(() => d.db.getMessage(m2.message.msg_id).delivery_status === "failed");
+
+  // The agent is running again (a new hub registered it): a new message is delivered at once, not held behind the failures.
+  await reg(c, "w1", { cli_type: "acp-mystery", provider: "mystery", status: "idle", hub_pid: process.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: hook.url } });
+  const m3 = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "third" });
+  assert.equal(m3.delivered, true);
+  assert.ok(hook.bodies.some((b) => /third/.test(b.envelope ?? "")));
+});
