@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { resolveAntigravityCommand } from "../config.js";
 import { AGY_SIGN_IN_ADVICE, agyUsageVerdict } from "../channels/antigravity.js";
-import { brief, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
+import { brief, notEchoed, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
 /**
@@ -38,11 +38,18 @@ export function agyCommand(): string {
   return fs.existsSync(installed) ? installed : onPath;
 }
 
-const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 
-export function parseAntigravityOutput(screen: string): { cloudSessionId: string | null; url: string | null } {
-  const id = UUID.exec(screen)?.[0] ?? null;
-  const url = /https:\/\/[^\s"']*(?:antigravity|remote-agent)[^\s"']*/i.exec(screen)?.[0] ?? null;
+/** A conversation UUID, as a regex source that never matches one the prompt names: the terminal echoes the prompt first. */
+export function agyStarted(prompt: string): string {
+  return `\\b${notEchoed(prompt.match(UUID) ?? [], "[0-9a-fA-F-]")}${UUID.source.slice(2)}`;
+}
+
+/** The last conversation id and URL on the screen that the prompt itself does not name. */
+export function parseAntigravityOutput(screen: string, prompt = ""): { cloudSessionId: string | null; url: string | null } {
+  const id = [...screen.matchAll(new RegExp(agyStarted(prompt), "gi"))].at(-1)?.[0] ?? null;
+  const urls = screen.match(/https:\/\/[^\s"']*(?:antigravity|remote-agent)[^\s"']*/gi) ?? [];
+  const url = urls.filter((u) => !prompt.includes(u)).at(-1) ?? null;
   return { cloudSessionId: id, url };
 }
 
@@ -55,8 +62,8 @@ export function antigravityStartArgs(prompt: string, project?: string, logFile?:
  * The remote conversation agy's log says it created and sent the prompt to. Both lines are required: a conversation
  * created but never sent the prompt has no task. A local (non remote) backend is not a remote agent.
  */
-export function parseAntigravityLog(log: string): { cloudSessionId: string | null; createdOnly: boolean } {
-  const created = new RegExp(`Created conversation (${UUID.source}) \\(backend=BACKEND_TYPE_REMOTE_[A-Z_]+\\)`, "i").exec(log)?.[1] ?? null;
+export function parseAntigravityLog(log: string, prompt = ""): { cloudSessionId: string | null; createdOnly: boolean } {
+  const created = new RegExp(`Created conversation (${agyStarted(prompt)}) \\(backend=BACKEND_TYPE_REMOTE_[A-Z_]+\\)`, "i").exec(log)?.[1] ?? null;
   if (!created) return { cloudSessionId: null, createdOnly: false };
   const sent = log.includes(`Sending user message to conversation ${created}`);
   return sent ? { cloudSessionId: created, createdOnly: false } : { cloudSessionId: null, createdOnly: true };
@@ -110,21 +117,21 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
             cwd: spec.cwd,
             timeoutMs: 180_000,
             idleSec: 30,
-            stopOnMatch: UUID.source,
+            stopOnMatch: agyStarted(spec.prompt),
           });
-          fromLog = parseAntigravityLog(fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "");
+          fromLog = parseAntigravityLog(fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "", spec.prompt);
         } finally {
           fs.rmSync(logDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
         }
         const screen = r.stdout + r.stderr;
+        const parsed = parseAntigravityOutput(screen, spec.prompt);
         if (fromLog.cloudSessionId) {
-          const url = parseAntigravityOutput(screen).url;
-          return { ok: true, cloudSessionId: fromLog.cloudSessionId, url, detail: "started under a pseudo terminal (conversation id from agy's log)" };
+          return { ok: true, cloudSessionId: fromLog.cloudSessionId, url: parsed.url, detail: "started under a pseudo terminal (conversation id from agy's log)" };
         }
         if (fromLog.createdOnly) {
           return { ok: false, cloudSessionId: null, url: null, detail: `agy created a remote conversation but its log shows no prompt sent to it. Its screen ended with: ${screenTail(screen)}`, unavailable: false };
         }
-        const signedOut = NOT_SIGNED_IN.test(screen) && !UUID.test(screen);
+        const signedOut = NOT_SIGNED_IN.test(screen) && !parsed.cloudSessionId;
         const out: CloudStarted = {
           ok: false,
           cloudSessionId: null,
@@ -137,7 +144,6 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
           unavailable: r.notFound || signedOut,
         };
         if (r.notFound) return out;
-        const parsed = parseAntigravityOutput(screen);
         // A conversation id on the screen is the only sign a remote agent was started; without one this reports a failure.
         return parsed.cloudSessionId ? { ...out, ...parsed, ok: true, detail: "started under a pseudo terminal" } : out;
       },

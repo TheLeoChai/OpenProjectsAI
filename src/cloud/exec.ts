@@ -372,6 +372,20 @@ export function screenTail(screen: string, count = 8, max = 600): string {
   return lines.slice(-count).join(" | ").slice(-max);
 }
 
+/**
+ * A regex lookahead (source, valid in JS and .NET) that refuses an id `ids` holds, or the start of one. A
+ * pseudo-terminal echoes the prompt, so an id in the task (a session URL to continue, a UUID) would otherwise read as
+ * the one the CLI created; a long id the terminal wraps is seen cut short, hence the prefixes. `idChar` is the class
+ * an id is made of, so a different id that merely starts the same way still passes.
+ */
+export function notEchoed(ids: string[], idChar: string): string {
+  const prefixes = new Set<string>();
+  for (const id of ids) for (let i = 1; i <= id.length; i++) prefixes.add(id.slice(0, i));
+  if (!prefixes.size) return "";
+  const alt = [...prefixes].map((p) => p.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&")).join("|");
+  return `(?!(?:${alt})(?!${idChar}))`;
+}
+
 /** The last JSON object found on a line of the output, for CLIs that print progress and then one result line. */
 export function lastJson(output: string): Record<string, unknown> | null {
   const lines = output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);

@@ -363,6 +363,63 @@ test("Antigravity: the remote conversation id is read from agy's own log when a 
   assert.match(h.error, /no prompt sent/);
 });
 
+/** A pseudo-terminal stand-in: the screen echoes the prompt, then shows `after`, and is cut where the helper's stopOnMatch first matches. */
+function echoingPty(promptOf, after) {
+  return recorder({
+    claude: (args) => ({ stdout: promptOf(args) + "\n" + after }),
+    agy: (args) => (args[0] === "usage" ? { stdout: "Gemini Models\tWeekly Limit Remaining\t99%" } : { stdout: promptOf(args) + "\n" + after }),
+  });
+}
+function stoppedAt(call, stdout) {
+  const m = call.stopOnMatch ? new RegExp(call.stopOnMatch).exec(stdout) : null;
+  return m ? stdout.slice(0, m.index + m[0].length) : stdout;
+}
+
+test("Claude: a session URL in the task is never taken as the session the CLI created, and the echoed prompt does not stop the run", async () => {
+  const old = "session_01EXAMPLE";
+  const task = `continue https://claude.ai/code/${old} and see claude --teleport ${old}`;
+  // The echo as a terminal wraps it: the old id cut short at the edge of the screen, as well as whole.
+  const echo = (args) => args[1] + "\n" + args[1].slice(0, args[1].indexOf(old) + 12);
+  const real = "Created cloud session: x\nView: https://claude.ai/code/session_01NEWNEW?from=cli\nResume with: claude --teleport session_01NEWNEW\n";
+  const made = echoingPty(echo, real);
+  const fake = async (command, args, opts) => {
+    const r = await made.run(command, args, opts);
+    return { ...r, stdout: stoppedAt(made.calls.at(-1), r.stdout) };
+  };
+  const ok = await startCloudLane({ providers: cloudProviders(fake) }, { provider: "claude", account: "main", task, cwd: process.cwd() });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.cloud_session_id, "session_01NEWNEW");
+  assert.equal(ok.url, "https://claude.ai/code/session_01NEWNEW");
+
+  const none = echoingPty(echo, "Something went wrong\n");
+  const bad = await startCloudLane({ providers: cloudProviders(none.run) }, { provider: "claude", account: "main", task, cwd: process.cwd() });
+  assert.equal(bad.ok, false, "with no new id on the screen the summon fails rather than register the task's");
+  assert.equal(bad.cloud_session_id ?? null, null);
+  assert.equal(parseClaudeCloudOutput(`https://claude.ai/code/${old}`, task).cloudSessionId, null);
+});
+
+test("Antigravity: a UUID in the task is never taken as the conversation agy started, and the echoed prompt does not stop the run", async () => {
+  const old = "11111111-2222-4333-8444-555555555555";
+  const task = `follow up on conversation ${old}, please sign in to the dashboard first`;
+  const echo = (args) => args.at(-1);
+  const real = echoingPty(echo, "Remote agent started. Conversation 3f2b8c1e-1111-4222-8333-444455556666\n");
+  const fake = async (command, args, opts) => {
+    const r = await real.run(command, args, opts);
+    return { ...r, stdout: stoppedAt(real.calls.at(-1), r.stdout) };
+  };
+  const ok = await startCloudLane({ providers: cloudProviders(fake) }, { provider: "antigravity", task, cwd: process.cwd() });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.cloud_session_id, "3f2b8c1e-1111-4222-8333-444455556666");
+
+  const none = echoingPty(echo, "some unexpected screen\n");
+  const bad = await startCloudLane({ providers: cloudProviders(none.run) }, { provider: "antigravity", task, cwd: process.cwd() });
+  assert.equal(bad.ok, false, "with no new id on the screen the summon fails rather than register the task's");
+  assert.equal(bad.cloud_session_id ?? null, null);
+  assert.equal(parseAntigravityOutput(`conversation ${old}`, task).cloudSessionId, null);
+  const log = `Created conversation ${old} (backend=BACKEND_TYPE_REMOTE_AICODE)\nSending user message to conversation ${old}`;
+  assert.equal(parseAntigravityLog(log, task).cloudSessionId, null, "nor is it taken from agy's log");
+});
+
 test("a provider with no cloud (gemini) declares unsupported with no fallback instead of failing obscurely", async () => {
   const r = await startCloudLane({ providers: cloudProviders(recorder().run) }, { provider: "gemini", task: "t", cwd: process.cwd() });
   assert.equal(r.ok, false);

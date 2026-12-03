@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defaultConfigPath } from "../remote/callers.js";
-import { brief, lastJson, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
+import { brief, lastJson, notEchoed, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
 /**
@@ -59,18 +59,34 @@ export function claudeEnvFor(account: string, configPath?: string): Record<strin
   return { CLAUDE_CONFIG_DIR: dir };
 }
 
-/** The session id and URL out of whatever `claude --cloud` printed: JSON when it gave JSON, the URL pattern otherwise. */
-export function parseClaudeCloudOutput(stdout: string): { cloudSessionId: string | null; url: string | null } {
+const CLAUDE_ID_CHAR = "[A-Za-z0-9_-]";
+
+/** A lookahead refusing every session id the prompt names, so the terminal's echo of the prompt never reads as the created session. */
+function notInPrompt(prompt: string): string {
+  const ids = [...prompt.matchAll(/claude\.ai\/code\/([A-Za-z0-9_-]+)|((?:session|cse)_[A-Za-z0-9]+)/g)].map((m) => m[1] ?? m[2]);
+  return notEchoed(ids, CLAUDE_ID_CHAR);
+}
+
+/**
+ * The session id and URL out of whatever `claude --cloud` printed: JSON when it gave JSON, the URL pattern otherwise.
+ * An id that `prompt` names is never taken, and the last match wins: the screen shows the echoed prompt first.
+ */
+export function parseClaudeCloudOutput(stdout: string, prompt = ""): { cloudSessionId: string | null; url: string | null } {
+  const skip = notInPrompt(prompt);
+  const fresh = (id: string | null | undefined) => (id && new RegExp(`^${skip}`).test(id) ? id : null);
+  const last = (re: string) => [...stdout.matchAll(new RegExp(re, "g"))].at(-1);
   const j = lastJson(stdout);
   const fromJson = (k: string) => (typeof j?.[k] === "string" && j[k] ? (j[k] as string) : null);
-  const url = fromJson("url") ?? /https:\/\/claude\.ai\/code\/[A-Za-z0-9_-]+/.exec(stdout)?.[0] ?? null;
+  const urlId = (u: string | null) => (u ? fresh(/\/([A-Za-z0-9_-]+)$/.exec(u)?.[1]) : null);
+  const jsonUrl = fromJson("url");
+  const url = (urlId(jsonUrl) ? jsonUrl : null) ?? last(`https://claude\\.ai/code/${skip}${CLAUDE_ID_CHAR}+`)?.[0] ?? null;
   const id =
-    fromJson("session_id") ??
-    fromJson("sessionId") ??
-    (url ? /\/(session_[A-Za-z0-9]+|[A-Za-z0-9_-]+)$/.exec(url)?.[1] ?? null : null) ??
+    fresh(fromJson("session_id")) ??
+    fresh(fromJson("sessionId")) ??
+    urlId(url) ??
     // Only the CLI's own "claude --teleport <id>" hint, never a bare session_ word: terminal output echoes the prompt,
     // and a prompt that mentions the tool session_whoami must not read as a session id.
-    /--teleport\s+((?:session|cse)_[A-Za-z0-9]+)/.exec(stdout)?.[1] ??
+    last(`--teleport\\s+${skip}((?:session|cse)_[A-Za-z0-9]+)`)?.[1] ??
     null;
   return { cloudSessionId: id, url };
 }
@@ -80,8 +96,10 @@ export function claudeEnvToScrub(env: NodeJS.ProcessEnv = process.env): string[]
   return Object.keys(env).filter((k) => k !== "CLAUDE_CONFIG_DIR" && (/^(CLAUDE|ANTHROPIC)_/i.test(k) || k === "CLAUDECODE"));
 }
 
-/** What `claude --cloud` prints once the session exists (the URL), and the dialog it stops at in an untrusted folder. */
-export const CLAUDE_CLOUD_CREATED = /claude\.ai\/code\/(?:session|cse)_[A-Za-z0-9]+/;
+/** What `claude --cloud` prints once the session exists (the URL), as a regex source that never matches the echoed prompt's own ids. */
+export function claudeCloudCreated(prompt: string): string {
+  return `claude\\.ai/code/${notInPrompt(prompt)}(?:session|cse)_[A-Za-z0-9]+`;
+}
 
 /**
  * Where an account keeps its own state (trust decisions, onboarding): the default account, `~/.claude`, keeps it in
@@ -183,12 +201,12 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
           timeoutMs: 120_000,
           // A program waiting for a person shows a screen and then nothing: give up after 25 quiet seconds, not 120.
           idleSec: 25,
-          stopOnMatch: CLAUDE_CLOUD_CREATED.source,
+          stopOnMatch: claudeCloudCreated(spec.prompt),
         };
         const viaPty = await pty("claude", args, opts);
         if (!viaPty.notFound) {
           const text = viaPty.stdout + viaPty.stderr;
-          const parsed = parseClaudeCloudOutput(text);
+          const parsed = parseClaudeCloudOutput(text, spec.prompt);
           if (parsed.cloudSessionId) return { ok: true, ...parsed, detail: "created under a pseudo-terminal" };
           if (viaPty.code === 126) return refuse(brief({ ...viaPty, stdout: text }));
           const why = classifyClaudeScreen(text, { account: spec.account, configDir: configDir ?? "", cwd: spec.cwd });
@@ -206,7 +224,7 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
           unavailable: r.notFound || needsTty,
         };
         if (r.code !== 0 || r.notFound) return out;
-        const parsed = parseClaudeCloudOutput(r.stdout);
+        const parsed = parseClaudeCloudOutput(r.stdout, spec.prompt);
         return { ...out, ...parsed, ok: parsed.cloudSessionId !== null || parsed.url !== null };
       },
     },
