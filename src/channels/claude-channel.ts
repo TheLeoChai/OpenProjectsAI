@@ -4,7 +4,7 @@ import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
-import { appearsInTranscript, sizeOf, transcriptPathOf } from "./claude-transcript.js";
+import { appearsInTranscript, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
   accountOfConfigDir,
   defaultClaudeCommand,
@@ -45,6 +45,10 @@ export interface ClaudeChannelOptions {
   confirmMs?: number;
   /** The Claude Code versions whose socket wire format this channel was written against. A newer one is refused into the fallback. */
   wireRange?: WireRange;
+  /** Told once per distinct reason when the socket is refused (an unverified Claude Code version). Default: one line on stderr. */
+  onWarning?: (message: string) => void;
+  /** How long a retry of a message already written to the socket looks at the transcript again (it never writes it a second time). */
+  recheckMs?: number;
   home?: string;
 }
 
@@ -125,9 +129,29 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
   const pidWaitMs = options.pidWaitMs ?? 3000;
   const maxPrompt = options.maxPromptChars ?? 8000;
   const socketMax = options.socketMaxChars ?? MAX_SOCKET_ENVELOPE_CHARS;
-  const spillDir = options.spillDir ?? path.join(home, ".agent-hub", "messages");
+  const spillDir = options.spillDir ?? process.env.AGENT_HUB_SPILL_DIR ?? path.join(process.env.AGENT_HUB_HOME || path.join(home, ".agent-hub"), "messages");
   const confirmMs = options.confirmMs ?? 10_000;
-  const wireRange = options.wireRange ?? WIRE_RANGE;
+  // AGENT_HUB_CLAUDE_WIRE_MAX=2.2 widens the range to that major.minor without a release, once the live test has passed on it.
+  const widened = /^(\d+)\.(\d+)$/.exec(process.env.AGENT_HUB_CLAUDE_WIRE_MAX ?? "");
+  const wireRange = options.wireRange ?? (widened ? { ...WIRE_RANGE, maxMinor: [Number(widened[1]), Number(widened[2])] as [number, number] } : WIRE_RANGE);
+  const recheckMs = options.recheckMs ?? 1500;
+  const warned = new Set<string>();
+  const warn = (message: string) => {
+    if (warned.has(message)) return;
+    warned.add(message);
+    (options.onWarning ?? ((m: string) => console.error(`[claude-channel] WARNING: ${m}`)))(message);
+  };
+  /**
+   * Messages already written to a session's socket whose delivery was not seen: msg_id to where the transcript ended before
+   * the write. They are never written again (a late message would show twice); a retry only looks at the transcript again.
+   */
+  const written = new Map<string, { at: number; offset: number }>();
+  const noteWritten = (msgId: string, offset: number) => {
+    const now = Date.now();
+    for (const [id, w] of written) if (now - w.at > 60 * 60_000) written.delete(id);
+    if (written.size >= 2000) written.delete(written.keys().next().value as string);
+    written.set(msgId, { at: now, offset });
+  };
   const hints = new Map<string, LiveHint>();
   /** Sessions this channel resumed whose process never showed up in the listing and is not known to be alive: not loaded. */
   const released = new Set<string>();
@@ -147,6 +171,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     const r = await runClaude(cmd, ["--version"], { env: profileEnv(null), timeoutMs: 10_000 });
     const v = r.code === 0 ? parseClaudeVersion(r.stdout) : null;
     if (v) refusal = wireRefusal(v, wireRange);
+    if (refusal) warn(`the Claude inbox socket is not being used: ${refusal}. Messages to Claude sessions wait for their Stop hook until the range is widened (AGENT_HUB_CLAUDE_WIRE_MAX) after the live test passes.`);
     versionCache = { at: Date.now(), refusal };
     return refusal;
   }
@@ -224,31 +249,58 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       if (req.session.channel_endpoint?.permission_mode === BYPASS && !req.session.human_attended) {
         return { ok: false, detail: "the session bypasses permission prompts, so Claude Code would hold a socket message for approval; left for its Stop hook" };
       }
+      const msgId = req.message.msg_id;
+      const mode = verb === "wake" ? "queue" : req.mode;
+      const transcript = transcriptPathOf(req.session, home);
+
+      // A copy that is already in the transcript (a late write, an earlier attempt, a daemon restart, a Stop-hook drain) is the
+      // delivery: never write the same message twice.
+      if (transcript && transcriptShows(transcript, msgId)) {
+        written.delete(msgId);
+        return { ok: true, detail: "already in the session's transcript; not written again", mode };
+      }
+      const prior = written.get(msgId);
+      if (prior) {
+        // Written before and not seen. Writing it again would show it twice if the first one is only late. Look again, from
+        // where the transcript ended before the first write (from the start if it has been compacted since).
+        if (transcript && (await appearsInTranscript(transcript, prior.offset, msgId, recheckMs))) {
+          written.delete(msgId);
+          return { ok: true, detail: "seen in the session's transcript (it arrived late); not written again", mode };
+        }
+        return {
+          ok: false,
+          ambiguous: true,
+          detail: `already written to the inbox socket ${Math.round((Date.now() - prior.at) / 1000)} s ago and not seen in the transcript; not written again. It stays queued for the Stop-hook drain, which skips it if the transcript shows it by then`,
+        };
+      }
+
       const refusal = await socketRefusal();
       if (refusal) return { ok: false, detail: `not using the inbox socket: ${refusal}; left for the Stop-hook drain` };
 
-      const fit = fitEnvelope(req.envelope, socketMax, req.message.msg_id, spillDir);
-      const transcript = transcriptPathOf(req.session, home);
+      const fit = fitEnvelope(req.envelope, socketMax, msgId, spillDir);
       const from = transcript ? sizeOf(transcript) : 0;
       const sent = await sendToInbox({ socket, token: endpointString(req.session, "token") }, fit.text);
       if (!sent.ok) return { ok: false, detail: sent.detail };
+      // Written. From here on this id is never written to a socket again by this channel.
+      noteWritten(msgId, from);
       // The socket sends no receipt. Delivered means the message is in the session's own transcript.
       if (!transcript) {
-        return { ok: false, ambiguous: true, detail: "written to the inbox socket, but the session's transcript is unknown, so there is no evidence it was received" };
+        return { ok: false, ambiguous: true, detail: "written to the inbox socket, but the session's transcript is unknown, so there is no evidence it was received; not written again" };
       }
-      const seen = await appearsInTranscript(transcript, from, `msg_id=${req.message.msg_id}`, confirmMs);
+      const seen = await appearsInTranscript(transcript, from, msgId, confirmMs);
       if (!seen) {
         return {
           ok: false,
           ambiguous: true,
-          detail: `written to the inbox socket, but the message did not appear in the session's transcript within ${Math.round(confirmMs / 1000)} s (a changed wire format, a session that does not accept cross-session messages, or a message held for approval); it stays queued for the Stop-hook drain`,
+          detail: `written to the inbox socket, but the message did not appear in the session's transcript within ${Math.round(confirmMs / 1000)} s (a changed wire format, a session that does not accept cross-session messages, a message held for approval, or just late); it is not written again and stays queued for the Stop-hook drain`,
         };
       }
+      written.delete(msgId);
       // The socket splices into a running turn at the next tool call; for an idle session it starts one.
       return {
         ok: true,
         detail: `seen in the session's transcript${fit.spilled ? `; ${req.envelope.length} characters, the rest is in ${fit.spilled}` : ""}`,
-        mode: verb === "wake" ? "queue" : req.mode,
+        mode,
       };
     },
   });

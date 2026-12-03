@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 import { createClaudeChannels } from "../dist/channels/claude-channel.js";
@@ -74,16 +74,29 @@ before(async () => {
   const sessionStatus = (id) => call("GET", `/v1/sessions/${encodeURIComponent(id)}/status`);
 
   const claude = (args, opts = {}) => spawnSync("claude", args, { cwd: sb.cwd, env: sb.env, encoding: "utf8", timeout: 60_000, ...opts });
-  const agents = (all = false) => {
-    const r = claude(["agents", "--json", ...(all ? ["--all"] : [])]);
-    return r.status === 0 ? JSON.parse(r.stdout || "[]") : [];
-  };
+  const claudeAsync = (args) =>
+    new Promise((resolve) => {
+      execFile("claude", args, { cwd: sb.cwd, env: sb.env, encoding: "utf8", timeout: 60_000 }, (err, stdout, stderr) =>
+        resolve({ status: err ? (typeof err.code === "number" ? err.code : 1) : 0, stdout: stdout ?? "", stderr: stderr ?? "" }),
+      );
+    });
+  // Not spawnSync: the daemon runs in this process, and a synchronous call here would stop it answering its hooks for as long as it takes.
+  const agents = (all = false) =>
+    new Promise((resolve) => {
+      execFile("claude", ["agents", "--json", ...(all ? ["--all"] : [])], { cwd: sb.cwd, env: sb.env, encoding: "utf8", timeout: 60_000 }, (err, stdout) => {
+        try {
+          resolve(err ? [] : JSON.parse(stdout || "[]"));
+        } catch {
+          resolve([]);
+        }
+      });
+    });
   const started = new Set();
   const startSession = async (prompt) => {
-    const r = claude(["--bg", "--model", "haiku", prompt]);
+    const r = await claudeAsync(["--bg", "--model", "haiku", prompt]);
     const short = /backgrounded\s*\S\s*(\S+)/.exec(r.stdout)?.[1];
     assert.ok(short, `claude --bg failed: ${r.stdout} ${r.stderr}`);
-    const entry = await waitFor("the session in claude agents", () => agents().find((e) => e.id === short));
+    const entry = await waitFor("the session in claude agents", async () => (await agents()).find((e) => e.id === short));
     started.add(entry.sessionId);
     return { short, sessionId: entry.sessionId, rowId: `cc-${entry.sessionId}` };
   };
@@ -103,12 +116,12 @@ before(async () => {
   });
   const keeper = await startSession("Reply with exactly the word KEEPER and nothing else.");
   await client.registerSession({ session_id: "orchestrator", cli_type: "claude-code", provider: "claude", name: "orchestrator", status: "active" });
-  w = { hookTail, keeper, sb, dir, daemon, client, sendMessage, sessionStatus, claude, agents, startSession, transcript, textOf, assistantTexts, registered, resumes, started };
+  w = { claudeAsync, hookTail, keeper, sb, dir, daemon, client, sendMessage, sessionStatus, claude, agents, startSession, transcript, textOf, assistantTexts, registered, resumes, started };
 });
 
 after(async () => {
   if (!w) return;
-  for (const e of w.agents()) w.claude(["stop", e.id ?? e.sessionId]);
+  for (const e of await w.agents()) w.claude(["stop", e.id ?? e.sessionId]);
   w.claude(["daemon", "stop", "--any"]);
   await w.daemon.stop();
   await sleep(500);
@@ -131,7 +144,7 @@ test("an idle session is woken by a message from another agent, with no polling,
   const peer = w.transcript(s.sessionId).filter((e) => e.type === "user").map(w.textOf).find((t) => t.includes("[agent-hub] message from orchestrator"));
   assert.ok(peer, "the envelope reached the model as a user turn");
   assert.match(peer, new RegExp(`msg_id=${r.message.msg_id}`));
-  assert.equal(new Set(w.agents(true).filter((e) => e.sessionId === s.sessionId).map((e) => e.sessionId)).size, 1);
+  assert.equal(new Set((await w.agents(true)).filter((e) => e.sessionId === s.sessionId).map((e) => e.sessionId)).size, 1);
 
   // The sender was told, without asking: delivered, then the turn end with the reply.
   const notice = await waitFor("the turn_end notice in the sender's inbox", () => w.daemon.db.getInbox("orchestrator").find((m) => m.metadata?.notice === "turn_end" && /KIWI/.test(m.body)), 90_000, () => `inbox ${JSON.stringify(w.daemon.db.getInbox("orchestrator").map((m) => [m.metadata?.notice, m.body.slice(0, 60)]))}; row ${w.daemon.db.getSession(s.rowId)?.status}; hooks: ${w.hookTail()}`);
@@ -145,7 +158,7 @@ test("a running session gets a message mid-turn, read between tool calls rather 
     'Use the Bash tool to run exactly `node -e "setTimeout(function(){}, 45000)"` in the foreground (never with run_in_background) and wait for it to finish, then reply with exactly the word DONE. If another session sends you a message while you work, follow it and add the word it asks for to your reply.',
   );
   await waitFor("the Bash call to start", () => w.transcript(s.sessionId).some((e) => e.type === "assistant" && JSON.stringify(e.message?.content).includes('"tool_use"')));
-  await waitFor("the session to be busy", () => w.agents().find((e) => e.sessionId === s.sessionId)?.status === "busy", 60_000, () => `listing: ${JSON.stringify(w.agents().find((e) => e.sessionId === s.sessionId))}; said: ${JSON.stringify(w.assistantTexts(s.sessionId))}`);
+  await waitFor("the session to be busy", async () => (await w.agents()).find((e) => e.sessionId === s.sessionId)?.status === "busy", 60_000, () => `listing: (see the daemon evidence); said: ${JSON.stringify(w.assistantTexts(s.sessionId))}`);
   const row = await waitFor("registration", () => w.daemon.db.getSession(s.rowId));
   const turnsBefore = w.transcript(s.sessionId).filter((e) => e.type === "user" && e.origin?.kind === "human").length;
 
@@ -172,8 +185,8 @@ test("a running session gets a message mid-turn, read between tool calls rather 
 test("a stopped session is resumed under the same session id with the message, and a second message right after does not resume it again", { skip, timeout: 280_000 }, async () => {
   const s = await w.startSession("Reply with exactly the word READY and nothing else.");
   await w.registered(s.rowId);
-  w.claude(["stop", s.short]);
-  await waitFor("the session to be gone from claude agents", () => !w.agents().some((e) => e.sessionId === s.sessionId));
+  await w.claudeAsync(["stop", s.short]);
+  await waitFor("the session to be gone from claude agents", async () => !(await w.agents()).some((e) => e.sessionId === s.sessionId));
   const resumesBefore = w.resumes.length;
 
   const status = await w.sessionStatus(s.rowId);
@@ -187,11 +200,11 @@ test("a stopped session is resumed under the same session id with the message, a
   assert.notEqual(second.rung, "resume", "no second resume of the same session");
 
   await waitFor("PEAR", () => w.assistantTexts(s.sessionId).some((t) => /PEAR/.test(t)), 120_000);
-  await waitFor("PLUM", () => w.assistantTexts(s.sessionId).some((t) => /PLUM/.test(t)), 120_000);
+  await waitFor("PLUM", () => w.assistantTexts(s.sessionId).some((t) => /PLUM/.test(t)), 120_000, () => `message rows ${JSON.stringify(w.daemon.db.getInbox(s.rowId).map((m) => [m.msg_id.slice(0, 8), m.delivery_status, m.delivered_by, m.attempts, (m.delivery_detail ?? "").slice(0, 200)]))}; row ${JSON.stringify(w.daemon.db.getSession(s.rowId)?.channel_endpoint)}; said ${JSON.stringify(w.assistantTexts(s.sessionId))}; hooks ${w.hookTail()}`);
   assert.equal(w.resumes.length - resumesBefore, 1, "exactly one resume");
-  const ids = new Set(w.agents(true).map((e) => e.sessionId));
+  const ids = new Set((await w.agents(true)).map((e) => e.sessionId));
   for (const id of ids) assert.ok(w.started.has(id), `claude agents --all shows a session this test did not start (a copy?): ${id}`);
-  const resumed = w.agents().find((e) => e.sessionId === s.sessionId);
+  const resumed = (await w.agents()).find((e) => e.sessionId === s.sessionId);
   assert.ok(resumed, "the same session id is live again");
   console.log(`# resume: stopped session ${s.sessionId} resumed once (pid ${resumed.pid}); replies PEAR and PLUM under the same id; no copies among ${ids.size} sessions`);
 });

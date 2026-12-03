@@ -8,7 +8,8 @@
 //    session through its socket instead).
 // 2. Otherwise report the turn end to the daemon (POST /v1/notify), which updates the session row,
 //    notifies subscribers and lets the daemon deliver whatever is queued for this session.
-import { call, commsOn, daemonSessionId, daemonTarget, hubOwned, readStdin, register } from "./lib.mjs";
+import fs from "node:fs";
+import { call, commsOn, daemonSessionId, daemonTarget, hubOwned, readStdin, register, spillPath, transcriptShows } from "./lib.mjs";
 
 async function main() {
   const input = await readStdin();
@@ -27,10 +28,21 @@ async function main() {
     const drained = await call(target, "POST", `/v1/sessions/${encodeURIComponent(sid)}/drain`, undefined, 4000);
     const messages = drained?.json?.messages ?? [];
     if (messages.length) {
-      // Written before the acks: if this process dies in between, the daemon still has them as delivered-not-acked.
-      process.stdout.write(JSON.stringify({ decision: "block", reason: drained.json.text }) + "\n");
-      for (const m of messages) await call(target, "POST", `/v1/messages/${encodeURIComponent(m.msg_id)}/ack`, undefined, 2000);
-      return;
+      // The channel never writes a message to the socket twice, so a message it wrote that is only late may still be queued
+      // here. If the transcript already shows it, the session has it: acknowledge it, do not hand it over a second time.
+      const have = (m) => typeof input.transcript_path === "string" && transcriptShows(input.transcript_path, m.msg_id);
+      const fresh = messages.filter((m) => !have(m));
+      if (fresh.length) {
+        // Written before the acks: if this process dies in between, the daemon still has them as delivered-not-acked.
+        process.stdout.write(JSON.stringify({ decision: "block", reason: fresh.map((m) => m.envelope).join("\n\n") }) + "\n");
+      }
+      for (const m of messages) {
+        await call(target, "POST", `/v1/messages/${encodeURIComponent(m.msg_id)}/ack`, undefined, 2000);
+        // A drained message was handed over whole, so its spill file is not needed. One the session already has by the socket may
+        // still be being read: it is left for the seven-day prune.
+        if (fresh.includes(m)) fs.rmSync(spillPath(m.msg_id), { force: true });
+      }
+      if (fresh.length) return;
     }
   }
 

@@ -88,12 +88,29 @@ function claudeHookCommand(file, { daemonUrl, tokenFile }) {
     .join(" ");
 }
 
-/** A hook this script wrote: carries the marker and runs one of the three hook scripts. */
+/**
+ * The unmarked command an earlier version of this script wrote: the node binary, this checkout's hook script, and at most
+ * `--url "..."` and `--token-file "..."`. Matched exactly (the script path is this checkout's own, no other arguments), so a
+ * user's hook that runs the same script with anything else, or another checkout's copy, is never taken for ours.
+ */
+function isLegacyHubHook(cmd, file) {
+  const files = file ? [file] : CLAUDE_HOOKS.map(([, f]) => f);
+  return files.some((f) => {
+    const script = path.join(repoRoot, "hooks", "claude", f).replace(/\\/g, "/");
+    const escaped = script.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^"[^"]+" "${escaped}"( --url "[^"]*")?( --token-file "[^"]*")?$`, "i").test(cmd);
+  });
+}
+
+/** A hook this script wrote: carries the marker and runs one of the three hook scripts, or is exactly the old unmarked form of ours. */
 function isHubHook(h, file) {
   if (typeof h?.command !== "string") return false;
   const cmd = h.command.replace(/\\/g, "/");
   const tokens = cmd.split(/\s+/);
-  return tokens.includes(HUB_HOOK_MARKER) && (file ? cmd.includes(`hooks/claude/${file}`) : CLAUDE_HOOKS.some(([, f]) => cmd.includes(`hooks/claude/${f}`)));
+  if (tokens.includes(HUB_HOOK_MARKER)) {
+    return file ? cmd.includes(`hooks/claude/${file}`) : CLAUDE_HOOKS.some(([, f]) => cmd.includes(`hooks/claude/${f}`));
+  }
+  return isLegacyHubHook(cmd, file);
 }
 
 /**

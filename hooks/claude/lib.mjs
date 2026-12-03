@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
 /** Opt-in trace for finding out why a hook did nothing: AGENT_HUB_HOOK_LOG=<file> appends one line per step. */
@@ -47,7 +48,7 @@ export function daemonTarget() {
 }
 
 /** One request to the daemon. Resolves null when it cannot be reached; a hook then does nothing. */
-export async function call(target, method, pathname, body, timeoutMs = 2500) {
+export async function call(target, method, pathname, body, timeoutMs = 4000) {
   try {
     const res = await fetch(`${target.url}${pathname}`, {
       method,
@@ -71,15 +72,20 @@ export async function call(target, method, pathname, body, timeoutMs = 2500) {
 
 /** The communication contract is on in the daemon the hook can reach. */
 export async function commsOn(target) {
-  try {
-    const res = await fetch(`${target.url}/v1/health`, { headers: { connection: "close" }, signal: AbortSignal.timeout(1500) });
-    const on = (await res.json()).comms === true;
-    trace("health", `comms=${on}`);
-    return on;
-  } catch (e) {
-    trace("health", `unreachable: ${e instanceof Error ? e.message : String(e)}`);
-    return false;
+  // A refused connection (no daemon) answers at once. A timeout means the daemon is busy or the machine is loaded, and a
+  // missed Stop hook is a lost turn-end notice, so a slow answer gets a second chance (the hook has 10 s in all).
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(`${target.url}/v1/health`, { headers: { connection: "close" }, signal: AbortSignal.timeout(3000) });
+      const on = (await res.json()).comms === true;
+      trace("health", `comms=${on}`);
+      return on;
+    } catch (e) {
+      trace("health", `unreachable (attempt ${attempt}): ${e instanceof Error ? e.message : String(e)}`);
+      if (!(e instanceof Error) || e.name !== "TimeoutError") return false;
+    }
   }
+  return false;
 }
 
 export async function readStdin() {
@@ -164,4 +170,32 @@ export function registrationBody(input, extra = {}) {
 
 export async function register(target, input, extra) {
   return call(target, "POST", "/v1/sessions/register", registrationBody(input, extra), 4000);
+}
+
+/**
+ * Whether the session's transcript already shows message `msgId` (the envelope header `msg_id=<id>`, as a whole token:
+ * `abc-1` is not found in `abc-10`): a copy that reached the session by the socket, however late. Reads the last 4 MB.
+ */
+export function transcriptShows(file, msgId) {
+  try {
+    const size = fs.statSync(file).size;
+    const from = Math.max(0, size - 4 * 1024 * 1024);
+    const fd = fs.openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(size - from);
+      fs.readSync(fd, buf, 0, buf.length, from);
+      const escaped = msgId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`msg_id=${escaped}(?![\\w-])`).test(buf.toString("utf8"));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Where the channel spills the full text of a message too long for the socket (src/channels/claude-socket.ts: the same name). */
+export function spillPath(msgId) {
+  const dir = process.env.AGENT_HUB_SPILL_DIR || path.join(process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub"), "messages");
+  return path.join(dir, `${createHash("sha256").update(msgId).digest("hex").slice(0, 32)}.txt`);
 }

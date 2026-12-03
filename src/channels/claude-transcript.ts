@@ -40,16 +40,50 @@ export function sizeOf(file: string): number {
 }
 
 /**
- * Whether `needle` shows up in the transcript after byte `fromOffset`, waiting up to `timeoutMs`. Only the
- * bytes written since the send are read, so a long transcript costs nothing.
+ * Whether `text` carries the envelope header of message `msgId` as a whole token: `msg_id=abc-1` is not found
+ * in `msg_id=abc-10`. The envelope always follows the id with a space (` kind=`).
  */
-export async function appearsInTranscript(file: string, fromOffset: number, needle: string, timeoutMs: number, pollMs = 150): Promise<boolean> {
+export function messageIdPresent(text: string, msgId: string): boolean {
+  return new RegExp(`msg_id=${msgId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(text);
+}
+
+const TAIL_BYTES = 4 * 1024 * 1024;
+
+/** Whether the last few megabytes of the transcript already show the message: a copy that arrived earlier, by any route. */
+export function transcriptShows(file: string, msgId: string): boolean {
+  try {
+    const size = sizeOf(file);
+    const from = Math.max(0, size - TAIL_BYTES);
+    const fd = fs.openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(size - from);
+      fs.readSync(fd, buf, 0, buf.length, from);
+      return messageIdPresent(buf.toString("utf8"), msgId);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether message `msgId` shows up in the transcript after byte `fromOffset`, waiting up to `timeoutMs`. Only the
+ * bytes written since the send are read, so a long transcript costs nothing. If the file gets shorter than the
+ * offset (Claude Code compacted or rotated it) the offset means nothing any more: the file is read again from
+ * its start, because the message may have been written into the new one.
+ */
+export async function appearsInTranscript(file: string, fromOffset: number, msgId: string, timeoutMs: number, pollMs = 150): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   let from = fromOffset;
   let carry = "";
   for (;;) {
     try {
       const size = sizeOf(file);
+      if (size < from) {
+        from = 0;
+        carry = "";
+      }
       if (size > from) {
         const fd = fs.openSync(file, "r");
         try {
@@ -57,9 +91,10 @@ export async function appearsInTranscript(file: string, fromOffset: number, need
           const buf = Buffer.alloc(len);
           fs.readSync(fd, buf, 0, len, from);
           from += len;
-          carry = (carry + buf.toString("utf8")).slice(-(needle.length + 4096) - len);
-          if (carry.includes(needle)) return true;
-          carry = carry.slice(-needle.length);
+          // Keep a tail so an id split across two reads is still found.
+          const text = carry + buf.toString("utf8");
+          if (messageIdPresent(text, msgId)) return true;
+          carry = text.slice(-(msgId.length + 32));
         } finally {
           fs.closeSync(fd);
         }
