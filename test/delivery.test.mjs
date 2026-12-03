@@ -280,6 +280,32 @@ test("a message held only by a live pid without a listing moves once that proces
   assert.ok(before.attempts <= 1, `rechecks are not counted as attempts (attempts ${before.attempts})`);
 });
 
+test("a message that waited behind a live pid longer than the resume bound still gets its own retries when its first resume fails", async (t) => {
+  const prov = fakeProvider();
+  prov.ops.deliver = { supported: false, fallback: "none", reason: "no queue" };
+  let resumes = 0;
+  prov.hooks.resume = async () => (++resumes === 1 ? { ok: false, detail: "transient: agy usage did not answer" } : { ok: true });
+  const { client } = await startDaemon(t, { prov, options: { uncertainRecheckMs: 50, unresumableMs: 300 } });
+  const child = (await import("node:child_process")).spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  t.after(() => child.kill());
+  await reg(client, "sender");
+  await reg(client, "held", { status: "idle", adapter_pid: child.pid });
+  const r = await send(client, "sender", "held", "after the running turn");
+  assert.equal(r.rung, "inbox");
+  // Held by the live pid for longer than the whole bound.
+  await new Promise((x) => setTimeout(x, 600));
+  child.kill();
+  const end = Date.now() + 5_000;
+  let row;
+  while (Date.now() < end) {
+    row = (await client.getInbox("held", false)).messages.find((m) => m.msg_id === r.message.msg_id);
+    if (row.delivery_status !== "queued") break;
+    await new Promise((x) => setTimeout(x, 50));
+  }
+  assert.equal(row.delivery_status, "delivered", `not failed at its first refused resume: ${row.delivery_detail}`);
+  assert.equal(resumes, 2);
+});
+
 test("a dead pid is stopped evidence: resume, not wake", async (t) => {
   const { client, prov } = await startDaemon(t);
   await reg(client, "sender");

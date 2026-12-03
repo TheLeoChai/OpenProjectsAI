@@ -98,7 +98,7 @@ export interface EngineOptions {
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
   retry?: Partial<RetryPolicy>;
   /**
-   * How long a message to a stopped session whose provider cannot resume it is kept before it is settled as failed
+   * How long (from its first refused resume) a message to a stopped session whose provider cannot resume it is kept before it is settled as failed
    * (its sender is told, and the sender's later messages stop waiting behind it). Default 60 s: long enough for a
    * hub that is starting again to register the agent, short enough not to hold a sender's queue for good.
    */
@@ -159,7 +159,7 @@ export interface AttemptResult {
   /** The provider refused for good: the message is failed now and its sender told why. */
   permanent?: boolean;
   /**
-   * Retried, but only inside the `unresumableMs` bound from when the message was written; then failed and the sender told.
+   * Retried, but only inside the `unresumableMs` bound from the message's first refused resume; then failed and the sender told.
    * For a step that ran and failed where waiting for an event would wait for good (a resume the provider refused).
    */
   bounded?: boolean;
@@ -263,6 +263,7 @@ function pidAlive(pid: number): boolean {
  */
 export class DeliveryEngine {
   private readonly retry: RetryPolicy;
+  private readonly boundStart = new Map<string, number>();
   private readonly settleMs: number;
   private readonly holder = randomUUID();
   private readonly tails = new Map<string, Promise<void>>();
@@ -864,7 +865,10 @@ export class DeliveryEngine {
     // A stopped recipient whose provider has no way to resume it, or whose resume keeps failing: wait a bounded time (a
     // hub may register it again), then settle the message as failed and tell the sender, so it does not hold the
     // sender's queue for good.
-    const waitEndsAt = (r.unreachable && r.rung === "resume") || r.bounded ? Date.parse(m.created_at) + (this.opts.unresumableMs ?? 60_000) : null;
+    // The bound runs from the first refused resume, not from when the message was written: a message that waited behind
+    // a resumed run (agy, held by its live pid) for longer than the bound must still get its own tries.
+    const boundFrom = (r.unreachable && r.rung === "resume") || r.bounded ? this.boundSince(m.msg_id) : null;
+    const waitEndsAt = boundFrom !== null ? boundFrom + (this.opts.unresumableMs ?? 60_000) : null;
     if (waitEndsAt !== null && Date.now() >= waitEndsAt) {
       const why = `${r.detail}; it was not delivered and will not be retried`;
       if (db.markUndeliverable(m.msg_id, why)) {
@@ -892,6 +896,17 @@ export class DeliveryEngine {
       );
     }
     return false;
+  }
+
+  /** When this message's resume was first refused (kept in memory: after a daemon restart the bound starts again). */
+  private boundSince(msgId: string): number {
+    let at = this.boundStart.get(msgId);
+    if (at === undefined) {
+      at = Date.now();
+      this.boundStart.set(msgId, at);
+      if (this.boundStart.size > 5000) this.boundStart.delete(this.boundStart.keys().next().value as string);
+    }
+    return at;
   }
 
   private backoff(attempts: number): number {

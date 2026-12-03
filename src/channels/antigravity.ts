@@ -54,6 +54,8 @@ export interface AntigravityChannelOptions {
   env?: NodeJS.ProcessEnv;
   /** How long `agy -p` has to produce output before the outcome is reported ambiguous. */
   resumeStartTimeoutMs?: number;
+  /** How long `agy usage` (the sign-in check) may take. Default 30 s. */
+  usageTimeoutMs?: number;
   onResumeSpawn?: (pid: number, session: SessionRecord) => void;
 }
 
@@ -63,27 +65,29 @@ function agyEnv(opts: AntigravityChannelOptions): NodeJS.ProcessEnv {
 
 /**
  * Whether agy is signed in, from the cheapest read-only command that needs it (`agy usage`).
- * `agy acp --login` is a person's job, never this module's.
+ * `agy acp --login` is a person's job, never this module's. `checked: false` means the command did not answer (it
+ * timed out or could not run): that says nothing about the sign-in, so it must not be reported as signed out.
  */
-export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ signedIn: boolean; detail: string }> {
+export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ signedIn: boolean; checked: boolean; detail: string }> {
   const launch = opts.launch ?? resolveAgyLaunch();
   return new Promise((resolve) => {
     const child = spawn(launch.command, [...launch.args, "usage"], { env: agyEnv(opts), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
+    const ms = opts.usageTimeoutMs ?? 30_000;
     const timer = setTimeout(() => {
-      child.kill();
-      resolve({ signedIn: false, detail: "agy usage timed out" });
-    }, 20_000);
+      void killTree(child, 500);
+      resolve({ signedIn: false, checked: false, detail: `agy usage did not answer within ${Math.round(ms / 1000)} s` });
+    }, ms);
     child.on("error", (e) => {
       clearTimeout(timer);
-      resolve({ signedIn: false, detail: `agy not runnable: ${e.message}` });
+      resolve({ signedIn: false, checked: false, detail: `agy not runnable: ${e.message}` });
     });
     child.on("close", () => {
       clearTimeout(timer);
       const text = out.trim();
-      resolve({ signedIn: !/sign in|authentication required|not signed in/i.test(text) && text.length > 0, detail: text.slice(0, 160) });
+      resolve({ signedIn: !/sign in|authentication required|not signed in/i.test(text) && text.length > 0, checked: true, detail: text.slice(0, 160) });
     });
   });
 }
@@ -105,6 +109,8 @@ function onAbortSignal(signal: AbortSignal, fn: () => void): () => void {
 
 async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, prompt: string, conversation?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
   const auth = await agySignedIn(opts);
+  // A check that did not answer is retried like any failed resume; only an answer that asks for a sign-in says so.
+  if (!auth.checked) return { ok: false, detail: `could not check the agy sign-in (${auth.detail}); nothing was started` };
   if (!auth.signedIn) {
     return { ok: false, detail: `agy is not signed in (${auth.detail}); a person must run \`agy acp --login\`` };
   }

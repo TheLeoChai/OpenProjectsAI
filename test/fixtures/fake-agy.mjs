@@ -6,6 +6,8 @@ import fs from "node:fs";
 
 const args = process.argv.slice(2);
 if (args[0] === "usage") {
+  // FAKE_AGY_USAGE_MODE=hang: `agy usage` that does not answer (a busy machine), which says nothing about the sign-in.
+  if (process.env.FAKE_AGY_USAGE_MODE === "hang") await new Promise((r) => setTimeout(r, 60_000));
   if (process.env.FAKE_AGY_SIGNED_IN === "1") console.log("Quota: 100% remaining");
   else console.log("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.");
 } else {

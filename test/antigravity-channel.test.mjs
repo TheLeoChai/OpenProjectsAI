@@ -271,6 +271,17 @@ test("a conversation open in the TUI waits in the inbox; the Stop hook delivers 
   assert.ok((await client.getSession("agy:conv-2")).adapter_pid > 0, "the new pid is recorded so it is not resumed twice");
 });
 
+test("an agy usage that does not answer is not reported as signed out, and nothing is started", async (t) => {
+  const sb = sandbox(t, true);
+  const ch = createAntigravityChannels({ ...sb.opts, usageTimeoutMs: 300, env: { ...sb.opts.env, FAKE_AGY_USAGE_MODE: "hang" } });
+  const out = await ch.ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(out.ok, false);
+  assert.doesNotMatch(out.detail, /not signed in/);
+  assert.match(out.detail, /could not check the agy sign-in/);
+  assert.notEqual(out.permanent, true);
+  assert.equal(sb.runs().length, 0);
+});
+
 test("a stopped conversation stays queued, with the reason, while agy is not signed in", async (t) => {
   const sb = sandbox(t, false);
   const { client } = await startDaemon(t, [createAntigravityChannels(sb.opts)]);
