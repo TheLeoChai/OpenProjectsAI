@@ -379,6 +379,22 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     run: (req) => runResume(req),
   };
 
+  /**
+   * A resumed hub agent gets its uplink to the daemon that resumed it as its only MCP server: without
+   * `--strict-mcp-config` it loads every server in the profile, which on a machine with agent-hub installed is a second,
+   * unrelated hub (seen in a resumed transcript). The config holds a secret scoped to this session, so it goes in a file
+   * under the hub's home (one per session, replaced on the next resume) rather than on the command line.
+   */
+  function mcpArgs(req: ChannelRequest, sid: string): string[] {
+    if (!req.uplink) return [];
+    const dir = path.join(path.dirname(spillDir), "resume-mcp");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${sid.replace(/[^\w.-]/g, "_")}.json`);
+    const { name, ...server } = req.uplink;
+    fs.writeFileSync(file, JSON.stringify({ mcpServers: { [name]: { type: "stdio", ...server } } }, null, 2), { mode: 0o600 });
+    return ["--strict-mcp-config", "--mcp-config", file];
+  }
+
   /** `claude --bg --resume <id> "<envelope>"`: the resume op, and the second resume of a background session that never registered a socket. */
   async function runResume(req: ChannelRequest): Promise<ChannelOutcome> {
     {
@@ -388,7 +404,8 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const configDir = configDirOf(req.session, profiles());
       const before = transcriptPathOf(req.session, home);
       const from = before ? sizeOf(before) : 0;
-      const r = await runClaude(cmd, ["--bg", "--resume", sid, prompt], {
+      // `--mcp-config` takes several values: before `--resume`, or it swallows the prompt (seen live).
+      const r = await runClaude(cmd, ["--bg", ...mcpArgs(req, sid), "--resume", sid, prompt], {
         cwd: req.session.cwd ?? undefined,
         env: profileEnv(configDir),
         timeoutMs: 60_000,
@@ -414,7 +431,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const started = await findStarted(configDir, (e) => e.sessionId === sid || e.id === out.shortId);
       // The window for a process that never shows up starts now, after the look for its pid, not when claude exited.
       markLive(sid, { at: Date.now(), configDir, pid: started && started.pid > 0 ? started.pid : undefined });
-      // The resumed process has no agent-hub tools: its final reply is what goes back to the sender.
+      // The resumed process has at most its uplink, and the envelope says to answer in the final reply: that goes back to the sender.
       const transcript = before ?? transcriptPathOf({ ...req.session, channel_endpoint: { ...(req.session.channel_endpoint ?? {}), config_dir: configDir } }, home);
       return {
         ok: true,

@@ -165,7 +165,7 @@ test("after its hub exits, three messages to an agy worker are each resumed once
   assert.equal(runs.length, 3, `one resume per message: ${JSON.stringify(runs.map((r) => r.args.at(-1).slice(0, 80)))}`);
   for (const [i, id] of sent.entries()) {
     assert.equal(runs.filter((r) => r.args.at(-1).includes(id)).length, 1, `${id} resumed exactly once`);
-    assert.match(runs[i].args.at(-1), /put your answer in your final reply/);
+    assert.match(runs[i].args.at(-1), /Put your answer in your final reply/);
     assert.doesNotMatch(runs[i].args.at(-1), /peer_send/);
   }
   assert.deepEqual(relays.map((r) => r.reply_to_msg_id).sort(), [...sent].sort());

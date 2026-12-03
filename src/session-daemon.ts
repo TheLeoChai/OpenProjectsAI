@@ -25,7 +25,8 @@ import { ClaimStore } from "./claims.js";
 import { EventBus } from "./events.js";
 import { DAEMON_SENDER, DeliveryEngine, isUntrusted, renderEnvelope, type DeliveryOps, type RetryPolicy } from "./delivery/ladder.js";
 import type { LivenessDeps } from "./delivery/liveness.js";
-import { createChannelRegistry, type ChannelRegistry, type ProviderChannels } from "./wake.js";
+import { createChannelRegistry, type ChannelRegistry, type ProviderChannels, type StdioServerSpec } from "./wake.js";
+import { uplinkMcpServer } from "./nesting.js";
 
 export const DEFAULT_DAEMON_PORT = 8786;
 
@@ -225,6 +226,7 @@ export class SessionDaemon {
         pairRate: opts.pairRate,
         retention: opts.retention,
         log: (m) => console.error(`[session-daemon] ${m}`),
+        uplinkFor: (s) => this.uplinkFor(s),
         onMessage: (msg) => {
           if (msg.reply_to_msg_id) this.resolveReplyWaiters(msg.reply_to_msg_id, msg);
           if (this.db.getSession(msg.to_session_id)?.channel_type !== "ws_monitor") this.broadcast(msg.to_session_id, { type: "session_message", message: msg });
@@ -235,6 +237,26 @@ export class SessionDaemon {
       this.bus = new EventBus(0, this.host, this.token, path.join(stateDir, "daemon-wake-targets.json"));
       this.bus.addSink((line) => this.broadcastRaw(null, line));
     }
+  }
+
+  /**
+   * The uplink a resumed hub agent gets as its only MCP server: this daemon, the agent's own session and parent, and a
+   * fresh secret scoped to that session (the old process, which held the previous one, is gone: only a stopped session is
+   * resumed). Only for an agent a hub started (it has a parent and an agent id); a hand-started session keeps its own servers.
+   */
+  private uplinkFor(session: SessionRecord): StdioServerSpec | null {
+    if (!this.comms || !session.parent_session_id || !session.agent_id) return null;
+    const secret = randomBytes(24).toString("hex");
+    this.db.setSecret(session.session_id, secret);
+    const server = uplinkMcpServer({
+      daemonUrl: this.address,
+      daemonToken: secret,
+      uplinkToken: secret,
+      parentSessionId: session.parent_session_id,
+      selfSessionId: session.session_id,
+      comms: true,
+    });
+    return { name: server.name, command: server.command, args: server.args, env: Object.fromEntries(server.env.map((e) => [e.name, e.value])) };
   }
 
   get address(): string {

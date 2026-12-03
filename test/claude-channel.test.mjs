@@ -241,6 +241,40 @@ test("stopped session: resumed once with `--bg --resume <id>` in its own cwd, an
   assert.equal(row.channel_endpoint.socket, null, "the old process's socket is forgotten until the resumed session registers its own");
 });
 
+test("a resumed hub agent gets only its uplink to this daemon (--strict-mcp-config), never the profile's MCP servers; a hand-started session keeps its own", async (t) => {
+  const spill = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-uplink-"));
+  t.after(() => fs.rmSync(spill, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const { client, fake, daemon } = await start(t, { channelOptions: { spillDir: path.join(spill, "messages") } });
+  await reg(client, "sender");
+  await reg(client, "worker", { provider_session_id: "sess-worker-001", status: "stopped", cwd: os.tmpdir(), parent_session_id: "sender", agent_id: "agent-w1" });
+  await reg(client, "hand", { provider_session_id: "sess-hand-00001", status: "stopped", cwd: os.tmpdir() });
+  fake.set({ listing: [], short: "upl00001" });
+
+  const r = await send(client, "sender", "worker", "resume with uplink");
+  assert.equal(r.rung, "resume");
+  const [call] = fake.callsOf("--bg");
+  const at = call.args.indexOf("--mcp-config");
+  assert.ok(call.args.includes("--strict-mcp-config"), `strict: ${call.args.join(" ")}`);
+  // `--mcp-config` is variadic: placed after `--resume <id>` it swallows the prompt (claude -p showed it live).
+  assert.ok(at > 0 && at + 2 === call.args.indexOf("--resume"), `the flags come before --resume: ${call.args.join(" ")}`);
+  assert.deepEqual(call.args.slice(-3, -1), ["--resume", "sess-worker-001"]);
+  assert.match(call.args.at(-1), /resume with uplink/);
+  const cfg = JSON.parse(fs.readFileSync(call.args[at + 1], "utf8"));
+  assert.deepEqual(Object.keys(cfg.mcpServers), ["agent-hub-uplink"], "the uplink and nothing else");
+  const env = cfg.mcpServers["agent-hub-uplink"].env;
+  assert.equal(env.AGENT_HUB_MODE, "uplink");
+  assert.equal(env.AGENT_HUB_DAEMON_URL, daemon.address, "the daemon that resumed it");
+  assert.equal(env.AGENT_HUB_SELF_SESSION_ID, "worker");
+  assert.equal(env.AGENT_HUB_PARENT_SESSION_ID, "sender");
+  assert.equal(daemon.db.sessionForSecret(env.AGENT_HUB_DAEMON_TOKEN), "worker", "a fresh secret scoped to this session, not the daemon token");
+  assert.notEqual(env.AGENT_HUB_DAEMON_TOKEN, TOKEN);
+  assert.ok(path.resolve(call.args[at + 1]).startsWith(path.resolve(spill)), "written under the hub's home, not on the command line");
+
+  await send(client, "sender", "hand", "resume a hand-started session");
+  const handCall = fake.callsOf("--bg").find((c) => c.args.includes("sess-hand-00001"));
+  assert.ok(!handCall.args.includes("--strict-mcp-config"), "a hand-started session keeps its own MCP servers");
+});
+
 test("a lagging listing right after a resume does not cause a second resume: the resumed session is live from the moment its process exists", async (t) => {
   const { client, fake, daemon } = await start(t);
   const inbox = await inboxServer(t);

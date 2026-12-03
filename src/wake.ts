@@ -83,6 +83,14 @@ export type DeliveryOpName = "wake" | "deliver" | "steer" | "interrupt" | "resum
 export type ControlOpName = "stop" | "notify";
 export type LadderOpName = DeliveryOpName | ControlOpName;
 
+/** A stdio MCP server: what a CLI's own MCP config file names (`command`, `args`, `env`). */
+export interface StdioServerSpec {
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
 export interface ChannelRequest {
   session: SessionRecord;
   /** `system`: a notice or receipt the daemon wrote, which must never start a session that is not running. */
@@ -90,6 +98,12 @@ export interface ChannelRequest {
   /** The provider-neutral envelope the receiving model sees (comms-contract.md 1.3, rule 4). */
   envelope: string;
   mode: "steer" | "queue";
+  /**
+   * For a resume of an agent a hub started: the one MCP server the resumed process should have, its uplink to the
+   * daemon that resumed it. A channel that can choose the process's MCP servers gives it this and nothing else, so the
+   * vendor profile's own servers (which may include another agent-hub) are not loaded into a worker.
+   */
+  uplink?: StdioServerSpec;
   /**
    * Aborted when the engine's timeout for the op runs out or the daemon stops. An op that can be
    * cancelled (a spawned process, a socket) must stop its work on abort; one that cannot is still

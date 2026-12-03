@@ -106,7 +106,7 @@ test("F3 the final reply of a turn a resume channel started goes back to the sen
 
   const m1 = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "What was the secret word?" });
   assert.equal(m1.delivered, true);
-  assert.match(envelopes[0], /no agent-hub tools: put your answer in your final reply in this turn; it is sent back to A automatically/);
+  assert.match(envelopes[0], /Put your answer in your final reply in this turn; it is sent back to A automatically, so do not also send it with a tool/);
   assert.doesNotMatch(envelopes[0], /peer_send/);
   await until(() => d.db.getMessage(`relay:${m1.message.msg_id}`));
   const reply = d.db.getMessage(`relay:${m1.message.msg_id}`);

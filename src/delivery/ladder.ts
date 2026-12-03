@@ -19,6 +19,7 @@ import type {
   DeliveryOpName,
   ListingReport,
   ProviderChannels,
+  StdioServerSpec,
 } from "../wake.js";
 import { escapeEnvelopeMarkers, fenceUntrustedBody, isUntrusted } from "./envelope-text.js";
 import { probeLiveness, type Evidence, type LiveState, type LivenessDeps } from "./liveness.js";
@@ -39,6 +40,11 @@ const LEGAL: Record<LiveState, readonly DeliveryOpName[]> = {
   stopped: ["resume"],
   cloud: ["cloud_push"],
 };
+
+function uplinkOf(fn: EngineOptions["uplinkFor"], session: SessionRecord): { uplink?: StdioServerSpec } {
+  const u = fn?.(session);
+  return u ? { uplink: u } : {};
+}
 
 /** The sender of notices the daemon writes itself. */
 export const DAEMON_SENDER = "agent-hub";
@@ -126,6 +132,8 @@ export interface EngineOptions {
    */
   confirmMs?: number;
   log?: (message: string) => void;
+  /** The uplink a resumed hub agent gets as its only MCP server (see ChannelRequest.uplink). Null for a session that is not one. */
+  uplinkFor?: (session: SessionRecord) => StdioServerSpec | null;
   /** A message the engine wrote on a session's behalf (a relayed reply), so the daemon can wake reply waiters and watchers. */
   onMessage?: (message: SessionMessage) => void;
 }
@@ -191,8 +199,9 @@ interface Ctx {
  * (`channel_endpoint.tools`); without a record the relation decides.
  */
 function replyHint(name: string, sender: SessionRecord | null, recipient: SessionRecord | null, relay = false): string {
-  // A session its provider resumed in a process of its own has no agent-hub tools; the channel hands its final reply back.
-  if (relay) return `This session has no agent-hub tools: put your answer in your final reply in this turn; it is sent back to ${name} automatically.`;
+  // A session its provider resumed in a process of its own: the channel hands its final reply back. It has at most its
+  // uplink (a resumed Claude worker), so sending the answer with a tool as well would deliver it twice.
+  if (relay) return `Put your answer in your final reply in this turn; it is sent back to ${name} automatically, so do not also send it with a tool.`;
   const tools = recipient?.channel_endpoint?.tools;
   const fromParent = !!sender && recipient?.parent_session_id === sender.session_id;
   if (Array.isArray(tools)) {
@@ -1424,6 +1433,7 @@ export class DeliveryEngine {
           envelope: renderEnvelope(m, this.opts.db.getSession(m.from_session_id), ctx.session, relay),
           mode,
           signal,
+          ...(name === "resume" ? uplinkOf(this.opts.uplinkFor, ctx.session) : {}),
         }),
         // A resume that finishes after the timeout still started a process: the caller settles it.
         (r) => (name === "resume" && late ? late(r, seq) : this.settleLateOp(m, r)),
