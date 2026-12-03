@@ -89,10 +89,17 @@ export interface ChannelRequest {
   /** The provider-neutral envelope the receiving model sees (comms-contract.md 1.3, rule 4). */
   envelope: string;
   mode: "steer" | "queue";
+  /**
+   * Aborted when the engine's timeout for the op runs out or the daemon stops. An op that can be
+   * cancelled (a spawned process, a socket) must stop its work on abort; one that cannot is still
+   * abandoned by the engine, so a hung op never holds the recipient's queue.
+   */
+  signal: AbortSignal;
 }
 
 export interface ControlRequest {
   session: SessionRecord;
+  signal: AbortSignal;
 }
 
 export interface ChannelOutcome {
@@ -114,6 +121,8 @@ export type Op<R> =
       supported: true;
       mechanism: string;
       run: (req: R) => Promise<ChannelOutcome>;
+      /** Longer (or shorter) than the engine's default per-op timeout, for an op that legitimately takes a while (a resume that spawns a CLI). */
+      timeoutMs?: number;
       verified?: "confirmed" | "unverified";
     }
   | { supported: false; fallback: LadderOpName | "none"; reason: string };

@@ -15,7 +15,10 @@ export type SessionStatus =
   // runs with AGENT_HUB_COMMS=1; the old statuses keep their meaning.
   | "running"
   | "waiting_input"
-  | "cloud";
+  | "cloud"
+  // A cloud task ends: the lane reported completed or failed (comms-contract.md 1.2). Terminal.
+  | "cloud_finished"
+  | "cloud_failed";
 
 export type ChannelType =
   | "opencode_http"
@@ -70,6 +73,13 @@ export interface SessionRecord {
    * anyone in turn, which is what stops two sessions that watch each other from echoing forever.
    */
   turn_cause: "notice" | "message" | null;
+  /** The sessions whose notices were delivered since its last turn; only the echo back to one of them is suppressed. */
+  notice_sources: string[];
+  /**
+   * Counts every status write. The engine reads it before a channel call and writes the call's
+   * status back only if it has not moved, so an event that arrived while the call ran is not overwritten.
+   */
+  status_seq: number;
   created_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -219,10 +229,22 @@ function toSession(row: Record<string, unknown>): SessionRecord {
     account: row.account ? String(row.account) : null,
     human_attended: Number(row.human_attended ?? 0) === 1,
     turn_cause: row.turn_cause === "notice" || row.turn_cause === "message" ? row.turn_cause : null,
+    notice_sources: parseSources(row.notice_sources),
+    status_seq: Number(row.status_seq ?? 0),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     ended_at: row.ended_at ? String(row.ended_at) : null,
   };
+}
+
+function parseSources(v: unknown): string[] {
+  if (typeof v !== "string" || !v) return [];
+  try {
+    const a = JSON.parse(v) as unknown;
+    return Array.isArray(a) ? a.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 function toMessage(row: Record<string, unknown>): SessionMessage {
@@ -367,6 +389,8 @@ export class SessionDb {
     this.ensureColumn("messages", "notified", "TEXT");
     this.ensureColumn("messages", "lease_until", "TEXT");
     this.ensureColumn("sessions", "turn_cause", "TEXT");
+    this.ensureColumn("sessions", "notice_sources", "TEXT");
+    this.ensureColumn("sessions", "status_seq", "INTEGER NOT NULL DEFAULT 0");
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {
@@ -435,6 +459,7 @@ export class SessionDb {
           worktree_path = COALESCE(excluded.worktree_path, sessions.worktree_path),
           archive_path = COALESCE(excluded.archive_path, sessions.archive_path),
           status = excluded.status,
+          status_seq = sessions.status_seq + 1,
           hub_pid = COALESCE(excluded.hub_pid, sessions.hub_pid),
           adapter_pid = COALESCE(excluded.adapter_pid, sessions.adapter_pid),
           host = COALESCE(excluded.host, sessions.host),
@@ -475,9 +500,17 @@ export class SessionDb {
     return this.getSession(sessionId)!;
   }
 
-  updateSession(sessionId: string, patch: UpdateSessionPatch): SessionRecord | null {
+  /**
+   * `ifStatusSeq`: apply the status in the patch only if no status write happened since the caller read
+   * `status_seq`. The other fields are applied either way (a pid learned from a channel is still true).
+   */
+  updateSession(sessionId: string, patch: UpdateSessionPatch, opts: { ifStatusSeq?: number } = {}): SessionRecord | null {
     const existing = this.getSession(sessionId);
     if (!existing) return null;
+    if (patch.status !== undefined && opts.ifStatusSeq !== undefined && existing.status_seq !== opts.ifStatusSeq) {
+      patch = { ...patch };
+      delete patch.status;
+    }
 
     const sets: string[] = ["updated_at = ?"];
     const values: (string | number | null)[] = [new Date().toISOString()];
@@ -498,6 +531,7 @@ export class SessionDb {
     push("worktree_path", patch.worktree_path);
     push("archive_path", patch.archive_path);
     push("status", patch.status);
+    if (patch.status !== undefined) sets.push("status_seq = status_seq + 1");
     push("hub_pid", patch.hub_pid);
     push("adapter_pid", patch.adapter_pid);
     push("channel_type", patch.channel_type);
@@ -508,7 +542,7 @@ export class SessionDb {
     }
     if (patch.ended_at !== undefined) {
       push("ended_at", patch.ended_at);
-    } else if (patch.status === "stopped" || patch.status === "archived" || patch.status === "crashed") {
+    } else if (patch.status === "stopped" || patch.status === "archived" || patch.status === "crashed" || patch.status === "cloud_finished" || patch.status === "cloud_failed") {
       push("ended_at", existing.ended_at ?? new Date().toISOString());
     }
 
@@ -722,7 +756,26 @@ export class SessionDb {
   }
 
   setTurnCause(sessionId: string, cause: "notice" | "message" | null): void {
-    this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
+    // A turn that ends forgets whose notices it saw.
+    if (cause === null) {
+      this.db.prepare("UPDATE sessions SET turn_cause = NULL, notice_sources = NULL WHERE session_id = ?").run(sessionId);
+    } else {
+      this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
+    }
+  }
+
+  addNoticeSource(sessionId: string, source: string): void {
+    const cur = this.getSession(sessionId)?.notice_sources ?? [];
+    if (cur.includes(source)) return;
+    this.db.prepare("UPDATE sessions SET notice_sources = ? WHERE session_id = ?").run(JSON.stringify([...cur, source]), sessionId);
+  }
+
+  /** Messages a channel accepted that the recipient has not confirmed (acked) yet. */
+  deliveredUnackedFor(sessionId: string): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'delivered' ORDER BY rowid ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map(toMessage);
   }
 
   /**

@@ -5,7 +5,7 @@ import type { SessionRecord } from "../session-db.js";
  * What the daemon believes about a recipient before it picks a channel (comms-contract.md 1.2, 1.6).
  * `uncertain` is a real answer: a pid proves a process, not that it still holds the session.
  */
-export type LiveState = "stopped" | "idle" | "running" | "waiting_input" | "cloud" | "uncertain";
+export type LiveState = "stopped" | "idle" | "running" | "waiting_input" | "cloud" | "cloud_ended" | "uncertain";
 
 export interface Evidence {
   source: "provider_listing" | "pid" | "last_event" | "channel";
@@ -29,6 +29,14 @@ export interface LivenessDeps {
    * registration (`channel_endpoint.pid_identity`), so a reused pid is not mistaken for the session.
    */
   pidIdentity?: (pid: number) => Promise<string | null>;
+  /**
+   * The engine's own record of a resume it carried out whose process is still running and that no
+   * provider listing has shown yet. While it stands, a listing of `notLoaded` is a lagging view, not
+   * proof the session stopped (it would be resumed a second time). Null when there is none.
+   */
+  recentResume?: (session: SessionRecord) => { pid: number } | null;
+  /** Called when a provider listing shows the session loaded: the listing is current again, so the resume record ends. */
+  listingConfirmed?: (session: SessionRecord) => void;
 }
 
 /** Channels where the hub itself holds the process, so the last event it reported is first-hand. */
@@ -66,6 +74,9 @@ function stateFromStatus(status: SessionRecord["status"]): LiveState | null {
       return "stopped";
     case "cloud":
       return "cloud";
+    case "cloud_finished":
+    case "cloud_failed":
+      return "cloud_ended";
     default:
       return null; // "active" is what registration writes before anyone reports a turn.
   }
@@ -80,6 +91,9 @@ export async function probeLiveness(session: SessionRecord, deps: LivenessDeps =
   const evidence: Evidence[] = [];
   const last = stateFromStatus(session.status);
 
+  if (session.status === "cloud_finished" || session.status === "cloud_failed") {
+    return { state: "cloud_ended", evidence: [{ source: "last_event", detail: `status ${session.status}: the cloud task ended` }] };
+  }
   if (session.status === "cloud") {
     return { state: "cloud", evidence: [{ source: "last_event", detail: "status cloud: local process state does not apply" }] };
   }
@@ -92,6 +106,13 @@ export async function probeLiveness(session: SessionRecord, deps: LivenessDeps =
           source: "provider_listing",
           detail: listed.state + (listed.waitingFor ? ` (waiting for ${listed.waitingFor})` : ""),
         });
+        if (listed.state !== "notLoaded") deps.listingConfirmed?.(session);
+        const resumed = listed.state === "notLoaded" ? deps.recentResume?.(session) : null;
+        if (resumed) {
+          // The resume this daemon just did is first-hand and its process is alive; the listing has not caught up.
+          evidence.push({ source: "channel", detail: `resumed by this daemon, pid ${resumed.pid} is running; the listing does not show it yet` });
+          return { state: "running", evidence, report: listed };
+        }
         const state: LiveState =
           listed.state === "busy"
             ? "running"

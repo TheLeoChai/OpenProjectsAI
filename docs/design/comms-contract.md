@@ -31,6 +31,7 @@ The daemon keeps one state per session, derived from liveness (1.6) and the last
 | `running` | a turn is in flight | prompt accepted, or the listing says busy |
 | `waiting_input` | the session asked a question or a permission and is blocked on a human | `claude agents --json` `status: "waiting"` plus `waitingFor`; ACP `session/request_permission` pending; Codex `PermissionRequest` hook |
 | `cloud` | the session runs on the provider's cloud; local process state does not apply | created by `start_cloud`; updated by callbacks over the tunnel or relay |
+| `cloud_finished`, `cloud_failed` | the cloud task ended (terminal; stored as the session status, reported as the state `cloud_ended`) | the lane's `completed` or `failed` callback. Turn events (`turn_start`, `turn_end`, `waiting_input`) leave a cloud session in `cloud`; a late event does not reopen an ended task. A new message to an ended task is reported unreachable, and the sender is offered a new task |
 
 ### 1.3 Operations every adapter must implement or declare
 
@@ -76,6 +77,7 @@ The interactive session a human is typing in is addressable like any other. The 
 ### 1.5 Delivery guarantees
 
 - **At least once.** The daemon retries a `queued` message on every liveness change of the recipient and on a bounded backoff, until `delivered` or the recipient is `stopped` and `resume` is allowed. Delivery is recorded with `delivered_by` naming the channel.
+- **Late ack after a lease expires.** A message can reach a session twice when an acknowledgement arrives after its lease has run out. The Stop-hook drain leases the message (60 s by default); if the hook is slow or dies and no ack comes in time, the message is queued again and handed out again, and the first hook's ack may then arrive late. The late ack is accepted and settles the message (`acked`, never un-acked, never handed out a third time), but the second copy has already gone out. This is the at-least-once guarantee, not a bug, and the daemon cannot close the gap: it cannot know whether the first hook showed the message to the model before it died. Receivers dedupe on `msg_id`: every envelope carries `msg_id=<id>` and ends with "If you have already handled this msg_id, ignore this copy.", so a model that already acted on that id ignores the repeat, and a hook or relay that keeps its own state should store the ids it has acted on and skip a repeat. Both copies are the same row with the same `msg_id`, so an action keyed on it (a reply, a file write) is naturally idempotent.
 - **Dedupe at the receiver.** The envelope carries `msg_id`; a provider hook that drains the inbox acks by `msg_id`, and the daemon never re-delivers an `acked` message. A message delivered by two channels in a race (socket and Stop-hook drain) reaches the model twice at most, and the second copy carries the same `msg_id`, which the envelope tells the model to ignore. Idempotent enqueue: a client-supplied `msg_id` that already exists returns the existing row instead of a 500.
 - **Ordering.** Per recipient, FIFO by `created_at`. A later message is never delivered while an earlier one for the same recipient is still `queued` on the same channel. Steer messages bypass the queue by definition and are marked so.
 - **No duplicate sessions.** `resume` is guarded by a per-session claim (`claims.ts` already has `TurnGate`); two hubs resuming the same session id at once get one process.
@@ -84,6 +86,12 @@ The interactive session a human is typing in is addressable like any other. The 
 ### 1.6 Liveness
 
 The daemon decides `stopped` / `idle` / `running` / `waiting_input` from, in order: the provider's own listing, the hook-reported pid in the process table, the last event. Provider listings that exist today: `claude agents --json` (status `busy`, `waiting`, `idle`, with `waitingFor`; own test today, see 2.1), Codex app-server `thread/loaded/list` and `ThreadStatus` (`notLoaded`, `idle`, and active variants; own read of the 0.165.0 protocol schema), Antigravity `agy conversations list` (docs; whether it carries a loaded or running flag is UNVERIFIED). A pid alone proves a process, not that it still holds the session, so a pid without a listing yields `uncertain`, which routes to `deliver(queue)` plus the Stop-hook drain.
+
+A listing can lag an action the daemon just took. After a `resume` that returned a pid, the engine keeps its own record of that resume (session and pid) and, while that process is still running and no listing has yet shown the session loaded, treats a listing of `notLoaded` as lagging and the session as `running`, so a second message does not resume it again. The record is tied to events, not to a timer: it ends when a listing shows the session loaded (the listing is current again and decides from then on), when the resumed pid is no longer running, or when the session is stopped through the `stop` op. A `resume` op must therefore return the pid of the process it started. A resume that returns no pid leaves nothing to trust and the listing decides.
+
+State changes are ordered by event sequence, not by when a call returns. Every status write bumps a per-session counter. The engine reads it before it calls an op and writes the op's status (`running` after a `wake`, `running` after a `resume`) only if the counter has not moved; if a hook event (`turn_start`, `turn_end`) was recorded while the op ran, that event is newer and stays. The op's other results (pid, channel handle) are still written.
+
+Every op runs under an engine timeout (60 s by default; an op may declare `timeoutMs`) and receives an `AbortSignal` in its request. On timeout, or when the daemon stops, the signal is aborted, the call is treated as failed (ambiguous for `resume`, so the settle rule above holds a second resume back) and the recipient's queue is released; an op that ignores the signal is abandoned and anything it returns later is discarded. A hung op therefore cannot hold a recipient's lock, hang `drain`, or keep `daemon.stop()` waiting.
 
 ### 1.7 The delivery ladder
 
@@ -292,7 +300,7 @@ Caller as 3.2, target as 3.3, reply ladder as 3.2 step 4. No Claude in the path;
 ### 3.7 local → cloud
 
 1. `agent_send(to: "lane-7")` where the recipient is `cloud`.
-2. Claude: `claude -p "<envelope>" --cloud <session-id>` (confirmed). Codex: unsupported; the daemon reports it and offers `start_cloud` for a new task. Antigravity: `agy --remote-agent --conversation=<id> -p "<envelope>"` once the test in 2.3 confirms it.
+2. Claude: `claude -p "<envelope>" --cloud <session-id>` (confirmed). The push is `delivered` when the CLI accepts it, which is not proof the lane read it. The lane confirms with an ack (`POST /v1/messages/:id/ack`, or `acked_msg_ids` in a `POST /v1/notify` body when `/v1/notify` is all it can reach); the message is then `acked`. If the task ends (`completed` or `failed`, state `cloud_finished` or `cloud_failed`) with a pushed message still unconfirmed, the sender gets a `failed` notice saying it may not have been read. Codex: unsupported; the daemon reports it and offers `start_cloud` for a new task. Antigravity: `agy --remote-agent --conversation=<id> -p "<envelope>"` once the test in 2.3 confirms it.
 3. The cloud lane's reply comes back by 3.6.
 
 ---

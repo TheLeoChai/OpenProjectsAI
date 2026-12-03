@@ -50,6 +50,8 @@ export interface NotifyReport {
   error?: string;
   /** Makes a repeated report (a hook that retried) the same notice rather than a second one. */
   event_id?: string;
+  /** Messages addressed to this session that it confirms it has read (what a cloud lane sends, as it can only reach /v1/notify). */
+  acked_msg_ids?: string[];
 }
 
 /**

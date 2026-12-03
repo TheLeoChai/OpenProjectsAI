@@ -28,6 +28,7 @@ const LEGAL_ALL = { start: 1, wake: 1, deliver: 1, steer: 1, interrupt: 1, resum
 
 /** Which ops may be used for a recipient in each state. A declared fallback to any other op is ignored. */
 const LEGAL: Record<LiveState, readonly DeliveryOpName[]> = {
+  cloud_ended: [],
   running: ["deliver", "steer", "interrupt"],
   uncertain: ["deliver"],
   idle: ["wake", "deliver"],
@@ -69,6 +70,11 @@ export interface EngineOptions {
   retry?: Partial<RetryPolicy>;
   /** How long an earlier resume that ended without an answer blocks another one. Default 30 s. */
   resumeSettleMs?: number;
+  /**
+   * How long one channel op may run before the engine abandons it (its AbortSignal fires, the
+   * recipient's queue is released, the attempt counts as failed). An op can set its own `timeoutMs`. Default 60 s.
+   */
+  opTimeoutMs?: number;
   log?: (message: string) => void;
 }
 
@@ -89,7 +95,16 @@ export interface AttemptResult {
 }
 
 type Step =
-  | { kind: "ok"; via: DeliveryOpName; mechanism: string; mode?: DeliveryMode; detail?: string; outcome: ChannelOutcome }
+  | {
+      kind: "ok";
+      via: DeliveryOpName;
+      mechanism: string;
+      mode?: DeliveryMode;
+      detail?: string;
+      outcome: ChannelOutcome;
+      /** The session's status_seq as read just before the op ran: a status write-back applies only if it has not moved. */
+      seq: number;
+    }
   | { kind: "unsupported"; fallback: DeliveryOpName | "stop" | "notify" | "none"; reason: string }
   | { kind: "failed"; detail: string; ambiguous: boolean };
 
@@ -141,6 +156,9 @@ export class DeliveryEngine {
   private readonly last = new Map<string, AttemptResult>();
   private stopped = false;
   private readonly noticeLog = new Map<string, number[]>();
+  /** Resumes this daemon carried out, until a provider listing shows the session loaded or its process ends. */
+  private readonly resumed = new Map<string, { pid: number }>();
+  private readonly aborts = new Set<AbortController>();
   private sinceLastPrune = 0;
   private readonly batchCache = new Map<string, { at: number; p: Promise<Map<string, ListingReport>> }>();
   private readonly singleCache = new Map<string, { at: number; p: Promise<ListingReport | null> }>();
@@ -266,8 +284,10 @@ export class DeliveryEngine {
     const system = m.metadata?.system === true || m.from_session_id === DAEMON_SENDER;
     if (!system) {
       if (session.turn_cause !== "message") this.opts.db.setTurnCause(session.session_id, "message");
-    } else if (session.turn_cause === null) {
-      this.opts.db.setTurnCause(session.session_id, "notice");
+    } else {
+      if (session.turn_cause === null) this.opts.db.setTurnCause(session.session_id, "notice");
+      const source = m.metadata?.source_session_id;
+      if (typeof source === "string" && source) this.opts.db.addNoticeSource(session.session_id, source);
     }
   }
 
@@ -280,28 +300,39 @@ export class DeliveryEngine {
    * Tell every live subscription on `session` that `event` happened. One notice per subscriber;
    * with an `eventId` a repeated report (a hook that retried) is the same notice, not a second.
    */
-  fanout(session: SessionRecord, event: NotifyEvent, text: string, eventId?: string): number {
+  fanout(
+    session: SessionRecord,
+    event: NotifyEvent,
+    text: string,
+    eventId?: string,
+    opts: { exclude?: ReadonlySet<string> } = {},
+  ): number {
     let n = 0;
     const rate = this.opts.noticeRate ?? { max: 10, windowMs: 60_000 };
     for (const sub of this.opts.db.activeSubscriptions(session.session_id, event)) {
+      // The turn was caused by this subscriber's own notice: telling it back is the echo.
+      if (opts.exclude?.has(sub.subscriber_session_id)) continue;
       // Safety net behind the turn-cause rule: however a loop forms, one subscription can only
-      // produce so many notices a minute.
-      const now = Date.now();
-      const recent = (this.noticeLog.get(sub.sub_id) ?? []).filter((t) => now - t < rate.windowMs);
-      if (recent.length >= rate.max) {
-        this.log(`subscription ${sub.sub_id}: ${rate.max} notices in ${rate.windowMs} ms, dropping this one`);
+      // echo so many turn ends a minute. It limits turn_end only; waiting_input, failed and completed
+      // are what a subscriber most needs to see and are never dropped.
+      if (event === "turn_end") {
+        const now = Date.now();
+        const recent = (this.noticeLog.get(sub.sub_id) ?? []).filter((t) => now - t < rate.windowMs);
+        if (recent.length >= rate.max) {
+          this.log(`subscription ${sub.sub_id}: ${rate.max} turn_end notices in ${rate.windowMs} ms, dropping this one`);
+          this.noticeLog.set(sub.sub_id, recent);
+          continue;
+        }
+        recent.push(now);
         this.noticeLog.set(sub.sub_id, recent);
-        continue;
       }
-      recent.push(now);
-      this.noticeLog.set(sub.sub_id, recent);
       const { created } = this.opts.db.enqueueIdempotent({
         msg_id: eventId ? `evt:${sub.sub_id}:${event}:${eventId}` : undefined,
         from_session_id: DAEMON_SENDER,
         to_session_id: sub.subscriber_session_id,
         kind: event === "failed" ? "blocker" : event === "waiting_input" ? "question" : event === "completed" ? "result" : "progress",
         body: text,
-        metadata: { system: true, notice: event, session_id: session.session_id },
+        metadata: { system: true, notice: event, session_id: session.session_id, source_session_id: session.session_id },
       });
       if (created) n++;
       this.onLivenessChange(sub.subscriber_session_id, false);
@@ -313,6 +344,8 @@ export class DeliveryEngine {
     this.stopped = true;
     for (const t of this.timers.values()) clearTimeout(t.timer);
     this.timers.clear();
+    // An op still running must not keep a recipient's queue (and so this stop) waiting.
+    for (const ac of this.aborts) ac.abort(new Error("daemon stopping"));
     await Promise.all([...this.tails.values()]);
   }
 
@@ -459,7 +492,7 @@ export class DeliveryEngine {
       to_session_id: m.from_session_id,
       kind: event === "failed" ? "blocker" : "progress",
       body: text,
-      metadata: { system: true, notice: event, about_msg_id: m.msg_id },
+      metadata: { system: true, notice: event, about_msg_id: m.msg_id, source_session_id: m.to_session_id },
     });
     this.onLivenessChange(m.from_session_id, false);
   }
@@ -473,9 +506,38 @@ export class DeliveryEngine {
   }
 
   private livenessDeps(session: SessionRecord): LivenessDeps {
-    if (this.opts.liveness?.listing) return this.opts.liveness;
     const provider = this.opts.channels?.forSession(session);
-    return { ...this.opts.liveness, listing: provider ? (s) => this.listing(provider, s) : undefined };
+    const base: LivenessDeps = this.opts.liveness?.listing
+      ? this.opts.liveness
+      : { ...this.opts.liveness, listing: provider ? (s) => this.listing(provider, s) : undefined };
+    return {
+      ...base,
+      recentResume: (s) => this.recentResume(s),
+      listingConfirmed: (s) => void this.resumed.delete(s.session_id),
+    };
+  }
+
+  /** The resume this daemon did for a session, while its process still runs. A dead process ends the record. */
+  private recentResume(session: SessionRecord): { pid: number } | null {
+    const r = this.resumed.get(session.session_id);
+    if (!r) return null;
+    if (!(this.opts.liveness?.pidAlive ?? pidAlive)(r.pid)) {
+      this.resumed.delete(session.session_id);
+      return null;
+    }
+    return r;
+  }
+
+  /**
+   * A cloud task ended (`cloud_finished` or `cloud_failed`). A message pushed to it that the lane
+   * never confirmed (an ack) cannot be confirmed any more: say so to its sender, once. Messages
+   * still queued for it are reported by the ladder as undeliverable on the next pass.
+   */
+  onCloudEnded(session: SessionRecord): void {
+    const how = session.status === "cloud_failed" ? "failed" : "finished";
+    for (const m of this.opts.db.deliveredUnackedFor(session.session_id)) {
+      this.tell(m, "failed", `Message ${m.msg_id} was pushed to cloud task ${this.nameOf(session.session_id)}, which ${how} without confirming it. It may not have been read.`);
+    }
   }
 
   /**
@@ -534,14 +596,44 @@ export class DeliveryEngine {
     if (!op) return { ok: false, detail: "the provider declares no stop op" };
     if (!op.supported) return { ok: false, detail: `stop unsupported: ${op.reason}` };
     try {
-      const out = await op.run({ session });
+      const out = await this.runOp(op.timeoutMs, (signal) => op.run({ session, signal }));
       if (!out.ok) return { ok: false, detail: out.detail ?? "refused" };
     } catch (e) {
       return { ok: false, detail: e instanceof Error ? e.message : String(e) };
     }
+    this.resumed.delete(sessionId);
     this.opts.db.updateSession(sessionId, { status: "stopped", adapter_pid: null });
     this.invalidateStatus();
     return { ok: true, detail: op.mechanism };
+  }
+
+  /**
+   * Run a channel op under the engine's timeout and an AbortSignal. On timeout or daemon stop the
+   * signal fires and this rejects at once, whether or not the op honours the signal: the per-session
+   * lock is held by this call, so it must always end. A result the op returns after that is ignored.
+   */
+  private async runOp(timeoutMs: number | undefined, run: (signal: AbortSignal) => Promise<ChannelOutcome>): Promise<ChannelOutcome> {
+    const ms = timeoutMs ?? this.opts.opTimeoutMs ?? 60_000;
+    const ac = new AbortController();
+    this.aborts.add(ac);
+    let timer: NodeJS.Timeout | undefined;
+    const abandoned = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => ac.abort(new Error(`timed out after ${ms} ms`)), ms);
+      timer.unref();
+      ac.signal.addEventListener(
+        "abort",
+        () => reject(ac.signal.reason instanceof Error ? ac.signal.reason : new Error(String(ac.signal.reason ?? "aborted"))),
+        { once: true },
+      );
+    });
+    try {
+      const running = Promise.resolve().then(() => run(ac.signal));
+      running.catch(() => undefined); // an op that fails after it was abandoned is not an unhandled rejection
+      return await Promise.race([running, abandoned]);
+    } finally {
+      clearTimeout(timer);
+      this.aborts.delete(ac);
+    }
   }
 
   private result(
@@ -585,17 +677,21 @@ export class DeliveryEngine {
       return { kind: "unsupported", fallback: fb, reason: op.reason };
     }
     let out: ChannelOutcome;
+    const seq = this.opts.db.getSession(ctx.session.session_id)?.status_seq ?? 0;
     try {
-      out = await op.run({
-        session: ctx.session,
-        message: { msg_id: m.msg_id, kind: m.kind, body: m.body, from_session_id: m.from_session_id },
-        envelope: renderEnvelope(m, this.opts.db.getSession(m.from_session_id)),
-        mode,
-      });
+      out = await this.runOp(op.timeoutMs, (signal) =>
+        op.run({
+          session: ctx.session,
+          message: { msg_id: m.msg_id, kind: m.kind, body: m.body, from_session_id: m.from_session_id },
+          envelope: renderEnvelope(m, this.opts.db.getSession(m.from_session_id)),
+          mode,
+          signal,
+        }),
+      );
     } catch (e) {
       return { kind: "failed", detail: `${op.mechanism}: ${e instanceof Error ? e.message : String(e)}`, ambiguous: ambiguousOnThrow };
     }
-    if (out.ok) return { kind: "ok", via: name, mechanism: op.mechanism, mode: out.mode, detail: out.detail, outcome: out };
+    if (out.ok) return { kind: "ok", via: name, mechanism: op.mechanism, mode: out.mode, detail: out.detail, outcome: out, seq };
     return { kind: "failed", detail: `${op.mechanism}: ${out.detail ?? "refused"}`, ambiguous: out.ambiguous === true };
   }
 
@@ -611,7 +707,13 @@ export class DeliveryEngine {
    * A resume without a new pid forgets the old one: a dead pid left behind would read as "stopped"
    * to the next message and resume the session a second time.
    */
-  private applyOutcome(session: SessionRecord, out: ChannelOutcome, status: UpdateSessionPatch["status"], clearPid: boolean): void {
+  private applyOutcome(
+    session: SessionRecord,
+    out: ChannelOutcome,
+    status: UpdateSessionPatch["status"],
+    clearPid: boolean,
+    seq: number,
+  ): void {
     const h = out.session;
     const patch: UpdateSessionPatch = { status };
     if (h?.pid !== undefined) patch.adapter_pid = h.pid;
@@ -627,7 +729,9 @@ export class DeliveryEngine {
       if (h?.pid_identity) endpoint.pid_identity = h.pid_identity;
       patch.channel_endpoint = Object.keys(endpoint).length ? endpoint : null;
     }
-    this.opts.db.updateSession(session.session_id, patch);
+    // The status is the state when the op was issued. If a hook event (turn_start, turn_end, ...) has
+    // been recorded since, that event is newer than this call's return and must not be overwritten.
+    this.opts.db.updateSession(session.session_id, patch, { ifStatusSeq: seq });
     this.invalidateStatus();
   }
 
@@ -649,8 +753,8 @@ export class DeliveryEngine {
       const used = DeliveryEngine.modeOf(s, asked);
       // A wake starts a turn: without recording that, the next message would wake an already busy
       // session. A channel that reports the process it touched has that written back too.
-      if (s.via === "wake") this.applyOutcome(session, s.outcome, "running", false);
-      else if (s.via !== "resume" && s.outcome.session) this.applyOutcome(session, s.outcome, undefined, false);
+      if (s.via === "wake") this.applyOutcome(session, s.outcome, "running", false, s.seq);
+      else if (s.via !== "resume" && s.outcome.session) this.applyOutcome(session, s.outcome, undefined, false, s.seq);
       const rung: Rung =
         s.via === "deliver" ? (used === "steer" ? "steer" : "queue") : (s.via as Rung);
       return {
@@ -706,6 +810,13 @@ export class DeliveryEngine {
         return this.result("cloud_push", { ...base, detail: `cloud delivery unsupported (${c.reason})`, unreachable: true });
       }
 
+      case "cloud_ended":
+        return this.result("cloud_push", {
+          ...base,
+          detail: `the cloud task ${session.status === "cloud_failed" ? "failed" : "finished"}; it takes no more messages (start a new task)`,
+          unreachable: true,
+        });
+
       case "stopped":
         return this.resumeRung(m, ctx, base, ok);
     }
@@ -744,7 +855,11 @@ export class DeliveryEngine {
       // channel: releasing it first would let the next message read the old row (a dead pid, status
       // stopped) and resume the same session a second time.
       try {
-        this.applyOutcome(session, s.outcome, "running", true);
+        this.applyOutcome(session, s.outcome, "running", true, s.seq);
+        // First-hand evidence that the session is loaded, kept until a provider listing shows it or its process ends.
+        const pid = s.outcome.session?.pid;
+        if (pid) this.resumed.set(session.session_id, { pid });
+        else this.resumed.delete(session.session_id);
       } finally {
         this.opts.claims.remove(key, claimed.claim_id);
       }

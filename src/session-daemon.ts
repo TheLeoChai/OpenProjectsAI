@@ -81,6 +81,8 @@ export interface SessionDaemonOptions {
   liveness?: LivenessDeps;
   retry?: Partial<RetryPolicy>;
   resumeSettleMs?: number;
+  /** How long one channel op may run before the engine abandons it (see EngineOptions). */
+  opTimeoutMs?: number;
   /** Engine tuning, mostly for tests: see EngineOptions. */
   leaseMs?: number;
   statusTtlMs?: number;
@@ -148,6 +150,7 @@ export class SessionDaemon {
         liveness: opts.liveness,
         retry: opts.retry,
         resumeSettleMs: opts.resumeSettleMs,
+        opTimeoutMs: opts.opTimeoutMs,
         leaseMs: opts.leaseMs,
         statusTtlMs: opts.statusTtlMs,
         noticeRate: opts.noticeRate,
@@ -548,13 +551,27 @@ export class SessionDaemon {
       return this.sendJson(res, 404, { error: "unknown session: register it first", published: true });
     }
 
+    // A cloud task has no local process whose turns we track: its turn events leave it "cloud", and
+    // only completed or failed end it (a terminal state a late event does not reopen).
+    const wasCloud = session.status === "cloud";
+    const cloudEnded = session.status === "cloud_finished" || session.status === "cloud_failed";
     const patch: UpdateSessionPatch = { status: HOOK_EVENTS[event] };
+    if (wasCloud) patch.status = event === "completed" ? "cloud_finished" : event === "failed" ? "cloud_failed" : "cloud";
+    else if (cloudEnded) delete patch.status;
     if (typeof body.pid === "number" && body.pid > 0) patch.adapter_pid = body.pid;
     // The process that just sent this event is alive, so a recorded pid that is not running is stale
     // (a resumed session under a new process). Left in place it would read as "stopped" and be resumed again.
     else if (session.adapter_pid && !pidIsAlive(session.adapter_pid)) patch.adapter_pid = null;
     const updated = this.db.updateSession(session.session_id, patch) ?? session;
     this.broadcast(updated.parent_session_id, { type: "session_updated", session: updated });
+
+    // The lane confirms it read these messages (the same as POST /v1/messages/:id/ack, for a lane that
+    // can only reach the daemon through /v1/notify, such as a GitHub relay or a cloud MCP call).
+    const acked = Array.isArray(body.acked_msg_ids) ? body.acked_msg_ids.filter((x): x is string => typeof x === "string") : [];
+    for (const id of acked) {
+      if (this.db.getMessage(id)?.to_session_id === updated.session_id) engine.onAck(id);
+    }
+    if (wasCloud && (updated.status === "cloud_finished" || updated.status === "cloud_failed")) engine.onCloudEnded(updated);
 
     bus.publish({
       type: event,
@@ -577,10 +594,20 @@ export class SessionDaemon {
     // that watch each other from echoing forever. A turn a peer's message or a human caused does.
     const turnLevel = event === "turn_end" || event === "completed" || event === "failed";
     const noticeCaused = turnLevel && session.turn_cause === "notice";
+    // Only the echo back to whoever's notice caused the turn is held back; anyone else watching this
+    // session (an orchestrator above it in a chain) still hears. A notice with no recorded source
+    // (written before sources were kept) holds everything back, as the rule did.
+    const sources = noticeCaused ? new Set(session.notice_sources) : undefined;
     if (turnLevel) this.db.setTurnCause(updated.session_id, null);
     let notified = 0;
-    if (text[event] && !noticeCaused) {
-      notified = engine.fanout(updated, event as NotifyEvent, preview ? `${text[event]}\n\nLast message:\n${preview}` : text[event], str("event_id") ?? undefined);
+    if (text[event] && !(noticeCaused && sources!.size === 0)) {
+      notified = engine.fanout(
+        updated,
+        event as NotifyEvent,
+        preview ? `${text[event]}\n\nLast message:\n${preview}` : text[event],
+        str("event_id") ?? undefined,
+        { exclude: sources },
+      );
     }
     // Its own queue may be deliverable now: it is idle or running again with a known state.
     engine.onLivenessChange(updated.session_id);
@@ -589,7 +616,7 @@ export class SessionDaemon {
       session_id: updated.session_id,
       status: updated.status,
       notified,
-      ...(noticeCaused ? { suppressed: "the turn was caused only by notices" } : {}),
+      ...(noticeCaused ? { suppressed: "the notice's own sender is not told back; the turn was caused only by notices" } : {}),
     });
   }
 
