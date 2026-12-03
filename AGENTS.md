@@ -25,7 +25,7 @@ Two different things can live in this file, and it is worth keeping them apart:
   `busy`, `wake`, `keepalive`, `models`, `update`, `debate`, `panel`, `nesting`. `panel`
   additionally needs Anthropic credentials.
   The token-free unit suites are `test/*.test.mjs` (bundled-adapters, claims, context,
-  cursor-lookup, definitions, fs-retry, message-file, migrate-runs, nesting, orphan-recovery,
+  cursor-lookup, definitions, delivery, fs-retry, message-file, migrate-runs, nesting, orphan-recovery,
   registry, run, self-update, session-daemon, shutdown, structured, tools, update-bounds,
   uplink, wait, wake, wake-lifecycle, wake-retry, win-cmd, worktree). `npm test` runs them
   all through `test/run-tests.mjs`; pass file paths to run just some.

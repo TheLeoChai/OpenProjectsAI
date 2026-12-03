@@ -1,4 +1,5 @@
 import type { AgentEvent } from "./events.js";
+import type { SessionRecord } from "./session-db.js";
 
 /**
  * Where to push a completed turn so the orchestrator starts thinking again.
@@ -8,9 +9,14 @@ import type { AgentEvent } from "./events.js";
  * exposes `POST /session/:id/prompt_async`, so a finished agent turn can be
  * injected straight into a live session and wake it. Registering a target here
  * is what turns "poll for the reply" into "be told about the reply".
+ *
+ * `claude_socket`, `codex_queue` and `resume` are the live-wake kinds of the communication
+ * contract (comms-contract.md 1.7). Their delivery functions belong to the Claude and Codex
+ * channel work packages: they install a handler with `setKindHandler`, and until one is
+ * installed a target of that kind reports "no driver" instead of guessing.
  */
 export interface WakeTarget {
-  kind: "opencode" | "webhook";
+  kind: "opencode" | "webhook" | WakeKindWithHandler;
   /** Base URL of the orchestrator's server, e.g. http://127.0.0.1:4096 */
   url: string;
   /** OpenCode session to inject into. Required for kind "opencode". */
@@ -29,6 +35,80 @@ export interface WakeResult {
   ok: boolean;
   status?: number;
   detail?: string;
+}
+
+export type WakeKindWithHandler = "claude_socket" | "codex_queue" | "resume";
+
+type KindHandler = (target: WakeTarget, event: AgentEvent, prompt: string) => Promise<WakeResult>;
+const kindHandlers = new Map<string, KindHandler>();
+
+/** Install the delivery function for a live-wake target kind (called by the channel work packages). */
+export function setKindHandler(kind: WakeKindWithHandler, handler: KindHandler | null): void {
+  if (handler) kindHandlers.set(kind, handler);
+  else kindHandlers.delete(kind);
+}
+
+// ---------------------------------------------------------------------------
+// Delivery ladder channel interface (comms-contract.md 1.3, 1.8).
+//
+// The shapes mirror the contract's `Op<S>` union so a provider descriptor's ops can be adapted
+// to them one to one: an op is either supported, with a mechanism and a `run`, or it declares
+// `supported: false` with the op the ladder should fall back to. The daemon never names a
+// provider; it asks the registry for the session's provider and reads what that provider declared.
+// ---------------------------------------------------------------------------
+
+/** What a provider's own listing says about a session (normalised: busy, waiting, idle, notLoaded). */
+export type ListingStatus = "busy" | "waiting" | "idle" | "notLoaded";
+
+export interface ChannelRequest {
+  session: SessionRecord;
+  message: { msg_id: string; kind: string; body: string; from_session_id: string };
+  /** The provider-neutral envelope the receiving model sees (comms-contract.md 1.3, rule 4). */
+  envelope: string;
+  mode: "steer" | "queue";
+}
+
+export interface ChannelOutcome {
+  ok: boolean;
+  detail?: string;
+  /** The mode the channel actually used (a steer can degrade to a queue). */
+  mode?: "steer" | "queue";
+  /**
+   * The attempt may have reached the provider even though it reports failure (a timeout after
+   * a spawn). The ladder then holds further resumes for a settle period instead of retrying.
+   */
+  ambiguous?: boolean;
+}
+
+export type ChannelOp =
+  | {
+      supported: true;
+      mechanism: string;
+      run: (req: ChannelRequest) => Promise<ChannelOutcome>;
+      verified?: "confirmed" | "unverified";
+    }
+  | { supported: false; fallback: LadderOpName | "none"; reason: string };
+
+export type LadderOpName = "wake" | "deliver" | "resume" | "cloud_push";
+
+export interface ProviderChannels {
+  /** Provider key as addresses write it: "claude", "codex", "antigravity", "opencode"... */
+  key: string;
+  ops: Partial<Record<LadderOpName, ChannelOp>>;
+  /** The provider's own listing for a session; null when it has none or could not be read. */
+  status?: (session: SessionRecord) => Promise<ListingStatus | null>;
+}
+
+export interface ChannelRegistry {
+  forSession(session: SessionRecord): ProviderChannels | undefined;
+}
+
+export function createChannelRegistry(
+  providers: ProviderChannels[],
+  keyOf: (s: SessionRecord) => string,
+): ChannelRegistry {
+  const byKey = new Map(providers.map((p) => [p.key.toLowerCase(), p]));
+  return { forSession: (s) => byKey.get(keyOf(s)) };
 }
 
 /** How a turn-end reads when it lands in the orchestrator's session. */
@@ -53,6 +133,17 @@ function renderPrompt(event: AgentEvent): string {
 export async function deliverWake(target: WakeTarget, event: AgentEvent): Promise<WakeResult> {
   if (target.onlyAgentId && event.agent_id !== target.onlyAgentId) {
     return { ok: true, detail: "skipped (different agent)" };
+  }
+
+  if (target.kind !== "opencode" && target.kind !== "webhook") {
+    const handler = kindHandlers.get(target.kind);
+    // 501 is not retryable: waiting will not install a driver.
+    if (!handler) return { ok: false, status: 501, detail: `no driver installed for wake kind ${target.kind}` };
+    try {
+      return await handler(target, event, renderPrompt(event));
+    } catch (e) {
+      return { ok: false, detail: e instanceof Error ? e.message : String(e) };
+    }
   }
 
   const headers: Record<string, string> = { "content-type": "application/json" };

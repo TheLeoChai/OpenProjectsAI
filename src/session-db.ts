@@ -10,7 +10,12 @@ export type SessionStatus =
   | "awaiting_reply"
   | "stopped"
   | "archived"
-  | "crashed";
+  | "crashed"
+  // Added by the communication contract (comms-contract.md 1.2). Only written when the daemon
+  // runs with AGENT_HUB_COMMS=1; the old statuses keep their meaning.
+  | "running"
+  | "waiting_input"
+  | "cloud";
 
 export type ChannelType =
   | "opencode_http"
@@ -18,10 +23,19 @@ export type ChannelType =
   | "hook_inbox"
   | "acp_steer"
   | "mcp_poll"
-  | "webhook";
+  | "webhook"
+  // Live-wake channels whose delivery functions are provided by the Claude and Codex channel
+  // work packages (see ChannelRegistry in wake.ts).
+  | "claude_socket"
+  | "codex_queue"
+  | "acp_prompt"
+  | "resume";
 
 export type MessageKind = "progress" | "question" | "blocker" | "result" | "reply" | "steer";
 export type DeliveryStatus = "queued" | "delivered" | "acked" | "failed";
+export type DeliveryMode = "steer" | "queue";
+/** Events a subscriber can ask to be told about (comms-contract.md 1.3, notify). */
+export type NotifyEvent = "delivered" | "reply" | "turn_end" | "completed" | "failed" | "waiting_input";
 
 export interface SessionRecord {
   session_id: string;
@@ -44,6 +58,10 @@ export interface SessionRecord {
   host: string | null;
   channel_type: ChannelType | null;
   channel_endpoint: Record<string, unknown> | null;
+  /** Provider account (comms-contract.md 1.4), e.g. "example" for a second Claude profile. */
+  account: string | null;
+  /** A human is typing in this session: deliveries use only channels shown in its own transcript, never a resume. */
+  human_attended: boolean;
   created_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -68,6 +86,8 @@ export interface RegisterSessionInput {
   host?: string | null;
   channel_type?: ChannelType | null;
   channel_endpoint?: Record<string, unknown> | null;
+  account?: string | null;
+  human_attended?: boolean;
 }
 
 export interface UpdateSessionPatch {
@@ -84,6 +104,8 @@ export interface UpdateSessionPatch {
   adapter_pid?: number | null;
   channel_type?: ChannelType | null;
   channel_endpoint?: Record<string, unknown> | null;
+  account?: string | null;
+  human_attended?: boolean;
   ended_at?: string | null;
 }
 
@@ -100,6 +122,19 @@ export interface SessionMessage {
   created_at: string;
   delivered_at: string | null;
   acked_at: string | null;
+  /** The channel that carried it (the ladder rung's mechanism, "hook_inbox" for a drain). */
+  delivered_by: string | null;
+  attempts: number;
+  /** Earliest time the daemon retries; null while parked or waiting for a hook drain. */
+  next_attempt_at: string | null;
+  /** What the sender asked for. */
+  mode: DeliveryMode;
+  /** What the channel actually did, once delivered. */
+  mode_used: DeliveryMode | null;
+  /** Events the sender wants to be told about. */
+  notify: NotifyEvent[];
+  /** Events already told, so each notice is sent once. */
+  notified: NotifyEvent[];
 }
 
 export interface EnqueueMessageInput {
@@ -110,6 +145,17 @@ export interface EnqueueMessageInput {
   body: string;
   metadata?: Record<string, unknown> | null;
   reply_to_msg_id?: string | null;
+  mode?: DeliveryMode;
+  notify?: NotifyEvent[];
+}
+
+export interface Subscription {
+  sub_id: string;
+  subscriber_session_id: string;
+  session_id: string;
+  events: NotifyEvent[];
+  created_at: string;
+  expires_at: string;
 }
 
 export interface SessionTreeResult {
@@ -150,6 +196,8 @@ function toSession(row: Record<string, unknown>): SessionRecord {
     host: row.host ? String(row.host) : null,
     channel_type: row.channel_type ? (String(row.channel_type) as ChannelType) : null,
     channel_endpoint: parseJson(row.channel_endpoint),
+    account: row.account ? String(row.account) : null,
+    human_attended: Number(row.human_attended ?? 0) === 1,
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     ended_at: row.ended_at ? String(row.ended_at) : null,
@@ -170,7 +218,42 @@ function toMessage(row: Record<string, unknown>): SessionMessage {
     created_at: String(row.created_at),
     delivered_at: row.delivered_at ? String(row.delivered_at) : null,
     acked_at: row.acked_at ? String(row.acked_at) : null,
+    delivered_by: row.delivered_by ? String(row.delivered_by) : null,
+    attempts: Number(row.attempts ?? 0),
+    next_attempt_at: row.next_attempt_at ? String(row.next_attempt_at) : null,
+    mode: row.mode === "steer" ? "steer" : "queue",
+    mode_used: row.mode_used ? (String(row.mode_used) as DeliveryMode) : null,
+    notify: parseList(row.notify),
+    notified: parseList(row.notified),
   };
+}
+
+function parseList(raw: unknown): NotifyEvent[] {
+  if (typeof raw !== "string" || !raw) return [];
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? (v.map(String) as NotifyEvent[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function toSubscription(row: Record<string, unknown>): Subscription {
+  return {
+    sub_id: String(row.sub_id),
+    subscriber_session_id: String(row.subscriber_session_id),
+    session_id: String(row.session_id),
+    events: parseList(row.events),
+    created_at: String(row.created_at),
+    expires_at: String(row.expires_at),
+  };
+}
+
+const ENDED: ReadonlySet<string> = new Set(["stopped", "archived", "crashed"]);
+
+/** "claude-code" -> "claude", "acp-codex" -> "codex": the provider key an address like name@claude names. */
+export function providerKey(s: Pick<SessionRecord, "provider" | "cli_type">): string {
+  return (s.provider ?? s.cli_type).toLowerCase().replace(/^acp-/, "").replace(/-code$/, "");
 }
 
 /**
@@ -238,7 +321,34 @@ export class SessionDb {
 
       CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(to_session_id, delivery_status, created_at);
       CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(reply_to_msg_id);
+
+      CREATE TABLE IF NOT EXISTS subscriptions (
+        sub_id TEXT PRIMARY KEY,
+        subscriber_session_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        events TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        UNIQUE (subscriber_session_id, session_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_session ON subscriptions(session_id);
     `);
+    // Additive columns for the communication contract. Harmless when the feature is off.
+    this.ensureColumn("sessions", "account", "TEXT");
+    this.ensureColumn("sessions", "human_attended", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("messages", "delivered_by", "TEXT");
+    this.ensureColumn("messages", "attempts", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("messages", "next_attempt_at", "TEXT");
+    this.ensureColumn("messages", "mode", "TEXT NOT NULL DEFAULT 'queue'");
+    this.ensureColumn("messages", "mode_used", "TEXT");
+    this.ensureColumn("messages", "notify", "TEXT");
+    this.ensureColumn("messages", "notified", "TEXT");
+  }
+
+  private ensureColumn(table: string, column: string, ddl: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (cols.some((c) => c.name === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
   }
 
   registerSession(input: RegisterSessionInput): SessionRecord {
@@ -277,12 +387,14 @@ export class SessionDb {
           session_id, parent_session_id, root_session_id, depth, cli_type,
           provider, model, provider_session_id, agent_id, name, run_id,
           cwd, worktree_path, archive_path, status, hub_pid, adapter_pid,
-          host, channel_type, channel_endpoint, created_at, updated_at, ended_at
+          host, channel_type, channel_endpoint, created_at, updated_at, ended_at,
+          account, human_attended
         ) VALUES (
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?,
+          ?, ?
         )
         ON CONFLICT(session_id) DO UPDATE SET
           parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
@@ -304,6 +416,8 @@ export class SessionDb {
           host = COALESCE(excluded.host, sessions.host),
           channel_type = COALESCE(excluded.channel_type, sessions.channel_type),
           channel_endpoint = COALESCE(excluded.channel_endpoint, sessions.channel_endpoint),
+          account = COALESCE(excluded.account, sessions.account),
+          human_attended = excluded.human_attended,
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -330,6 +444,8 @@ export class SessionDb {
         createdAt,
         now,
         existing?.ended_at ?? null,
+        input.account ?? existing?.account ?? null,
+        (input.human_attended ?? existing?.human_attended ?? false) ? 1 : 0,
       );
 
     return this.getSession(sessionId)!;
@@ -361,6 +477,8 @@ export class SessionDb {
     push("hub_pid", patch.hub_pid);
     push("adapter_pid", patch.adapter_pid);
     push("channel_type", patch.channel_type);
+    push("account", patch.account);
+    if (patch.human_attended !== undefined) push("human_attended", patch.human_attended ? 1 : 0);
     if (patch.channel_endpoint !== undefined) {
       push("channel_endpoint", patch.channel_endpoint ? JSON.stringify(patch.channel_endpoint) : null);
     }
@@ -498,6 +616,239 @@ export class SessionDb {
         now,
       );
     return this.getMessage(msgId)!;
+  }
+
+  /**
+   * Enqueue that survives a retry: a client-supplied `msg_id` that already exists returns the
+   * existing row instead of failing on the primary key. `created` says which happened. A reused
+   * id for a different message is a client bug and throws, so it is not silently swallowed.
+   */
+  enqueueIdempotent(input: EnqueueMessageInput): { message: SessionMessage; created: boolean } {
+    const msgId = input.msg_id ?? randomUUID();
+    const existing = this.getMessage(msgId);
+    if (existing) {
+      if (
+        existing.from_session_id !== input.from_session_id ||
+        existing.to_session_id !== input.to_session_id ||
+        existing.body !== input.body
+      ) {
+        throw new Error(`msg_id ${msgId} is already used by a different message`);
+      }
+      return { message: existing, created: false };
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO messages (
+          msg_id, from_session_id, to_session_id, kind, body, metadata,
+          reply_to_msg_id, delivery_status, created_at, mode, notify
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+      )
+      .run(
+        msgId,
+        input.from_session_id,
+        input.to_session_id,
+        input.kind,
+        input.body,
+        input.metadata ? JSON.stringify(input.metadata) : null,
+        input.reply_to_msg_id ?? null,
+        now,
+        input.mode === "steer" ? "steer" : "queue",
+        input.notify?.length ? JSON.stringify(input.notify) : null,
+      );
+    return { message: this.getMessage(msgId)!, created: true };
+  }
+
+  /** Messages still waiting for a channel, oldest first. rowid is arrival order; created_at can tie. */
+  queuedFor(sessionId: string): SessionMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE to_session_id = ? AND delivery_status = 'queued' ORDER BY rowid ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map(toMessage);
+  }
+
+  /** Every recipient that has something queued, so a restarted daemon knows whom to drain. */
+  recipientsWithQueued(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT to_session_id FROM messages WHERE delivery_status = 'queued'")
+      .all() as { to_session_id: string }[];
+    return rows.map((r) => r.to_session_id);
+  }
+
+  /** A failed or held attempt: counts it, says why, and sets when to try again (null = wait for an event). */
+  recordAttempt(msgId: string, detail: string, nextAttemptAt: string | null): void {
+    this.db
+      .prepare(
+        "UPDATE messages SET attempts = attempts + 1, delivery_detail = ?, next_attempt_at = ? WHERE msg_id = ? AND delivery_status = 'queued'",
+      )
+      .run(detail, nextAttemptAt, msgId);
+  }
+
+  /** Update why a message is waiting without counting an attempt. */
+  noteQueued(msgId: string, detail: string): void {
+    this.db
+      .prepare("UPDATE messages SET delivery_detail = ? WHERE msg_id = ? AND delivery_status = 'queued'")
+      .run(detail, msgId);
+  }
+
+  /**
+   * queued -> delivered, and only from queued: an acked or already delivered message is never
+   * rewritten, which is what keeps a late retry from un-acking it. False when it was not queued.
+   */
+  markDelivered(msgId: string, by: string, detail: string | null, modeUsed: DeliveryMode | null): boolean {
+    const r = this.db
+      .prepare(
+        `UPDATE messages SET delivery_status = 'delivered', delivered_by = ?, delivery_detail = ?,
+           mode_used = ?, delivered_at = ?, next_attempt_at = NULL
+         WHERE msg_id = ? AND delivery_status = 'queued'`,
+      )
+      .run(by, detail, modeUsed, new Date().toISOString(), msgId);
+    return Number(r.changes) > 0;
+  }
+
+  /** Records that a notice about `event` was sent. False when it already had been. */
+  markNotified(msgId: string, event: NotifyEvent): boolean {
+    const m = this.getMessage(msgId);
+    if (!m || m.notified.includes(event)) return false;
+    this.db
+      .prepare("UPDATE messages SET notified = ? WHERE msg_id = ?")
+      .run(JSON.stringify([...m.notified, event]), msgId);
+    return true;
+  }
+
+  upsertSubscription(input: {
+    subscriber_session_id: string;
+    session_id: string;
+    events: NotifyEvent[];
+    ttl_ms: number;
+  }): Subscription {
+    const now = Date.now();
+    const existing = this.db
+      .prepare("SELECT * FROM subscriptions WHERE subscriber_session_id = ? AND session_id = ?")
+      .get(input.subscriber_session_id, input.session_id) as Record<string, unknown> | undefined;
+    const expires = new Date(now + input.ttl_ms).toISOString();
+    if (existing) {
+      const merged = [...new Set([...toSubscription(existing).events, ...input.events])];
+      this.db
+        .prepare("UPDATE subscriptions SET events = ?, expires_at = ? WHERE sub_id = ?")
+        .run(JSON.stringify(merged), expires, String(existing.sub_id));
+      return toSubscription(
+        this.db.prepare("SELECT * FROM subscriptions WHERE sub_id = ?").get(String(existing.sub_id)) as Record<
+          string,
+          unknown
+        >,
+      );
+    }
+    const subId = randomUUID();
+    this.db
+      .prepare(
+        "INSERT INTO subscriptions (sub_id, subscriber_session_id, session_id, events, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(subId, input.subscriber_session_id, input.session_id, JSON.stringify(input.events), new Date(now).toISOString(), expires);
+    return toSubscription(
+      this.db.prepare("SELECT * FROM subscriptions WHERE sub_id = ?").get(subId) as Record<string, unknown>,
+    );
+  }
+
+  /** Subscriptions on `sessionId` that name `event` and have not expired. Expiry is checked here, so no timer is needed. */
+  activeSubscriptions(sessionId: string, event: NotifyEvent): Subscription[] {
+    const rows = this.db
+      .prepare("SELECT * FROM subscriptions WHERE session_id = ? AND expires_at > ? ORDER BY created_at ASC")
+      .all(sessionId, new Date().toISOString()) as Record<string, unknown>[];
+    return rows.map(toSubscription).filter((s) => s.events.includes(event));
+  }
+
+  listSubscriptions(filter: { subscriber_session_id?: string; session_id?: string } = {}): Subscription[] {
+    const where: string[] = ["expires_at > ?"];
+    const params: string[] = [new Date().toISOString()];
+    if (filter.subscriber_session_id) {
+      where.push("subscriber_session_id = ?");
+      params.push(filter.subscriber_session_id);
+    }
+    if (filter.session_id) {
+      where.push("session_id = ?");
+      params.push(filter.session_id);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM subscriptions WHERE ${where.join(" AND ")} ORDER BY created_at ASC`)
+      .all(...params) as Record<string, unknown>[];
+    return rows.map(toSubscription);
+  }
+
+  deleteSubscription(subId: string): boolean {
+    return Number(this.db.prepare("DELETE FROM subscriptions WHERE sub_id = ?").run(subId).changes) > 0;
+  }
+
+  findByProviderSessionId(providerSessionId: string, provider?: string | null): SessionRecord | null {
+    const rows = this.db
+      .prepare("SELECT * FROM sessions WHERE provider_session_id = ? ORDER BY updated_at DESC")
+      .all(providerSessionId) as Record<string, unknown>[];
+    const sessions = rows.map(toSession);
+    const want = provider?.toLowerCase();
+    return sessions.find((s) => !want || providerKey(s) === want) ?? null;
+  }
+
+  /** Sessions that still hold a name: everything not stopped, archived or crashed. */
+  private liveByName(name: string, exceptSessionId?: string): SessionRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM sessions WHERE lower(name) = lower(?) ORDER BY created_at ASC")
+      .all(name) as Record<string, unknown>[];
+    return rows.map(toSession).filter((s) => !ENDED.has(s.status) && s.session_id !== exceptSessionId);
+  }
+
+  /**
+   * The name a registering session gets (comms-contract.md 1.4): the one it asked for, or
+   * `name-2`, `name-3`... when a live session already holds it. Names compare case-insensitively.
+   */
+  uniqueName(requested: string, sessionId: string): string {
+    if (this.liveByName(requested, sessionId).length === 0) return requested;
+    for (let n = 2; n < 1000; n++) {
+      const candidate = `${requested}-${n}`;
+      if (this.liveByName(candidate, sessionId).length === 0) return candidate;
+    }
+    return `${requested}-${randomUUID().slice(0, 8)}`;
+  }
+
+  /**
+   * Resolve an address (comms-contract.md 1.4): `session:<id>`, a bare session id, `name`,
+   * or `name@provider[:account]`. A name held by several non-stopped sessions is ambiguous and
+   * returned as `candidates` rather than guessed at; with none live, a unique stopped holder wins.
+   */
+  resolveAddress(address: string): { session: SessionRecord | null; candidates: SessionRecord[]; reason?: string } {
+    const raw = address.trim();
+    if (raw.startsWith("session:")) {
+      const s = this.getSession(raw.slice("session:".length));
+      return { session: s, candidates: s ? [s] : [], reason: s ? undefined : "no such session id" };
+    }
+    const byId = this.getSession(raw);
+    if (byId) return { session: byId, candidates: [byId] };
+
+    const at = raw.indexOf("@");
+    const name = at === -1 ? raw : raw.slice(0, at);
+    const qualifier = at === -1 ? null : raw.slice(at + 1);
+    const [wantProvider, wantAccount] = qualifier ? qualifier.toLowerCase().split(":") : [null, null];
+
+    const rows = this.db
+      .prepare("SELECT * FROM sessions WHERE lower(name) = lower(?) ORDER BY updated_at DESC")
+      .all(name) as Record<string, unknown>[];
+    const all = rows.map(toSession).filter((s) => {
+      if (wantProvider && providerKey(s) !== wantProvider) return false;
+      if (wantAccount && (s.account ?? "main").toLowerCase() !== wantAccount) return false;
+      return true;
+    });
+    const live = all.filter((s) => !ENDED.has(s.status));
+    const pool = live.length ? live : all;
+    if (pool.length === 1) return { session: pool[0], candidates: pool };
+    if (pool.length === 0) return { session: null, candidates: [], reason: "no session with that name" };
+    return { session: null, candidates: pool, reason: "ambiguous: several sessions hold that name" };
+  }
+
+  /** Up to `limit` live session names, for an unknown-address error that says what exists. */
+  liveNames(limit = 10): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT name, status FROM sessions WHERE name IS NOT NULL ORDER BY updated_at DESC")
+      .all() as { name: string; status: string }[];
+    return rows.filter((r) => !ENDED.has(r.status)).map((r) => r.name).slice(0, limit);
   }
 
   getMessage(msgId: string): SessionMessage | null {
