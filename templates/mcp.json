@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "agent-hub": {
+      "type": "http",
+      "url": "https://hub.example.com/mcp",
+      "headers": {
+        "CF-Access-Client-Id": "${AGENT_HUB_CF_ID}",
+        "CF-Access-Client-Secret": "${AGENT_HUB_CF_SECRET}",
+        "Authorization": "Bearer ${AGENT_HUB_REMOTE_TOKEN}"
+      }
+    }
+  }
+}

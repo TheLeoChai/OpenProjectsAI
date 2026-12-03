@@ -1,0 +1,455 @@
+// WP5: start_cloud for every provider through one operation, with declared fallbacks. The CLIs are
+// replaced by a recording runner: nothing here creates a cloud session or spends anything. The real
+// commands are in docs/cloudflare-setup.md section 10 and were run by hand, as the PR body reports.
+import assert from "node:assert/strict";
+// A real remote.off on this machine must not change what these tests see.
+process.env.AGENT_HUB_REMOTE_OFF_FILE = new URL("./no-such-remote.off", import.meta.url).pathname;
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { SessionDaemon } from "../dist/session-daemon.js";
+import { SessionClient } from "../dist/session-client.js";
+import { createGateway } from "../dist/remote/gateway.js";
+import { buildLanePrompt, cloudChannels, cloudProviders, startCloudLane, withCloudPush } from "../dist/cloud/index.js";
+import { accountIdForDir, claudeAccountDirs, claudeEnvToScrub, claudeFolderTrust, claudeStateFile, claudeTrustCommand, classifyClaudeScreen, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
+import { CODEX_ENV_KEY, loadCloudSettings } from "../dist/cloud/config.js";
+import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-cloud.js";
+import { antigravityDeliverArgs, antigravityStartArgs, parseAntigravityOutput } from "../dist/cloud/antigravity-remote.js";
+import { cloudDoctor } from "../dist/cloud/doctor.js";
+import { renderScreen, runCli, runInPty, stripTerminal } from "../dist/cloud/exec.js";
+
+const DAEMON_TOKEN = "daemon-token-for-cloud-tests-123456";
+
+/** A runner that records every call and answers from `replies[command]`. */
+function recorder(replies = {}) {
+  const calls = [];
+  const run = async (command, args, opts = {}) => {
+    calls.push({ command, args, env: opts.env, cwd: opts.cwd, unsetEnv: opts.unsetEnv, stopOnMatch: opts.stopOnMatch, idleSec: opts.idleSec, send: opts.send });
+    const r = replies[path.basename(command).replace(/.(exe|cmd)$/i, "")];
+    const out = typeof r === "function" ? r(args) : r;
+    return { code: 0, stdout: "", stderr: "", timedOut: false, notFound: false, ...out };
+  };
+  return { run, calls };
+}
+
+test("Claude: summon runs `claude --cloud <envelope>` under a pseudo-terminal, scrubbed of Claude Code's session markers, on the chosen account", async () => {
+  // The text a terminal shows after a real run on 3 Dec 2026 (example), escapes already stripped.
+  const real = "Created cloud session: Agent-hub smoke test\nView: https://claude.ai/code/session_01ABC?from=cli&m=0\nResume with: claude --teleport session_01ABC\n";
+  const { run, calls } = recorder({ claude: { stdout: real } });
+  const providers = cloudProviders(run);
+  const main = await startCloudLane({ providers }, { provider: "claude", account: "main", task: "say hello", cwd: process.cwd(), project: "github.com/acme/p" });
+  assert.equal(main.ok, true);
+  assert.equal(main.cloud_session_id, "session_01ABC");
+  assert.equal(main.url, "https://claude.ai/code/session_01ABC");
+  assert.match(main.branch, /^agent-hub\/[0-9a-f]{8}-say-hello$/);
+  assert.equal(calls[0].command, "claude");
+  assert.equal(calls[0].args[0], "--cloud");
+  assert.match(calls[0].args[1], /^\[agent-hub\] lane=[0-9a-f]{8} provider=claude account=main/);
+  assert.equal(calls[0].args.length, 2, "no --output-format: the TUI form prints text, not JSON");
+  assert.equal(path.basename(calls[0].env.CLAUDE_CONFIG_DIR), ".claude", "main is explicit even if this process runs on the other account");
+  assert.ok(calls[0].stopOnMatch.includes("claude"), "the run ends as soon as the session URL appears");
+  assert.equal(calls[0].idleSec, 25, "and a program that is waiting for a person is given up on after 25 quiet seconds, not the full timeout");
+  assert.equal(calls[0].unsetEnv.includes("CLAUDE_CONFIG_DIR"), false, "the account directory is never scrubbed");
+  assert.equal(claudeEnvToScrub({ CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "x", CLAUDE_CONFIG_DIR: "d", ANTHROPIC_API_KEY: "k", PATH: "p" }).sort().join(), "ANTHROPIC_API_KEY,CLAUDECODE,CLAUDE_CODE_ENTRYPOINT");
+
+  if (providers.claude.accounts().includes("example")) {
+    await startCloudLane({ providers }, { provider: "claude", account: "example", task: "t", cwd: process.cwd(), environmentId: "ccpool_x" });
+    assert.equal(path.basename(calls[1].env.CLAUDE_CONFIG_DIR), ".claude-example");
+    assert.deepEqual(calls[1].args.slice(-2), ["--environment", "ccpool_x"]);
+  }
+  assert.equal(accountIdForDir("C:\\Users\\x\\.claude-example"), "example");
+  assert.equal(accountIdForDir("/home/x/.claude"), "main");
+  assert.ok("main" in claudeAccountDirs());
+});
+
+const noPty = async () => ({ code: null, stdout: "", stderr: "no pseudo-terminal helper", timedOut: false, notFound: true });
+
+test("Claude: a trust dialog on the screen is named with the exact command that fixes it, and the hub never answers it", async () => {
+  const dialog = "Accessing workspace:\nC:\\x\nQuick safety check: Is this a project you created or one you trust?\n❯ No, exit\nYes, I trust this folder\n";
+  const rec = recorder({ claude: { stdout: dialog, code: 123, idle: true } });
+  const r = await startCloudLane({ providers: cloudProviders(rec.run) }, { provider: "claude", task: "t", cwd: process.cwd() });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /does not trust/);
+  assert.match(r.error, /The hub never answers that dialog for you/);
+  assert.match(r.error, /Run this once, choose "Yes, I trust this folder"/);
+  assert.ok(r.error.includes(claudeTrustCommand("main", claudeAccountDirs().main, process.cwd())), "it carries the exact command");
+  assert.equal(rec.calls.length, 1, "no keystrokes were sent and nothing was retried");
+  assert.equal(rec.calls[0].send, undefined);
+});
+
+test("Claude: a folder the account's state file does not list as trusted fails at once, before anything is started", async () => {
+  const rec = recorder({ claude: { stdout: "should never run" } });
+  const untrusted = cloudProviders(rec.run, undefined, () => "untrusted");
+  const r = await startCloudLane({ providers: untrusted }, { provider: "claude", task: "t", cwd: process.cwd() });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /does not trust/);
+  assert.equal(rec.calls.length, 0, "no process was started");
+  const acct = claudeAccountDirs();
+  const other = Object.keys(acct).find((k) => k !== "main");
+  if (other) {
+    const cmd = claudeTrustCommand(other, acct[other], process.cwd());
+    assert.match(cmd, /CLAUDE_CONFIG_DIR/, "a non default account's command selects the account");
+  }
+  assert.doesNotMatch(claudeTrustCommand("main", claudeAccountDirs().main, process.cwd()), /CLAUDE_CONFIG_DIR/, "the default account's command is plain");
+});
+
+test("Claude: the trust check reads the account's state file, exact folder only, and never writes it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trust-"));
+  try {
+    const file = path.join(dir, ".claude.json");
+    const trustedDir = path.join(dir, "trusted");
+    fs.writeFileSync(file, JSON.stringify({ projects: { [trustedDir.replace(/\\/g, "/")]: { hasTrustDialogAccepted: true }, [path.join(dir, "declined").replace(/\\/g, "/")]: { hasTrustDialogAccepted: false } } }));
+    const before = fs.readFileSync(file, "utf8");
+    assert.equal(claudeFolderTrust(file, trustedDir), "trusted");
+    assert.equal(claudeFolderTrust(file, path.join(trustedDir, "sub")), "untrusted", "a trusted parent does not make a subfolder trusted");
+    assert.equal(claudeFolderTrust(file, path.join(dir, "declined")), "untrusted");
+    assert.equal(claudeFolderTrust(file, path.join(dir, "never-seen")), "untrusted");
+    assert.equal(claudeFolderTrust(path.join(dir, "missing.json"), trustedDir), "unknown", "an unreadable file is unknown, not untrusted");
+    fs.writeFileSync(path.join(dir, "bad.json"), "{ nope");
+    assert.equal(claudeFolderTrust(path.join(dir, "bad.json"), trustedDir), "unknown");
+    assert.equal(fs.readFileSync(file, "utf8"), before, "the state file was not modified");
+    assert.equal(claudeStateFile(path.join(os.homedir(), ".claude")), path.join(os.homedir(), ".claude.json"), "the default account's state is ~/.claude.json");
+    assert.equal(claudeStateFile(path.join(dir, ".claude-work")), path.join(dir, ".claude-work", ".claude.json"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Claude: every other screen it can stop at is named too, and an unknown one is quoted rather than reduced to its banner", () => {
+  const ctx = { account: "work", configDir: path.join(os.homedir(), ".claude-work"), cwd: process.cwd() };
+  const mcp = classifyClaudeScreen("New MCP server found in .mcp.json\n❯ 1. Use this and all future MCP servers in this project\n  2. Use this MCP server", ctx);
+  assert.equal(mcp.blocker, true);
+  assert.match(mcp.message, /MCP servers in .*\.mcp\.json/);
+  assert.match(mcp.message, /CLAUDE_CONFIG_DIR/);
+  const login = classifyClaudeScreen("Select login method:\n❯ 1. Claude account with subscription", ctx);
+  assert.equal(login.blocker, true);
+  assert.match(login.message, /not signed in/);
+  const banner = "Welcome to Claude Code v2.1.335\n" + Array.from({ length: 20 }, (_, i) => `line ${i}`).join("\n") + "\nWaiting for the thing that is the real reason";
+  const unknown = classifyClaudeScreen(banner, ctx);
+  assert.equal(unknown.blocker, false);
+  assert.match(unknown.message, /real reason/, "the end of the screen is quoted, not the banner at its top");
+  assert.doesNotMatch(unknown.message, /Welcome to Claude Code/);
+});
+
+test("a program that goes quiet while waiting for a person is stopped as idle within seconds, not at the timeout (Windows ConPTY)", { skip: process.platform !== "win32" && "Windows ConPTY only" }, async () => {
+  const code = "console.log('Choose a thing:'); console.log('> 1. yes'); setInterval(()=>{}, 1000)";
+  const t0 = Date.now();
+  const r = await runInPty(process.execPath, ["-e", code], { timeoutMs: 60_000, idleSec: 3 });
+  const took = Date.now() - t0;
+  assert.equal(r.idle, true);
+  assert.equal(r.timedOut, false);
+  assert.match(r.stdout, /Choose a thing:\n> 1\. yes/, "and what it was showing comes back, readable");
+  assert.ok(took < 30_000, `gave up in ${took} ms, long before the 60 s timeout`);
+});
+
+test("renderScreen turns cursor addressed painting into the words a person would read", () => {
+  assert.equal(renderScreen("\u001b[2J\u001b[Habc\r\ndef"), "abc\ndef", "a bare home, with no column, keeps the text");
+  assert.equal(renderScreen("\u001b[3;5HX"), "\n\n    X");
+  assert.equal(renderScreen("hello\u001b[5D\u001b[2Cj"), "hejlo");
+  assert.equal(renderScreen("old text\u001b[1G\u001b[2Knew"), "new");
+  assert.equal(renderScreen("\u001b[1;1HQ\u001b[1;2Hu\u001b[1;3Hi\u001b[1;4Hc\u001b[1;5Hk"), "Quick", "text drawn one character at a time reads as one word");
+  assert.equal(renderScreen("a\u001b]0;title\u0007b\u001b[31mc\u001b[0m"), "abc", "titles and colours are dropped");
+  assert.doesNotThrow(() => renderScreen("\u001b[99999999C\u001b[999999999;999999999Hx\u001b[K\u001b[?25l\u001b[:::m"), "hostile sequences cannot size an array");
+});
+
+test("Codex: a missing environment id is a configuration error that names the config key, before any lane is registered", async () => {
+  const rec = recorder({ codex: { stdout: "should never run" } });
+  const r = await startCloudLane({ providers: cloudProviders(rec.run), settings: {}, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
+  assert.equal(r.ok, false);
+  assert.ok(r.error.includes(CODEX_ENV_KEY), "the error names the key");
+  assert.equal(CODEX_ENV_KEY, "cloud.codex.environment_id");
+  assert.match(r.error, /AGENT_HUB_CODEX_CLOUD_ENV/);
+  assert.match(r.error, /--env/);
+  assert.match(r.error, /chatgpt\.com\/codex\/settings\/environments/);
+  assert.equal(rec.calls.length, 0);
+  assert.equal(r.session_id, undefined, "no lane row was registered for a configuration error");
+});
+
+test("Codex: the environment id comes from the config file or the variable, and --env wins over both", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloudcfg-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "config.json");
+  fs.writeFileSync(file, JSON.stringify({ cloud: { codex: { environment_id: "env_from_file" }, antigravity: { project: "proj_file" } } }));
+  assert.equal(loadCloudSettings(file, {}).codexEnvironmentId, "env_from_file");
+  assert.equal(loadCloudSettings(file, { AGENT_HUB_CODEX_CLOUD_ENV: "env_from_var" }).codexEnvironmentId, "env_from_var", "the variable beats the file");
+  assert.equal(loadCloudSettings(path.join(dir, "none.json"), {}).codexEnvironmentId, undefined);
+  assert.equal(loadCloudSettings(file, {}).antigravityProject, "proj_file");
+
+  const rec = recorder({ codex: { stdout: "Submitted https://chatgpt.com/codex/tasks/task_e_1" } });
+  const settings = loadCloudSettings(file, {});
+  const fromFile = await startCloudLane({ providers: cloudProviders(rec.run), settings, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
+  assert.equal(fromFile.ok, true);
+  assert.equal(rec.calls[0].args[3], "env_from_file");
+  const explicit = await startCloudLane({ providers: cloudProviders(rec.run), settings, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p", environmentId: "env_flag" });
+  assert.equal(explicit.ok, true);
+  assert.equal(rec.calls[1].args[3], "env_flag");
+});
+
+test("Antigravity: the command line never combines --remote-agent with --print or --output-format", async () => {
+  for (const args of [antigravityStartArgs("do it"), antigravityStartArgs("do it", "my-project"), antigravityDeliverArgs("c-1", "hi")]) {
+    assert.ok(args.includes("--remote-agent"));
+    assert.equal(args.includes("-p") || args.includes("--print") || args.includes("--prompt"), false, "agy rejects --print with --remote-agent");
+    assert.equal(args.includes("--output-format"), false, "--output-format belongs to print mode");
+    assert.ok(args.includes("-i"), "the interactive prompt flag carries the prompt");
+  }
+  assert.deepEqual(antigravityStartArgs("do it", "my-project"), ["--remote-agent", "--project", "my-project", "-i", "do it"]);
+  assert.deepEqual(antigravityDeliverArgs("c-1", "hi"), ["--remote-agent", "--conversation=c-1", "-i", "hi"]);
+});
+
+test("Claude: the interactive-terminal refusal is reported with the way out when no pseudo-terminal helper exists, and a dry run prints the envelope without running anything", async () => {
+  const refused = recorder({ claude: { code: 1, stderr: "Error: --cloud requires an interactive terminal. Non-interactive runs (piped stdout) run locally and would silently ignore --cloud." } });
+  const r = await startCloudLane({ providers: cloudProviders(refused.run, noPty) }, { provider: "claude", task: "t", cwd: process.cwd() });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /requires an interactive terminal/);
+  assert.match(r.error, /dry-run/);
+  assert.equal(cloudProviders(refused.run).claude.start_cloud.verified, "confirmed", "confirmed through the pseudo-terminal path");
+
+  const idle = recorder();
+  const dry = await startCloudLane({ providers: cloudProviders(idle.run) }, { provider: "claude", task: "t", cwd: process.cwd(), dryRun: true });
+  assert.equal(dry.ok, true);
+  assert.match(dry.prompt, /^\[agent-hub\] lane=/);
+  assert.equal(idle.calls.length, 0);
+});
+
+test("a failed launch whose provider output echoes the prompt never shows the lane key", async () => {
+  const echo = recorder({ claude: (args) => ({ code: 1, stderr: "could not start with prompt: " + args[1] }) });
+  const r = await startCloudLane({ providers: cloudProviders(echo.run), killed: () => false }, { provider: "claude", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
+  assert.equal(r.ok, false);
+  const key = /lane "[0-9a-f]{8}\.([0-9a-f]{32})"/.exec(echo.calls[0].args[1])[1];
+  assert.equal(r.error.includes(key), false, "the key is not in the error");
+  assert.match(r.error, /\[redacted\]/);
+});
+
+test("Claude: an unknown account is refused before any command runs", async () => {
+  const { run, calls } = recorder();
+  const r = await startCloudLane({ providers: cloudProviders(run) }, { provider: "claude", account: "nope", task: "t", cwd: process.cwd() });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /unknown claude account/);
+  assert.equal(calls.length, 0);
+});
+
+test("Codex: summon needs an environment id and runs `codex cloud exec --env <id> [--branch b] -- <envelope>`", async () => {
+  const { run, calls } = recorder({ codex: { stdout: "Submitted https://chatgpt.com/codex/tasks/task_e_0123abcd\n" } });
+  const providers = cloudProviders(run);
+  const noEnv = await startCloudLane({ providers, settings: {} }, { provider: "codex", task: "t", cwd: process.cwd() });
+  assert.equal(noEnv.ok, false);
+  assert.match(noEnv.error, /environment id/);
+  assert.equal(calls.length, 0, "nothing is submitted without an environment");
+
+  const r = await startCloudLane({ providers }, { provider: "codex", task: "t", cwd: process.cwd(), environmentId: "env_123", branch: "main" });
+  assert.equal(r.ok, true);
+  assert.equal(r.cloud_session_id, "task_e_0123abcd");
+  assert.equal(r.verified, "unverified", "declared unverified until a real task has run");
+  assert.deepEqual(calls[0].args.slice(0, 6), ["cloud", "exec", "--env", "env_123", "--branch", "main"]);
+  assert.equal(calls[0].args[6], "--", "the prompt cannot be read as an option");
+  assert.match(calls[0].args[7], /^\[agent-hub\] lane=/);
+  assert.match(calls[0].args[7], /agent-hub:[0-9a-f]{8}\]/, "the PR-title marker the relay maps by is in the envelope");
+});
+
+test("Codex: pushing a message into a running task is declared unsupported with start_cloud as the fallback", () => {
+  const p = cloudProviders(recorder().run).codex;
+  assert.equal(p.cloud_deliver.supported, false);
+  assert.equal(p.cloud_deliver.fallback, "start_cloud");
+  assert.match(p.cloud_deliver.reason, /new task/);
+  const ch = cloudChannels(cloudProviders(recorder().run)).find((c) => c.key === "codex");
+  assert.equal(ch.ops.cloud_push.supported, false);
+  assert.ok(ch.ops.cloud_push.reason);
+});
+
+test("Antigravity: summon runs `agy --remote-agent -i <envelope>` under a pseudo terminal; a missing, signed-out or silent agy is reported, not thrown or guessed at", async () => {
+  const { run, calls } = recorder({ agy: { stdout: "Remote agent started. Conversation 3f2b8c1e-1111-4222-8333-444455556666" } });
+  const r = await startCloudLane({ providers: cloudProviders(run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
+  assert.equal(r.ok, true);
+  assert.equal(r.cloud_session_id, "3f2b8c1e-1111-4222-8333-444455556666");
+  assert.equal(path.basename(calls[0].command).replace(/\.(exe|cmd)$/i, ""), "agy");
+  assert.deepEqual(calls[0].args.slice(0, 2), ["--remote-agent", "-i"]);
+  assert.match(calls[0].args[2], /^\[agent-hub\] lane=/);
+  assert.equal(calls[0].idleSec, 30, "a signed-out or waiting agy is given up on quickly");
+  assert.equal(r.verified, "unverified", "the live run is blocked on sign in, so this stays unverified");
+
+  const withProject = recorder({ agy: { stdout: "conversation 3f2b8c1e-1111-4222-8333-444455556666" } });
+  const p2 = await startCloudLane({ providers: cloudProviders(withProject.run) }, { provider: "antigravity", task: "t", cwd: process.cwd(), environmentId: "my-remote-project" });
+  assert.equal(p2.ok, true);
+  assert.deepEqual(withProject.calls[0].args.slice(0, 3), ["--remote-agent", "--project", "my-remote-project"]);
+  const push = cloudChannels(cloudProviders(withProject.run)).find((c) => c.key === "antigravity");
+  await push.ops.cloud_push.run({ session: { session_id: "x", provider_session_id: "c-1", account: "main" }, envelope: "[agent-hub] hi", message: {}, mode: "queue" });
+  assert.deepEqual(withProject.calls[1].args.slice(0, 3), ["--remote-agent", "--conversation=c-1", "-i"]);
+
+  const signedOut = recorder({ agy: { code: 123, idle: true, stdout: "Authentication required. Please sign in to continue." } });
+  const so = await startCloudLane({ providers: cloudProviders(signedOut.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
+  assert.equal(so.ok, false);
+  assert.match(so.error, /not signed in/);
+
+  const silent = recorder({ agy: { code: 123, idle: true, stdout: "agy\nsome unexpected screen\nthat names no conversation" } });
+  const sl = await startCloudLane({ providers: cloudProviders(silent.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
+  assert.equal(sl.ok, false, "no conversation id on the screen is a failure, not a guess");
+  assert.match(sl.error, /unexpected screen/);
+
+  const gone = recorder({ agy: { code: null, notFound: true, stderr: "agy was not found on PATH" } });
+  const miss = await startCloudLane({ providers: cloudProviders(gone.run) }, { provider: "antigravity", task: "t", cwd: process.cwd() });
+  assert.equal(miss.ok, false);
+  assert.match(miss.error, /not found/);
+});
+
+test("a provider with no cloud (gemini) declares unsupported with no fallback instead of failing obscurely", async () => {
+  const r = await startCloudLane({ providers: cloudProviders(recorder().run) }, { provider: "gemini", task: "t", cwd: process.cwd() });
+  assert.equal(r.ok, false);
+  assert.equal(r.unsupported.fallback, "none");
+  assert.match(r.unsupported.reason, /no cloud sessions/);
+});
+
+test("the lane prompt always opens with [agent-hub], names the lane id, and tells MCP lanes to stop if the hub is unreachable", () => {
+  const base = { agentId: "a1b2c3d4", laneRef: "a1b2c3d4.0123456789abcdef", provider: "claude", account: "example", branch: "agent-hub/a1b2c3d4-x", task: "do it" };
+  const mcp = buildLanePrompt({ ...base, callback: "mcp" });
+  assert.match(mcp, /^\[agent-hub\] lane=a1b2c3d4 provider=claude account=example/);
+  assert.match(mcp, /session_whoami with lane "a1b2c3d4.0123456789abcdef"\. If it fails, stop/);
+  assert.match(mcp, /parent_message\(lane: "a1b2c3d4.0123456789abcdef"/);
+  assert.match(mcp, /\[agent-hub:a1b2c3d4\]/);
+  assert.match(mcp, /Task:\ndo it$/);
+  const relay = buildLanePrompt({ ...base, callback: "relay" });
+  assert.equal(relay.includes("session_whoami"), false, "a relay lane is not told to call MCP tools it may not have");
+  assert.match(relay, /\[agent-hub:a1b2c3d4\]/);
+  const none = buildLanePrompt({ ...base, callback: "none" });
+  assert.equal(none.includes("agent-hub:a1b2c3d4]"), false);
+});
+
+test("output parsers keep working on the shapes the CLIs are documented or seen to print, and say null otherwise", () => {
+  assert.deepEqual(parseClaudeCloudOutput('progress...\n{"ok":true,"session_id":"s1","url":"https://claude.ai/code/s1"}'), { cloudSessionId: "s1", url: "https://claude.ai/code/s1" });
+  assert.deepEqual(parseClaudeCloudOutput("Created https://claude.ai/code/session_01XYZ"), { cloudSessionId: "session_01XYZ", url: "https://claude.ai/code/session_01XYZ" });
+  assert.deepEqual(parseClaudeCloudOutput("nothing useful"), { cloudSessionId: null, url: null });
+  assert.equal(parseClaudeCloudOutput("call session_whoami with lane x").cloudSessionId, null, "a bare session_ word, such as an echoed tool name, is not a session id");
+  assert.equal(parseClaudeCloudOutput("Resume with: claude --teleport session_01ABC").cloudSessionId, "session_01ABC");
+  assert.equal(parseCodexCloudOutput("task_abc123 queued").cloudSessionId, "task_abc123");
+  assert.equal(parseCodexCloudOutput("ok").cloudSessionId, null);
+  assert.equal(parseAntigravityOutput("none").cloudSessionId, null);
+});
+
+test("a launch that fails marks the lane crashed; a launch that works leaves a cloud lane the parent can be reached from", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-cloud-"));
+  const daemon = new SessionDaemon({ port: 0, dbPath: path.join(dir, "s.db"), token: DAEMON_TOKEN, stateDir: dir });
+  await daemon.start();
+  const client = new SessionClient(daemon.address, DAEMON_TOKEN);
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  await client.registerSession({ session_id: "parent-1", cli_type: "claude", provider: "claude", name: "example" });
+
+  const good = recorder({ claude: { stdout: '{"session_id":"session_01OK","url":"https://claude.ai/code/session_01OK"}' } });
+  const ok = await startCloudLane({ client, providers: cloudProviders(good.run) }, { provider: "claude", task: "t", cwd: dir, project: "github.com/acme/proja", parentSessionId: "parent-1", remoteCaller: "claude-cloud" });
+  assert.equal(ok.ok, true);
+  const row = await client.getSession(ok.session_id);
+  assert.equal(row.status, "cloud");
+  assert.equal(row.parent_session_id, "parent-1");
+  assert.equal(row.provider_session_id, "session_01OK");
+  assert.equal(row.agent_id, ok.agent_id);
+  assert.equal(row.channel_endpoint.project, "github.com/acme/proja");
+  assert.equal(row.channel_endpoint.cloud, true);
+  assert.equal(row.channel_endpoint.remote_caller, "claude-cloud", "the caller id is recorded, never a token");
+  assert.equal(JSON.stringify(row).includes("ahr_"), false);
+
+  const bad = recorder({ claude: { code: 1, stderr: "not signed in" } });
+  const failed = await startCloudLane({ client, providers: cloudProviders(bad.run) }, { provider: "claude", task: "t", cwd: dir, parentSessionId: "parent-1" });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /not signed in/);
+  assert.equal((await client.getSession(failed.session_id)).status, "crashed");
+});
+
+test("cloud_push for Claude sends `claude -p <envelope> --cloud <id>` on the lane's account; a lane without an id is reported", async () => {
+  const { run, calls } = recorder({ claude: { stdout: "{}" } });
+  const claude = cloudChannels(cloudProviders(run)).find((c) => c.key === "claude");
+  assert.equal(claude.ops.cloud_push.supported, true);
+  const session = { session_id: "cloud-1", provider_session_id: "session_01OK", account: "main" };
+  const out = await claude.ops.cloud_push.run({ session, envelope: "[agent-hub] message from example", message: {}, mode: "queue" });
+  assert.equal(out.ok, true);
+  assert.deepEqual(calls[0].args.slice(0, 4), ["-p", "[agent-hub] message from example", "--cloud", "session_01OK"]);
+  const none = await claude.ops.cloud_push.run({ session: { ...session, provider_session_id: null }, envelope: "x", message: {}, mode: "queue" });
+  assert.equal(none.ok, false);
+});
+
+test("withCloudPush joins the cloud rung to a provider module already loaded for the same key, and keeps what that module declares", () => {
+  const cloud = cloudChannels(cloudProviders(recorder().run));
+  const claudeWake = { supported: true, mechanism: "socket", run: async () => ({ ok: true }) };
+  const ownPush = { supported: false, fallback: "none", reason: "mine" };
+  const merged = withCloudPush([{ key: "claude", ops: { wake: claudeWake } }, { key: "codex", ops: { cloud_push: ownPush } }], cloud);
+  const claude = merged.find((p) => p.key === "claude");
+  assert.equal(claude.ops.wake, claudeWake, "the loaded module's ops survive");
+  assert.equal(claude.ops.cloud_push.supported, true, "and the cloud rung is added");
+  assert.equal(merged.find((p) => p.key === "codex").ops.cloud_push, ownPush, "a cloud_push the module declares wins");
+  assert.ok(merged.find((p) => p.key === "antigravity"), "providers with no loaded module are added whole");
+  assert.equal(merged.filter((p) => p.key === "claude").length, 1, "one registry entry per provider");
+});
+
+test("POST /v1/cloud/start summons through the daemon, needs the daemon token, and is refused when it is not given", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-cloud-http-"));
+  const configPath = path.join(dir, "config.json");
+  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true } }));
+  const good = recorder({ claude: { stdout: '{"session_id":"session_01HTTP","url":"https://claude.ai/code/session_01HTTP"}' } });
+  const daemon = new SessionDaemon({
+    port: 0,
+    dbPath: path.join(dir, "s.db"),
+    token: DAEMON_TOKEN,
+    stateDir: dir,
+    extension: createGateway({ configPath, auditFile: null, killSwitchFile: path.join(dir, "off"), env: {}, providers: cloudProviders(good.run) }),
+  });
+  await daemon.start();
+  t.after(async () => {
+    await daemon.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const call = (headers, body) => fetch(`${daemon.address}/v1/cloud/start`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+  assert.equal((await call({}, { provider: "claude", task: "t", cwd: dir })).status, 401);
+  assert.equal((await call({ authorization: "Bearer wrong" }, { provider: "claude", task: "t", cwd: dir })).status, 401);
+  assert.equal((await call({ authorization: `Bearer ${DAEMON_TOKEN}` }, { provider: "claude" })).status, 400);
+  assert.equal((await call({ authorization: `Bearer ${DAEMON_TOKEN}` }, { provider: "claude", task: "t", cwd: "relative/path" })).status, 400);
+  const res = await call({ authorization: `Bearer ${DAEMON_TOKEN}` }, { provider: "claude", task: "say hi", cwd: dir, project: "github.com/acme/proja" });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.cloud_session_id, "session_01HTTP");
+  assert.equal(good.calls.length, 1, "only the authorised, valid request reached the CLI");
+});
+
+test("runCli passes arguments as argv, never through a shell, and reports a missing program", async () => {
+  const nasty = ['a & b', '"; echo pwned; "', "$(whoami)", "%PATH%", "line1\nline2", "-rf"];
+  const r = await runCli(process.execPath, ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--", ...nasty], { timeoutMs: 20_000 });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), nasty);
+  const gone = await runCli("definitely-not-a-real-binary-xyz", []);
+  assert.equal(gone.notFound, true);
+  assert.equal(gone.code, null);
+});
+
+test("codexCloudStatus is one bounded call", async () => {
+  const { run, calls } = recorder({ codex: { stdout: "task_1: completed" } });
+  const s = await codexCloudStatus("task_1", run);
+  assert.equal(s.ok, true);
+  assert.deepEqual(calls[0].args, ["cloud", "status", "task_1"]);
+});
+
+test("doctor reports the switch, callers, relay secret and what it cannot check from here", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-doctor-"));
+  const configPath = path.join(dir, "config.json");
+  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true }, remote_callers: [] }));
+  const lines = await cloudDoctor({ AGENT_HUB_CONFIG: configPath, AGENT_HUB_REMOTE_OFF_FILE: path.join(dir, "off"), PATH: process.env.PATH });
+  fs.rmSync(dir, { recursive: true, force: true });
+  const by = (name) => lines.find((l) => l.name === name);
+  assert.equal(by("remote callers").status, "FAIL", "on, with no valid caller: the lane could never authenticate");
+  assert.equal(by("github relay secret").status, "WARN");
+  assert.equal(by("tunnel").status, "UNVERIFIED");
+  assert.equal(by("cloud environment secrets").status, "UNVERIFIED");
+  assert.equal(by("kill switch").status, "ok");
+});
+
+test("runInPty gives a program a real terminal even though this test's own stdout is a pipe (Windows ConPTY; skipped elsewhere)", { skip: process.platform !== "win32" && "the script(1) path is UNVERIFIED and not run here" }, async () => {
+  const probe = "console.log('tty=' + process.stdout.isTTY + ' in=' + process.stdin.isTTY); console.log('DONE-MARKER')";
+  const r = await runInPty(process.execPath, ["-e", probe], { timeoutMs: 40_000, stopOnMatch: "DONE-MARKER" });
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, /tty=true in=true/);
+  const plain = await runCli(process.execPath, ["-e", probe]);
+  assert.match(plain.stdout, /tty=undefined/, "the same program piped sees no terminal: the pseudo-terminal is what makes the difference");
+  const gone = await runInPty("definitely-not-a-real-binary-xyz", [], { timeoutMs: 20_000 });
+  assert.equal(gone.notFound, true);
+  assert.equal(stripTerminal("\x1b[31mred\x1b[0m\x1b[3Cgap\r"), "red gap\n");
+});

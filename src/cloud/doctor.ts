@@ -1,0 +1,84 @@
+import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActive, loadRemoteConfig } from "../remote/callers.js";
+import { agyCommand } from "./antigravity-remote.js";
+import { CODEX_ENV_KEY, CODEX_ENV_VAR, loadCloudSettings } from "./config.js";
+import { resolveOnPath } from "./exec.js";
+
+export interface DoctorLine {
+  status: "ok" | "WARN" | "FAIL" | "UNVERIFIED" | "info";
+  name: string;
+  detail: string;
+}
+
+const DAY = 86_400_000;
+
+/**
+ * What a person must have set up for cloud lanes, checked from this machine. What lives only on a
+ * provider's side (the Access service token's validity, a cloud environment's secrets) cannot be
+ * read from here, so those lines say UNVERIFIED and name the command that settles each.
+ */
+export async function cloudDoctor(env: NodeJS.ProcessEnv = process.env): Promise<DoctorLine[]> {
+  const out: DoctorLine[] = [];
+  let cfg;
+  try {
+    cfg = loadRemoteConfig(defaultConfigPath(env), env);
+  } catch (e) {
+    return [{ status: "FAIL", name: "config", detail: e instanceof Error ? e.message : String(e) }];
+  }
+  out.push({ status: "info", name: "remote access", detail: cfg.enabled ? "ON (remoteMcp.enabled or AGENT_HUB_REMOTE=1)" : "off (the default): the daemon serves no remote route" });
+  const killFile = defaultKillSwitchPath(env);
+  const killed = killSwitchActive(killFile);
+  out.push({ status: killed ? "WARN" : "ok", name: "kill switch", detail: killed ? `${killFile} exists: every remote request is refused` : "no remote.off file" });
+
+  const live = cfg.callers.filter((c) => !c.expires_at || Date.parse(c.expires_at) > Date.now());
+  if (cfg.enabled && live.length === 0) out.push({ status: "FAIL", name: "remote callers", detail: "none valid: node scripts/remote-caller.mjs add <id> --tools ... --projects ..." });
+  else out.push({ status: "info", name: "remote callers", detail: `${live.length} valid of ${cfg.callers.length}` });
+  for (const c of live) {
+    if (c.expires_at && Date.parse(c.expires_at) - Date.now() < 14 * DAY) {
+      out.push({ status: "WARN", name: `token ${c.id}`, detail: `expires ${c.expires_at}: rotate it and the cloud environment's AGENT_HUB_REMOTE_TOKEN` });
+    }
+  }
+
+  out.push(
+    githubSecret(cfg, env)
+      ? { status: "ok", name: "github relay secret", detail: "configured" }
+      : { status: "WARN", name: "github relay secret", detail: "not set: the webhook path answers 503 (set AGENT_HUB_GITHUB_WEBHOOK_SECRET)" },
+  );
+
+  for (const [bin, why] of [["claude", "Claude cloud"], ["codex", "Codex cloud"], ["agy", "Antigravity Remote Agents"], ["cloudflared", "the tunnel"]] as const) {
+    const found = resolveOnPath(bin === "agy" ? agyCommand() : bin);
+    out.push({ status: found ? "ok" : "WARN", name: bin, detail: found ? (bin === "agy" ? `found at ${found}` : "on PATH") : `not found (needed for ${why})` });
+  }
+
+  out.push(
+    loadCloudSettings(defaultConfigPath(env), env).codexEnvironmentId
+      ? { status: "ok", name: "codex environment", detail: `${CODEX_ENV_KEY} is set` }
+      : { status: "WARN", name: "codex environment", detail: `not set: Codex lanes cannot start. Set "${CODEX_ENV_KEY}" in the config file or ${CODEX_ENV_VAR}` },
+  );
+
+  const publicUrl = env.AGENT_HUB_PUBLIC_URL?.replace(/\/$/, "");
+  if (!publicUrl) {
+    out.push({ status: "UNVERIFIED", name: "tunnel", detail: "set AGENT_HUB_PUBLIC_URL=https://hub.<domain> to probe it; or `cloudflared tunnel info agent-hub`" });
+  } else {
+    const probe = async (headers: Record<string, string>) => {
+      try {
+        return (await fetch(`${publicUrl}/v1/health`, { headers, signal: AbortSignal.timeout(8000) })).status;
+      } catch {
+        return null;
+      }
+    };
+    const bare = await probe({});
+    out.push(
+      bare === 403 ? { status: "ok", name: "access (no token)", detail: "403 without the service token: Access is in front" }
+      : bare === null ? { status: "WARN", name: "access (no token)", detail: `${publicUrl} did not answer` }
+      : { status: "FAIL", name: "access (no token)", detail: `HTTP ${bare} without the service token: the hostname is reachable without Cloudflare Access` },
+    );
+    if (env.AGENT_HUB_CF_ID && env.AGENT_HUB_CF_SECRET) {
+      const withToken = await probe({ "CF-Access-Client-Id": env.AGENT_HUB_CF_ID, "CF-Access-Client-Secret": env.AGENT_HUB_CF_SECRET });
+      out.push(withToken === 200 ? { status: "ok", name: "access (service token)", detail: "200 with the token: tunnel, Access and daemon agree" } : { status: "FAIL", name: "access (service token)", detail: `HTTP ${withToken ?? "no answer"} with the token` });
+    } else {
+      out.push({ status: "UNVERIFIED", name: "access (service token)", detail: "set AGENT_HUB_CF_ID and AGENT_HUB_CF_SECRET in this shell to check that the token works" });
+    }
+  }
+  out.push({ status: "UNVERIFIED", name: "cloud environment secrets", detail: "not readable from here: open claude.ai/code environment settings and check AGENT_HUB_CF_ID, AGENT_HUB_CF_SECRET, AGENT_HUB_REMOTE_TOKEN and the allowed domain" });
+  return out;
+}

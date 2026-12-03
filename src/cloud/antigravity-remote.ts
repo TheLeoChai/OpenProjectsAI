@@ -1,0 +1,109 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { resolveAntigravityCommand } from "../config.js";
+import { brief, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
+import type { CloudProvider, CloudStarted } from "./types.js";
+
+/**
+ * Antigravity Remote Agents (comms-contract.md 2.3, 4.2). From `agy --help` on agy 1.5.22 (read on this machine):
+ * `--remote-agent` "Run this session's conversations using remote agents; --project then names a remote project by ID
+ * or name, otherwise they open in this machine's default remote project"; `--print`/`-p` "Run a single prompt
+ * non-interactively and print the response"; `-i`/`--prompt-interactive` "Run an initial prompt interactively and
+ * continue the session"; `--output-format` applies to print mode; `--conversation <id>` (`--resume`, `-r` aliases).
+ *
+ * FINDING (audit round 1, run for real): `agy --remote-agent -p ...` fails with "--remote-agent does not support
+ * --print yet". So a remote agent is started the interactive way: `agy --remote-agent [--project <p>] -i "<prompt>"`,
+ * which needs a terminal, so it runs under a pseudo terminal like Claude's `--cloud` does, and has no JSON output.
+ *
+ * LIVE RUN BLOCKED: `agy` is installed but not signed in on this machine (`agy usage`: "Please sign in"), so what the
+ * interactive remote run prints, how a conversation id shows on the screen, and whether closing the local terminal
+ * leaves the remote agent running are UNVERIFIED. The command line is tested as built; the parser looks for a
+ * conversation UUID on the screen, and a screen that names none is reported with its last lines rather than guessed at.
+ * Reports come back through the GitHub relay unless a Remote Agent turns out to honour MCP headers.
+ */
+
+/** `agy` on PATH, else where the installer puts it on Windows (`%LOCALAPPDATA%\agy\bin`), which a fresh shell may not list yet. */
+export function agyCommand(): string {
+  const onPath = resolveAntigravityCommand();
+  if (path.isAbsolute(onPath) && fs.existsSync(onPath)) return onPath;
+  const local = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
+  const installed = path.join(local, "agy", "bin", process.platform === "win32" ? "agy.exe" : "agy");
+  return fs.existsSync(installed) ? installed : onPath;
+}
+
+const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+
+export function parseAntigravityOutput(screen: string): { cloudSessionId: string | null; url: string | null } {
+  const id = UUID.exec(screen)?.[0] ?? null;
+  const url = /https:\/\/[^\s"']*(?:antigravity|remote-agent)[^\s"']*/i.exec(screen)?.[0] ?? null;
+  return { cloudSessionId: id, url };
+}
+
+/** The arguments of a remote agent start: the interactive prompt flag, never `--print` (agy rejects it with `--remote-agent`). */
+export function antigravityStartArgs(prompt: string, project?: string): string[] {
+  return ["--remote-agent", ...(project ? ["--project", project] : []), "-i", prompt];
+}
+
+/** The arguments of a message into an existing remote conversation. */
+export function antigravityDeliverArgs(conversationId: string, message: string): string[] {
+  return ["--remote-agent", `--conversation=${conversationId}`, "-i", message];
+}
+
+const NOT_SIGNED_IN = /sign in|signed in|log ?in|authenticat/i;
+
+export function antigravityRemote(run: CliRunner = runCli, command: string | (() => string) = agyCommand, pty: CliRunner = runInPty): CloudProvider {
+  const cmd = () => (typeof command === "function" ? command() : command);
+  // A test that substitutes only `run` gets its recorder used for the terminal run too.
+  const term = run === runCli ? pty : run;
+  return {
+    key: "antigravity",
+    accounts: () => ["main"],
+    start_cloud: {
+      supported: true,
+      mechanism: "agy --remote-agent [--project <p>] -i <prompt> under a pseudo terminal (agy rejects --print with --remote-agent)",
+      verified: "unverified",
+      run: async (spec) => {
+        // `environmentId` carries the remote project id or name here (agy has no environment concept).
+        const r = await term(cmd(), antigravityStartArgs(spec.prompt, spec.environmentId), {
+          cwd: spec.cwd,
+          timeoutMs: 180_000,
+          idleSec: 30,
+          stopOnMatch: UUID.source,
+        });
+        const screen = r.stdout + r.stderr;
+        const signedOut = NOT_SIGNED_IN.test(screen) && !UUID.test(screen);
+        const out: CloudStarted = {
+          ok: false,
+          cloudSessionId: null,
+          url: null,
+          detail: signedOut
+            ? "agy is not signed in: run agy once without arguments and sign in, then summon again"
+            : r.notFound
+              ? brief(r)
+              : `agy stopped without naming a remote conversation. Its screen ended with: ${screenTail(screen)}`,
+          unavailable: r.notFound || signedOut,
+        };
+        if (r.notFound) return out;
+        const parsed = parseAntigravityOutput(screen);
+        // A conversation id on the screen is the only sign a remote agent was started; without one this reports a failure.
+        return parsed.cloudSessionId ? { ...out, ...parsed, ok: true, detail: "started under a pseudo terminal" } : out;
+      },
+    },
+    cloud_deliver: {
+      supported: true,
+      mechanism: "agy --remote-agent --conversation=<id> -i <message> under a pseudo terminal (UNVERIFIED)",
+      verified: "unverified",
+      run: async (spec) => {
+        const r = await term(cmd(), antigravityDeliverArgs(spec.cloudSessionId, spec.message), { timeoutMs: 120_000, idleSec: 30 });
+        const screen = r.stdout + r.stderr;
+        if (r.notFound) return { ok: false, detail: brief(r) };
+        if (NOT_SIGNED_IN.test(screen)) return { ok: false, detail: "agy is not signed in: run agy once without arguments and sign in" };
+        // Whether this reached the remote conversation cannot be told from the screen alone, so it is reported as sent, not delivered.
+        return { ok: r.code === 0 || r.idle === true, detail: "sent to the remote conversation (UNVERIFIED: no delivery confirmation exists)" };
+      },
+    },
+    callback: "webhook_relay",
+    needs: ["agy installed and signed in (launch agy once and sign in)", "a Remote Agents test session to learn whether MCP headers and egress are honoured"],
+  };
+}
