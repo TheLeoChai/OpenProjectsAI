@@ -127,14 +127,36 @@ interface Ctx {
   ops: DeliveryOps;
 }
 
+/**
+ * How the recipient can answer, naming only a tool it actually has. A dispatched worker usually has the
+ * uplink alone, whose `parent_message` goes to its parent, not to whoever wrote: telling it to reply with
+ * `agent_send` names a tool it lacks, and `parent_message` for a peer's question sends the answer to the
+ * wrong session. The tools come from what the hub that started the session recorded
+ * (`channel_endpoint.tools`); without a record the relation decides.
+ */
+function replyHint(name: string, sender: SessionRecord | null, recipient: SessionRecord | null): string {
+  const tools = recipient?.channel_endpoint?.tools;
+  const fromParent = !!sender && recipient?.parent_session_id === sender.session_id;
+  if (Array.isArray(tools)) {
+    const has = (t: string) => tools.includes(t);
+    if (has("peer_send")) return `Reply with peer_send(to: "${name}", ...).`;
+    if (has("agent_send")) return `Reply with agent_send(to: "${name}", ...).`;
+    if (has("parent_message")) {
+      return fromParent
+        ? "Reply with parent_message(...): your parent is the sender."
+        : `You have no tool that reaches ${name} directly (parent_message goes to your parent). If your answer is for ${name}, send it with parent_message and say it is for ${name}.`;
+    }
+    return "You have no agent-hub messaging tool in this session; put your answer in your own reply.";
+  }
+  return fromParent ? "Reply with parent_message(...): your parent is the sender." : `Reply with agent_send(to: "${name}", ...).`;
+}
+
 /** The provider-neutral envelope every receiving model sees (comms-contract.md 1.3, rule 4). */
-export function renderEnvelope(msg: SessionMessage, sender: SessionRecord | null): string {
+export function renderEnvelope(msg: SessionMessage, sender: SessionRecord | null, recipient: SessionRecord | null = null): string {
   const name = sender?.name ?? msg.from_session_id;
   const who = sender ? `${providerKey(sender)}/${sender.account ?? "main"}` : DAEMON_SENDER;
   const lines = [`[agent-hub] message from ${name} (${who}) msg_id=${msg.msg_id} kind=${msg.kind}`, msg.body];
-  if (msg.metadata?.system !== true) {
-    lines.push(`Reply with agent_send(to: "${name}", ...) or, if you have only the uplink, parent_message.`);
-  }
+  if (msg.metadata?.system !== true) lines.push(replyHint(name, sender, recipient));
   lines.push("If you have already handled this msg_id, ignore this copy.");
   return lines.join("\n");
 }
@@ -227,6 +249,7 @@ export class DeliveryEngine {
   async recover(): Promise<void> {
     this.opts.db.clearLeases();
     this.pruneNow();
+    await this.sweepDeadHubs().catch((e) => this.log(`hub sweep: ${String(e)}`));
     for (const id of this.opts.db.recipientsWithQueued()) {
       if (this.stopped) return;
       await this.drain(id, { force: true }).catch((e) => this.log(`recover ${id}: ${String(e)}`));
@@ -251,7 +274,7 @@ export class DeliveryEngine {
         this.opts.db.leaseMessage(m.msg_id, until);
         this.opts.db.noteQueued(m.msg_id, "handed to the session's Stop hook; waiting for its ack");
         const fresh = this.opts.db.getMessage(m.msg_id)!;
-        out.push({ ...fresh, envelope: renderEnvelope(fresh, this.opts.db.getSession(fresh.from_session_id)) });
+        out.push({ ...fresh, envelope: renderEnvelope(fresh, this.opts.db.getSession(fresh.from_session_id), this.opts.db.getSession(sessionId)) });
       }
       this.cancelTimer(sessionId);
       // If the hook never acks, the message must come back without anyone polling for it.
@@ -310,7 +333,89 @@ export class DeliveryEngine {
 
   /** The state and evidence `GET /v1/sessions/:id/status` reports. */
   async probe(session: SessionRecord): Promise<{ state: LiveState; evidence: Evidence[] }> {
-    return probeLiveness(session, this.livenessDeps(session));
+    const live = await probeLiveness(session, this.livenessDeps(session));
+    if (live.hubGone) this.reapGhost(session);
+    return live;
+  }
+
+  /**
+   * Whether the hub process that holds a session has exited, or its pid now belongs to another process
+   * (the start-time identity read when it registered no longer matches). An unreadable identity is not
+   * "gone": the session keeps its last report, as it did before ghosts were detected.
+   */
+  async hubGone(s: SessionRecord): Promise<boolean> {
+    if (!s.hub_pid || s.hub_pid === process.pid) return false;
+    if (s.host && s.host !== os.hostname()) return false;
+    if (!(this.opts.liveness?.pidAlive ?? pidAlive)(s.hub_pid)) return true;
+    const probe = this.opts.liveness?.pidIdentity;
+    const recorded = s.hub_identity;
+    if (probe && recorded?.startsWith(`${s.hub_pid}:`)) {
+      try {
+        const now = await this.boundedProbe(probe)(s.hub_pid);
+        if (now !== null && `${s.hub_pid}:${now}` !== recorded) return true;
+      } catch {
+        // cannot tell: not gone
+      }
+    }
+    return false;
+  }
+
+  /**
+   * A hub registered (or re-registered): note its start-time identity so a reused pid is told from it
+   * later, and look for hubs that died since. Called on registration, at daemon start and on a status
+   * probe: events, not a timer.
+   */
+  async noteHubRegistered(session: SessionRecord): Promise<void> {
+    const probe = this.opts.liveness?.pidIdentity;
+    if (probe && session.hub_pid && session.hub_pid !== process.pid && !session.hub_identity?.startsWith(`${session.hub_pid}:`)) {
+      try {
+        const id = await this.boundedProbe(probe)(session.hub_pid, { fresh: true });
+        if (id) this.opts.db.setHubIdentity(session.session_id, `${session.hub_pid}:${id}`);
+      } catch (e) {
+        this.log(`could not record the identity of hub ${session.hub_pid}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    await this.sweepDeadHubs();
+  }
+
+  /** Mark every session whose hub is gone as detached (stopped) and tell the ones watching it. */
+  async sweepDeadHubs(): Promise<number> {
+    if (this.stopped) return 0;
+    let n = 0;
+    const verdict = new Map<number, boolean>();
+    for (const s of this.opts.db.sessionsWithHub()) {
+      if (this.stopped) break;
+      let gone = verdict.get(s.hub_pid!);
+      if (gone === undefined) {
+        gone = await this.hubGone(s);
+        verdict.set(s.hub_pid!, gone);
+      }
+      if (gone && this.reapGhost(s)) n++;
+    }
+    return n;
+  }
+
+  /**
+   * The hub that held `session` is gone, so the session is not running: record it as stopped (the next
+   * message resumes it if its provider can, or is reported unreachable to its sender) and tell everyone
+   * subscribed to its failures, once per session and hub.
+   */
+  private reapGhost(session: SessionRecord): boolean {
+    const db = this.opts.db;
+    const current = db.getSession(session.session_id);
+    if (!current || !current.hub_pid || ["stopped", "archived", "crashed", "cloud", "cloud_finished", "cloud_failed"].includes(current.status)) return false;
+    const was = current.status;
+    const updated = db.updateSession(current.session_id, { status: "stopped", adapter_pid: null }) ?? current;
+    this.invalidateStatus();
+    const who = `${updated.name ?? updated.session_id} (${providerKey(updated)}/${updated.account ?? "main"})`;
+    this.fanout(
+      updated,
+      "failed",
+      `Agent ${who} is gone: the hub process that held it (pid ${current.hub_pid}) exited while it was ${was}. It is detached; a message to it resumes the session if its provider can.`,
+      `hubgone:${current.hub_pid}:${current.session_id}`,
+    );
+    this.log(`session ${current.session_id}: hub ${current.hub_pid} is gone, marked stopped (was ${was})`);
+    return true;
   }
 
   /**
@@ -529,6 +634,7 @@ export class DeliveryEngine {
       : { ...this.opts.liveness, listing: provider ? (s) => this.listing(provider, s) : undefined };
     return {
       ...base,
+      hubGone: (s) => this.hubGone(s),
       pidIdentity: base.pidIdentity ? this.boundedProbe(base.pidIdentity) : undefined,
       recentResume: (s) => this.recentResume(s, base.pidIdentity ? this.boundedProbe(base.pidIdentity) : undefined),
       listingConfirmed: (s) => void this.resumed.delete(s.session_id),
@@ -830,7 +936,7 @@ export class DeliveryEngine {
         op.run({
           session: ctx.session,
           message: { msg_id: m.msg_id, kind: m.kind, body: m.body, from_session_id: m.from_session_id },
-          envelope: renderEnvelope(m, this.opts.db.getSession(m.from_session_id)),
+          envelope: renderEnvelope(m, this.opts.db.getSession(m.from_session_id), ctx.session),
           mode,
           signal,
         }),
@@ -900,6 +1006,10 @@ export class DeliveryEngine {
       });
     }
     const live = await probeLiveness(session, this.livenessDeps(session));
+    if (live.hubGone) {
+      this.reapGhost(session);
+      session = this.opts.db.getSession(session.session_id) ?? session;
+    }
     if (live.report?.pid && live.report.pid !== session.adapter_pid && live.state !== "stopped") {
       // The provider says which process holds the session: keep the row in step with it.
       session = this.opts.db.updateSession(session.session_id, { adapter_pid: live.report.pid }) ?? session;

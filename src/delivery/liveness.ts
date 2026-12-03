@@ -17,6 +17,8 @@ export interface Liveness {
   evidence: Evidence[];
   /** The provider listing the state came from, when it decided it (carries the pid and what a waiting session waits for). */
   report?: ListingReport;
+  /** The hub that held this session is gone: the row is a ghost and the engine marks it detached. */
+  hubGone?: boolean;
 }
 
 export interface LivenessDeps {
@@ -34,6 +36,8 @@ export interface LivenessDeps {
    * provider listing has shown yet. While it stands, a listing of `notLoaded` is a lagging view, not
    * proof the session stopped (it would be resumed a second time). Null when there is none.
    */
+  /** Whether the hub process that holds this session has exited (or its pid was reused). */
+  hubGone?: (session: SessionRecord) => Promise<boolean> | boolean;
   recentResume?: (session: SessionRecord) => Promise<{ pid: number } | null | "unverified"> | { pid: number } | null | "unverified";
   /** Called when a provider listing shows the session loaded: the listing is current again, so the resume record ends. */
   listingConfirmed?: (session: SessionRecord) => void;
@@ -171,7 +175,14 @@ export async function probeLiveness(session: SessionRecord, deps: LivenessDeps =
     return { state: "uncertain", evidence };
   }
 
-  // No pid. A recorded ending is believed; anything else is only the last thing someone said.
+  // No pid of the session's own. A session a hub holds (webhook, hub-held channels) lives and dies with that
+  // hub: if the hub process is gone the last report is a ghost's, however recent it was.
+  if (last !== "stopped" && session.hub_pid && (await deps.hubGone?.(session))) {
+    evidence.push({ source: "pid", detail: `hub pid ${session.hub_pid} is gone; the session it held went with it (last report: ${session.status})` });
+    return { state: "stopped", evidence, hubGone: true };
+  }
+
+  // A recorded ending is believed; anything else is only the last thing someone said.
   evidence.push({ source: "last_event", detail: session.status });
   if (last === "stopped") return { state: "stopped", evidence };
   if (last && session.channel_endpoint?.url) {

@@ -2000,6 +2000,9 @@ async function main() {
         host: os.hostname(),
         channel_type: bus ? "ws_monitor" : "mcp_poll",
         channel_endpoint: bus ? { events_url: bus.address } : null,
+        // A hub started inside an agent (selfSessionId is set by the parent hub) is not that agent's
+        // owner: it must not replace the owner's delivery channel on the agent's row.
+        via_hub: config.selfSessionId !== undefined,
       })
       .catch((e) => console.error("[agent-hub] session registration failed:", e));
     registry.setSessionContext(sessionClient, hubSessionId);
@@ -2010,7 +2013,8 @@ async function main() {
   const shutdown = () =>
     (stopping ??= (async () => {
       await registry.shutdown().catch(() => undefined);
-      if (sessionClient) {
+      if (sessionClient && config.selfSessionId === undefined) {
+        // (A nested hub leaves its agent's row to the hub that owns it.)
         await Promise.race([
           sessionClient.updateSession(hubSessionId, { status: "stopped" }).catch(() => undefined),
           new Promise((r) => setTimeout(r, 300)),

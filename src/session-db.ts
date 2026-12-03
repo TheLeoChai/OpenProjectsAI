@@ -59,6 +59,8 @@ export interface SessionRecord {
   archive_path: string | null;
   status: SessionStatus;
   hub_pid: number | null;
+  /** "<hub_pid>:<start-time identity>", read by the daemon when the hub registered: tells the hub from a stranger that reused its pid. */
+  hub_identity: string | null;
   adapter_pid: number | null;
   host: string | null;
   channel_type: ChannelType | null;
@@ -106,6 +108,12 @@ export interface RegisterSessionInput {
   channel_endpoint?: Record<string, unknown> | null;
   account?: string | null;
   human_attended?: boolean;
+  /**
+   * The registering hub is a nested hub running INSIDE this session (its parent hub spawned the session
+   * and owns its row), not the session's owner. The row's channel, status and hub_pid are the owner's and
+   * are kept; the nested hub is only recorded in `channel_endpoint.nested_hub`.
+   */
+  via_hub?: boolean;
 }
 
 export interface UpdateSessionPatch {
@@ -222,6 +230,7 @@ function toSession(row: Record<string, unknown>): SessionRecord {
     archive_path: row.archive_path ? String(row.archive_path) : null,
     status: String(row.status) as SessionStatus,
     hub_pid: row.hub_pid !== null && row.hub_pid !== undefined ? Number(row.hub_pid) : null,
+    hub_identity: row.hub_identity ? String(row.hub_identity) : null,
     adapter_pid: row.adapter_pid !== null && row.adapter_pid !== undefined ? Number(row.adapter_pid) : null,
     host: row.host ? String(row.host) : null,
     channel_type: row.channel_type ? (String(row.channel_type) as ChannelType) : null,
@@ -391,6 +400,7 @@ export class SessionDb {
     this.ensureColumn("sessions", "turn_cause", "TEXT");
     this.ensureColumn("sessions", "notice_sources", "TEXT");
     this.ensureColumn("sessions", "status_seq", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("sessions", "hub_identity", "TEXT");
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {
@@ -418,6 +428,16 @@ export class SessionDb {
     }
 
     const existing = this.getSession(sessionId);
+    if (input.via_hub && existing) {
+      // A hub started inside the session by its owner's hub. Overwriting the row would replace the
+      // owner's delivery channel (a webhook the daemon can wake it through) with this hub's own, which
+      // cannot wake anything, and the session would never be reached again. Record it, change nothing else.
+      const endpoint = { ...(existing.channel_endpoint ?? {}), nested_hub: { pid: input.hub_pid ?? null, since: now } };
+      this.db
+        .prepare("UPDATE sessions SET channel_endpoint = ?, updated_at = ? WHERE session_id = ?")
+        .run(JSON.stringify(endpoint), now, sessionId);
+      return this.getSession(sessionId)!;
+    }
     const createdAt = existing?.created_at ?? now;
     const status = input.status ?? existing?.status ?? "active";
     const endpointJson =
@@ -762,6 +782,20 @@ export class SessionDb {
     } else {
       this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
     }
+  }
+
+  setHubIdentity(sessionId: string, identity: string | null): void {
+    this.db.prepare("UPDATE sessions SET hub_identity = ? WHERE session_id = ?").run(identity, sessionId);
+  }
+
+  /** Sessions a hub holds that are not already ended: candidates for "its hub is gone". */
+  sessionsWithHub(): SessionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM sessions WHERE hub_pid IS NOT NULL AND status NOT IN ('stopped','archived','crashed','cloud','cloud_finished','cloud_failed')",
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(toSession);
   }
 
   addNoticeSource(sessionId: string, source: string): void {

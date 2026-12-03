@@ -820,7 +820,7 @@ export class SessionDaemon {
         const body = (await this.readJson(req)) as RegisterSessionInput;
         if (!body.cli_type) return this.sendJson(res, 400, { error: "cli_type is required" });
         let nameRequested: string | undefined;
-        if (this.comms && body.name) {
+        if (this.comms && body.name && !body.via_hub) {
           // Names are unique among sessions that are not stopped (comms-contract.md 1.4).
           const wanted = body.name;
           body.name = this.db.uniqueName(wanted, body.session_id ?? "");
@@ -831,6 +831,8 @@ export class SessionDaemon {
         // Messages held for this name (sent with hold: true before it existed) are now this session's.
         if (this.engine) this.db.adoptPending(session);
         this.engine?.onLivenessChange(session.session_id);
+        // A hub registering: remember who it is, and notice hubs that died since (their sessions are ghosts).
+        if (this.engine && !body.via_hub) void this.engine.noteHubRegistered(session).catch(() => undefined);
         return this.sendJson(res, 200, nameRequested ? { ...session, name_requested: nameRequested } : session);
       }
 
