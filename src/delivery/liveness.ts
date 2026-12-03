@@ -5,7 +5,7 @@ import type { SessionRecord } from "../session-db.js";
  * What the daemon believes about a recipient before it picks a channel (comms-contract.md 1.2, 1.6).
  * `uncertain` is a real answer: a pid proves a process, not that it still holds the session.
  */
-export type LiveState = "stopped" | "idle" | "running" | "waiting_input" | "cloud" | "cloud_ended" | "uncertain";
+export type LiveState = "stopped" | "idle" | "running" | "waiting_input" | "cloud" | "cloud_ended" | "uncertain" | "unknown";
 
 export interface Evidence {
   source: "provider_listing" | "pid" | "last_event" | "channel";
@@ -34,7 +34,7 @@ export interface LivenessDeps {
    * provider listing has shown yet. While it stands, a listing of `notLoaded` is a lagging view, not
    * proof the session stopped (it would be resumed a second time). Null when there is none.
    */
-  recentResume?: (session: SessionRecord) => Promise<{ pid: number } | null> | { pid: number } | null;
+  recentResume?: (session: SessionRecord) => Promise<{ pid: number } | null | "unverified"> | { pid: number } | null | "unverified";
   /** Called when a provider listing shows the session loaded: the listing is current again, so the resume record ends. */
   listingConfirmed?: (session: SessionRecord) => void;
 }
@@ -108,6 +108,13 @@ export async function probeLiveness(session: SessionRecord, deps: LivenessDeps =
         });
         if (listed.state !== "notLoaded") deps.listingConfirmed?.(session);
         const resumed = listed.state === "notLoaded" ? await deps.recentResume?.(session) : null;
+        if (resumed === "unverified") {
+          // The resumed pid is alive but its identity could not be read (the probe failed or timed out), so
+          // it can be neither trusted nor dismissed. Resuming could start a duplicate, delivering could hand the
+          // message to a stranger: hold it.
+          evidence.push({ source: "pid", detail: "the resumed process's identity could not be verified" });
+          return { state: "unknown", evidence, report: listed };
+        }
         if (resumed) {
           // The resume this daemon just did is first-hand and its process is alive; the listing has not caught up.
           evidence.push({ source: "channel", detail: `resumed by this daemon, pid ${resumed.pid} is running; the listing does not show it yet` });
@@ -135,8 +142,17 @@ export async function probeLiveness(session: SessionRecord, deps: LivenessDeps =
     let holds = alive;
     const recorded = session.channel_endpoint?.pid_identity;
     if (alive && typeof recorded === "string" && deps.pidIdentity) {
-      const now = await deps.pidIdentity(pid).catch(() => null);
-      if (now !== null && now !== recorded) {
+      let now: string | null = null;
+      try {
+        now = await deps.pidIdentity(pid);
+      } catch {
+        now = null;
+      }
+      if (now === null) {
+        evidence.push({ source: "pid", detail: `pid ${pid} is running but its identity could not be read, so it is not known to be the session` });
+        return { state: "unknown", evidence };
+      }
+      if (now !== recorded) {
         holds = false;
         evidence.push({ source: "pid", detail: `pid ${pid} was reused by another process` });
       }

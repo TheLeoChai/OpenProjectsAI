@@ -372,3 +372,96 @@ test("R1e an op may declare its own timeoutMs for a cold start that outlasts the
   assert.equal(r.delivered, true, "the op's own timeout wins over the engine's resume default");
   assert.equal(d.db.getSession("S").adapter_pid, process.pid);
 });
+
+// ------------------------------------------------------------------ review round 2 of PR #36
+
+test("R1f a throwing identity probe fails closed: the message waits, it is neither delivered to a stranger nor resumed again", async (t) => {
+  let broken = false;
+  const { c, p } = await start(t, {
+    liveness: {
+      pidAlive: (pid) => pid === process.pid,
+      pidIdentity: async () => {
+        if (broken) throw new Error("probe crashed");
+        return "boot-1";
+      },
+    },
+  });
+  await reg(c, "A");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  p.hooks.resume = async () => ({ ok: true, session: { pid: process.pid, pid_identity: "boot-1" } });
+  await send(c, "A", "S", "one");
+  broken = true;
+  const two = await send(c, "A", "S", "two");
+  assert.equal(two.delivered, false, "not marked delivered on an unverified pid");
+  assert.equal(two.state, "unknown");
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 1);
+  assert.equal(p.calls.filter((x) => x.startsWith("deliver")).length, 0, "nothing handed to a process that may be a stranger");
+});
+
+test("R1g a hanging identity probe is bounded: send returns, the message waits", async (t) => {
+  let hang = false;
+  const { c, p } = await start(t, {
+    identityTimeoutMs: 100,
+    liveness: { pidAlive: (pid) => pid === process.pid, pidIdentity: () => (hang ? new Promise(() => {}) : Promise.resolve("boot-1")) },
+  });
+  await reg(c, "A");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  p.hooks.resume = async () => ({ ok: true, session: { pid: process.pid, pid_identity: "boot-1" } });
+  await send(c, "A", "S", "one");
+  hang = true;
+  const two = await Promise.race([
+    send(c, "A", "S", "two"),
+    new Promise((_, rej) => setTimeout(() => rej(new Error("send hung on the identity probe")), 3000)),
+  ]);
+  assert.equal(two.delivered, false);
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 1);
+});
+
+test("R1h a resume that finishes after timeout + settle does not start a duplicate: the claim is held until it ends", async (t) => {
+  const { c, d, p } = await start(t, { resumeTimeoutMs: 80, resumeSettleMs: 50, liveness: { pidAlive: (pid) => pid === process.pid } });
+  await reg(c, "A");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  p.hooks.resume = async () => {
+    await new Promise((r) => setTimeout(r, 400));
+    return { ok: true, session: { pid: process.pid } };
+  };
+  const first = await send(c, "A", "S", "wake up");
+  assert.equal(first.delivered, false);
+  await new Promise((r) => setTimeout(r, 250)); // well past timeout + settle, resume still running
+  await d.engine.drain("S", { force: true });
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 1, "no second resume while the first is in flight");
+  await until(() => d.db.getMessage(first.message.msg_id).delivery_status === "delivered", 4000);
+  assert.equal(d.db.getSession("S").adapter_pid, process.pid);
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 1, "calls: " + p.calls.join(","));
+});
+
+test("R1i a resume that fails after its timeout releases the claim, so the message can resume again", async (t) => {
+  const { c, d, p } = await start(t, { resumeTimeoutMs: 60, resumeSettleMs: 50 });
+  await reg(c, "A");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  let n = 0;
+  p.hooks.resume = async () => {
+    if (++n === 1) {
+      await new Promise((r) => setTimeout(r, 200));
+      return { ok: false, detail: "cli exited" };
+    }
+    return { ok: true, session: { pid: process.pid } };
+  };
+  const first = await send(c, "A", "S", "wake up");
+  await until(() => d.db.getMessage(first.message.msg_id).delivery_status === "delivered", 4000);
+  assert.equal(p.calls.filter((x) => x.startsWith("resume")).length, 2, "the failed resume ended, a new one was allowed");
+});
+
+test("R1j the engine records the identity of the pid a resume returns, when the channel gave none", async (t) => {
+  const { c, d, p } = await start(t, { liveness: { pidIdentity: async (pid) => "start-of-" + pid } });
+  await reg(c, "A");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  p.hooks.resume = async () => ({ ok: true, session: { pid: process.pid } });
+  await send(c, "A", "S", "one");
+  assert.equal(d.db.getSession("S").channel_endpoint.pid_identity, "start-of-" + process.pid);
+});

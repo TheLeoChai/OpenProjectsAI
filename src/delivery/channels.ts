@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import type { ProviderChannels } from "../wake.js";
 
 /**
@@ -14,13 +15,16 @@ import type { ProviderChannels } from "../wake.js";
  */
 export async function loadChannels(log: (m: string) => void = console.error): Promise<ProviderChannels[]> {
   // The specifier is a variable so the build does not require the file to exist yet.
-  const specifier = "../channels/index.js";
+  // AGENT_HUB_CHANNELS_MODULE (an absolute path) loads another module instead: how the tests drive the
+  // daemon-entry process with a fake provider.
+  const override = process.env.AGENT_HUB_CHANNELS_MODULE;
+  const specifier = override ? pathToFileURL(override).href : "../channels/index.js";
   let mod: { channels?: unknown; default?: unknown };
   try {
     mod = (await import(specifier)) as typeof mod;
   } catch (e) {
     const code = (e as NodeJS.ErrnoException)?.code;
-    if (code === "ERR_MODULE_NOT_FOUND" && String((e as Error).message).includes("channels")) {
+    if (!override && code === "ERR_MODULE_NOT_FOUND" && String((e as Error).message).includes("channels")) {
       log("[session-daemon] no provider channels installed (src/channels/index.ts); using the built-in channels and the inbox only");
     } else {
       log(`[session-daemon] provider channels failed to load: ${e instanceof Error ? e.message : String(e)}`);

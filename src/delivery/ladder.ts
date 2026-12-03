@@ -29,6 +29,7 @@ const LEGAL_ALL = { start: 1, wake: 1, deliver: 1, steer: 1, interrupt: 1, resum
 /** Which ops may be used for a recipient in each state. A declared fallback to any other op is ignored. */
 const LEGAL: Record<LiveState, readonly DeliveryOpName[]> = {
   cloud_ended: [],
+  unknown: [],
   running: ["deliver", "steer", "interrupt"],
   uncertain: ["deliver"],
   idle: ["wake", "deliver"],
@@ -77,6 +78,8 @@ export interface EngineOptions {
   opTimeoutMs?: number;
   /** Timeout for `resume` and `start` ops, which can cold-start a CLI and take longer than other ops. An op's own `timeoutMs` wins. Default 180 s. */
   resumeTimeoutMs?: number;
+  /** How long a pid-identity probe may take before it counts as failed (and the recipient as unverifiable). Default 10 s. */
+  identityTimeoutMs?: number;
   log?: (message: string) => void;
 }
 
@@ -108,7 +111,13 @@ type Step =
       seq: number;
     }
   | { kind: "unsupported"; fallback: DeliveryOpName | "stop" | "notify" | "none"; reason: string }
-  | { kind: "failed"; detail: string; ambiguous: boolean };
+  | { kind: "failed"; detail: string; ambiguous: boolean; /** The engine gave up on the op (timeout, daemon stop); it may still finish. */ abandoned?: boolean };
+
+/** What an op returned after the engine had already given up on it. */
+type LateResult = { ok: true; out: ChannelOutcome } | { ok: false; err: unknown };
+
+/** The engine stopped waiting for an op: it timed out, or the daemon is stopping. */
+class OpAbandoned extends Error {}
 
 interface Ctx {
   session: SessionRecord;
@@ -161,6 +170,8 @@ export class DeliveryEngine {
   /** Resumes this daemon carried out, until a provider listing shows the session loaded or its process ends. */
   private readonly resumed = new Map<string, { pid: number; identity?: string }>();
   private readonly aborts = new Set<AbortController>();
+  /** Sessions with a resume op still running (one the engine gave up waiting for included): never a second one. */
+  private readonly pendingResume = new Set<string>();
   private sinceLastPrune = 0;
   private readonly batchCache = new Map<string, { at: number; p: Promise<Map<string, ListingReport>> }>();
   private readonly singleCache = new Map<string, { at: number; p: Promise<ListingReport | null> }>();
@@ -514,7 +525,8 @@ export class DeliveryEngine {
       : { ...this.opts.liveness, listing: provider ? (s) => this.listing(provider, s) : undefined };
     return {
       ...base,
-      recentResume: (s) => this.recentResume(s, base.pidIdentity),
+      pidIdentity: base.pidIdentity ? this.boundedProbe(base.pidIdentity) : undefined,
+      recentResume: (s) => this.recentResume(s, base.pidIdentity ? this.boundedProbe(base.pidIdentity) : undefined),
       listingConfirmed: (s) => void this.resumed.delete(s.session_id),
     };
   }
@@ -523,15 +535,22 @@ export class DeliveryEngine {
   private async recentResume(
     session: SessionRecord,
     pidIdentity?: (pid: number) => Promise<string | null>,
-  ): Promise<{ pid: number } | null> {
+  ): Promise<{ pid: number } | null | "unverified"> {
     const r = this.resumed.get(session.session_id);
     if (!r) return null;
     let holds = (this.opts.liveness?.pidAlive ?? pidAlive)(r.pid);
     // A live pid is not the resumed process if the pid was reused: compare the start-time identity
     // the channel recorded with the pid's identity now.
     if (holds && r.identity && pidIdentity) {
-      const now = await pidIdentity(r.pid).catch(() => null);
-      if (now !== null && now !== r.identity) holds = false;
+      let now: string | null = null;
+      try {
+        now = await pidIdentity(r.pid);
+      } catch {
+        now = null;
+      }
+      // Fail closed: an unreadable identity is neither "the resumed process" nor "a stranger".
+      if (now === null) return "unverified";
+      if (now !== r.identity) holds = false;
     }
     if (!holds) {
       this.resumed.delete(session.session_id);
@@ -546,12 +565,62 @@ export class DeliveryEngine {
     else this.resumed.delete(sessionId);
   }
 
-  /** A resume that returned after the engine gave up on it: record what it did, as if it had returned in time. */
-  private lateResume(session: SessionRecord, out: ChannelOutcome, seq: number): void {
-    if (this.stopped || !out.ok || !out.session?.pid) return;
-    this.applyOutcome(session, out, "running", true, seq);
-    this.noteResumed(session.session_id, out);
-    this.log(`resume of ${session.session_id} finished after its timeout; recorded pid ${out.session.pid}`);
+  /** The identity probe, bounded: one that hangs is a failed probe, not a hung send. */
+  private boundedProbe(probe: (pid: number) => Promise<string | null>): (pid: number) => Promise<string | null> {
+    const ms = this.opts.identityTimeoutMs ?? 10_000;
+    return (pid) => {
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`pid identity probe timed out after ${ms} ms`)), ms);
+        timer.unref();
+      });
+      return Promise.race([Promise.resolve().then(() => probe(pid)), timeout]).finally(() => clearTimeout(timer));
+    };
+  }
+
+  /** Add the start-time identity of the returned pid to a resume or start outcome, when the channel did not. */
+  private async withIdentity(out: ChannelOutcome): Promise<ChannelOutcome> {
+    const probe = this.opts.liveness?.pidIdentity;
+    const pid = out.session?.pid;
+    if (!pid || out.session?.pid_identity || !probe) return out;
+    try {
+      const identity = await this.boundedProbe(probe)(pid);
+      if (identity) return { ...out, session: { ...out.session, pid_identity: identity } };
+    } catch (e) {
+      this.log(`could not record the identity of pid ${pid}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return out;
+  }
+
+  /**
+   * A resume the engine gave up waiting for has now ended. If it started a process, record it as if it
+   * had returned in time; either way release the claim, which was held until now so that no second
+   * resume ran beside it, and let the queued message move.
+   */
+  private settleLateResume(session: SessionRecord, claim: Claim, key: string, r: LateResult, seq: number): void {
+    this.pendingResume.delete(session.session_id);
+    if (this.stopped) return;
+    void (async () => {
+      try {
+        if (r.ok && r.out.ok && r.out.session?.pid) {
+          const out = await this.withIdentity(r.out);
+          this.applyOutcome(session, out, "running", true, seq);
+          this.noteResumed(session.session_id, out);
+          this.log(`resume of ${session.session_id} finished after its timeout; recorded pid ${r.out.session.pid}`);
+        } else {
+          this.log(`resume of ${session.session_id} ended after its timeout without a session: ${r.ok ? (r.out.detail ?? "no pid") : String(r.err)}`);
+        }
+      } catch (e) {
+        this.log(`late resume of ${session.session_id}: ${String(e)}`);
+      } finally {
+        try {
+          this.opts.claims.remove(key, claim.claim_id);
+        } catch {
+          // A claim file that cannot be removed ages out by the settle time.
+        }
+        if (!this.stopped) this.onLivenessChange(session.session_id);
+      }
+    })();
   }
 
   /**
@@ -641,7 +710,7 @@ export class DeliveryEngine {
   private async runOp(
     timeoutMs: number | undefined,
     run: (signal: AbortSignal) => Promise<ChannelOutcome>,
-    onLate?: (out: ChannelOutcome) => void,
+    onLate?: (r: LateResult) => void,
   ): Promise<ChannelOutcome> {
     const ms = timeoutMs ?? this.opts.opTimeoutMs ?? 60_000;
     const ac = new AbortController();
@@ -653,7 +722,7 @@ export class DeliveryEngine {
       timer.unref();
       ac.signal.addEventListener(
         "abort",
-        () => (gaveUp = true, reject(ac.signal.reason instanceof Error ? ac.signal.reason : new Error(String(ac.signal.reason ?? "aborted")))),
+        () => (gaveUp = true, reject(new OpAbandoned(ac.signal.reason instanceof Error ? ac.signal.reason.message : String(ac.signal.reason ?? "aborted")))),
         { once: true },
       );
     });
@@ -661,16 +730,17 @@ export class DeliveryEngine {
       const running = Promise.resolve().then(() => run(ac.signal));
       // An op that fails after it was abandoned is not an unhandled rejection. One that succeeds after it
       // was abandoned did its work: `onLate` records it (a resume's pid) instead of losing it.
+      const late = (r: LateResult) => {
+        if (!gaveUp || !onLate) return;
+        try {
+          onLate(r);
+        } catch (e) {
+          this.log(`late result: ${String(e)}`);
+        }
+      };
       running.then(
-        (out) => {
-          if (!gaveUp || !onLate) return;
-          try {
-            onLate(out);
-          } catch (e) {
-            this.log(`late result: ${String(e)}`);
-          }
-        },
-        () => undefined,
+        (out) => late({ ok: true, out }),
+        (err) => late({ ok: false, err }),
       );
       return await Promise.race([running, abandoned]);
     } finally {
@@ -706,6 +776,7 @@ export class DeliveryEngine {
     mode: DeliveryMode,
     ambiguousOnThrow = false,
     seen: DeliveryOpName[] = [],
+    late?: (r: LateResult, seq: number) => void,
   ): Promise<Step> {
     const op = ctx.ops[name];
     if (!op) return { kind: "unsupported", fallback: "none", reason: `no ${name} channel for this provider` };
@@ -713,7 +784,7 @@ export class DeliveryEngine {
       const fb = op.fallback;
       const next = fb as DeliveryOpName;
       if (fb !== "none" && !seen.includes(next) && next !== name && LEGAL[ctx.state].includes(next)) {
-        const r = await this.invoke(ctx, next, m, mode, ambiguousOnThrow, [...seen, name]);
+        const r = await this.invoke(ctx, next, m, mode, ambiguousOnThrow, [...seen, name], late);
         if (r.kind !== "unsupported") return r;
         return { kind: "unsupported", fallback: r.fallback, reason: `${op.reason}; fallback ${next}: ${r.reason}` };
       }
@@ -733,11 +804,19 @@ export class DeliveryEngine {
           mode,
           signal,
         }),
-        // A resume that finishes after the timeout still started a process: keep its pid.
-        name === "resume" ? (late) => this.lateResume(ctx.session, late, seq) : undefined,
+        // A resume that finishes after the timeout still started a process: the caller settles it.
+        name === "resume" && late ? (r) => late(r, seq) : undefined,
       );
+      // A resume or start that returned a pid has its start-time identity recorded with it, so a later
+      // check can tell this process from a stranger that is given the same pid.
+      if (out.ok && (name === "resume" || name === "start")) out = await this.withIdentity(out);
     } catch (e) {
-      return { kind: "failed", detail: `${op.mechanism}: ${e instanceof Error ? e.message : String(e)}`, ambiguous: ambiguousOnThrow };
+      return {
+        kind: "failed",
+        detail: `${op.mechanism}: ${e instanceof Error ? e.message : String(e)}`,
+        ambiguous: ambiguousOnThrow,
+        abandoned: e instanceof OpAbandoned,
+      };
     }
     if (out.ok) return { kind: "ok", via: name, mechanism: op.mechanism, mode: out.mode, detail: out.detail, outcome: out, seq };
     return { kind: "failed", detail: `${op.mechanism}: ${out.detail ?? "refused"}`, ambiguous: out.ambiguous === true };
@@ -858,6 +937,11 @@ export class DeliveryEngine {
         return this.result("cloud_push", { ...base, detail: `cloud delivery unsupported (${c.reason})`, unreachable: true });
       }
 
+      case "unknown":
+        // Fail closed: the recipient's process could not be verified, so nothing is resumed, woken or
+        // delivered to it. The message stays queued and is tried again.
+        return inbox("the recipient's process could not be verified (identity unreadable)", true);
+
       case "cloud_ended":
         return this.result("cloud_push", {
           ...base,
@@ -897,7 +981,10 @@ export class DeliveryEngine {
       return this.result("resume", { ...base, detail: claimed.refused, retry: claimed.retry });
     }
     const key = session.provider_session_id ?? session.session_id;
-    const s = await this.invoke(ctx, "resume", m, "queue", true);
+    this.pendingResume.add(session.session_id);
+    const s = await this.invoke(ctx, "resume", m, "queue", true, [], (r, seq) => this.settleLateResume(session, claimed, key, r, seq));
+    // An op the engine gave up on stays pending until it ends (settleLateResume); anything else is over now.
+    if (!(s.kind === "failed" && s.abandoned)) this.pendingResume.delete(session.session_id);
     if (s.kind === "ok") {
       // The claim is held until the row says the session is running again, under its new pid and
       // channel: releasing it first would let the next message read the old row (a dead pid, status
@@ -938,6 +1025,11 @@ export class DeliveryEngine {
    */
   private acquireResumeClaim(session: SessionRecord): Claim | { refused: string; retry: boolean } {
     const key = session.provider_session_id ?? session.session_id;
+    if (this.pendingResume.has(session.session_id)) {
+      // An earlier resume op is still running (the engine stopped waiting for it, it has not ended). A
+      // second resume beside it would be a duplicate session, whatever the settle time says.
+      return { refused: "a resume of this session is still running (it passed its timeout but has not finished); no second resume is started", retry: true };
+    }
     const mine = (): Claim => ({
       claim_id: randomUUID(),
       session_id: key,

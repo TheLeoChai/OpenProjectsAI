@@ -186,6 +186,46 @@ async function bsdRows(): Promise<ProcessInfo[]> {
 }
 
 /**
+ * The start-time identity of one pid right now, in the same form as `ProcessInfo.identity`, or null
+ * when it cannot be read (no such process, or the platform withholds it). Cheaper than `listProcesses`
+ * (one process, not the table), and what the delivery daemon records when a resume returns a pid and
+ * compares later to tell the resumed process from a stranger that was given the same pid.
+ */
+export async function processIdentity(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (isWin) {
+    const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const { stdout } = await execFileP(
+      powershell,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.CreationDate.ToUniversalTime().ToString('o') }`,
+      ],
+      { windowsHide: true, timeout: 30_000 },
+    );
+    return stdout.trim() || null;
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] || null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const { stdout } = await execFileP("ps", ["-o", "lstart=", "-p", String(pid)], { timeout: 30_000 });
+    return stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Whether a pid is a live process, without proving which one. Cheap (no spawned tool), so it
  * is the first filter before a process table is fetched — but a reused pid answers yes, which
  * is why nothing is killed on this alone.
