@@ -62,7 +62,12 @@ export function resolveOnPath(name: string, pathValue = process.env.PATH ?? ""):
   return null;
 }
 
-export type ShimResolution = { command: string; prefixArgs: string[] } | { refused: string };
+/**
+ * `final` on a refusal: the file is there and is not the npm shape, so every try is refused the same way. A shim that
+ * cannot be read (not installed yet) or whose script is missing (an npm install or upgrade part way) is not final: the
+ * same check can pass a moment later, like a missing binary's ENOENT.
+ */
+export type ShimResolution = { command: string; prefixArgs: string[] } | { refused: string; final: boolean };
 
 const isFile = (p: string) => {
   try {
@@ -84,7 +89,8 @@ const isFile = (p: string) => {
  * arguments as an argv array. A file that is not that shape is refused with a clear error: there is no fallback to cmd.exe.
  */
 export function resolveShim(file: string): ShimResolution {
-  const refuse = (why: string): ShimResolution => ({
+  const refuse = (why: string, final = true): ShimResolution => ({
+    final,
     refused:
       `${file} is a .cmd or .bat file. The hub does not run those through cmd.exe, because cmd.exe re-reads &, |, %VAR% and quotes in the arguments ` +
       `and a prompt could run commands. ${why} Run the real program instead (for an npm CLI, its node script or native binary).`,
@@ -93,7 +99,7 @@ export function resolveShim(file: string): ShimResolution {
   try {
     text = fs.readFileSync(file, "utf8");
   } catch {
-    return refuse("It could not be read.");
+    return refuse("It could not be read.", false);
   }
   const lines = text.split(/\r?\n/);
   const last = [...lines].reverse().find((l) => l.includes("%*"));
@@ -106,7 +112,7 @@ export function resolveShim(file: string): ShimResolution {
   if (/[%^&|<>!"]/.test(rel) || path.isAbsolute(rel)) return refuse("The script path in it is not a plain path.");
   const dir = path.dirname(file);
   const script = path.resolve(dir, rel);
-  if (!isFile(script)) return refuse(`The script it launches, ${script}, does not exist.`);
+  if (!isFile(script)) return refuse(`The script it launches, ${script}, does not exist.`, false);
   const beside = path.join(dir, "node.exe");
   const node = isFile(beside) ? beside : resolveOnPath("node") ?? process.execPath;
   return { command: node, prefixArgs: [script] };
@@ -119,19 +125,24 @@ export function resolveShim(file: string): ShimResolution {
  * `runCli` (resolveShim: the node script it launches, or the same refusal), and any other synchronous throw is returned as
  * a refusal too, so the caller can say plainly that nothing was started. Callers always pipe all three streams.
  */
-export function spawnDirect(command: string, args: string[], options: SpawnOptions): { child: ChildProcessWithoutNullStreams } | { refused: string } {
+export function spawnDirect(
+  command: string,
+  args: string[],
+  options: SpawnOptions,
+): { child: ChildProcessWithoutNullStreams } | { refused: string; final: boolean } {
   let program = command;
   let argv = args;
   if (WINDOWS && /\.(cmd|bat)$/i.test(command)) {
     const shim = resolveShim(resolveOnPath(command) ?? command);
-    if ("refused" in shim) return { refused: shim.refused };
+    if ("refused" in shim) return { refused: shim.refused, final: shim.final };
     program = shim.command;
     argv = [...shim.prefixArgs, ...args];
   }
   try {
     return { child: spawn(program, argv, options) as ChildProcessWithoutNullStreams };
   } catch (e) {
-    return { refused: `${program} could not be started: ${(e as Error).message}` };
+    // Not known to repeat (Node throws synchronously for a few errno values), so retried like an async spawn error.
+    return { refused: `${program} could not be started: ${(e as Error).message}`, final: false };
   }
 }
 

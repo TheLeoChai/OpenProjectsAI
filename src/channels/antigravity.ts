@@ -94,8 +94,8 @@ export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ sig
   const launch = opts.launch ?? resolveAgyLaunch();
   return new Promise((resolve) => {
     const started = spawnDirect(launch.command, [...launch.args, "usage"], { env: agyEnv(opts), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    // `refused`: the binary cannot be started at all (a .cmd that is not an npm shim). No retry can change that.
-    if ("refused" in started) return resolve({ signedIn: false, checked: false, detail: started.refused, refused: true });
+    // `refused`: the binary is refused for good (a .cmd that is not an npm shim). No retry can change that.
+    if ("refused" in started) return resolve({ signedIn: false, checked: false, detail: started.refused, refused: started.final });
     const { child } = started;
     let out = "";
     child.stdout.on("data", (d) => (out += d));
@@ -152,7 +152,7 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
       windowsHide: true,
       ...treeSpawnOptions,
     });
-    if ("refused" in started) return resolve({ ok: false, permanent: true, detail: `${what} could not be started (${started.refused}); nothing was started` });
+    if ("refused" in started) return resolve({ ok: false, ...(started.final ? { permanent: true } : {}), detail: `${what} could not be started (${started.refused}); nothing was started` });
     const { child } = started;
     let settled = false;
     let stderr = "";

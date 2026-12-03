@@ -378,3 +378,23 @@ test("F6: an npm-shaped agy.cmd is run as the node script it launches, the same 
   assert.equal(auth.checked, true, auth.detail);
   assert.equal(auth.signedIn, true);
 });
+
+// PR #44 review: only a .cmd that is there and is not an npm shim is refused for good. One that is not installed yet, or an
+// npm shim whose script is missing part way through an install or upgrade, can start a moment later: retried, not final.
+test("PR #44 review: an agy .cmd that is missing or half installed is not a final refusal", { skip: NOT_WINDOWS }, async (t) => {
+  const sb = sandbox(t, true);
+  const missing = path.join(sb.dir, "not-installed-yet.cmd");
+  const halfInstalled = path.join(sb.dir, "half.cmd");
+  fs.writeFileSync(halfInstalled, ["@echo off", '"%_prog%" "%dp0%\\node_modules\\gone\\cli.js" %*', ""].join("\r\n"));
+  for (const cmd of [missing, halfInstalled]) {
+    const opts = { ...sb.opts, launch: { command: cmd, args: [] } };
+    const auth = await agySignedIn(opts);
+    assert.equal(auth.checked, false);
+    assert.notEqual(auth.refused, true, cmd);
+    const out = await createAntigravityChannels(opts).ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
+    assert.equal(out.ok, false);
+    assert.notEqual(out.ambiguous, true);
+    assert.notEqual(out.permanent, true, cmd);
+    assert.match(out.detail, /nothing was started$/);
+  }
+});

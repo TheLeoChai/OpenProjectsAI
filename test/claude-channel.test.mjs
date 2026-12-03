@@ -1284,3 +1284,28 @@ test("audit round 8 F1/F2: a .cmd AGENT_HUB_CLAUDE_BIN says nothing was started,
     assert.match(out.detail, /^claude could not be started \(.*\.cmd or \.bat file.*\); nothing was started$/s);
   }
 });
+
+// PR #44 review: only a .cmd that is there and is not an npm shim is refused for good. One that is not installed yet, or an
+// npm shim whose script is missing part way through an install or upgrade, can start a moment later: retried, not final.
+test("PR #44 review: a claude .cmd that is missing or half installed is not a final refusal (resume and start)", { skip: process.platform !== "win32" ? "Windows only" : false }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-claude-cmd-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const missing = path.join(dir, "not-installed-yet.cmd");
+  const halfInstalled = path.join(dir, "half.cmd");
+  fs.writeFileSync(halfInstalled, ["@echo off", '"%_prog%" "%dp0%\\node_modules\\gone\\cli.js" %*', ""].join("\r\n"));
+  for (const cmd of [missing, halfInstalled]) {
+    const r = await runClaude({ command: cmd, args: [] }, ["agents", "--json"]);
+    assert.ok(r.spawnError);
+    assert.notEqual(r.refused, true, cmd);
+    const channel = createClaudeChannels({ command: { command: cmd, args: [] }, profiles: () => [{ account: "main", configDir: null }] });
+    const message = { msg_id: "m-cmd", body: "hi" };
+    const resumed = await channel.ops.resume.run({ session: { session_id: "claude:s-cmd", provider_session_id: "s-cmd", cwd: dir }, message, envelope: "hi", mode: "queue" });
+    const started = await channel.ops.start.run({ session: { session_id: "claude:new", cwd: dir }, message, envelope: "hi", mode: "queue" });
+    for (const out of [resumed, started]) {
+      assert.equal(out.ok, false);
+      assert.notEqual(out.ambiguous, true);
+      assert.notEqual(out.permanent, true, cmd);
+      assert.match(out.detail, /nothing was started$/);
+    }
+  }
+});
