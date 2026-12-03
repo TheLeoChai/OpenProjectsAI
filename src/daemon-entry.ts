@@ -1,15 +1,21 @@
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./session-daemon.js";
+import { loadChannels } from "./delivery/channels.js";
 
 const baseDir = path.join(os.homedir(), ".agent-hub");
 const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
 const host = process.env.AGENT_HUB_DAEMON_HOST ?? "127.0.0.1";
 const dbPath = process.env.AGENT_HUB_SESSIONS_DB ?? path.join(baseDir, "sessions.db");
 const tokenFile = process.env.AGENT_HUB_DAEMON_TOKEN_FILE ?? path.join(baseDir, "daemon.token");
+// The communication contract (delivery ladder, liveness, the bus on this port) is off unless asked for.
+const comms = process.env.AGENT_HUB_COMMS === "1";
+// Resume claims and the embedded bus's wake targets live here; the same state dir the hub uses.
+const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 
 const token = loadOrCreateDaemonToken(tokenFile);
-const daemon = new SessionDaemon({ port, host, dbPath, token });
+const channels = comms ? await loadChannels() : [];
+const daemon = new SessionDaemon({ port, host, dbPath, token, comms, stateDir, channels });
 
 const stop = () => {
   void daemon.stop().finally(() => process.exit(0));

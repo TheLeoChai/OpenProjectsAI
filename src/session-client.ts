@@ -1,11 +1,56 @@
 import type {
   EnqueueMessageInput,
+  NotifyEvent,
   RegisterSessionInput,
   SessionMessage,
   SessionRecord,
   SessionTreeResult,
+  Subscription,
   UpdateSessionPatch,
 } from "./session-db.js";
+
+/** What POST /v1/messages answers. The fields after `detail` are only present when the daemon runs with AGENT_HUB_COMMS=1. */
+export interface SendResult {
+  message: SessionMessage;
+  delivered: boolean;
+  detail?: string;
+  duplicate?: boolean;
+  /** The ladder rung that was tried last: steer, queue, wake, resume, cloud_push or inbox. */
+  rung?: string | null;
+  /** The recipient's liveness at that moment. */
+  state?: string | null;
+  /** What the channel actually did (a steer can degrade to a queue). */
+  mode_used?: "steer" | "queue" | null;
+  registered?: boolean;
+}
+
+export interface SessionStatusReport {
+  session_id: string;
+  name: string | null;
+  provider: string;
+  account: string | null;
+  human_attended: boolean;
+  channel_type: string | null;
+  recorded_status: string;
+  state: "stopped" | "idle" | "running" | "waiting_input" | "cloud" | "uncertain";
+  evidence: { source: string; detail: string }[];
+  queued: number;
+  waiting: { msg_id: string; attempts: number; next_attempt_at: string | null; why: string | null }[];
+}
+
+/** A hook or relay report for POST /v1/notify. */
+export interface NotifyReport {
+  event: "turn_start" | "turn_end" | "waiting_input" | "completed" | "failed";
+  session_id?: string;
+  provider?: string;
+  provider_session_id?: string;
+  agent_id?: string;
+  pid?: number;
+  last_assistant_message?: string;
+  error?: string;
+  /** Makes a repeated report (a hook that retried) the same notice rather than a second one. */
+  event_id?: string;
+}
 
 /**
  * HTTP client for the local cross-CLI SessionDaemon.
@@ -60,10 +105,10 @@ export class SessionClient {
     return parsed as T;
   }
 
-  async health(): Promise<{ ok: boolean; pid: number; sessions: number }> {
+  async health(): Promise<{ ok: boolean; pid: number; sessions: number; comms?: boolean }> {
     const res = await fetch(`${this.baseUrl}/v1/health`, { signal: AbortSignal.timeout(2000) });
     if (!res.ok) throw new Error(`health HTTP ${res.status}`);
-    return (await res.json()) as { ok: boolean; pid: number; sessions: number };
+    return (await res.json()) as { ok: boolean; pid: number; sessions: number; comms?: boolean };
   }
 
   registerSession(input: RegisterSessionInput): Promise<SessionRecord> {
@@ -103,8 +148,35 @@ export class SessionClient {
     return this.request<{ sessions: SessionRecord[] }>("GET", `/v1/sessions${q ? `?${q}` : ""}`);
   }
 
-  sendMessage(input: EnqueueMessageInput): Promise<{ message: SessionMessage; delivered: boolean; detail?: string }> {
+  sendMessage(input: EnqueueMessageInput): Promise<SendResult> {
     return this.request("POST", "/v1/messages", input);
+  }
+
+  /** Communication contract (daemon with AGENT_HUB_COMMS=1): the state of a session and why its messages wait. */
+  sessionStatus(addressOrId: string): Promise<SessionStatusReport> {
+    return this.request("GET", `/v1/sessions/${encodeURIComponent(addressOrId)}/status`);
+  }
+
+  /** The Stop-hook drain: every queued message for the session, oldest first, marked delivered by hook_inbox. */
+  drainInbox(sessionId: string): Promise<{ messages: (SessionMessage & { envelope: string })[]; text: string }> {
+    return this.request("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/drain`);
+  }
+
+  /** A turn end, a wait for input or a failure, reported by a provider hook or a relay. */
+  notify(report: NotifyReport): Promise<{ ok: boolean; session_id: string; status: string; notified: number }> {
+    return this.request("POST", "/v1/notify", report);
+  }
+
+  resolveAddress(address: string): Promise<{ session: SessionRecord }> {
+    return this.request("GET", `/v1/resolve?address=${encodeURIComponent(address)}`);
+  }
+
+  subscribe(input: { subscriber: string; session: string; events: NotifyEvent[]; ttl_s?: number }): Promise<Subscription> {
+    return this.request("POST", "/v1/subscriptions", input);
+  }
+
+  unsubscribe(subId: string): Promise<{ ok: boolean }> {
+    return this.request("DELETE", `/v1/subscriptions/${encodeURIComponent(subId)}`);
   }
 
   getInbox(sessionId: string, unreadOnly = true): Promise<{ messages: SessionMessage[] }> {

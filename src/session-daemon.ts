@@ -7,14 +7,51 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
   SessionDb,
+  providerKey,
+  type DeliveryMode,
   type EnqueueMessageInput,
+  type NotifyEvent,
   type RegisterSessionInput,
   type SessionMessage,
+  type SessionRecord,
+  type SessionStatus,
   type UpdateSessionPatch,
 } from "./session-db.js";
 import { SessionClient } from "./session-client.js";
+import { ClaimStore } from "./claims.js";
+import { EventBus } from "./events.js";
+import { DAEMON_SENDER, DeliveryEngine, type DeliveryOps, type RetryPolicy } from "./delivery/ladder.js";
+import type { LivenessDeps } from "./delivery/liveness.js";
+import { createChannelRegistry, type ChannelRegistry, type ProviderChannels } from "./wake.js";
 
 export const DEFAULT_DAEMON_PORT = 8786;
+
+/** Default life of a subscription (comms-contract.md 3). Checked lazily when an event arrives, so no timer. */
+export const SUBSCRIPTION_TTL_MS = 12 * 60 * 60 * 1000;
+
+const NOTIFY_EVENTS: readonly NotifyEvent[] = ["delivered", "reply", "turn_end", "completed", "failed", "waiting_input"];
+/** Events a sender gets for a message when it does not say (comms-contract.md 3.1, and "sender is notified"). */
+const DEFAULT_NOTIFY: readonly NotifyEvent[] = ["delivered", "failed", "reply", "turn_end"];
+/** Events about the recipient's session rather than about one message: these become a subscription. */
+const SESSION_EVENTS: readonly NotifyEvent[] = ["turn_end", "completed", "waiting_input"];
+
+function pidIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** What a hook or relay may report to POST /v1/notify, and the session status it implies. */
+const HOOK_EVENTS: Record<string, SessionStatus> = {
+  turn_start: "running",
+  turn_end: "idle",
+  waiting_input: "waiting_input",
+  completed: "idle",
+  failed: "idle",
+};
 
 interface ReplyWaiter {
   resolve: (msg: SessionMessage | null) => void;
@@ -31,6 +68,24 @@ export interface SessionDaemonOptions {
   host?: string;
   dbPath: string;
   token: string;
+  /**
+   * The communication contract (delivery ladder, idempotency, ordering, liveness, the event bus
+   * served from this port). Off by default: with it off the daemon behaves exactly as before.
+   * The daemon process turns it on with AGENT_HUB_COMMS=1.
+   */
+  comms?: boolean;
+  /** Where the resume claims and the bus's wake targets live. Defaults to the directory of `dbPath`. */
+  stateDir?: string;
+  /** Provider channels (descriptor ops adapted to the ladder). Without them only the built-in channels exist. */
+  channels?: ProviderChannels[] | ChannelRegistry;
+  liveness?: LivenessDeps;
+  retry?: Partial<RetryPolicy>;
+  resumeSettleMs?: number;
+  /** Engine tuning, mostly for tests: see EngineOptions. */
+  leaseMs?: number;
+  statusTtlMs?: number;
+  noticeRate?: { max: number; windowMs: number };
+  retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
 }
 
 /** Read an existing bearer token or create a fresh 256-bit random token on disk. */
@@ -61,6 +116,10 @@ export function loadOrCreateDaemonToken(tokenFile: string): string {
  */
 export class SessionDaemon {
   readonly db: SessionDb;
+  /** The delivery engine, present only when the communication contract is on. */
+  readonly engine: DeliveryEngine | null = null;
+  /** The event bus served from this port, present only when the communication contract is on. */
+  readonly bus: EventBus | null = null;
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private subs = new Set<WsSub>();
@@ -68,12 +127,38 @@ export class SessionDaemon {
   private boundPort: number;
   private readonly host: string;
   private readonly token: string;
+  private readonly comms: boolean;
 
   constructor(opts: SessionDaemonOptions) {
     this.boundPort = opts.port;
     this.host = opts.host ?? "127.0.0.1";
     this.token = opts.token;
+    this.comms = opts.comms === true;
     this.db = new SessionDb(opts.dbPath);
+    if (this.comms) {
+      const stateDir = opts.stateDir ?? path.dirname(opts.dbPath);
+      const channels = Array.isArray(opts.channels)
+        ? createChannelRegistry(opts.channels, providerKey)
+        : opts.channels;
+      this.engine = new DeliveryEngine({
+        db: this.db,
+        claims: new ClaimStore(path.join(stateDir, "claims")),
+        channels,
+        builtinOps: (s) => this.builtinOps(s),
+        liveness: opts.liveness,
+        retry: opts.retry,
+        resumeSettleMs: opts.resumeSettleMs,
+        leaseMs: opts.leaseMs,
+        statusTtlMs: opts.statusTtlMs,
+        noticeRate: opts.noticeRate,
+        retention: opts.retention,
+        log: (m) => console.error(`[session-daemon] ${m}`),
+      });
+      // Its own wake-target file: the hub's standalone bus keeps `wake-targets.json`, and two buses
+      // draining one file would deliver every wake twice.
+      this.bus = new EventBus(0, this.host, this.token, path.join(stateDir, "daemon-wake-targets.json"));
+      this.bus.addSink((line) => this.broadcastRaw(null, line));
+    }
   }
 
   get address(): string {
@@ -128,6 +213,12 @@ export class SessionDaemon {
         resolve();
       });
     });
+
+    if (this.engine && this.bus) {
+      this.bus.startEmbedded();
+      // Anything still queued from before the last stop or crash is tried again now, in order.
+      void this.engine.recover().catch((e) => console.error("[session-daemon] recovery failed:", e));
+    }
   }
 
   async stop(): Promise<void> {
@@ -138,6 +229,8 @@ export class SessionDaemon {
       }
     }
     this.replyWaiters.clear();
+    await this.engine?.stop();
+    await this.bus?.stop();
     for (const sub of this.subs) sub.ws.close();
     this.subs.clear();
     await new Promise<void>((resolve) => {
@@ -184,7 +277,10 @@ export class SessionDaemon {
   }
 
   private broadcast(targetSessionId: string | null, event: Record<string, unknown>): number {
-    const payload = JSON.stringify(event);
+    return this.broadcastRaw(targetSessionId, JSON.stringify(event));
+  }
+
+  private broadcastRaw(targetSessionId: string | null, payload: string): number {
     let sent = 0;
     for (const sub of this.subs) {
       if (sub.ws.readyState !== 1) continue;
@@ -192,6 +288,18 @@ export class SessionDaemon {
         sub.ws.send(payload);
         sent++;
       }
+    }
+    return sent;
+  }
+
+  /** Subscribers that asked for exactly this session: a frame to a watch-everything monitor is not a delivery. */
+  private broadcastToSession(sessionId: string, event: Record<string, unknown>): number {
+    const payload = JSON.stringify(event);
+    let sent = 0;
+    for (const sub of this.subs) {
+      if (sub.ws.readyState !== 1 || sub.sessionId !== sessionId) continue;
+      sub.ws.send(payload);
+      sent++;
     }
     return sent;
   }
@@ -206,6 +314,72 @@ export class SessionDaemon {
     }
   }
 
+  /** The channels the daemon provides itself, chosen by the session's registered channel_type. */
+  private builtinOps(session: SessionRecord): DeliveryOps | undefined {
+    const endpoint = session.channel_endpoint ?? {};
+    const headers = (): Record<string, string> => {
+      const h: Record<string, string> = { "content-type": "application/json" };
+      if (endpoint.token) h.authorization = `Bearer ${String(endpoint.token)}`;
+      return h;
+    };
+    const both = (op: NonNullable<DeliveryOps["wake"]>): DeliveryOps => ({ wake: op, deliver: op });
+
+    switch (session.channel_type) {
+      case "ws_monitor":
+        return both({
+          supported: true,
+          mechanism: "ws",
+          verified: "confirmed",
+          run: async (req) => {
+            const message = this.db.getMessage(req.message.msg_id);
+            const n = this.broadcastToSession(session.session_id, { type: "session_message", message, envelope: req.envelope });
+            return n > 0 ? { ok: true, detail: `ws(${n})` } : { ok: false, detail: "no websocket subscriber for this session" };
+          },
+        });
+      case "opencode_http": {
+        if (!endpoint.url || !endpoint.session_id) return undefined;
+        // OpenCode has no separate wake: a prompt into an idle session starts a turn, into a busy one it queues.
+        return both({
+          supported: true,
+          mechanism: "opencode_http",
+          verified: "confirmed",
+          run: async (req) => {
+            const base = String(endpoint.url).replace(/\/$/, "");
+            const res = await fetch(`${base}/session/${encodeURIComponent(String(endpoint.session_id))}/prompt_async`, {
+              method: "POST",
+              headers: headers(),
+              body: JSON.stringify({ parts: [{ type: "text", text: req.envelope }] }),
+              signal: AbortSignal.timeout(5000),
+            });
+            return res.ok
+              ? { ok: true, detail: `HTTP ${res.status}`, mode: "queue" }
+              : { ok: false, detail: `HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 120)}` };
+          },
+        });
+      }
+      case "webhook": {
+        if (!endpoint.url) return undefined;
+        return both({
+          supported: true,
+          mechanism: "webhook",
+          verified: "confirmed",
+          run: async (req) => {
+            const res = await fetch(String(endpoint.url), {
+              method: "POST",
+              headers: headers(),
+              body: JSON.stringify({ ...this.db.getMessage(req.message.msg_id), envelope: req.envelope }),
+              signal: AbortSignal.timeout(5000),
+            });
+            return res.ok ? { ok: true, detail: `HTTP ${res.status}`, mode: "queue" } : { ok: false, detail: `HTTP ${res.status}` };
+          },
+        });
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  /** The pre-contract delivery: kept byte for byte so the feature switch changes nothing when off. */
   private async deliverToChannel(msg: SessionMessage): Promise<{ delivered: boolean; detail: string }> {
     const target = this.db.getSession(msg.to_session_id);
     const wsSent = this.broadcast(msg.to_session_id, {
@@ -263,6 +437,312 @@ export class SessionDaemon {
     return { delivered: false, detail: "queued in inbox" };
   }
 
+  // ---------------------------------------------------------------- communication contract
+
+  private static readonly COMMS_OFF = "communication contract is off: start the daemon with AGENT_HUB_COMMS=1";
+
+  /**
+   * Turn an address (comms-contract.md 1.4) into the session id a message is stored under. An id the
+   * daemon has not seen yet is kept as written, so a message to a session that registers later still waits for it.
+   */
+  private resolveRecipient(address: string, hold = false): { id: string } | { error: string; status: number; candidates?: SessionRecord[] } {
+    const r = this.db.resolveAddress(address);
+    if (r.session) return { id: r.session.session_id };
+    if (r.candidates.length > 1) return { error: r.reason ?? "ambiguous address", status: 409, candidates: r.candidates };
+    if (hold) return { id: address.startsWith("session:") ? address.slice("session:".length) : address };
+    // Fail fast: a message stored under a string nobody owns is a queue nobody will ever read.
+    const live = this.db.liveNames();
+    return {
+      status: 404,
+      error:
+        `unknown recipient "${address}": no registered session has that id or name` +
+        (live.length ? ` (registered names: ${live.join(", ")})` : "") +
+        ". Pass hold: true to queue it for a session that has not registered yet.",
+    };
+  }
+
+  private async postMessage(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const engine = this.engine!;
+    const body = (await this.readJson(req)) as EnqueueMessageInput & { notify?: NotifyEvent[]; mode?: DeliveryMode };
+    if (!body.from_session_id || !body.to_session_id || !body.kind || typeof body.body !== "string") {
+      return this.sendJson(res, 400, { error: "from_session_id, to_session_id, kind, and body are required" });
+    }
+    if (body.mode !== undefined && body.mode !== "steer" && body.mode !== "queue") {
+      return this.sendJson(res, 400, { error: 'mode must be "steer" or "queue"' });
+    }
+    if (body.notify !== undefined && (!Array.isArray(body.notify) || body.notify.some((e) => !NOTIFY_EVENTS.includes(e)))) {
+      return this.sendJson(res, 400, { error: `notify must be a list of: ${NOTIFY_EVENTS.join(", ")}` });
+    }
+    const to = this.resolveRecipient(body.to_session_id, body.hold === true);
+    if ("error" in to) {
+      return this.sendJson(res, to.status, {
+        error: to.error,
+        candidates: to.candidates?.map((c) => ({ session_id: c.session_id, name: c.name, provider: providerKey(c), account: c.account })),
+      });
+    }
+
+    const system = body.metadata?.system === true || body.from_session_id === DAEMON_SENDER;
+    const wanted: NotifyEvent[] = system ? [] : body.notify ?? (body.kind === "reply" ? [] : [...DEFAULT_NOTIFY]);
+    const enqueued = this.db.enqueueIdempotent({
+      ...body,
+      to_session_id: to.id,
+      notify: wanted.filter((e) => e === "delivered" || e === "failed"),
+    });
+    const sessionEvents = wanted.filter((e) => SESSION_EVENTS.includes(e));
+    if (sessionEvents.length) {
+      this.db.upsertSubscription({
+        subscriber_session_id: body.from_session_id,
+        session_id: to.id,
+        events: sessionEvents,
+        ttl_ms: SUBSCRIPTION_TTL_MS,
+      });
+    }
+
+    const msg = enqueued.message;
+    if (enqueued.created) engine.noteEnqueued();
+    if (msg.reply_to_msg_id) this.resolveReplyWaiters(msg.reply_to_msg_id, msg);
+    const target = this.db.getSession(to.id);
+    // Websocket watchers see the message arrive. A session whose own channel is the websocket gets it from the ladder instead.
+    if (enqueued.created && target?.channel_type !== "ws_monitor") {
+      this.broadcast(to.id, { type: "session_message", message: msg });
+    }
+
+    const latest = (await engine.submit(msg.msg_id)) ?? msg;
+    const attempt = engine.takeResult(msg.msg_id);
+    return this.sendJson(res, 200, {
+      message: latest,
+      delivered: latest.delivery_status === "delivered" || latest.delivery_status === "acked",
+      detail: latest.delivery_detail ?? attempt?.detail ?? "queued in inbox",
+      duplicate: !enqueued.created,
+      rung: attempt?.rung ?? null,
+      state: attempt?.state ?? null,
+      mode_used: latest.mode_used,
+      registered: target !== null,
+    });
+  }
+
+  private async postNotify(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const engine = this.engine!;
+    const bus = this.bus!;
+    const body = (await this.readJson(req)) as Record<string, unknown>;
+    const event = typeof body.event === "string" ? body.event : null;
+
+    // The bus's old inbound webhook shape: republish to every listener.
+    if (!event) {
+      bus.publish({ ...(body as { type?: string }), type: typeof body.type === "string" ? body.type : "external" });
+      return this.sendJson(res, 202, { ok: true, published: true });
+    }
+    if (!(event in HOOK_EVENTS)) {
+      return this.sendJson(res, 400, { error: `event must be one of: ${Object.keys(HOOK_EVENTS).join(", ")}` });
+    }
+
+    const str = (k: string) => (typeof body[k] === "string" && body[k] ? (body[k] as string) : null);
+    const session =
+      (str("session_id") ? this.db.getSession(str("session_id")!) : null) ??
+      (str("provider_session_id") ? this.db.findByProviderSessionId(str("provider_session_id")!, str("provider")) : null) ??
+      (str("agent_id") ? this.db.findByAgentId(str("agent_id")!) : null);
+    const preview = str("last_assistant_message")?.slice(0, 4000) ?? null;
+
+    if (!session) {
+      bus.publish({ type: event, agent_id: str("agent_id") ?? undefined, session_id: str("session_id") ?? undefined, preview });
+      return this.sendJson(res, 404, { error: "unknown session: register it first", published: true });
+    }
+
+    const patch: UpdateSessionPatch = { status: HOOK_EVENTS[event] };
+    if (typeof body.pid === "number" && body.pid > 0) patch.adapter_pid = body.pid;
+    // The process that just sent this event is alive, so a recorded pid that is not running is stale
+    // (a resumed session under a new process). Left in place it would read as "stopped" and be resumed again.
+    else if (session.adapter_pid && !pidIsAlive(session.adapter_pid)) patch.adapter_pid = null;
+    const updated = this.db.updateSession(session.session_id, patch) ?? session;
+    this.broadcast(updated.parent_session_id, { type: "session_updated", session: updated });
+
+    bus.publish({
+      type: event,
+      agent_id: updated.agent_id ?? updated.session_id,
+      session_id: updated.session_id,
+      name: updated.name ?? undefined,
+      provider: providerKey(updated),
+      preview,
+      ...(str("error") ? { error: str("error") } : {}),
+    });
+
+    const who = `${updated.name ?? updated.session_id} (${providerKey(updated)}/${updated.account ?? "main"})`;
+    const text: Record<string, string> = {
+      turn_end: `Agent ${who} finished a turn.`,
+      completed: `Agent ${who} completed.`,
+      failed: `Agent ${who} failed${str("error") ? `: ${str("error")}` : ""}.`,
+      waiting_input: `Agent ${who} is waiting for input.`,
+    };
+    // A turn that only notices caused does not notify anyone in turn: that is what stops two sessions
+    // that watch each other from echoing forever. A turn a peer's message or a human caused does.
+    const turnLevel = event === "turn_end" || event === "completed" || event === "failed";
+    const noticeCaused = turnLevel && session.turn_cause === "notice";
+    if (turnLevel) this.db.setTurnCause(updated.session_id, null);
+    let notified = 0;
+    if (text[event] && !noticeCaused) {
+      notified = engine.fanout(updated, event as NotifyEvent, preview ? `${text[event]}\n\nLast message:\n${preview}` : text[event], str("event_id") ?? undefined);
+    }
+    // Its own queue may be deliverable now: it is idle or running again with a known state.
+    engine.onLivenessChange(updated.session_id);
+    return this.sendJson(res, 200, {
+      ok: true,
+      session_id: updated.session_id,
+      status: updated.status,
+      notified,
+      ...(noticeCaused ? { suppressed: "the turn was caused only by notices" } : {}),
+    });
+  }
+
+  private async handleComms(
+    method: string,
+    pathname: string,
+    url: URL,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<boolean> {
+    const engine = this.engine!;
+
+    if (method === "POST" && pathname === "/v1/notify") {
+      await this.postNotify(req, res);
+      return true;
+    }
+
+    const statusMatch = /^\/v1\/sessions\/([^/]+)\/status$/.exec(pathname);
+    if (method === "GET" && statusMatch) {
+      const r = this.db.resolveAddress(decodeURIComponent(statusMatch[1]));
+      if (!r.session) {
+        this.sendJson(res, r.candidates.length ? 409 : 404, {
+          error: r.reason ?? "session not found",
+          candidates: r.candidates.map((c) => c.session_id),
+          nearest: this.db.liveNames(),
+        });
+        return true;
+      }
+      const s = r.session;
+      const probe = await engine.probe(s);
+      const waiting = this.db.queuedFor(s.session_id);
+      this.sendJson(res, 200, {
+        session_id: s.session_id,
+        name: s.name,
+        provider: providerKey(s),
+        account: s.account,
+        human_attended: s.human_attended,
+        channel_type: s.channel_type,
+        recorded_status: s.status,
+        state: probe.state,
+        evidence: probe.evidence,
+        queued: waiting.length,
+        waiting: waiting.slice(0, 5).map((m) => ({
+          msg_id: m.msg_id,
+          attempts: m.attempts,
+          next_attempt_at: m.next_attempt_at,
+          why: m.delivery_detail,
+        })),
+      });
+      return true;
+    }
+
+    const drainMatch = /^\/v1\/sessions\/([^/]+)\/drain$/.exec(pathname);
+    if (method === "POST" && drainMatch) {
+      const id = decodeURIComponent(drainMatch[1]);
+      if (!this.db.getSession(id)) {
+        this.sendJson(res, 404, { error: "session not found" });
+        return true;
+      }
+      const out = await engine.drainForHook(id);
+      this.sendJson(res, 200, { ...out, text: out.messages.map((m) => m.envelope).join("\n\n") });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/v1/resolve") {
+      const address = url.searchParams.get("address");
+      if (!address) {
+        this.sendJson(res, 400, { error: "address query param is required" });
+        return true;
+      }
+      const r = this.db.resolveAddress(address);
+      if (r.session) this.sendJson(res, 200, { session: r.session });
+      else {
+        this.sendJson(res, r.candidates.length ? 409 : 404, {
+          error: r.reason ?? "no such session",
+          candidates: r.candidates.map((c) => ({ session_id: c.session_id, name: c.name, provider: providerKey(c), account: c.account })),
+          nearest: this.db.liveNames(),
+        });
+      }
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/v1/subscriptions") {
+      const body = (await this.readJson(req)) as { subscriber?: string; session?: string; events?: NotifyEvent[]; ttl_s?: number };
+      if (!body.subscriber || !body.session || !Array.isArray(body.events) || body.events.length === 0) {
+        this.sendJson(res, 400, { error: "subscriber, session and a non-empty events list are required" });
+        return true;
+      }
+      if (body.events.some((e) => !NOTIFY_EVENTS.includes(e))) {
+        this.sendJson(res, 400, { error: `events must be from: ${NOTIFY_EVENTS.join(", ")}` });
+        return true;
+      }
+      const watched = this.db.resolveAddress(body.session);
+      if (!watched.session) {
+        this.sendJson(res, watched.candidates.length ? 409 : 404, { error: watched.reason ?? "session not found", nearest: this.db.liveNames() });
+        return true;
+      }
+      const subscriber = this.resolveRecipient(body.subscriber);
+      if ("error" in subscriber) {
+        this.sendJson(res, subscriber.status, { error: subscriber.error });
+        return true;
+      }
+      const ttl = Math.min(Math.max(Number(body.ttl_s ?? SUBSCRIPTION_TTL_MS / 1000), 1), 7 * 24 * 3600) * 1000;
+      this.sendJson(
+        res,
+        200,
+        this.db.upsertSubscription({
+          subscriber_session_id: subscriber.id,
+          session_id: watched.session.session_id,
+          events: body.events,
+          ttl_ms: ttl,
+        }),
+      );
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/v1/subscriptions") {
+      this.sendJson(res, 200, {
+        subscriptions: this.db.listSubscriptions({
+          subscriber_session_id: url.searchParams.get("subscriber") ?? undefined,
+          session_id: url.searchParams.get("session_id") ?? undefined,
+        }),
+      });
+      return true;
+    }
+
+    const subMatch = /^\/v1\/subscriptions\/([^/]+)$/.exec(pathname);
+    if (method === "DELETE" && subMatch) {
+      const removed = this.db.deleteSubscription(decodeURIComponent(subMatch[1]));
+      this.sendJson(res, removed ? 200 : 404, removed ? { ok: true } : { error: "subscription not found" });
+      return true;
+    }
+
+    // The event bus, served from this port: /v1/wait, /v1/events (SSE; the websocket is on the same path), /v1/recent.
+    if (method === "GET" && (pathname === "/v1/wait" || pathname === "/v1/events" || pathname === "/v1/recent")) {
+      return this.bus!.serve(pathname.slice(3), req, res, url);
+    }
+
+    return false;
+  }
+
+  /** Whether a patch can change what the ladder would do for the session's queued messages. */
+  private static touchesLiveness(patch: UpdateSessionPatch): boolean {
+    return (
+      patch.status !== undefined ||
+      patch.channel_type !== undefined ||
+      patch.channel_endpoint !== undefined ||
+      patch.adapter_pid !== undefined ||
+      patch.provider_session_id !== undefined ||
+      patch.human_attended !== undefined
+    );
+  }
+
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", this.address);
     const pathname = url.pathname;
@@ -274,6 +754,7 @@ export class SessionDaemon {
         pid: process.pid,
         db: this.db.dbPath,
         sessions: this.db.countSessions(),
+        comms: this.comms,
       });
       return;
     }
@@ -284,12 +765,36 @@ export class SessionDaemon {
     }
 
     try {
+      if (this.comms) {
+        if (await this.handleComms(method, pathname, url, req, res)) return;
+      } else if (
+        pathname === "/v1/notify" ||
+        pathname === "/v1/resolve" ||
+        pathname === "/v1/subscriptions" ||
+        pathname.startsWith("/v1/subscriptions/") ||
+        /^\/v1\/sessions\/[^/]+\/(status|drain)$/.test(pathname) ||
+        pathname === "/v1/wait" ||
+        pathname === "/v1/recent"
+      ) {
+        return this.sendJson(res, 404, { error: SessionDaemon.COMMS_OFF });
+      }
+
       if (method === "POST" && pathname === "/v1/sessions/register") {
         const body = (await this.readJson(req)) as RegisterSessionInput;
         if (!body.cli_type) return this.sendJson(res, 400, { error: "cli_type is required" });
+        let nameRequested: string | undefined;
+        if (this.comms && body.name) {
+          // Names are unique among sessions that are not stopped (comms-contract.md 1.4).
+          const wanted = body.name;
+          body.name = this.db.uniqueName(wanted, body.session_id ?? "");
+          if (body.name !== wanted) nameRequested = wanted;
+        }
         const session = this.db.registerSession(body);
         this.broadcast(session.parent_session_id, { type: "session_registered", session });
-        return this.sendJson(res, 200, session);
+        // Messages held for this name (sent with hold: true before it existed) are now this session's.
+        if (this.engine) this.db.adoptPending(session);
+        this.engine?.onLivenessChange(session.session_id);
+        return this.sendJson(res, 200, nameRequested ? { ...session, name_requested: nameRequested } : session);
       }
 
       if (method === "GET" && pathname === "/v1/sessions") {
@@ -324,11 +829,13 @@ export class SessionDaemon {
           const updated = this.db.updateSession(id, patch);
           if (!updated) return this.sendJson(res, 404, { error: "session not found" });
           this.broadcast(updated.parent_session_id, { type: "session_updated", session: updated });
+          if (SessionDaemon.touchesLiveness(patch)) this.engine?.onLivenessChange(id);
           return this.sendJson(res, 200, updated);
         }
       }
 
       if (method === "POST" && pathname === "/v1/messages") {
+        if (this.comms) return await this.postMessage(req, res);
         const body = (await this.readJson(req)) as EnqueueMessageInput;
         if (!body.from_session_id || !body.to_session_id || !body.kind || typeof body.body !== "string") {
           return this.sendJson(res, 400, { error: "from_session_id, to_session_id, kind, and body are required" });
@@ -352,7 +859,9 @@ export class SessionDaemon {
 
       const ackMatch = /^\/v1\/messages\/([^/]+)\/ack$/.exec(pathname);
       if (method === "POST" && ackMatch) {
-        const msg = this.db.markMessageStatus(decodeURIComponent(ackMatch[1]), "acked");
+        const ackId = decodeURIComponent(ackMatch[1]);
+        // With the contract on, an ack is also what completes a delivery the Stop hook was holding.
+        const msg = this.engine ? this.engine.onAck(ackId) : this.db.markMessageStatus(ackId, "acked");
         if (!msg) return this.sendJson(res, 404, { error: "message not found" });
         return this.sendJson(res, 200, msg);
       }
@@ -393,7 +902,9 @@ export class SessionDaemon {
 
       this.sendJson(res, 404, { error: "not found" });
     } catch (e) {
-      this.sendJson(res, 500, { error: e instanceof Error ? e.message : String(e) });
+      const message = e instanceof Error ? e.message : String(e);
+      // A msg_id reused for a different message is the client's mistake, not a server fault.
+      this.sendJson(res, /already used by a different message/.test(message) ? 409 : 500, { error: message });
     }
   }
 }

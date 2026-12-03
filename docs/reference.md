@@ -935,6 +935,54 @@ Two MCP resources expose the same data read-only: `agent-hub://sessions/tree` (t
 
 For a worker you started with `agent_dispatch`, `agent_wait` and `agent_send` already cover the conversation. The session tools matter when the child is a different CLI's own session, or when a nested subagent needs to ask its parent something while it runs.
 
+### Delivery daemon (communication contract, off by default)
+
+**Status: built in the daemon, not yet wired into the hub's tools.** The daemon side of the communication contract (work package 2 in `docs/design/comms-contract.md`) is in place and tested with fake providers. The provider channels that actually wake a Claude, Codex or Antigravity session (work packages 3 and 4), and the hub tools that use the addressing below (work package 6), are not built yet, so today the daemon's ladder only has the channels it provides itself (websocket, OpenCode HTTP, webhook) and the inbox. Nothing changes unless you start the daemon with `AGENT_HUB_COMMS=1`; with it unset the daemon behaves as described above, byte for byte.
+
+With `AGENT_HUB_COMMS=1` the daemon:
+
+- **Stores every message before delivering it.** A message stays `queued` until a channel confirms it, then becomes `delivered` (with `delivered_by` naming the channel) and, once the receiving session acks it, `acked`. Nothing is dropped; a message that cannot be delivered says why in `delivery_detail`.
+- **Picks the channel from a liveness check, not from the last status.** The state is `stopped`, `idle`, `running`, `waiting_input`, `cloud` or `uncertain`, decided from the provider's own listing first, then the pid the session reported, then the last event. A pid without a listing is `uncertain`.
+
+  | Recipient | First channel | If that is unsupported or fails |
+  |---|---|---|
+  | `running` | `deliver` (steer if the sender asked, otherwise queue) | a steer degrades to a queue and the mode used is returned; then the inbox |
+  | `idle`, `waiting_input` | `wake` | the fallback the provider declared (usually `deliver` queue), then the inbox |
+  | `stopped` | `resume` with the message as the first prompt | reported unreachable with the provider's reason; the message stays queued |
+  | `cloud` | the provider's push | reported unreachable |
+  | `uncertain` | `deliver` (queue) | the inbox. It never resumes and never wakes |
+
+  A session a human is typing in (`human_attended`) is never resumed. The inbox rung means the Stop hook of the receiving session drains the queue with `POST /v1/sessions/:id/drain`. A drained message is leased to the hook, not delivered: it becomes `delivered` when the hook acks it (`POST /v1/messages/:id/ack`), and that is when the sender is told. If no ack comes within the lease (60 s) or the daemon restarts, the message is queued again, in its original place; newer messages wait behind a leased one.
+- **Never makes a second session.** `resume` is only issued to a session that is provably stopped, under a claim in the state directory (`claims/`, the same store the hub's own turns use). The claim is held until the engine has written the resumed process's pid, channel and `running` state back to the session row (a channel returns them in its outcome), so the next message cannot read the old row and resume the session again. A resume that ended without an answer holds further resumes for 30 seconds, then the session is checked again.
+- **Delivers at least once and tells the receiver how to dedupe.** A client-supplied `msg_id` that already exists returns the existing row (`duplicate: true`); reusing one for a different message is a 409. The envelope carries `msg_id` and tells the model to ignore a copy it already handled. A message that was sent but whose confirmation was lost is sent again, with the same `msg_id`.
+- **Keeps order per recipient.** Oldest first; a message that cannot be delivered holds back the ones behind it (their `delivery_detail` says so). A `steer` message bypasses the queue.
+- **Retries without polling.** A failed delivery is retried on an exponential backoff (1 s, doubling, capped at 5 min, 8 attempts), then parked. A parked message, or one waiting for a hook, moves again on an event: the recipient registering, a status or channel update, a turn end, or a hook drain. At start the daemon delivers anything still queued from before.
+- **Tells the sender.** A recipient that no session has as an id or name is an error (404, with the registered names), because a message stored under a typo would sit in a queue nobody reads; pass `hold: true` to queue it for a session that has not registered yet, and it moves to the session that registers under that name or id (a held message to a recipient that never registers expires after 7 days and its sender is told). A `POST /v1/messages` accepts `notify`, a list from `delivered`, `failed`, `reply`, `turn_end`, `completed`, `waiting_input` (default `delivered`, `failed`, `reply`, `turn_end`; none for replies and for the daemon's own notices). Delivery and failure notices are messages to the sender; `turn_end`, `completed` and `waiting_input` create a subscription (12 hours, checked when an event arrives) that fires when a provider hook reports the event. A reply reaches the sender as the ordinary message it is. A turn that only notices caused (nothing from a peer or a person was delivered since the session's last turn) does not notify anyone in turn, which is what stops two sessions that watch each other from echoing forever; a turn a peer's message or a person caused does. As a safety net one subscription produces at most 10 notices a minute.
+- **Stays bounded.** Delivered, acked and failed messages are deleted after 14 days, or beyond the newest 20000; expired subscriptions are deleted. This runs at start and after every 200 messages, not on a timer.
+- **Serves the event bus on its own port.** `/v1/wait`, `/v1/recent`, the server-sent events at `/v1/events` and the websocket on the same path carry the bus's events, so a second port is not needed. The hub's standalone bus on 8787 is still started; with the switch on, a hub-spawned agent's turn end is also posted to the daemon, so it reaches `/v1/wait` and the subscriptions there. The embedded bus has no interval timer: persisted wake targets are retried once at start and then by one backoff timer (2 s, doubling to 5 min) that is armed only while a wake is queued.
+- **Reads provider channels from `src/channels/index.ts`.** The daemon loads `export const channels: ProviderChannels[]` from there (`src/delivery/channels.ts`, `src/wake.ts` defines the interface). A provider declares ops (`start`, `wake`, `deliver`, `steer`, `interrupt`, `resume`, `cloud_push`, `stop`, `notify`), each supported with a mechanism or unsupported with a fallback that is honoured when that op is legal for the recipient's state. Resume and start return the session's pid and channel, which the engine records. A provider's listing (`list()` for every session in one call, or `status()` for one) is cached for a second and cleared by any event, so one `claude agents --json` serves a whole drain. Without that file the daemon has only its built-in channels and the inbox.
+
+New routes (all need the bearer token; with the switch off they answer 404 with the reason):
+
+| Route | Use |
+|---|---|
+| `POST /v1/messages` | As before, plus `mode` (`queue` or `steer`), `notify`, an address in `to_session_id`; the answer adds `rung`, `state`, `mode_used`, `duplicate`, `registered`. |
+| `GET /v1/sessions/:id/status` | State, the evidence it was decided from, and why queued messages are waiting. `:id` may be an address. |
+| `POST /v1/sessions/:id/drain` | The Stop-hook drain: queued messages in order, each with its envelope, marked `delivered` by `hook_inbox`. |
+| `POST /v1/notify` | A hook or relay reports `turn_start`, `turn_end`, `waiting_input`, `completed` or `failed` for a session (by `session_id`, `provider_session_id` or `agent_id`). An unknown session is a 404 the hook can register and retry. A body without `event` keeps the bus's old webhook meaning. |
+| `POST /v1/subscriptions`, `GET`, `DELETE /v1/subscriptions/:id` | Ask to be told when a session ends a turn, completes, fails or waits for input. |
+| `GET /v1/resolve?address=` | Resolve an address; an unknown or ambiguous one answers with the candidates and the live names. |
+
+An address is `session:<id>`, a session id, a `name` (case-insensitive) or `name@provider[:account]`. Names are unique among sessions that are not stopped: a second live session asking for a taken name is registered as `name-2` and the answer says so (`name_requested`). A name held by two live sessions never resolves by guess.
+
+To try it without touching a running hub, use a sandbox:
+
+```
+AGENT_HUB_COMMS=1 AGENT_HUB_DAEMON_PORT=18786 AGENT_HUB_SESSIONS_DB=/tmp/sandbox/sessions.db \
+  AGENT_HUB_DAEMON_TOKEN_FILE=/tmp/sandbox/daemon.token AGENT_HUB_STATE_DIR=/tmp/sandbox/runs \
+  node dist/daemon-entry.js
+```
+
 ---
 
 ## Using it: debating a decision
@@ -1215,6 +1263,7 @@ Session daemon and archive settings (each also readable from `config.json` as `d
 | `AGENT_HUB_DAEMON_URL`, `AGENT_HUB_DAEMON_TOKEN` | Join an already-running daemon instead of starting one. Set by a parent hub for its sub-orchestrators. |
 | `AGENT_HUB_DAEMON_TOKEN_FILE` | Where the daemon's bearer token lives. Default `~/.agent-hub/daemon.token`. |
 | `AGENT_HUB_SESSIONS_DB` | SQLite file for the registry. Default `~/.agent-hub/sessions.db`. |
+| `AGENT_HUB_COMMS` | `1` starts the daemon with the communication contract: delivery ladder, liveness, idempotent and ordered delivery, sender notices, and the event bus on the daemon's port. Off by default. Read by the daemon process (`dist/daemon-entry.js`), so set it where the daemon is started. See [Delivery daemon](#delivery-daemon-communication-contract-off-by-default). |
 | `AGENT_HUB_CLIENT_CLI` | Which CLI this hub serves (`claude-code`, `codex`, `antigravity`, `cursor`, `opencode`). |
 | `AGENT_HUB_SELF_SESSION_ID`, `AGENT_HUB_PARENT_SESSION_ID` | This hub's session id and its parent's. Set by a parent hub; do not set by hand. |
 | `AGENT_HUB_ARCHIVE_DIR` | Archive location for finished runs and worktrees. |
