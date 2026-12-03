@@ -111,7 +111,7 @@ export const daemonSessionId = (claudeSessionId) => `cc-${claudeSessionId}`;
 
 /**
  * Sessions run by the hub's own ACP adapter are registered and reported by the hub, not by hooks. The hub marks every
- * adapter it spawns with AGENT_HUB_OWNED_SESSION=1 (src/agent-run.ts). CLAUDE_CODE_ENTRYPOINT is no test: it is "sdk-ts"
+ * adapter it spawns with AGENT_HUB_OWNED_SESSION=1 (src/agent-run.ts). CLAUDE_CODE_ENTRYPOINT is no test: it is "sdk-ts" or "sdk-cli"
  * in a hand-started `claude -p` too, which must be registered.
  */
 export const hubOwned = () => process.env.AGENT_HUB_OWNED_SESSION === "1";

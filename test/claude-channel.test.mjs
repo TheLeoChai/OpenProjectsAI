@@ -592,6 +592,16 @@ test("SessionStart hook: registers the session with its socket, token, pid, acco
   assert.equal(daemon.db.getSession("cc-cc-sess-0001").channel_endpoint.socket, "\\\\.\\pipe\\LOCAL\\cc-msg-new");
 });
 
+test("the hooks docs name the marker the hooks test (AGENT_HUB_OWNED_SESSION=1), not CLAUDE_CODE_ENTRYPOINT", () => {
+  const lib = fs.readFileSync(path.join(hooksDir, "lib.mjs"), "utf8");
+  assert.match(lib, /process\.env\.AGENT_HUB_OWNED_SESSION === "1"/);
+  const ref = fs.readFileSync(path.join(repoRoot, "docs", "reference.md"), "utf8");
+  const skipped = ref.split(/\r?\n/).filter((l) => /^- Sessions .*(are )?skipped/.test(l));
+  assert.equal(skipped.length, 1, "one line says which sessions the hooks skip");
+  assert.match(skipped[0], /`AGENT_HUB_OWNED_SESSION=1`/);
+  assert.doesNotMatch(skipped[0], /\(`CLAUDE_CODE_ENTRYPOINT=sdk-ts`\) are skipped/);
+});
+
 test("hooks do nothing for a hub-run session (the hub's AGENT_HUB_OWNED_SESSION marker), with the switch off, or with no daemon", async (t) => {
   const on = await hookEnv(t);
   await runHook("session-start.mjs", { session_id: "sdk-1", cwd: os.tmpdir() }, { ...on.env, CLAUDE_CODE_ENTRYPOINT: "sdk-ts", AGENT_HUB_OWNED_SESSION: "1" });

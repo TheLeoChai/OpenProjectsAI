@@ -1066,7 +1066,7 @@ Status comes from `claude agents --json`, one call per account for every session
 - `session-start.mjs` registers the session (id `cc-<claude session id>`, cwd, pid, socket, token, account from `CLAUDE_CONFIG_DIR`: `~/.claude` is `main`, `~/.claude-example` is `example`; whether a human attends it; its name from `claude agents --json`). Registering again after a resume updates the same row with the new socket.
 - `stop.mjs` drains messages no live channel carried and returns them as `{"decision":"block","reason":"<envelope>"}` (then acks them); with nothing queued, or when `stop_hook_active` is set, it reports the turn end to `POST /v1/notify`, which notifies subscribers and sends anything waiting.
 - `notification.mjs` reports `waiting_input` for a permission prompt or a question (an idle prompt is not a block).
-- Sessions run by the hub's own ACP adapter (`CLAUDE_CODE_ENTRYPOINT=sdk-ts`) are skipped: the hub registers and reports those itself. A hook never fails a session: errors are swallowed and it exits 0. Set `AGENT_HUB_HOOK_LOG=<file>` to see what a hook did.
+- Sessions the hub runs are skipped: the hub sets `AGENT_HUB_OWNED_SESSION=1` on every adapter it spawns, the vendor's hooks inherit it, and the hub registers and reports those sessions itself. `CLAUDE_CODE_ENTRYPOINT` is not the test (a hand-started `claude -p` shows `sdk-cli` or `sdk-ts` and is registered). A hook never fails a session: errors are swallowed and it exits 0. Set `AGENT_HUB_HOOK_LOG=<file>` to see what a hook did.
 
 **Install** (nothing is installed unless you ask, and every changed file is backed up first):
 
