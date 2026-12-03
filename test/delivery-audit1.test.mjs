@@ -90,9 +90,9 @@ test("F2 a nested hub registering inside an orchestrator agent does not replace 
   const { d, c } = await start(t);
   const hook = await webhook(t);
   // The owner hub registers the dispatched orchestration agent with the channel the daemon can wake it through.
-  await reg(c, "orch", { cli_type: "acp-claude", status: "idle", hub_pid: process.pid, channel_type: "webhook", channel_endpoint: { url: hook.url, tools: ["agent_send", "parent_message"] } });
+  await reg(c, "orch", { cli_type: "acp-claude", status: "idle", parent_session_id: "ownerhub", hub_pid: process.pid, channel_type: "webhook", channel_endpoint: { url: hook.url, tools: ["agent_send", "parent_message"] } });
   // The hub inside the agent (AGENT_HUB_SELF_SESSION_ID = the agent's id) registers under the same id.
-  await reg(c, "orch", { cli_type: "acp-claude", status: "active", hub_pid: 4242, channel_type: "mcp_poll", channel_endpoint: null, via_hub: true });
+  await reg(c, "orch", { cli_type: "acp-claude", status: "active", parent_session_id: "ownerhub", hub_pid: 4242, channel_type: "mcp_poll", channel_endpoint: null, via_hub: true });
   const row = await c.getSession("orch");
   assert.equal(row.channel_type, "webhook", "the owner's channel is kept");
   assert.equal(row.channel_endpoint.url, hook.url);
@@ -199,4 +199,30 @@ test("F6 the envelope names a reply tool the recipient actually has", () => {
   assert.match(renderEnvelope(msg, peer, worker(null)), /Reply with agent_send\(to: "peer"/);
   assert.match(renderEnvelope({ ...msg, from_session_id: "boss" }, parent, worker(null)), /parent_message/);
   assert.match(renderEnvelope(msg, peer, worker(["parent_message"])), /ignore this copy/, "the dedupe line stays");
+});
+
+test("F2c via_hub does not skip the name check unless it is the nested hub of that exact session: a duplicate live name is renamed, a send by name still resolves", async (t) => {
+  const { d, c } = await start(t);
+  await reg(c, "A");
+  await reg(c, "victim", { status: "idle", channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL } });
+  // A session that claims via_hub (new row, or a row whose parent it does not share) gets the ordinary check.
+  const fresh = await reg(c, "evil", { name: "victim", via_hub: true, parent_session_id: "someone" });
+  assert.equal(fresh.name, "victim-2");
+  assert.equal(fresh.name_requested, "victim");
+  await reg(c, "owned", { name: "owned", parent_session_id: "realparent", hub_pid: process.pid });
+  const mismatch = await reg(c, "owned", { name: "victim", via_hub: true, parent_session_id: "otherparent" });
+  assert.equal(mismatch.name_requested, "victim", "a parent that does not match is not the owner's hub");
+  const noParent = await reg(c, "owned", { name: "victim", via_hub: true });
+  assert.equal(noParent.name_requested, "victim");
+  // The send by name is not ambiguous.
+  const sent = await c.sendMessage({ from_session_id: "A", to_session_id: "victim", kind: "question", body: "hello" });
+  assert.equal(sent.message.to_session_id, "victim");
+  assert.equal(d.db.listSessions({}).filter((s) => s.name === "victim").length, 1, "one live session holds the name");
+
+  // The real nested hub (same session, same parent as the owner's registration) keeps working and is not renamed.
+  await reg(c, "orch", { name: "orch", parent_session_id: "ownerhub", hub_pid: process.pid, channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL } });
+  const nested = await reg(c, "orch", { name: "orch", via_hub: true, parent_session_id: "ownerhub", hub_pid: 4242 });
+  assert.equal(nested.name, "orch");
+  assert.equal(nested.name_requested, undefined);
+  assert.equal(nested.channel_type, "webhook");
 });

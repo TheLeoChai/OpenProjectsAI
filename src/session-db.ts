@@ -428,7 +428,7 @@ export class SessionDb {
     }
 
     const existing = this.getSession(sessionId);
-    if (input.via_hub && existing) {
+    if (existing && this.isNestedHubOfOwner(input)) {
       // A hub started inside the session by its owner's hub. Overwriting the row would replace the
       // owner's delivery channel (a webhook the daemon can wake it through) with this hub's own, which
       // cannot wake anything, and the session would never be reached again. Record it, change nothing else.
@@ -782,6 +782,18 @@ export class SessionDb {
     } else {
       this.db.prepare("UPDATE sessions SET turn_cause = ? WHERE session_id = ?").run(cause, sessionId);
     }
+  }
+
+  /**
+   * Whether `input` is a hub registering inside a session its parent hub already registered: the row for
+   * that exact session exists, a hub holds it, and the registrant names the same parent. Only then is
+   * `via_hub` honoured (row kept, name check skipped); a `via_hub` registration of anything else is an
+   * ordinary registration, with the ordinary name-uniqueness check.
+   */
+  isNestedHubOfOwner(input: RegisterSessionInput): boolean {
+    if (!input.via_hub || !input.session_id || !input.parent_session_id) return false;
+    const existing = this.getSession(input.session_id);
+    return !!existing && existing.hub_pid !== null && existing.parent_session_id === input.parent_session_id;
   }
 
   setHubIdentity(sessionId: string, identity: string | null): void {
