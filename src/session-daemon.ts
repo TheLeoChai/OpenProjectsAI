@@ -657,6 +657,13 @@ export class SessionDaemon {
         return this.sendJson(res, 403, { error: `this credential belongs to session ${caller.session_id}; it cannot send as ${body.from_session_id}` });
       }
     }
+    // Trust and formatting flags (untrusted, fenced, remote_caller, relay, system, notice, source_session_id, ...)
+    // are the daemon's to set. They decide whether the envelope fences the text or shows it as written, so a session
+    // credential that supplied them could place an unescaped forged "[agent-hub] message from ..." line in another
+    // agent's input. Only the admin (the hub's remote gateway and the GitHub relay, which set them from the real
+    // origin of the text) may send metadata; for anyone else it is dropped whole, and the stored message carries only
+    // what the daemon adds itself.
+    if (!caller.admin) delete body.metadata;
     // A repeat of a message that already exists is not a new send: no new checks, no new count.
     const repeat = body.msg_id ? this.db.getMessage(body.msg_id) : null;
     let chain: Chain | undefined;
