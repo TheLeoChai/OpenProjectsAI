@@ -27,9 +27,12 @@ test("agent_wait(agent_ids) returns every result once the slowest finishes", asy
 
 test("mode any returns the first to finish and the ids still running", async (t) => {
   const hub = await startHub(t);
-  const slow = await dispatch(hub, "slow", "SLEEP:1500 slow");
-  const fast = await dispatch(hub, "fast", "SLEEP:100 fast");
-  const mid = await dispatch(hub, "mid", "SLEEP:1000 mid");
+  // Each sleep starts when its own agent is dispatched, and starting an adapter takes seconds on
+  // a loaded machine, so short sleeps of different lengths can finish in any order. Two agents
+  // that outlast the test and one that answers at once cannot (the hub stops them afterwards).
+  const slow = await dispatch(hub, "slow", "SLEEP:60000 slow");
+  const mid = await dispatch(hub, "mid", "SLEEP:60000 mid");
+  const fast = await dispatch(hub, "fast", "fast");
 
   const r = await hub.call("agent_wait", { agent_ids: ["slow", "fast", "mid"], mode: "any", timeout_s: 20 });
   assert.equal(r.mode, "any");
