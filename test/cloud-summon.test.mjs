@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 import { createGateway } from "../dist/remote/gateway.js";
@@ -530,6 +531,25 @@ test("runInPty gives a program a real terminal even though this test's own stdou
   const gone = await runInPty("definitely-not-a-real-binary-xyz", [], { timeoutMs: 20_000 });
   assert.equal(gone.notFound, true);
   assert.equal(stripTerminal("\x1b[31mred\x1b[0m\x1b[3Cgap\r"), "red gap\n");
+});
+
+// runInPty prefers pwsh, so the test above never runs the helper under Windows PowerShell 5.1, whose ConvertFrom-Json
+// hands back a JSON array as one object: the helper then lost every argument on a box without PowerShell 7.
+const WINPS = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+test("the pseudo-terminal helper passes the program every argument under Windows PowerShell 5.1, not none", { skip: (process.platform !== "win32" && "Windows ConPTY only") || (!fs.existsSync(WINPS) && "powershell.exe is not installed") }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "conpty-ps51-"));
+  try {
+    const seen = path.join(dir, "argv.json");
+    const script = `require('fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify(process.argv.slice(1)))`;
+    const argvFile = path.join(dir, "cmd.json");
+    fs.writeFileSync(argvFile, JSON.stringify([process.execPath, "-e", script, "two words"]));
+    const helper = fileURLToPath(new URL("../src/cloud/conpty-run.ps1", import.meta.url));
+    const r = await runCli(WINPS, ["-NoProfile", "-File", helper, "-OutFile", path.join(dir, "out.txt"), "-ArgvFile", argvFile, "-TimeoutSec", "40"], { timeoutMs: 60_000 });
+    assert.ok(fs.existsSync(seen), `the program ran its -e script (exit ${r.code}: ${r.stderr})`);
+    assert.deepEqual(JSON.parse(fs.readFileSync(seen, "utf8")), ["two words"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
 });
 
 test("the agy sign-in check says signed out only when agy usage asks for a sign-in; a refused, crashed or silent run could not check", async () => {

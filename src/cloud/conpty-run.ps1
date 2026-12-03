@@ -24,7 +24,8 @@ param(
   [Parameter(Mandatory)][string]$ArgvFile
 )
 $ErrorActionPreference = 'Stop'
-$Cmd = @(Get-Content -Raw -LiteralPath $ArgvFile | ConvertFrom-Json)
+# Windows PowerShell 5.1 emits a JSON array from ConvertFrom-Json as one object; the parentheses unroll it there too.
+$Cmd = @((Get-Content -Raw -LiteralPath $ArgvFile | ConvertFrom-Json) | ForEach-Object { [string]$_ })
 if ($Cmd.Count -eq 0) { [Console]::Error.WriteLine('no program given'); exit 2 }
 
 Add-Type -TypeDefinition @'
