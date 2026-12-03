@@ -1,4 +1,5 @@
 import type { PromptSource } from "./message-file.js";
+import type { ProviderDescriptor } from "./providers/descriptor.js";
 
 export type AgentState =
   | "starting"
@@ -67,6 +68,12 @@ export interface ProviderConfig {
   unsetEnv?: string[];
   /** Human label shown in listings. */
   label?: string;
+  /**
+   * What this provider can do for each operation of the communication contract. Optional: the
+   * hub has a descriptor for each shipped provider and a generic ACP one, and this replaces it
+   * (a new CLI needs no code). Read only while `comms` is on.
+   */
+  capabilities?: ProviderDescriptor;
 }
 
 export interface HubConfig {
@@ -83,6 +90,13 @@ export interface HubConfig {
   maxEvents: number;
   /** Port for the local wake-up event bus. 0 disables it. */
   eventsPort: number;
+  /**
+   * The communication contract (docs/design/comms-contract.md): report each provider's
+   * capability descriptor under `capabilities` and let `capabilities` blocks in provider
+   * entries take effect. Off by default, so the hub behaves as it always has. The delivery
+   * daemon reads the same AGENT_HUB_COMMS variable.
+   */
+  comms?: boolean;
   /** Optional bearer token for the event bus. */
   eventsToken?: string;
   /** Check npm for newer provider adapters at startup. Off means never phone home. */
