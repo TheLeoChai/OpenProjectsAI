@@ -354,7 +354,7 @@ Three conditions apply to a daemon, and the adapter checks all of them before an
 
 **A summon cannot hang.** Claude stays silent while it waits for a person, so the adapter treats 25 seconds with nothing new on the terminal as "waiting for a person", stops it, reads what was on the screen, and says what it was waiting for. The old behaviour was to wait out the full 120 second timeout and return only the startup banner, because the text of a full screen program was being cut up before it could be read. The terminal helper now keeps a small virtual screen, so text that Claude draws piece by piece reads as the words a person would see.
 
-The `--dry-run` option is kept for machines with no pseudo terminal helper. It prints the envelope, the branch and the lane key hash without registering or running anything, so you can paste the envelope into `claude --cloud "<envelope>"` in a terminal yourself.
+The `--dry-run` option is kept for machines with no pseudo terminal helper. It prints the envelope, the branch and the lane key hash without registering or running anything, and so without checking any precondition: it does not run `agy usage` and exits 0 for a signed-out agy (its note says the sign-in was not checked); `doctor` checks the sign-in. It is there so you can paste the envelope into `claude --cloud "<envelope>"` in a terminal yourself.
 
 ### Antigravity
 

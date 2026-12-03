@@ -225,6 +225,15 @@ test("Claude: the interactive-terminal refusal is reported with the way out when
   assert.equal(idle.calls.length, 0);
 });
 
+test("an Antigravity dry run runs no agy usage and says the sign-in was not checked, and that doctor checks it", async () => {
+  const idle = recorder();
+  const dry = await startCloudLane({ providers: cloudProviders(idle.run) }, { provider: "antigravity", task: "t", cwd: process.cwd(), dryRun: true });
+  assert.equal(dry.ok, true);
+  assert.equal(idle.calls.length, 0, "not even agy usage");
+  assert.match(dry.note, /sign-in\) was not checked/);
+  assert.match(dry.note, /doctor/);
+});
+
 test("a failed launch whose provider output echoes the prompt never shows the lane key", async () => {
   const echo = recorder({ claude: (args) => ({ code: 1, stderr: "could not start with prompt: " + args[1] }) });
   const r = await startCloudLane({ providers: cloudProviders(echo.run), killed: () => false }, { provider: "claude", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
