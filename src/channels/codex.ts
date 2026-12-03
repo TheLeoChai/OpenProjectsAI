@@ -115,6 +115,14 @@ function onAbort(signal: AbortSignal | undefined, fn: () => void): () => void {
  */
 export function codexCapabilityGap(opts: CodexChannelOptions, s: SessionRecord): string | null {
   if (s.channel_type !== "codex_queue" || appServerUrlOf(opts, s)) return null;
+  // The thread runs in a `codex exec resume` the hub started, not a TUI (a TUI's hook registering later records its own pid).
+  const execPid = s.channel_endpoint?.exec_pid;
+  if (typeof execPid === "number" && execPid === (s.channel_endpoint?.pid ?? s.adapter_pid)) {
+    return (
+      `the thread is running a turn in a \`codex exec resume\` the hub started (pid ${execPid}), which takes no second message. ` +
+      "The message waits and is delivered by the next resume once that turn ends; nothing was dropped"
+    );
+  }
   return (
     "cannot wake an idle hand-started Codex TUI: its app-server is private to the TUI, so there is nothing to start a turn in. " +
     "The message will be delivered on its next turn (its Stop hook hands it over). To make such a session wakeable, " +

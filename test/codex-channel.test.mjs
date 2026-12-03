@@ -677,6 +677,22 @@ const handStarted = (over = {}) => ({
   ...over,
 });
 
+test("re-audit 2b F4: a thread running in a `codex exec resume` the hub started is not described as a hand-started TUI", async (t) => {
+  const spy = spyLog(t);
+  const ch = createCodexChannels({ launch: SPY });
+  const resumed = handStarted({ channel_endpoint: { thread_id: THREAD, pid: 4242, exec_pid: 4242, reply_relay: true } });
+  for (const op of ["wake", "deliver", "steer"]) {
+    const r = await ch.ops[op].run(request(resumed, op === "steer" ? "steer" : "queue"));
+    assert.equal(r.ok, false, op);
+    assert.doesNotMatch(r.detail, /TUI/, op);
+    assert.match(r.detail, /running a turn in a `codex exec resume` the hub started \(pid 4242\).*delivered by the next resume once that turn ends/, op);
+  }
+  // A TUI that registers later records its own pid: it is described as a TUI again.
+  const tui = await ch.ops.wake.run(request(handStarted({ channel_endpoint: { thread_id: THREAD, pid: 5151, exec_pid: 4242 } })));
+  assert.match(tui.detail, /hand-started Codex TUI/);
+  assert.equal(spy.calls().length, 0);
+});
+
 test("a hand-started Codex TUI (a pid, no app-server) is reported as a capability gap, with what to do about it", async (t) => {
   const spy = spyLog(t);
   const ch = createCodexChannels({ launch: SPY });
