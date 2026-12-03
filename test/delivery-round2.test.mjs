@@ -479,6 +479,8 @@ test("R1k a burst of 20 sends to one live recipient costs at most one identity p
   let probes = 0;
   const { c, d, p } = await start(t, {
     liveness: { pidAlive: (pid) => pid === process.pid, pidIdentity: async () => (probes++, "boot-1") },
+    // Twenty messages from A to the one recipient B are a single pair's traffic, which the default 6 a minute (#38) refuses on purpose.
+    pairRate: { max: 1000, windowMs: 60_000 },
   });
   await reg(c, "A");
   p.status = async () => null; // no provider listing: the pid path, where identity decides
