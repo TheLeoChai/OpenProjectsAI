@@ -50,8 +50,10 @@ availableModels: gpt-5.6-sol[low|medium|high|xhigh|max] → provider / model / r
 
 ## How it works
 
-There is no model-to-model link. It is a star, and Claude Code is the centre — every round is the
-orchestrator deciding what to say, calling one tool, and reading one reply.
+For a debate or a dispatch, the shape is a star with Claude Code at the centre: every round is the
+orchestrator deciding what to say, calling one tool, and reading one reply. With `AGENT_HUB_COMMS=1`,
+agents can also message each other directly by name, across providers; see
+[Agents talking to each other](#agents-talking-to-each-other).
 
 ```
 You
@@ -1015,13 +1017,13 @@ AGENT_HUB_CODEX_APP_SERVER=ws://127.0.0.1:8790 codex app-server --listen ws://12
 codex --remote ws://127.0.0.1:8790
 ```
 
-The hooks run inside that app-server, so they register its address (from `AGENT_HUB_CODEX_APP_SERVER`) and the thread's rollout path, and the thread is then woken (`turn/start`), steered and queued like a hub-started one. Verified with the real TUI: a message sent over that socket woke the idle TUI, which displayed and answered it, and SessionStart, Stop and notify all fired. In that test the hooks ran without a trust prompt; if yours asks you to trust them, approve once. A Codex agent the hub started (ACP) is never reported as a hand-started TUI, and neither is a session whose hook found an address.
+The hooks run inside that app-server, so they register its address (from `AGENT_HUB_CODEX_APP_SERVER`) and the thread's rollout path, and the thread is then woken (`turn/start`), steered and queued like a hub-started one. Verified with the real TUI: a message sent over that socket woke the idle TUI, which displayed and answered it, and SessionStart, Stop and notify all fired. Codex may ask you to trust the hooks the first time (it did in the round 3 audit); approve once. A Codex agent the hub started (ACP) is never reported as a hand-started TUI, and neither is a session whose hook found an address.
 
 **Messages whose delivery was ambiguous.** The daemon never resends one; it asks the provider whether the message arrived (`confirm`, on the provider's turn end and once at the deadline). For Codex the answer is yes when the thread's rollout holds the message's `msg_id` token: the path the SessionStart hook registered, else the rollout under `CODEX_HOME/sessions`, else the app-server's turn list. No evidence is `false`, not a verdict. Antigravity has no `confirm`: no agy conversation could be inspected (it was not signed in), so an ambiguous agy message settles at the deadline as unconfirmed. The channels also stop their work (a spawned `codex exec`, a socket) when the engine's cancellation signal fires.
 
-**Antigravity (`agy` 1.5.22).** `agy acp` advertises `session/load`, `resume`, `list` and `close` and no steering, so: a running or idle conversation open in the terminal has no live channel and its messages wait in the inbox for the `Stop` hook (`decision: "continue"`; the hook does not ack what it hands over until `AGENT_HUB_AGY_STOP_VERIFIED=1` is set after the live test shows agy honours that key, so a message agy ignored is delivered again when the lease runs out instead of being lost, and a newer message waits behind it); a stopped conversation is resumed with `agy --conversation <id> -p "<envelope>"` (`--resume` is an alias); a message to a stopped conversation stays queued, with the reason, while `agy` is not signed in. `agy` was not signed in when this was built: the hook's exact input and output fields and every call that needs an account are UNVERIFIED, and their tests are marked BLOCKED in `test/antigravity-channel.test.mjs`, with the commands to run after `agy acp --login`. Set `AGENT_HUB_AGY_BIN` to point at a specific `agy`.
+**Antigravity (`agy` 1.5.22).** `agy acp` advertises `session/load`, `resume`, `list` and `close` and no steering, so: a running or idle conversation open in the terminal has no live channel and its messages wait in the inbox for the `Stop` hook (`decision: "continue"`; the hook does not ack what it hands over until `AGENT_HUB_AGY_STOP_VERIFIED=1` is set after the live test shows agy honours that key, so a message agy ignored is delivered again when the lease runs out instead of being lost, and a newer message waits behind it); a stopped conversation is resumed with `agy --conversation <id> -p "<envelope>"` (`--resume` is an alias); a message to a stopped conversation stays queued, with the reason, while `agy` is not signed in. `agy` was not signed in when this was built: the hook's exact input and output fields and every call that needs an account are UNVERIFIED, and their tests are marked BLOCKED in `test/antigravity-channel.test.mjs`, with the commands to run after `agy acp --login`. Which `agy` runs: the provider launcher (`agy acp`) looks on PATH and, on Windows, falls back to the installer's own `%LOCALAPPDATA%gyingy.exe` when PATH does not list it (a shell or service started before the install often lacks it). The delivery channel (resume, hooks) uses `AGENT_HUB_AGY_BIN` if set, else that installer file on Windows when it exists, else `agy` on PATH.
 
-How it was tested: `test/codex-channel.test.mjs` drives the real `codex` binary (app-server, `queue`, `exec resume`, `notify`, hooks) in a sandbox `CODEX_HOME` against a local mock model (`test/fixtures/mock-responses.mjs`), so it proves the delivery mechanics and nothing about the real model. A turn on the real ChatGPT account is BLOCKED while that account is at its usage limit (until 8 Dec 2026).
+How it was tested: `test/codex-channel.test.mjs` drives the real `codex` binary (app-server, `queue`, `exec resume`, `notify`, hooks) in a sandbox `CODEX_HOME` against a local mock model (`test/fixtures/mock-responses.mjs`), so it proves the delivery mechanics and nothing about the real model. Real turns on the ChatGPT account were run in the round 3 audit (dispatch, wake, resume and the hand started TUI, with codex 0.165.0).
 
 
 #### Claude channel and hooks (both accounts)
@@ -1091,7 +1093,9 @@ Tools:
 
 Which tool for which job: `agent_send` to tell or ask an agent something; `agent_notify` to be told what an agent does without sending it anything; `agent_wake` to push finished turns of hub agents into something outside the hub (OpenCode, a URL); `agent_events` for the websocket a session with no inbound channel listens on.
 
-How a message gets to an agent the hub started: the hub serves a loopback HTTP inbox (random port, bearer token) and registers each agent it spawns with the daemon as a `webhook` session pointing at it, with status `idle`. The daemon's ladder posts the message there. An idle agent gets a new turn started with the envelope (a wake). A running agent is answered with a 409, so the message stays queued in the daemon and its own turn end, which the hub reports with `turn_start` and `turn_end`, is the event that delivers it. The hub does not hold such messages itself, because the daemon decides from the delivery which turn a notice caused. The same `msg_id` arriving twice starts one turn. When the hub exits it marks its agents `stopped`, so a message to one is reported unreachable instead of retried at a closed inbox.
+How a message gets to an agent the hub started: the hub serves a loopback HTTP inbox (random port, bearer token) and registers each agent it spawns with the daemon as a `webhook` session pointing at it, with status `idle`. The daemon's ladder posts the message there. An idle agent gets a new turn started with the envelope (a wake). A running agent is answered with a 409, so the message stays queued in the daemon and its own turn end, which the hub reports with `turn_start` and `turn_end`, is the event that delivers it. The hub does not hold such messages itself, because the daemon decides from the delivery which turn a notice caused. The same `msg_id` arriving twice starts one turn. When the hub exits it marks its agents `stopped`, and a message to one is no longer posted to a closed inbox. Instead the agent's own vendor resumes it: `claude --bg --resume` for a Claude account, `codex exec resume` for Codex. The resumed process has no agent-hub tools, so its envelope tells it to put the answer in its final reply, and the daemon sends that reply back to the sender as a `reply` (`relay:<msg_id>`). An agent whose vendor cannot resume it is reported unreachable after a bounded wait. A notice (a failure notice, a receipt, an event) never resumes or wakes a stopped session, because each resume is a real model turn with nobody watching: the notice stays queued until the session runs again for a real message, or it ages out with the retention bounds. So when a hub exits with replies still waiting in its inbox, its workers are not started again just to be told those replies went nowhere.
+
+Notices to the sender. `agent_send` and `peer_send` ask for failure notices only by default; `turn_end` and `done` are opt in, through `notify_on` or `agent_notify`. `done` is a turn that ended normally with the agent idle, or a stop. `parent_message` also asks for failure notices only, so a "delivered" receipt does not wake the agent for another turn, and with `wait_for_reply` the reply is handed to the waiting call and marked delivered, so it is not delivered again as a new turn. A name lookup (`to`) whose connection to the daemon failed is tried again twice, after 100 ms and 300 ms; an answer from the daemon or a timeout is not retried. A hub agent on the main Claude account is read through the hub's own channel while its hub holds it, not through `claude agents --json`, so waking it is as fast as waking any other hub agent.
 
 Loops are limited, not made impossible. Four limits, all in the daemon:
 
@@ -1106,9 +1110,29 @@ Credentials. With the contract on, the daemon token (`~/.agent-hub/daemon.token`
 
 A send returns once the message is stored. `POST /v1/messages` takes `wait_ms`: the daemon answers when delivery finishes or after that long, whichever is first (the hub's tools use 1000 ms; without it the answer waits for delivery, as before). `msg_id` is the idempotency key: the hub's tools make one per send, retry a timeout once with the same id, and report an unanswered send as "unknown, msg_id X", which is safe to send again. The client's timeouts are 30 s for a request and 10 s for the health check, sized for a loaded machine, and a daemon that answered once is not probed again for a minute. Several `waiting_input` events in one turn make one notice and then one summary with the count when the turn ends. `reply_to` must name an existing message that was sent to the replier, otherwise the send is refused (400 or 403). A hub agent's idle death is reported as `failed`, an `agent_stop` as `completed`, a parked permission request as `waiting_input`, and an uplink `parent_message(wait_for_reply)` (status `awaiting_reply`) as `waiting_input`; a subscription survives a daemon restart (it lives in the database) and lapses at its expiry.
 
-The sender of a message is the session making the call: the hub's own session for `agent_send`, or `AGENT_HUB_SELF_SESSION_ID` for the uplink. The hub's own session has no live channel of its own, so replies and notices addressed to it wait in its inbox (`session_inbox`) and are pushed on the websocket that `agent_events` returns as `session_inbox`. A session whose CLI registers a real channel through its hook is woken directly; those channels (Claude's inbox socket, Codex's queue, Antigravity's hooks) are separate work in progress.
+The sender of a message is the session making the call: the hub's own session for `agent_send`, or `AGENT_HUB_SELF_SESSION_ID` for the uplink. The hub's own session has no live channel of its own, so replies and notices addressed to it wait in its inbox (`session_inbox`) and are pushed on the websocket that `agent_events` returns as `session_inbox`. A session whose CLI registers a real channel through its hook is woken directly: Claude's inbox socket, a Codex TUI started with `--remote` (a plain one waits for its next turn), and Antigravity's Stop hook. See [Codex and Antigravity channels and hooks](#codex-and-antigravity-channels-and-hooks) and [Claude channel and hooks](#claude-channel-and-hooks-both-accounts).
 
-Not built yet: waking an interactive Claude Code, Codex or Antigravity session in place (the channels above); `wait` and `output_schema` on a send by name; steering a running agent by name (a message to a running agent is queued behind its turn, and `mode_used` says so); `agent_status` reporting provider capabilities.
+Not built yet: `wait` and `output_schema` on a send by name; steering a running agent by name (a message to a running agent is queued behind its turn, and `mode_used` says so); `agent_status` reporting provider capabilities.
+
+### Cloud sessions (summon)
+
+**Status: in progress, off by default.** Remote access is on only when `remoteMcp.enabled` is set in the config file or the daemon runs with `AGENT_HUB_REMOTE=1`. With it off, a summon exits at once (code 3) and says how to turn it on.
+
+```
+node dist/cloud/cli.js summon --provider claude|codex|antigravity --task <text> [--account main|example] [--cwd <checkout>]
+                              [--env <environment id>] [--branch <b>] [--callback mcp|relay|none] [--project <name>] [--parent <session id>] [--dry-run]
+node dist/cloud/cli.js doctor
+```
+
+A summoned lane can call back into the hub through a narrow, token guarded MCP endpoint (`/mcp`), and GitHub pull request events reach the lane's parent on a signed webhook path. Each provider has a precondition, checked before anything starts:
+
+| Provider | Precondition | When it is missing |
+|---|---|---|
+| Claude (either account) | The account trusts the folder. Trust is per folder; a trusted parent does not count. | Fails in under a second with the exact commands to run once: `cd` to the folder, set `CLAUDE_CONFIG_DIR` for a second account, run `claude`, choose "Yes, I trust this folder", then `/exit`. |
+| Codex Cloud | An environment id, created at https://chatgpt.com/codex/settings/environments and set as `cloud.codex.environment_id` in the config file, as `AGENT_HUB_CODEX_CLOUD_ENV`, or with `--env`. | Fails at once, says where to set it, and starts nothing. |
+| Antigravity Remote Agents | `agy` is signed in. The summon runs `agy --remote-agent -i` under a pseudo terminal, because agy rejects `--print` with `--remote-agent`. | Fails with "agy is not signed in". The check drives `agy` in a pseudo terminal, so it takes about 35 seconds. |
+
+`doctor` lists what is missing: remote callers, `cloudflared`, the Codex environment. The Cloudflare Tunnel that exposes the endpoint is not set up or tested yet; the operator steps are in [cloudflare-setup.md](cloudflare-setup.md).
 
 ---
 
@@ -1594,11 +1618,12 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   settings), and the next reference to a lost agent reattaches via ACP `session/resume` (or
   `session/load`) under the same `agent_id`. The provider keeps the conversation, but the hub's
   in-memory transcript starts fresh — earlier turns are in `~/.agent-hub/runs/<agent_id>/`.
-- **Agents cannot talk to each other.** The topology is a star and the orchestrator relays every
-  turn. Deliberately unbuilt: peer calls introduce cycles, reentrancy and unclear transcript
-  ownership, and the relay cost has not been measured. An agent *can* be given a hub of its own
-  (`orchestration: true`), which makes it the centre of a second star rather than a peer in this
-  one — its agents are private to it and invisible here.
+- **Agents talk to each other only with `AGENT_HUB_COMMS=1`.** Without it the topology is a star
+  and the orchestrator relays every turn. With it, agents message each other by name, and loops are
+  limited (not made impossible) by the hop, chain, pair and notice limits in
+  [Agents talking to each other](#agents-talking-to-each-other). An agent *can* also be given a hub
+  of its own (`orchestration: true`), which makes it the centre of a second star; its agents are
+  private to it and invisible here.
 - **`agent_wake` needs a session id you supply.** The server cannot discover which OpenCode
   session is asking, so a wrong or stale id fails silently at OpenCode's end — check
   `agent_wake(action: "list")`, which records the last delivery result. Port re-discovery after an

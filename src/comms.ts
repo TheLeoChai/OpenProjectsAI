@@ -163,8 +163,8 @@ export interface SendByNameArgs {
   /** How long the daemon may spend delivering before it answers (default 1000 ms). 0 answers as soon as the message is stored. */
   waitMs?: number;
   /**
-   * `turn_end`, `done`, `failure`: which of the recipient's events come back to the sender. Omitted = turn_end and
-   * failure. Not the daemon's default, which also sends a "delivered" notice: to an agent every notice is a paid turn.
+   * `turn_end`, `done`, `failure`: which of the recipient's events come back to the sender. Omitted = failure
+   * only. Not the daemon's default, which also sends a "delivered" notice: to an agent every notice is a paid turn.
    */
   notifyOn?: readonly string[];
 }
