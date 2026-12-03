@@ -87,6 +87,20 @@ test("the hub registers a configured provider by its vendor, and the Claude acco
   assert.deepEqual(vendorOfProvider("codex"), { vendor: "codex" });
 });
 
+test("R1 only a session a hub registered borrows its vendor's channels; a hook-registered one whose provider has none waits for its hook", async () => {
+  const { createChannelRegistry } = await import("../dist/wake.js");
+  const { providerKey } = await import("../dist/session-db.js");
+  const claude = { key: "claude", ops: {} };
+  const reg = createChannelRegistry([claude], providerKey, (s) => s.cli_type.toLowerCase().replace(/^acp-/, "").replace(/-code$/, ""));
+  const hubHeld = { cli_type: "acp-claude", provider: "example", channel_type: "claude_socket" };
+  assert.equal(reg.forSession(hubHeld), claude, "a hub-held agent the vendor resumed is the vendor's");
+  assert.equal(reg.forResume({ ...hubHeld, channel_type: "webhook" }), claude);
+  assert.equal(reg.forSession({ ...hubHeld, channel_type: "webhook" }), undefined, "while its hub holds it, only resume is borrowed");
+  const hooked = { cli_type: "claude-code", provider: "other", channel_type: "hook_inbox" };
+  assert.equal(reg.forSession(hooked), undefined, "a hook-registered session is left to its hook");
+  assert.equal(reg.forResume(hooked), undefined);
+});
+
 test("N1 a message to a example agent whose hub was killed resumes the session through the Claude channel, once, and it is CLI-held afterwards", async (t) => {
   const fake = claudeLike();
   const { d, c } = await start(t, { channels: [fake.channel] });

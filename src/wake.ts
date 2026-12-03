@@ -198,7 +198,10 @@ export function createChannelRegistry(
   vendorOf?: (s: SessionRecord) => string,
 ): ChannelRegistry {
   const byKey = new Map(providers.map((p) => [p.key.toLowerCase(), p]));
-  const vendor = (s: SessionRecord) => (vendorOf ? byKey.get(vendorOf(s)) : undefined);
+  // Only a session a hub registered (cli_type `acp-<vendor>`) borrows its vendor's channels. A session its own hooks
+  // registered whose provider has no channel waits for its hook to collect the inbox (lease, ack); the vendor named by
+  // its cli_type must not wake or resume it behind that hook's back.
+  const vendor = (s: SessionRecord) => (vendorOf && /^acp-/i.test(s.cli_type) ? byKey.get(vendorOf(s)) : undefined);
   return {
     // A session the vendor's own channel holds now (it was resumed there: channel_type is no longer `webhook`) is theirs fully.
     forSession: (s) => byKey.get(keyOf(s)) ?? (s.channel_type !== "webhook" ? vendor(s) : undefined),
