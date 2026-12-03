@@ -455,7 +455,10 @@ export class AgentRegistry {
           // What this agent can call to answer, so the envelope names a tool it really has.
           channel_endpoint: {
             ...(this.inbox ? this.inbox.endpoint : {}),
-            tools: opts.orchestration ? ["agent_send", "parent_message"] : ["parent_message"],
+            // Every tool it really has: with the contract on the uplink also carries peer_send, which reaches any
+            // agent by name. Without it here the envelope told a worker it had no tool to answer its sender, and
+            // it answered its parent instead.
+            tools: [...(opts.orchestration ? ["agent_send"] : []), ...(this.inbox ? ["peer_send"] : []), "parent_message"],
           },
         })
         .catch(() => undefined);

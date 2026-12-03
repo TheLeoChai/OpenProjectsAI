@@ -512,6 +512,20 @@ test("an agent-to-agent send watches failure only by default, so a ping between 
   assert.deepEqual([...w.subscription.events].sort(), ["completed", "turn_end"]);
 });
 
+test("a dispatched worker's recorded tools include peer_send, so the envelope tells it to answer its sender with it", async (t) => {
+  const s = await setup(t, { providers: ["alpha", "beta"] });
+  const ann = await s.registry.spawn({ name: "ann", provider: "alpha" });
+  const bob = await s.registry.spawn({ name: "bob", provider: "beta" });
+  const lead = await s.registry.spawn({ name: "lead", provider: "alpha", orchestration: true, permissionMode: "auto" });
+  assert.deepEqual(s.daemon.db.getSession(bob.id).channel_endpoint.tools, ["peer_send", "parent_message"]);
+  assert.deepEqual(s.daemon.db.getSession(lead.id).channel_endpoint.tools, ["agent_send", "peer_send", "parent_message"]);
+  await sendByName(s.client, { from: ann.id, to: "bob", message: "please answer me" });
+  assert.ok(await bob.wait(15_000));
+  const [heard] = s.prompts("beta");
+  assert.match(heard, /Reply with peer_send\(to: "ann"/);
+  assert.doesNotMatch(heard, /no tool that reaches/);
+});
+
 test("done fires when a turn of a hub-held agent ends normally, not only when it is stopped (real registry path)", async (t) => {
   const s = await setup(t, { providers: ["alpha", "beta"] });
   const ann = await s.registry.spawn({ name: "ann", provider: "alpha" });
