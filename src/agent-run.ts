@@ -182,6 +182,13 @@ export class AgentRun {
 
   /** Fired every time a turn reaches a terminal state. */
   onTurnEnd?: (payload: TurnEndPayload) => void;
+  /** Fired when a turn begins: from startTurn, or from a steer that found the agent idle and opened one. */
+  onTurnStart?: () => void;
+  /**
+   * Fired for lifecycle events that are not a turn end: the adapter process died while no turn was in flight
+   * (`failed`), or the agent is parked on a permission request a person has to answer (`waiting_input`).
+   */
+  onLifecycle?: (e: { event: "failed" | "waiting_input"; detail: string }) => void;
   /** Cross-hub reservation every new turn must take. Unset only for throwaway sessions. */
   gate?: TurnGate;
 
@@ -541,6 +548,8 @@ export class AgentRun {
     this.lastError = { kind: "adapter_failed", message, at: new Date().toISOString() };
     this.push("error", message);
     const t = this.activeTurn;
+    // With a turn in flight the failure is that turn's end, reported as such; otherwise nothing else would say it.
+    if (!t) this.onLifecycle?.({ event: "failed", detail: message });
     if (t) {
       t.error = message;
       t.endedAt = new Date().toISOString();
@@ -599,6 +608,7 @@ export class AgentRun {
     this.turns.push(turn);
     this.activeTurn = turn;
     this.state = "running";
+    this.onTurnStart?.();
     this.push(
       correctionOf !== undefined ? "structured_correction" : "user_message",
       text,
@@ -712,6 +722,7 @@ export class AgentRun {
         this.turns.push(turn);
         this.activeTurn = turn;
         this.state = "running";
+        this.onTurnStart?.();
         return { outcome, turn };
       }
       if (this.activeTurn) this.activeTurn.prompt += `\n[steer] ${text}`;
@@ -1124,6 +1135,7 @@ export class AgentRun {
     const requestId = randomUUID();
     this.state = "awaiting_permission";
     this.push("permission_requested", `${title} [request_id=${requestId}]`, params);
+    this.onLifecycle?.({ event: "waiting_input", detail: `permission requested: ${title}` });
     return new Promise<RequestPermissionResponse>((resolve) => {
       this.pendingPermissions.set(requestId, {
         requestId,

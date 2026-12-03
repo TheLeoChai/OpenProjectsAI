@@ -26,9 +26,30 @@ const remote = remoteEnabled();
 const loaded = comms ? await loadChannels() : [];
 // One registry: the cloud_push rung joins whatever the provider modules loaded for the same provider key.
 const channels = remote ? withCloudPush(loaded, cloudChannels()) : loaded;
-// The pid-reuse check needs the real thing: the start time of a pid, from the OS (the process table the
-// hub's orphan recovery reads). Without it a resumed session's pid could never be told from a stranger's.
-const daemon = new SessionDaemon({ port, host, dbPath, token, comms, stateDir, channels, liveness: { pidIdentity: processIdentity }, ...(remote ? { extension: createGateway() } : {}) });
+// Loop limits for messages caused by notices or replies (docs/reference.md, "Agents talking to each other").
+const maxChainHops = Number(process.env.AGENT_HUB_MAX_CHAIN_HOPS ?? 8);
+const maxChainMessages = Number(process.env.AGENT_HUB_MAX_CHAIN_MESSAGES ?? 24);
+const pairRateMax = Number(process.env.AGENT_HUB_PAIR_RATE_MAX ?? 6);
+const pairRateHourly = Number(process.env.AGENT_HUB_PAIR_RATE_HOURLY ?? 60);
+// Hosts or origins (comma separated) a session credential may point a channel URL at, besides the hub's own inbox.
+const webhookAllow = (process.env.AGENT_HUB_WEBHOOK_ALLOW ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+const daemon = new SessionDaemon({
+  port,
+  host,
+  dbPath,
+  token,
+  comms,
+  stateDir,
+  channels,
+  // The pid-reuse check needs the real thing: the start time of a pid, from the OS (the process table the
+  // hub's orphan recovery reads). Without it a resumed session's pid could never be told from a stranger's.
+  liveness: { pidIdentity: processIdentity },
+  ...(remote ? { extension: createGateway() } : {}),
+  ...(maxChainHops > 0 ? { maxChainHops } : {}),
+  ...(maxChainMessages > 0 ? { maxChainMessages } : {}),
+  ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000, hourly: pairRateHourly > 0 ? pairRateHourly : Infinity } } : {}),
+  webhookAllow,
+});
 
 const stop = () => {
   void daemon.stop().finally(() => process.exit(0));

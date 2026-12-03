@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,16 +25,33 @@ import { parseToolKinds, TOOL_KINDS, type ToolKind } from "./tool-kinds.js";
 import { definitionDirs, findDefinition, loadDefinitions, type AgentDefinition } from "./definitions.js";
 import { describeBuild, HUB_VERSION } from "./build-info.js";
 import { DEFAULT_MESSAGE_FILE_MAX_BYTES, readMessageFile, type PromptSource } from "./message-file.js";
+import {
+  AGENT_NOTIFY_TEXT,
+  AGENT_SEND_COMMS_TEXT,
+  COMMS_INSTRUCTIONS,
+  HubInbox,
+  SEND_NOTIFY,
+  WATCH_EVENTS,
+  commsRequested,
+  requireComms,
+  sendByName,
+  watchAgent,
+} from "./comms.js";
 
 const config = loadConfig();
 let bus: EventBus | null = null;
 let sessionClient: SessionClient | null = null;
 const hubSessionId = config.selfSessionId ?? randomUUID();
+/** This hub session's own credential for the daemon (contract on); the daemon token stays with the hub process. */
+const hubSecret = randomBytes(24).toString("hex");
 /** Filled in by a background check at startup; surfaced through agent_status. */
 let updateReport: UpdateReport | null = null;
 /** What startup orphan recovery did, for agent_status. Null until it has run. */
 let orphanRecovery: RecoveryOutcome | null = null;
 const registry = new AgentRegistry(config);
+/** The communication contract's tools (agent_send `to`, agent_notify) exist only behind the switch. */
+const commsOn = commsRequested(config.comms);
+let hubInbox: HubInbox | null = null;
 
 const HUB_INSTRUCTIONS = [
   "agent-hub runs other AI agents (Codex, Claude, Antigravity, Cursor, Gemini) as background sessions you can talk to.",
@@ -49,6 +66,7 @@ const HUB_INSTRUCTIONS = [
   "A dispatched agent cannot see your conversation. Put what it needs in the prompt, prompt_file or context, and cap reply length.",
   "A busy agent refuses agent_ask and agent_send(mode 'turn'). agent_wait for it, or steer it.",
   "Advanced options (agent_type presets, output_schema, orchestration, tool allowlists, pinned sends, wake-ups, session_* messaging) are in the README, section 'Tool reference'.",
+  ...(commsOn ? [COMMS_INSTRUCTIONS] : []),
 ].join(String.fromCharCode(10));
 
 const server = new McpServer({ name: "mcp-agent-hub", version: HUB_VERSION }, { instructions: HUB_INSTRUCTIONS });
@@ -884,9 +902,45 @@ server.registerTool(
       "mode='turn', expected_session_id and expected_completed_turns pin the send: it is refused " +
       "unless the agent is on that session with exactly that many turns taken, checked and reserved " +
       "atomically across every hub sharing the state dir. Refusals start with a code — " +
-      "session_mismatch, turn_mismatch, busy, claim_pending, claim_failed — and send nothing.",
+      "session_mismatch, turn_mismatch, busy, claim_pending, claim_failed — and send nothing." +
+      (commsOn ? AGENT_SEND_COMMS_TEXT : ""),
     inputSchema: {
-      agent_id: z.string().describe("Agent id, id prefix, or name."),
+      // With the switch off this is main's schema, field for field: agent_id required, nothing added.
+      agent_id: commsOn
+        ? z
+            .string()
+            .optional()
+            .describe("Agent id, id prefix, or name of an agent THIS hub started. Or `to` for any registered agent.")
+        : z.string().describe("Agent id, id prefix, or name."),
+      ...(commsOn
+        ? {
+            to: z
+              .string()
+              .optional()
+              .describe(
+                "Any registered agent, any provider: a name, name@provider, name@provider:account or session:<id>. Instead of agent_id.",
+              ),
+            reply_to: z
+              .string()
+              .optional()
+              .describe("With `to`: the msg_id of a message you were sent, which this answers. Refused if it does not exist or was not sent to you."),
+            notify_on: z
+              .array(z.enum(SEND_NOTIFY))
+              .optional()
+              .describe("With `to`: which of the recipient's events come back to you as messages. Default: turn_end and failure."),
+            kind: z
+              .enum(["question", "progress", "result", "blocker"])
+              .optional()
+              .describe("With `to`: what the message is. Default question (reply when reply_to is set)."),
+            msg_id: z
+              .string()
+              .min(8)
+              .optional()
+              .describe(
+                "With `to`: this send's idempotency key. Made for you if omitted and returned in the result. If a send ends 'unknown, msg_id X', send again with that id: it is stored once.",
+              ),
+          }
+        : {}),
       message: z.string().min(1).optional().describe("Or message_file."),
       message_file: fileSchema("message"),
       strip_trailing_newline: STRIP_TRAILING_NEWLINE_SCHEMA,
@@ -915,7 +969,37 @@ server.registerTool(
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
   },
-  async (args, extra) => {
+  async (rawArgs, extra) => {
+    const args = rawArgs as typeof rawArgs & {
+      to?: string;
+      reply_to?: string;
+      notify_on?: readonly (typeof SEND_NOTIFY)[number][];
+      kind?: "question" | "progress" | "result" | "blocker";
+      msg_id?: string;
+    };
+    if (args.to !== undefined) {
+      if (args.agent_id !== undefined) return fail("pass either agent_id (an agent this hub started) or to (any registered agent), not both");
+      let text: string;
+      try {
+        text = messageBody(["message", "message_file"], args.message, args.message_file, args.strip_trailing_newline).text;
+        const client = await requireComms(sessionClient);
+        return json(
+          await sendByName(client, {
+            from: hubSessionId,
+            to: args.to,
+            message: text,
+            kind: args.kind,
+            replyTo: args.reply_to,
+            notifyOn: args.notify_on,
+            msgId: args.msg_id,
+          }),
+        );
+      } catch (e) {
+        return fail(e instanceof Error ? e.message : String(e));
+      }
+    }
+    if (args.agent_id === undefined) return fail("agent_id (an agent this hub started) or to (any registered agent) is required");
+
     let run: AgentRun;
     try {
       run = await registry.resolve(args.agent_id);
@@ -980,6 +1064,61 @@ server.registerTool(
     }
   },
 );
+
+// ---------------------------------------------------------------------------
+// 4b. notify: be told about another agent's events (communication contract only)
+// ---------------------------------------------------------------------------
+if (commsOn) {
+  server.registerTool(
+    "agent_notify",
+    {
+      title: "Get notified about another agent's events",
+      description: AGENT_NOTIFY_TEXT,
+      inputSchema: {
+        action: z.enum(["subscribe", "list", "cancel"]).default("subscribe"),
+        agent: z
+          .string()
+          .optional()
+          .describe("subscribe: the agent to watch, any provider: a name, name@provider[:account] or session:<id>."),
+        events: z
+          .array(z.enum(WATCH_EVENTS))
+          .min(1)
+          .optional()
+          .describe("subscribe: which events to be told about. Default turn_end and done."),
+        ttl_s: z.number().int().min(1).max(7 * 24 * 3600).optional().describe("subscribe: seconds until it expires. Default 12 hours."),
+        subscription_id: z.string().optional().describe("cancel: the sub_id to remove."),
+      },
+    },
+    async (args) => {
+      try {
+        const client = await requireComms(sessionClient);
+        if (args.action === "list") return json(await client.listSubscriptions(hubSessionId));
+        if (args.action === "cancel") {
+          if (!args.subscription_id) return fail("subscription_id is required to cancel");
+          const mine = (await client.listSubscriptions(hubSessionId)).subscriptions;
+          if (!mine.some((s) => s.sub_id === args.subscription_id)) return fail("that is not one of your subscriptions");
+          return json(await client.unsubscribe(args.subscription_id));
+        }
+        if (!args.agent) return fail("agent is required to subscribe");
+        const out = await watchAgent(client, {
+          subscriber: hubSessionId,
+          agent: args.agent,
+          events: args.events ?? ["turn_end", "done"],
+          ttlS: args.ttl_s,
+        });
+        return json({
+          ok: true,
+          ...out,
+          note:
+            "Each event is delivered to you as a message, by wake if you are idle. Nothing polls. " +
+            "A turn you start only because of a notice sends no notice back. Messages you send from it still count toward the chain's hop limit.",
+        });
+      } catch (e) {
+        return fail(e instanceof Error ? e.message : String(e));
+      }
+    },
+  );
+}
 
 // ---------------------------------------------------------------------------
 // 5. status
@@ -1202,20 +1341,36 @@ server.registerTool(
     description:
       "Return the local event bus endpoints and the exact invocations that make this session wake " +
       "up when a background agent finishes, instead of polling for it. Call this once before " +
-      "dispatching long-running agents you do not want to block on.",
+      "dispatching long-running agents you do not want to block on." +
+      (commsOn
+        ? " With AGENT_HUB_COMMS=1 the result also has `session_inbox`: a websocket that carries every message " +
+          "addressed to THIS session (replies, agent_notify events), for sessions with no inbound channel of their own."
+        : ""),
     inputSchema: {},
   },
   async () => {
+    // With the contract on, a session with no bus still has an inbox: its own secret opens it, never the daemon token.
+    const sessionInbox =
+      hubInbox && sessionClient
+        ? {
+            session_inbox: {
+              websocket: `${sessionClient.url.replace("http://", "ws://")}/v1/events?session_id=${encodeURIComponent(hubSessionId)}&token=${hubSecret}`,
+              how: "Monitor({ws:{url}, persistent: true}) on this wakes the session when a peer's message or notice arrives.",
+            },
+          }
+        : {};
     if (!bus) {
       return json({
         enabled: false,
         reason: "eventsPort is 0 or the port could not be bound; see server stderr.",
+        ...sessionInbox,
       });
     }
     const wsUrl = bus.address.replace("http://", "ws://") + "/events";
     return json({
       enabled: true,
       address: bus.address,
+      ...sessionInbox,
       endpoints: {
         websocket: wsUrl,
         long_poll: `${bus.address}/wait?agent_id=<id>&timeout_s=600`,
@@ -1258,6 +1413,9 @@ server.registerTool(
   {
     title: "Register where finished turns should be pushed",
     description:
+      (commsOn
+        ? "Wake an orchestrator OUTSIDE the hub (not agent-to-agent: that is agent_send with `to` and agent_notify). "
+        : "") +
       "Point completed agent turns at an orchestrator that accepts inbound messages, so it is " +
       "woken instead of polling. Use kind='opencode' with the base URL of `opencode serve` and a " +
       "session id: every turn end is POSTed to /session/:id/prompt_async and lands in that " +
@@ -2031,6 +2189,20 @@ async function main() {
   registry.setBus(bus);
 
   sessionClient = await startSessionClient();
+  if (sessionClient && commsOn) {
+    // Agents this hub holds can only be reached through the hub, so it serves their delivery channel.
+    try {
+      if ((await sessionClient.health()).comms) {
+        hubInbox = new HubInbox((id) => registry.held(id), (m) => console.error(`[agent-hub] ${m}`));
+        await hubInbox.start();
+        registry.setInbox(hubInbox);
+      } else {
+        console.error("[agent-hub] comms is on here but the daemon runs without AGENT_HUB_COMMS=1; agent messaging stays off");
+      }
+    } catch (e) {
+      console.error("[agent-hub] agent inbox unavailable:", e instanceof Error ? e.message : String(e));
+    }
+  }
   if (sessionClient) {
     await sessionClient
       .registerSession({
@@ -2046,6 +2218,7 @@ async function main() {
         // A hub started inside an agent (selfSessionId is set by the parent hub) is not that agent's
         // owner: it must not replace the owner's delivery channel on the agent's row.
         via_hub: config.selfSessionId !== undefined,
+        ...(hubInbox ? { secret: hubSecret } : {}),
       })
       .catch((e) => console.error("[agent-hub] session registration failed:", e));
     registry.setSessionContext(sessionClient, hubSessionId);
@@ -2064,6 +2237,7 @@ async function main() {
         ]);
       }
       await Promise.race([bus?.stop().catch(() => undefined), new Promise((r) => setTimeout(r, 300))]);
+      await hubInbox?.stop().catch(() => undefined);
       process.exit(0);
     })());
   process.on("SIGINT", shutdown);

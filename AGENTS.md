@@ -25,7 +25,7 @@ Two different things can live in this file, and it is worth keeping them apart:
   `busy`, `wake`, `keepalive`, `models`, `update`, `debate`, `panel`, `nesting`. `panel`
   additionally needs Anthropic credentials.
   The token-free unit suites are `test/*.test.mjs` (bundled-adapters, claims, context,
-  cursor-lookup, definitions, delivery, fs-retry, message-file, migrate-runs, nesting, orphan-recovery,
+  cursor-lookup, definitions, delivery, fs-retry, hub-tools, message-file, migrate-runs, nesting, orphan-recovery,
   registry, run, self-update, session-daemon, shutdown, structured, tools, update-bounds,
   uplink, wait, wake, wake-lifecycle, wake-retry, win-cmd, worktree). `npm test` runs them
   all through `test/run-tests.mjs`; pass file paths to run just some.
@@ -66,6 +66,19 @@ agent_ask(agent: "gpt",
 - **Tools are off by default** so the partner argues rather than acts. `allow_tools: true`
   when you want it reading the repo; it is much slower.
 - It **cannot see your repo** — paste the relevant 20 lines rather than describing them.
+
+### Talking to another agent by name
+
+With `AGENT_HUB_COMMS=1` (daemon and hub), any agent the hub knows can be messaged by name, across providers:
+
+```
+agent_send(to: "reviewer", message: "...", notify_on: ["done"])   // wakes it if idle, queues if running
+agent_notify(agent: "reviewer", events: ["done", "failed"])       // be told, without sending anything
+```
+
+An unknown name is an error with the nearest names. A notice you get is information, not a request. A chain of
+messages caused by replies or notices stops after 8 hops or 24 messages (the send is refused, its starter is told once), so do
+not answer a notice unless you have something to add. From inside a dispatched agent use `peer_send` (same arguments).
 
 ### Letting an agent run its own agents
 

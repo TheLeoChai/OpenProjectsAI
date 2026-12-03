@@ -96,6 +96,10 @@ export interface SessionLinkEnv {
   parentSessionId: string;
   selfSessionId: string;
   clientCli?: string;
+  /** The communication contract is on: the child gets the tools that use it (agent_send `to`, peer_send). */
+  comms?: boolean;
+  /** What the uplink authenticates with instead of the daemon token: this session's own secret (contract on). */
+  uplinkToken?: string;
 }
 
 /**
@@ -127,6 +131,7 @@ export function hubMcpServer(
     env.AGENT_HUB_PARENT_SESSION_ID = sessionLink.parentSessionId;
     env.AGENT_HUB_SELF_SESSION_ID = sessionLink.selfSessionId;
     if (sessionLink.clientCli) env.AGENT_HUB_CLIENT_CLI = sessionLink.clientCli;
+    if (sessionLink.comms) env.AGENT_HUB_COMMS = "1";
   }
 
   return {
@@ -146,10 +151,11 @@ export function uplinkMcpServer(link: SessionLinkEnv): StdioMcpServer {
   const env: Record<string, string> = {
     AGENT_HUB_MODE: "uplink",
     AGENT_HUB_DAEMON_URL: link.daemonUrl,
-    AGENT_HUB_DAEMON_TOKEN: link.daemonToken,
+    AGENT_HUB_DAEMON_TOKEN: link.uplinkToken ?? link.daemonToken,
     AGENT_HUB_PARENT_SESSION_ID: link.parentSessionId,
     AGENT_HUB_SELF_SESSION_ID: link.selfSessionId,
     AGENT_HUB_SELF_UPDATE: "0",
+    ...(link.comms ? { AGENT_HUB_COMMS: "1" } : {}),
   };
   return {
     name: UPLINK_SERVER_NAME,

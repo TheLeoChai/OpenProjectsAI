@@ -140,5 +140,5 @@ export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd
     if (!fs.existsSync(file)) return [];
     return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   };
-  return { call, close, dir, home: dir, hubPid, providerCalls, prompts };
+  return { call, client, close, dir, home: dir, hubPid, providerCalls, prompts };
 }

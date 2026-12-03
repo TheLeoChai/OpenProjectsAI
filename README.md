@@ -101,9 +101,51 @@ Give related agents the same `run_id`. After a crash or restart, `agent_status(r
 
 A small local daemon keeps a registry of sessions from every CLI that connects a hub, with a parent and child tree and an inbox for each session. A subagent can send its parent progress, questions, blockers and results with `parent_message`, and the parent answers with `child_reply`. `session_tree`, `session_list` and `session_inbox` read the registry. The daemon listens on `127.0.0.1:8786`, and `AGENT_HUB_DAEMON_PORT=0` turns it off.
 
-In progress: the daemon can also deliver messages between sessions of different CLIs with a delivery ladder (wake an idle session, queue behind a running one, resume a stopped one, never start a duplicate), at-least-once delivery with dedupe, ordering per recipient, and notices to the sender. That part is built in the daemon and off unless it is started with `AGENT_HUB_COMMS=1`; the Claude, Codex and Antigravity channels and their hooks are built (hooks install with `node scripts/sync-cli-configs.mjs --claude-hooks --apply` for Claude and `--hooks --apply` for Codex and Antigravity; a Codex TUI started by hand wakes only when launched with `codex --remote`, see the reference; the Antigravity live tests wait for a sign-in; see [Claude channel and hooks](docs/reference.md#claude-channel-and-hooks-both-accounts)), while the hub tools that use the delivery ladder are not built yet. The wake of a hub-run agent whose own background task finished after its turn ended is part of the same switch: with `AGENT_HUB_COMMS` unset the gap remains, and such an agent is not reported as woken (the model may wake itself, but the hub does not record the turn or tell the orchestrator). See [Delivery daemon](docs/reference.md#delivery-daemon-communication-contract-off-by-default).
+In progress: the daemon can also deliver messages between sessions of different CLIs with a delivery ladder (wake an idle session, queue behind a running one, resume a stopped one, never start a duplicate), at-least-once delivery with dedupe, ordering per recipient, and notices to the sender. That part is built in the daemon and off unless it is started with `AGENT_HUB_COMMS=1`; the Claude, Codex and Antigravity channels and their hooks are built (hooks install with `node scripts/sync-cli-configs.mjs --claude-hooks --apply` for Claude and `--hooks --apply` for Codex and Antigravity; a Codex TUI started by hand wakes only when launched with `codex --remote`, see the reference; the Antigravity live tests wait for a sign-in; see [Claude channel and hooks](docs/reference.md#claude-channel-and-hooks-both-accounts)), and the hub tools on top of it are built (work package 6, see [Agents talking to each other](#agents-talking-to-each-other)). The wake of a hub-run agent whose own background task finished after its turn ended is part of the same switch: with `AGENT_HUB_COMMS` unset the gap remains, and such an agent is not reported as woken (the model may wake itself, but the hub does not record the turn or tell the orchestrator). See [Delivery daemon](docs/reference.md#delivery-daemon-communication-contract-off-by-default).
 
 In progress: cloud sessions. The daemon can summon a cloud session for Claude (either account), Codex Cloud and Antigravity Remote Agents (`node dist/cloud/cli.js summon`), let cloud lanes call back into the hub through a narrow, token-guarded MCP endpoint (`/mcp`), and relay GitHub pull-request events to the lane's parent on a signed webhook path. It is built and tested on loopback, off unless `remoteMcp.enabled` is set in the config file or the daemon runs with `AGENT_HUB_REMOTE=1`, and the Cloudflare Tunnel in front of it is not set up or tested yet. Where each provider stands: the Claude summon works headless by giving the CLI a pseudo terminal, and it checks first that the account trusts the folder, failing in under a second with the exact command to run once if it does not; the Codex summon needs an environment id that you create at chatgpt.com/codex and set as `cloud.codex.environment_id` in the config file (without it the summon says so and starts nothing); and the Antigravity summon uses `agy --remote-agent -i`, because agy rejects `--print` with `--remote-agent`, and its live run is blocked until `agy` is signed in. Setup and exactly what was tried: [docs/cloudflare-setup.md](docs/cloudflare-setup.md).
+
+### Agents talking to each other
+
+In progress, and off unless you start the daemon and the hub with `AGENT_HUB_COMMS=1`. With it on, any agent can message any other by name, whatever provider either one runs on, and nobody polls.
+
+- `agent_send(to: "name", message: "...")` sends to any registered agent. `to` is a name, `name@provider`, `name@provider:account` or `session:<id>`. An idle agent is woken, a running one gets the message when its turn ends, and a stopped one is resumed or reported unreachable. An unknown name is an error that lists the nearest names; nothing is queued for it. `reply_to` answers a message by its `msg_id`, and `notify_on` (`turn_end`, `done`, `failure`) picks which of the recipient's events come back to you as messages.
+- `agent_notify(agent: "name", events: [...])` tells you when another agent finishes a turn, finishes, fails or waits for input, without sending it anything.
+- `agent_wake` is the older, different tool: it points finished turns at an orchestrator outside the hub, such as an OpenCode session or a URL.
+
+A notice is information, not a request. Two things limit loops between agents, and neither makes a loop impossible. A turn that was started only by notices sends no notice back. And every message or notice caused by a reply or a notice carries a chain id and a hop count: after 8 hops (`AGENT_HUB_MAX_CHAIN_HOPS`) or 24 messages and notices in all (`AGENT_HUB_MAX_CHAIN_MESSAGES`) the send is refused with an error, nothing more is delivered on that chain, and the session that started it is told once. A pair of sessions is also held to 6 messages a minute and 60 an hour. A normal exchange of a handful of messages is not blocked. A lead and a worker that go send, notice, send, notice with no person's turn in between get about four rounds before they are asked to stop. Delivery receipts do not count, so an orchestrator can fan out as many sends as it likes.
+
+`failure`, `done` and `waiting_for_input` come from the hub's own agents: `failure` is a turn that errored or an adapter that died, `done` is `agent_stop`, and `waiting_for_input` is a permission request waiting for a person, or an agent parked on `parent_message(wait_for_reply)`.
+
+Each session has its own secret, issued at registration. The daemon token is for the hub itself and is not given to an agent's uplink or printed by a tool: an agent's uplink and its inbox websocket use only that agent's secret, which lets it send as itself, read its own inbox and nothing else. The exception is an orchestrator's nested hub (`orchestration: true`), which needs the daemon token to start agents of its own. "Not given" is a convention between processes of one user, not a security boundary. A name stays with the session that held it until an admin releases it, and an agent cannot point a channel at a URL of its choosing.
+
+What works today: agents the hub started (`agent_dispatch`, `agent_ask`) are fully addressable, by name, across providers. Their messages are delivered through a small loopback inbox the hub serves, which starts a turn in an idle agent. Sessions the hub did not start (your own Claude Code, Codex or Antigravity session) can send today through the hub's tools or the uplink's `peer_send`, and receive today through a channel they register with the daemon. Waking such a session in place needs the per-CLI channels and hooks (Claude's socket, Codex's queue, Antigravity's hooks), which are in progress and not in this change. A send returns once the message is stored; if the daemon does not answer in time the result is "unknown, msg_id X", and sending again with that `msg_id` stores it once. Several permission requests in one turn are one notice and then one summary with the count.
+
+**Claude Code.** Start the hub with `AGENT_HUB_COMMS=1`, then:
+
+```
+agent_dispatch(provider: "codex", name: "reviewer", prompt: "Review the plan in PLAN.md.")
+agent_send(to: "reviewer", message: "Also check the migration order.", notify_on: ["done"])
+```
+
+The reviewer is woken with your message. When it finishes you get a notice as a message to your session. Until Claude Code's own channel lands, listen for those with the `session_inbox` websocket that `agent_events` returns: `Monitor({ws: {url}, persistent: true})`.
+
+**Codex.** A Codex agent the hub started has the uplink, so it can reach a Claude agent by name:
+
+```
+peer_send(to: "lead", message: "Tests pass. Ready for review.", reply_to: "<msg_id of the task>")
+```
+
+`lead` is woken if idle, or reads it at the end of its turn. Its answer comes back to the Codex agent as a new turn. A Codex session you opened yourself uses `agent_send(to: ...)` the same way once the hub's MCP entry is in its `config.toml`.
+
+**Antigravity.** The same calls from an `agy` session that has the hub connected (see [Connecting it to Antigravity](docs/reference.md#connecting-it-to-antigravity)):
+
+```
+agent_notify(agent: "builder", events: ["done", "failed"])
+agent_send(to: "builder@example", message: "Use the second account for this one.")
+```
+
+The full list of tools, what each one needs, and the limits are in [Agents talking to each other](docs/reference.md#agents-talking-to-each-other) in the reference.
 
 ### Duplicates: delivery is at-least-once
 
