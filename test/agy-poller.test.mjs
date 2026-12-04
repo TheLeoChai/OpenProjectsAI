@@ -9,8 +9,8 @@ import path from "node:path";
 import test from "node:test";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
-import { CloudPoller, agyPollerActive } from "../dist/cloud/poller.js";
-import { agyLaneMatches, agyTurnsSince, agyUserAgent, parseAgyConversation, parseAgyList, readAgyToken, ShapeError } from "../dist/cloud/agy-remote-api.js";
+import { CloudPoller, agyPollerActive, defaultAgyUserAgents } from "../dist/cloud/poller.js";
+import { agyLaneMatches, agyTurnsSince, agyUserAgent, agyUserAgentProvider, parseAgyConversation, parseAgyList, readAgyToken, ShapeError } from "../dist/cloud/agy-remote-api.js";
 
 const TOKEN = "agy-poller-daemon-token-1234567";
 const AGENT = "ab12cd34";
@@ -56,12 +56,13 @@ async function fakeApi(t) {
     },
     raw: null,
     goodToken: "good-token",
+    uaGate: "antigravity/cli/",
     hits: [],
   };
   const server = http.createServer((req, res) => {
     const u = new URL(req.url, "http://x");
     state.hits.push({ path: u.pathname, id: u.searchParams.get("conversationId"), auth: req.headers.authorization ?? "", ua: req.headers["user-agent"] ?? "" });
-    if (!String(req.headers["user-agent"]).startsWith("antigravity/cli/")) return res.writeHead(403).end('{"error":{"code":403}}');
+    if (!String(req.headers["user-agent"]).startsWith(state.uaGate)) return res.writeHead(403).end('{"error":{"code":403}}');
     if (req.headers.authorization !== `Bearer ${state.goodToken}`) return res.writeHead(401).end('{"error":{"code":401}}');
     if (u.pathname === "/v1alpha/remote:listConversations") {
       const list = Object.entries(state.convs)
@@ -83,7 +84,7 @@ async function fakeApi(t) {
   return { state, base: `http://127.0.0.1:${server.address().port}`, gets: (id) => state.hits.filter((h) => h.id === id).length, lists: () => state.hits.filter((h) => h.path.endsWith("listConversations")).length };
 }
 
-async function setup(t, { laneStatus = "cloud", endpoint = {}, token = "good-token", tokenSource } = {}) {
+async function setup(t, { laneStatus = "cloud", endpoint = {}, token = "good-token", tokenSource, version = async () => "1.5.23" } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-poller-"));
   const d = new SessionDaemon({ port: 0, dbPath: path.join(dir, "s.db"), token: TOKEN, comms: true, stateDir: dir });
   await d.start();
@@ -99,7 +100,7 @@ async function setup(t, { laneStatus = "cloud", endpoint = {}, token = "good-tok
       tok.refreshes++;
       tok.value = "good-token";
     },
-    version: async () => "1.5.23",
+    version,
   };
   const make = () => new CloudPoller({ client: c, accountDirs: () => ({}), now: () => now, warn: (m) => warnings.push(m), agy });
   const poller = make();
@@ -311,6 +312,128 @@ test("agy: a token still refused after the refresh is one warning and a note, ne
   s.advance(120_000);
   await s.poller.tick();
   assert.equal(s.warnings.length, 1, "the same reason is not warned twice");
+});
+
+test("agy: a 403 after agy is upgraded past the version gate builds the User-Agent again, retries once and delivers the reply once (audit 13 F1)", async (t) => {
+  // The API wants antigravity/cli/1.6; agy --version answers 1.5.23 first, then 1.6.0 (upgraded while the hub runs).
+  let versions = 0;
+  const s = await setup(t, { version: async () => (++versions === 1 ? "1.5.23" : "1.6.0") });
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.equal(versions, 2, "agy --version is read again once, on the 403");
+  const n = s.notices();
+  assert.equal(n.length, 1, JSON.stringify(n));
+  assert.equal(n[0].notice, "turn_end");
+  assert.match(n[0].body, /Last message:\nPONG/);
+  assert.deepEqual(s.warnings, []);
+  assert.equal((await s.lane()).channel_endpoint.reply_path_note, undefined);
+  assert.equal(s.api.state.hits.filter((h) => h.ua.startsWith("antigravity/cli/1.5.23")).length, 1, "the old User-Agent is refused once, then not sent again");
+  s.advance(20_000);
+  await s.poller.tick();
+  assert.equal(s.notices().length, 1, "not delivered twice");
+  assert.equal(versions, 2, "the new User-Agent is kept");
+});
+
+test("agy: a 403 the rebuilt User-Agent does not fix is one warning and a note; once agy is upgraded the retry works and the note is cleared", async (t) => {
+  let version = "1.5.23";
+  let reads = 0;
+  // Nothing new to deliver, so only the retry can clear the note.
+  const s = await setup(t, { endpoint: { remote_conversation_id: REMOTE, last_turn_ended_at: Date.parse(new Date(T0 + 4000).toISOString()) }, version: async () => (reads++, version) });
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.equal(reads, 2, "read once, then again on the 403; the same version is not retried");
+  assert.equal(s.warnings.length, 1);
+  assert.match(s.warnings[0], /HTTP 403 .*User-Agent or version gate/);
+  assert.match((await s.lane()).channel_endpoint.reply_path_note, /reply path unavailable: HTTP 403/);
+  version = "1.6.0";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal(s.notices().length, 0);
+  const lane = await s.lane();
+  assert.equal(lane.channel_endpoint.reply_path_note, undefined, "the note is cleared when the retry works");
+  assert.equal(lane.channel_endpoint.remote_conversation_id, REMOTE, "the rest of the endpoint is kept");
+  assert.equal(s.warnings.length, 1);
+  // A later 403 that cannot be fixed is reported again.
+  s.api.state.uaGate = "antigravity/cli/9.9";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal(s.warnings.length, 2);
+  assert.match((await s.lane()).channel_endpoint.reply_path_note, /HTTP 403/);
+});
+
+test("agy: when one lane's 403 retry rebuilds the User-Agent, every lane noted for the 403 gets its note cleared and is warned again later", async (t) => {
+  let version = "1.5.23";
+  const s = await setup(t, { endpoint: { remote_conversation_id: REMOTE, last_turn_ended_at: Date.parse(new Date(T0 + 4000).toISOString()) }, version: async () => version });
+  const LANE2 = "cloud-ffffffff";
+  await s.c.registerSession({
+    session_id: LANE2,
+    parent_session_id: "parent",
+    cli_type: "antigravity",
+    provider: "antigravity",
+    account: "main",
+    agent_id: "ffffffff",
+    name: "antigravity-cloud-ffffffff",
+    status: "cloud",
+    provider_session_id: "9cfd33ff-0000-4000-8000-000000000002",
+    channel_type: "mcp_poll",
+    channel_endpoint: { cloud: true, provider: "antigravity", cloud_session_id: "9cfd33ff-0000-4000-8000-000000000002", remote_conversation_id: OTHER, last_turn_ended_at: Date.parse(new Date(T0 + 2000).toISOString()) },
+  });
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.equal(s.warnings.length, 2, JSON.stringify(s.warnings));
+  assert.match((await s.lane()).channel_endpoint.reply_path_note, /HTTP 403/);
+  assert.match((await s.c.getSession(LANE2)).channel_endpoint.reply_path_note, /HTTP 403/);
+  version = "1.6.0";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal(s.notices().length, 0);
+  assert.equal((await s.lane()).channel_endpoint.reply_path_note, undefined);
+  assert.equal((await s.c.getSession(LANE2)).channel_endpoint.reply_path_note, undefined, "the lane read with the already rebuilt User-Agent is cleared too");
+  s.api.state.uaGate = "antigravity/cli/9.9";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal(s.warnings.length, 4, "both lanes are warned again");
+});
+
+test("agy: an agy upgrade and an expired token together (403, then 401 with the new User-Agent) refresh and rebuild once each and deliver once", async (t) => {
+  let versions = 0;
+  const s = await setup(t, { token: "old-token", version: async () => (++versions === 1 ? "1.5.23" : "1.6.0") });
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.equal(s.tok.refreshes, 1);
+  assert.equal(versions, 2);
+  assert.equal(s.notices().length, 1);
+  assert.deepEqual(s.warnings, []);
+});
+
+test("agy: a 403 note is cleared once the list is read again, even before the lane's conversation exists", async (t) => {
+  let version = "1.5.23";
+  const s = await setup(t, { version: async () => version });
+  delete s.api.state.convs[REMOTE];
+  delete s.api.state.convs[OLD];
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.match((await s.lane()).channel_endpoint.reply_path_note, /HTTP 403/);
+  version = "1.6.0";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal((await s.lane()).channel_endpoint.reply_path_note, undefined);
+  assert.equal(s.warnings.length, 1);
+});
+
+test("agyUserAgentProvider: one instance per process for the real agy --version; a rebuild never joins a read that started before the 403", async () => {
+  assert.equal(defaultAgyUserAgents(), defaultAgyUserAgents(), "the poller and every sender share one provider");
+  let release;
+  let calls = 0;
+  const p = agyUserAgentProvider(() => (++calls === 1 ? new Promise((r) => (release = r)) : Promise.resolve("1.6.0")));
+  const first = p.get("consumer"); // starts reading before the upgrade
+  const stuck = new Promise((_, reject) => setTimeout(() => reject(new Error("the rebuild waited on the read that started before the 403")), 2000).unref());
+  const rebuilt = await Promise.race([p.rebuild("antigravity/cli/1.5.23 (x)", "consumer"), stuck]);
+  assert.match(rebuilt, /^antigravity\/cli\/1\.6\.0 /, "its own read, not the older one in flight");
+  release("1.5.23");
+  assert.match(await first, /^antigravity\/cli\/1\.6\.0 /, "the older read does not overwrite the rebuilt version");
+  assert.match(await p.get("consumer"), /^antigravity\/cli\/1\.6\.0 /);
+  assert.equal(calls, 2);
 });
 
 test("agy: malformed JSON or an unknown shape is one warning and a reply_path_note; the lane is not delivered", async (t) => {

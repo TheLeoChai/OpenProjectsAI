@@ -38,7 +38,8 @@ import {
   agyHeaders,
   agyNextPage,
   agySendBody,
-  agyUserAgent,
+  agyCallWithRecovery,
+  agyUserAgentProvider,
   agyUserInputs,
   findAgyConversationId,
   readAgyToken,
@@ -46,7 +47,7 @@ import {
   type AgyToken,
   type AgyTokenResult,
 } from "./agy-remote-api.js";
-import { agentIdOf, defaultAgyRefresh, defaultAgyVersion } from "./poller.js";
+import { agentIdOf, defaultAgyRefresh, defaultAgyUserAgents } from "./poller.js";
 
 export interface AgySendOptions {
   baseUrl?: string;
@@ -104,7 +105,7 @@ export function agyRemoteSender(opts: AgySendOptions = {}): AgySender {
   const remoteIds = new Map<string, string>();
   const notMine = new Map<string, Set<string>>();
   let token: AgyToken | null = null;
-  let ua: string | null = null;
+  const uas = opts.version ? agyUserAgentProvider(opts.version) : defaultAgyUserAgents();
 
   const readToken = async (force: boolean): Promise<AgyTokenResult> => {
     if (!force && token && (token.expiresAt === null || token.expiresAt - 60_000 > Date.now())) return { ok: true, token };
@@ -113,25 +114,21 @@ export function agyRemoteSender(opts: AgySendOptions = {}): AgySender {
     return got;
   };
 
-  const buildUa = async (authMethod: string | null): Promise<string | null> => {
-    const v = await (opts.version ?? defaultAgyVersion)().catch(() => null);
-    return v ? agyUserAgent(v, authMethod ?? "consumer") : null;
-  };
-
   /**
    * One call. A 401 refreshes the token once (`agy usage`) and retries; a 403 builds the User-Agent again from
-   * `agy --version` (agy may have been upgraded) and retries once if it changed. Throws only on a lost answer.
+   * `agy --version` (agy may have been upgraded) and retries once if it changed; each at most once, in either order
+   * (agyCallWithRecovery, shared with the poller). Throws only on a lost answer.
    */
   const call = async (method: "GET" | "POST", route: string, body: string | undefined, signal?: AbortSignal): Promise<Res | { why: string }> => {
-    let t = await readToken(false);
+    const t = await readToken(false);
     if (!t.ok) return { why: t.why };
-    if (!ua) ua = await buildUa(t.token.authMethod);
+    const ua = await uas.get(t.token.authMethod);
     if (!ua) return { why: "could not read the installed agy version (agy --version), which the API's User-Agent must name" };
-    const once = async (tok: string): Promise<Res> => {
+    const once = async (tok: string, userAgent: string): Promise<Res> => {
       const timeout = AbortSignal.timeout(30_000);
       const r = await fetchFn(base + route, {
         method,
-        headers: { ...agyHeaders(tok, ua!), ...(body !== undefined ? { "Content-Type": "application/json; charset=utf-8" } : {}) },
+        headers: { ...agyHeaders(tok, userAgent), ...(body !== undefined ? { "Content-Type": "application/json; charset=utf-8" } : {}) },
         ...(body !== undefined ? { body } : {}),
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
@@ -144,21 +141,17 @@ export function agyRemoteSender(opts: AgySendOptions = {}): AgySender {
       }
       return { status: r.status, json };
     };
-    let r = await once(t.token.accessToken);
-    if (r.status === 401) {
-      await (opts.refresh ?? defaultAgyRefresh)().catch(() => undefined);
-      t = await readToken(true);
-      if (!t.ok) return { why: `agy's token was refused (401) and could not be read again after agy usage: ${t.why}` };
-      r = await once(t.token.accessToken);
-    }
-    if (r.status === 403) {
-      const fresh = await buildUa(t.token.authMethod);
-      if (fresh && fresh !== ua) {
-        ua = fresh;
-        r = await once(t.token.accessToken);
-      }
-    }
-    return r;
+    return agyCallWithRecovery<Res>({
+      token: t.token,
+      ua,
+      send: once,
+      status: (r) => r.status,
+      refreshToken: async () => {
+        await (opts.refresh ?? defaultAgyRefresh)().catch(() => undefined);
+        return readToken(true);
+      },
+      userAgents: uas,
+    });
   };
 
   /** A GET for reading (lookups, the conversation): null when it did not work, with the reason in `lastWhy`. */

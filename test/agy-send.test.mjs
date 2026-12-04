@@ -60,6 +60,7 @@ async function fakeApi(t, over = {}) {
     req.on("end", () => {
       state.hits.push({ method: req.method, path: u.pathname, ua: req.headers["user-agent"] ?? "", auth: req.headers.authorization ?? "", ct: req.headers["content-type"] ?? "" });
       if (!String(req.headers["user-agent"]).startsWith("antigravity/cli/")) return res.writeHead(403).end('{"error":{"code":403}}');
+      if (state.uaGateFirst && !String(req.headers["user-agent"]).startsWith(state.uaGateFirst)) return res.writeHead(403).end('{"error":{"code":403}}');
       if (req.headers.authorization !== `Bearer ${state.goodToken}`) return res.writeHead(401).end('{"error":{"code":401}}');
       const json = (code, o) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(o));
       if (u.pathname === "/v1alpha/remote:listConversations") {
@@ -289,6 +290,26 @@ test("agy send (review): a 403 after an agy upgrade builds the User-Agent again 
   assert.equal(api.state.hits.filter((h) => h.method === "POST").length, 2, "the refused POST and the one with the new User-Agent");
   assert.equal(api.posts(), 1, "only the second reached the send");
   assert.equal(api.state.steps.filter((s) => s.type === "CORTEX_STEP_TYPE_USER_INPUT" && s.userInput.userResponse.includes("msg_id=m-ua")).length, 1, "delivered once");
+});
+
+test("agy send: an agy upgrade and an expired token together (403, then 401 with the new User-Agent) refresh and rebuild once each and send once", async (t) => {
+  const api = await fakeApi(t, { uaGateFirst: "antigravity/cli/1.5.24 " });
+  let calls = 0;
+  const tok = { value: "old-token", refreshes: 0 };
+  const { send } = senderFor(api, {
+    version: async () => (calls++ === 0 ? "1.5.23" : "1.5.24"),
+    readToken: async () => ({ ok: true, token: { accessToken: tok.value, expiresAt: null, authMethod: "consumer" } }),
+    refresh: async () => {
+      tok.refreshes++;
+      tok.value = "good-token";
+    },
+  });
+  const out = await send({ session: lane({ remote_conversation_id: REMOTE }), envelope: envelope("m-both"), msgId: "m-both" });
+  assert.equal(out.ok, true, out.detail);
+  assert.equal(tok.refreshes, 1);
+  assert.equal(calls, 2, "agy --version read once more, on the 403");
+  assert.equal(api.posts(), 1);
+  assert.equal(api.state.steps.filter((s) => s.type === "CORTEX_STEP_TYPE_USER_INPUT" && s.userInput.userResponse.includes("msg_id=m-both")).length, 1, "delivered once");
 });
 
 test("agy send (review): reads before the send that run past their budget give a retried failure with no POST", async (t) => {
