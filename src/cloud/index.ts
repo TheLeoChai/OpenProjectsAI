@@ -186,8 +186,17 @@ export async function startCloudLane(
     started = { ok: false, cloudSessionId: null, url: null, detail: e instanceof Error ? e.message : String(e) };
   }
 
-  // No tunnel and no way to read the lane's replies: the lane stays `cloud`, and says so plainly.
-  const noReplyPath = provider.noReplyPathWithoutTunnel && !process.env.AGENT_HUB_PUBLIC_URL ? provider.noReplyPathWithoutTunnel : null;
+  // No tunnel and no way to read the lane's replies: the lane stays `cloud`, and says so plainly. An Antigravity lane has
+  // a reply path when the daemon it is registered with runs a poller that reads agy lanes; the daemon says so on
+  // /v1/health (`cloud_poll`). Without a daemon nothing reads the lane.
+  const polled =
+    spec.provider === "antigravity" && deps.client
+      ? await deps.client
+          .health()
+          .then((h) => (h.cloud_poll ?? []).includes("antigravity"))
+          .catch(() => false)
+      : false;
+  const noReplyPath = provider.noReplyPathWithoutTunnel && !process.env.AGENT_HUB_PUBLIC_URL && !polled ? provider.noReplyPathWithoutTunnel : null;
   if (deps.client) {
     await deps.client
       .updateSession(

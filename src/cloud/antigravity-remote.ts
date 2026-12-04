@@ -25,8 +25,8 @@ import type { CloudProvider, CloudStarted } from "./types.js";
  * behind it; no conversation id reaches the screen. agy's own log does name it ("Created conversation <id>
  * (backend=BACKEND_TYPE_REMOTE_AICODE)", then "Sending user message to conversation <id>"), and `--log-file` puts that
  * log where the hub can read it, so the id comes from the log first and the screen second.
- * Still UNVERIFIED: whether the remote agent keeps running after the local terminal is closed, and what it replies.
- * Reports come back through the GitHub relay unless a Remote Agent turns out to honour MCP headers.
+ * FINDING (audit agy-pull, 3-4 Dec 2026): the remote agent answers within seconds and its replies can be read from
+ * agy's undocumented API; the daemon's cloud reply poller delivers them as turn_end notices (poller.ts).
  */
 
 /** `agy` on PATH, else where the installer puts it on Windows (`%LOCALAPPDATA%\agy\bin`), which a fresh shell may not list yet. */
@@ -108,10 +108,13 @@ export async function agySignInCheck(run: CliRunner = runCli, command: string = 
 }
 
 /**
- * agy has no way to read a remote conversation (audit `cloud-verify`, step 2): `--remote-agent --conversation <id>`
- * streams nothing for it, ACP `session/load` answers "Session not found" and `session/list` lists local sessions only.
+ * The agy CLI has no way to read a remote conversation (audit `cloud-verify`, step 2): `--remote-agent --conversation
+ * <id>` streams nothing for it, ACP `session/load` answers "Session not found" and `session/list` lists local sessions
+ * only. The daemon's cloud reply poller reads them from agy's undocumented API instead (poller.ts, agy-remote-api.ts);
+ * this note is shown only when that poller is not running for agy lanes (poller.ts agyPollerActive).
  */
-export const AGY_NO_REPLY_PATH = "reply path: none without a tunnel; agy cannot read remote conversations yet";
+export const AGY_NO_REPLY_PATH =
+  "reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, remote access and AGENT_HUB_COMMS=1, and AGENT_HUB_CLOUD_POLL not 0)";
 
 export function antigravityRemote(run: CliRunner = runCli, command: string | (() => string) = agyCommand, pty: CliRunner = runInPty): CloudProvider {
   const cmd = () => (typeof command === "function" ? command() : command);

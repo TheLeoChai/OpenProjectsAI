@@ -739,7 +739,18 @@ test("doctor reports the switch, callers, relay secret and what it cannot check 
     assert.equal(by("agy reply path").status, "WARN", "no tunnel configured here");
     // Audit round 9 N3: the line printed "agy reply path: reply path: none ...".
     const line = `${by("agy reply path").name}: ${by("agy reply path").detail}`;
-    assert.equal(line, "agy reply path: none without a tunnel; agy cannot read remote conversations yet");
+    assert.equal(line, "agy reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, remote access and AGENT_HUB_COMMS=1, and AGENT_HUB_CLOUD_POLL not 0)");
+  }
+  // With the poller reading agy lanes (Windows, remote access and comms on) the reply path is there.
+  if (by("agy").status === "ok" && process.platform === "win32") {
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-doctor-"));
+    const cfg2 = path.join(dir2, "config.json");
+    fs.writeFileSync(cfg2, JSON.stringify({ remoteMcp: { enabled: true }, remote_callers: [] }));
+    const polled = await cloudDoctor({ AGENT_HUB_CONFIG: cfg2, AGENT_HUB_REMOTE_OFF_FILE: path.join(dir2, "off"), AGENT_HUB_COMMS: "1", PATH: process.env.PATH }, { agySignIn });
+    fs.rmSync(dir2, { recursive: true, force: true });
+    const reply = polled.find((l) => l.name === "agy reply path");
+    assert.equal(reply.status, "ok");
+    assert.match(reply.detail, /cloud reply poller reads remote conversations/);
   }
   assert.equal(by("remote callers").status, "FAIL", "on, with no valid caller: the lane could never authenticate");
   assert.equal(by("github relay secret").status, "WARN");
@@ -894,7 +905,11 @@ test("Antigravity: with no tunnel the summon result and the lane say plainly the
   const saved = process.env.AGENT_HUB_PUBLIC_URL;
   delete process.env.AGENT_HUB_PUBLIC_URL;
   t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_PUBLIC_URL : (process.env.AGENT_HUB_PUBLIC_URL = saved)));
-  assert.equal(AGY_NO_REPLY_PATH, "reply path: none without a tunnel; agy cannot read remote conversations yet");
+  // The note depends on whether the daemon's poller reads agy lanes (comms on): off here, whatever the shell says.
+  const savedComms = process.env.AGENT_HUB_COMMS;
+  delete process.env.AGENT_HUB_COMMS;
+  t.after(() => (savedComms === undefined ? delete process.env.AGENT_HUB_COMMS : (process.env.AGENT_HUB_COMMS = savedComms)));
+  assert.equal(AGY_NO_REPLY_PATH, "reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, remote access and AGENT_HUB_COMMS=1, and AGENT_HUB_CLOUD_POLL not 0)");
   const usage = { stdout: "Gemini Models\tWeekly Limit Remaining\t99%" };
   const writeLog = (args, lines) => fs.writeFileSync(args[args.indexOf("--log-file") + 1], lines.join("\n"));
   const agy = recorder({ agy: (args) => (args[0] === "usage" ? usage : (writeLog(args, REAL_LOG_LINES), { code: 123, idle: true, stdout: REAL_PICKER_SCREEN })) });
@@ -918,6 +933,17 @@ test("Antigravity: with no tunnel the summon result and the lane say plainly the
   const tunneled = await startCloudLane({ providers: cloudProviders(agy.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: dir, callback: "none" });
   assert.equal(tunneled.ok, true);
   assert.equal(tunneled.note, undefined);
+
+  // When the daemon the lane is registered with says (on /v1/health) that its poller reads agy lanes, there is a reply
+  // path: no note. The summon asks the daemon, not its own environment.
+  delete process.env.AGENT_HUB_PUBLIC_URL;
+  assert.deepEqual((await client.health()).cloud_poll, []);
+  daemon.cloudPoll = ["claude", "antigravity"];
+  const polled = await startCloudLane({ client, providers: cloudProviders(agy.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: dir, callback: "none" });
+  assert.equal(polled.ok, true, polled.error);
+  assert.equal(polled.note, undefined);
+  assert.equal((await client.getSession(polled.session_id)).channel_endpoint.reply_path_note, undefined);
+  daemon.cloudPoll = [];
 
   // Claude has a reply path (the poller), so its summon carries no such note.
   delete process.env.AGENT_HUB_PUBLIC_URL;

@@ -2,6 +2,7 @@ import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActiv
 import { AGY_NO_REPLY_PATH, agyCommand, agySignInCheck } from "./antigravity-remote.js";
 import { CODEX_ENV_KEY, CODEX_ENV_VAR, loadCloudSettings } from "./config.js";
 import { resolveOnPath } from "./exec.js";
+import { agyPollerActive } from "./poller.js";
 
 export interface DoctorLine {
   status: "ok" | "WARN" | "FAIL" | "UNVERIFIED" | "info";
@@ -63,7 +64,8 @@ export async function cloudDoctor(
       }
       out.push({ status: "UNVERIFIED", name: "agy remote agents", detail: "whether this account has Remote Agents shows only when one starts; a summon reports agy's screen if it does not" });
       // The line's name already says "reply path"; printed whole, the detail read "agy reply path: reply path: none ...".
-      if (!env.AGENT_HUB_PUBLIC_URL) out.push({ status: "WARN", name: "agy reply path", detail: AGY_NO_REPLY_PATH.replace(/^reply path:\s*/, "") });
+      if (agyPollerActive(env)) out.push({ status: "ok", name: "agy reply path", detail: "the daemon's cloud reply poller reads remote conversations (an undocumented agy API; replies arrive as turn_end notices)" });
+      else if (!env.AGENT_HUB_PUBLIC_URL) out.push({ status: "WARN", name: "agy reply path", detail: AGY_NO_REPLY_PATH.replace(/^reply path:\s*/, "") });
     }
   }
 

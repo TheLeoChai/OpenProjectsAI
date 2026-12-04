@@ -4,6 +4,25 @@ import type { SessionClient } from "../session-client.js";
 import type { SessionRecord } from "../session-db.js";
 import { claudeAccountDirs, claudeStateFile } from "./claude-cloud.js";
 import { apiHeaders, CLAUDE_API_BASE, eventsPath, lastAssistantText, parseSession, sessionPath, ShapeError, turnsSince, type EndedTurn, type TurnState } from "./claude-sessions-api.js";
+import {
+  AGY_API_BASE,
+  agyConversationPath,
+  agyHeaders,
+  agyLaneMatches,
+  agyListPath,
+  agyNextPage,
+  agyTurnsSince,
+  agyUserAgent,
+  parseAgyConversation,
+  parseAgyList,
+  readAgyToken,
+  type AgyToken,
+  type AgyTokenResult,
+  type AgyTurnState,
+} from "./agy-remote-api.js";
+import { agyCommand } from "./antigravity-remote.js";
+import { runCli } from "./exec.js";
+import { defaultConfigPath, remoteEnabled } from "../remote/callers.js";
 
 /**
  * The no-tunnel reply path for Claude cloud lanes (audit `cloud-verify`, "Proposal"). A cloud session cannot reach a
@@ -23,7 +42,24 @@ import { apiHeaders, CLAUDE_API_BASE, eventsPath, lastAssistantText, parseSessio
  * notices, and each notice carries `event_id` `cloud-poll:<lane>:<turn end>`, which the daemon treats as the same notice if it
  * is sent again (a save that failed after the notice went out). Lanes a webhook already ended (`cloud_finished`,
  * `cloud_failed`) and lanes stopped or ended any other way are not polled. AGENT_HUB_CLOUD_POLL=0 turns it off.
+ *
+ * Antigravity lanes (provider `antigravity`) are read the same way from agy's own, undocumented, remote-agent API
+ * (agy-remote-api.ts) with agy's token from the Windows Credential Manager. The id agy logs is not the backend id, so
+ * the first read finds the backend conversation whose first prompt carries `[agent-hub] lane=<id>` and keeps it in
+ * `channel_endpoint.remote_conversation_id`. Each planner response completed since the last one delivered is a
+ * `turn_end` notice, with the same `event_id` and `last_turn_ended_at` bookkeeping. A 401 runs `agy usage` once (it
+ * refreshes agy's token) and retries.
  */
+
+/** What the agy reader needs; tests replace each part. */
+export interface AgyPollerOptions {
+  baseUrl?: string;
+  readToken?: () => Promise<AgyTokenResult>;
+  /** Refresh agy's token after a 401. Default: run `agy usage` once. */
+  refresh?: () => Promise<void>;
+  /** The installed agy version, for the User-Agent. Default: `agy --version`. */
+  version?: () => Promise<string | null>;
+}
 
 export interface PollerOptions {
   client: SessionClient;
@@ -37,12 +73,20 @@ export interface PollerOptions {
   idleAfterMs?: number;
   now?: () => number;
   warn?: (msg: string) => void;
+  agy?: AgyPollerOptions;
 }
 
 interface RowState {
   nextAt: number;
   warned: Set<string>;
+  /** agy: backend conversations already read and found not to be this lane's. */
+  notMine?: Set<string>;
 }
+
+/** How long before a lane's backend conversation not being found is worth a warning (agy creates it at once). */
+const AGY_FIND_WARN_MS = 10 * 60_000;
+/** At most this many pages of the conversation list (20 each) are read to find a lane, and of one conversation's steps. */
+const AGY_MAX_PAGES = 10;
 
 type Outcome = { kind: "ok"; json: unknown } | { kind: "status"; status: number };
 
@@ -62,8 +106,15 @@ export class CloudPoller {
   private readonly now: () => number;
   private readonly warn: (msg: string) => void;
   private readonly dirs: () => Record<string, string>;
+  private readonly agyBase: string;
+  /** agy's token, held in memory only (never logged), re-read when it expires or is refused. */
+  private agyToken: AgyToken | null = null;
+  private agyUa: string | null = null;
+  /** Reply-path notes being written (unavailable); a pass waits for them. */
+  private readonly saves = new Set<Promise<unknown>>();
 
   constructor(private readonly opts: PollerOptions) {
+    this.agyBase = (opts.agy?.baseUrl ?? AGY_API_BASE).replace(/\/$/, "");
     this.fetchFn = opts.fetch ?? fetch;
     this.base = (opts.baseUrl ?? CLAUDE_API_BASE).replace(/\/$/, "");
     this.interval = opts.intervalMs ?? 15_000;
@@ -102,7 +153,8 @@ export class CloudPoller {
     const { sessions } = await this.opts.client.listSessions({ status: "cloud", limit: 500 });
     const live = new Set<string>();
     for (const row of sessions) {
-      if (row.status !== "cloud" || row.ended_at || (row.provider ?? row.cli_type) !== "claude") continue;
+      const provider = row.provider ?? row.cli_type;
+      if (row.status !== "cloud" || row.ended_at || (provider !== "claude" && provider !== "antigravity")) continue;
       const ep = (row.channel_endpoint ?? {}) as Record<string, unknown>;
       const cloudId = typeof ep.cloud_session_id === "string" ? ep.cloud_session_id : row.provider_session_id;
       if (!cloudId) continue;
@@ -111,12 +163,15 @@ export class CloudPoller {
       this.rows.set(row.session_id, st);
       if (this.now() < st.nextAt) continue;
       try {
-        await this.pollRow(row, cloudId, ep, st);
+        if (provider === "antigravity") await this.pollAgyRow(row, ep, st);
+        else await this.pollRow(row, cloudId, ep, st);
       } catch (e) {
         this.once(row, st, "error", `lane ${row.session_id}: ${e instanceof Error ? e.message : String(e)}`);
         st.nextAt = this.passAt + this.idleInterval;
       }
     }
+    // Notes written during the pass are on the lane before the pass counts as done.
+    await Promise.all(this.saves);
     // Lanes that ended or were stopped are forgotten: they are not polled again.
     for (const id of [...this.rows.keys()]) if (!live.has(id)) this.rows.delete(id);
   }
@@ -152,6 +207,178 @@ export class CloudPoller {
     } catch (e) {
       return this.unavailable(row, st, e);
     }
+    await this.deliver(row, ep, state, turns);
+  }
+
+  /**
+   * agy lanes: find the backend conversation once, read it (every page of steps), and deliver each planner response
+   * completed since the last one delivered, through the same `deliver` as Claude lanes.
+   */
+  private async pollAgyRow(row: SessionRecord, ep: Record<string, unknown>, st: RowState): Promise<void> {
+    let remoteId = typeof ep.remote_conversation_id === "string" && ep.remote_conversation_id ? ep.remote_conversation_id : null;
+    if (!remoteId) {
+      const found = await this.findAgyConversation(row, st);
+      if (found === undefined) return; // the API could not be read; already reported
+      if (found === null) {
+        st.nextAt = this.passAt + this.interval;
+        const age = this.now() - (Date.parse(row.created_at ?? "") || this.now());
+        if (age > AGY_FIND_WARN_MS) this.once(row, st, "agy-not-found", `lane ${row.session_id}: no remote agy conversation carries [agent-hub] lane=${agentIdOf(row)} yet; still looking`);
+        return;
+      }
+      remoteId = found;
+      const fresh = await this.opts.client.getSession(row.session_id).catch(() => row);
+      ep = { ...((fresh.channel_endpoint ?? ep) as Record<string, unknown>), remote_conversation_id: remoteId };
+      await this.saveEndpoint(row.session_id, ep);
+      // A failed read later in this pass writes its note onto this endpoint, not the one read before the id was saved.
+      row = { ...row, channel_endpoint: ep };
+    }
+    const pages = await this.agyPages(row, remoteId, st);
+    if (!pages) return;
+    let state: AgyTurnState;
+    let turns: EndedTurn[];
+    const last = typeof ep.last_turn_ended_at === "number" ? ep.last_turn_ended_at : 0;
+    try {
+      state = parseAgyConversation(pages);
+      turns = agyTurnsSince(pages, last);
+    } catch (e) {
+      return this.unavailable(row, st, e);
+    }
+    const quietSince = Math.max(state.turnEndedAt ?? 0, state.lastEventAt ?? 0, Date.parse(row.created_at ?? "") || 0);
+    st.nextAt = this.passAt + (this.now() - quietSince > this.idleAfter ? this.idleInterval : this.interval);
+    if (!state.idle || state.turnEndedAt === null || state.turnEndedAt <= last || !turns.length) return;
+    await this.deliver(row, ep, state, turns);
+  }
+
+  /**
+   * The backend id of the lane's conversation: the newest listed conversations created since the lane (less a minute
+   * for clock skew) are read until one's first prompt carries `[agent-hub] lane=<id>`. Null when none does yet;
+   * undefined when the API could not be read (already reported).
+   */
+  private async findAgyConversation(row: SessionRecord, st: RowState): Promise<string | null | undefined> {
+    const agentId = agentIdOf(row);
+    const cutoff = (Date.parse(row.created_at ?? "") || 0) - 60_000;
+    const notMine = (st.notMine ??= new Set<string>());
+    let pageToken: string | undefined;
+    for (let page = 0; page < AGY_MAX_PAGES; page++) {
+      const body = await this.agyGet(row, agyListPath(pageToken), st);
+      if (body === null) return undefined;
+      let list;
+      try {
+        list = parseAgyList(body);
+      } catch (e) {
+        this.unavailable(row, st, e);
+        return undefined;
+      }
+      for (const c of list.conversations) {
+        // Newest first: once one is older than the lane, the rest are too.
+        if (c.createdAt !== null && c.createdAt < cutoff) return null;
+        if (notMine.has(c.id)) continue;
+        const conv = await this.agyGet(row, agyConversationPath(c.id), st);
+        if (conv === null) return undefined;
+        let mine: boolean | null;
+        try {
+          mine = agyLaneMatches(conv, agentId);
+        } catch (e) {
+          this.unavailable(row, st, e);
+          return undefined;
+        }
+        if (mine) return c.id;
+        // Only a conversation whose first prompt is there and names another lane is skipped from now on.
+        if (mine === false) notMine.add(c.id);
+      }
+      if (!list.nextPageToken) return null;
+      pageToken = list.nextPageToken;
+    }
+    return null;
+  }
+
+  /** Every page of one conversation's steps (page order is UNVERIFIED, so the reader sorts by time). Null when not read. */
+  private async agyPages(row: SessionRecord, remoteId: string, st: RowState): Promise<unknown[] | null> {
+    const pages: unknown[] = [];
+    let pageToken: string | undefined;
+    for (let i = 0; i < AGY_MAX_PAGES; i++) {
+      const body = await this.agyGet(row, agyConversationPath(remoteId, pageToken), st);
+      if (body === null) return null;
+      pages.push(body);
+      let next: string | null;
+      try {
+        next = agyNextPage(body);
+      } catch (e) {
+        this.unavailable(row, st, e);
+        return null;
+      }
+      if (!next) return pages;
+      pageToken = next;
+    }
+    // Stopping silently could leave the newest replies unread (page order is UNVERIFIED).
+    this.unavailable(row, st, new Error(`the conversation has more than ${AGY_MAX_PAGES} pages of steps; not all were read`));
+    return null;
+  }
+
+  /**
+   * GET from agy's API with agy's token and User-Agent. A 401 runs `agy usage` once (it refreshes the token in the
+   * Credential Manager), re-reads the token and retries. Null when it did not work (reported once on the lane).
+   */
+  private async agyGet(row: SessionRecord, route: string, st: RowState): Promise<unknown | null> {
+    const label = route.replace(/conversationId=[^&]+/, "conversationId=<id>").replace(/pageToken=[^&]+/, "pageToken=<t>");
+    let token = await this.agyCurrentToken(false);
+    if (!token.ok) {
+      this.unavailable(row, st, new Error(token.why));
+      return null;
+    }
+    const ua = await this.agyUserAgent();
+    if (!ua) {
+      this.unavailable(row, st, new Error("could not read the installed agy version (agy --version), which the API's User-Agent must name"));
+      return null;
+    }
+    let r: Outcome;
+    try {
+      r = await this.request(this.agyBase + route, agyHeaders(token.token.accessToken, ua), label);
+      if (r.kind === "status" && r.status === 401) {
+        await (this.opts.agy?.refresh ?? defaultAgyRefresh)().catch(() => undefined);
+        token = await this.agyCurrentToken(true);
+        if (!token.ok) {
+          this.unavailable(row, st, new Error(`agy's token was refused (401) and could not be read again after agy usage: ${token.why}`));
+          return null;
+        }
+        r = await this.request(this.agyBase + route, agyHeaders(token.token.accessToken, ua), label);
+      }
+    } catch (e) {
+      if (!(e instanceof ShapeError)) throw e;
+      this.unavailable(row, st, e);
+      return null;
+    }
+    if (r.kind === "status") {
+      const why =
+        r.status === 401
+          ? "agy's token was refused (401) even after `agy usage` refreshed it; sign agy in again (agy acp --login)"
+          : r.status === 403
+            ? `HTTP 403 from ${label}: Google may have changed the User-Agent or version gate on this undocumented API`
+            : `HTTP ${r.status} from ${label}`;
+      this.unavailable(row, st, new Error(why));
+      return null;
+    }
+    return r.json;
+  }
+
+  private async agyCurrentToken(force: boolean): Promise<AgyTokenResult> {
+    const t = this.agyToken;
+    if (!force && t && (t.expiresAt === null || t.expiresAt - 60_000 > Date.now())) return { ok: true, token: t };
+    const got = await (this.opts.agy?.readToken ?? readAgyToken)().catch((e): AgyTokenResult => ({ ok: false, why: `could not read agy's token: ${e instanceof Error ? e.message : String(e)}` }));
+    this.agyToken = got.ok ? got.token : null;
+    return got;
+  }
+
+  private async agyUserAgent(): Promise<string | null> {
+    if (this.agyUa) return this.agyUa;
+    const version = await (this.opts.agy?.version ?? defaultAgyVersion)().catch(() => null);
+    if (!version) return null;
+    this.agyUa = agyUserAgent(version, this.agyToken?.authMethod ?? "consumer");
+    return this.agyUa;
+  }
+
+  /** Post each turn as a notice (once, by `event_id`), then save the latest turn's time and clear any reply-path note. */
+  private async deliver(row: SessionRecord, ep: Record<string, unknown>, state: { turnEndedAt: number | null; outcome: string; detail: string | null }, turns: EndedTurn[]): Promise<void> {
     // The lane may have been stopped or ended while the API was read. A notice now would set a stopped lane back to
     // `idle` (postNotify only keeps `cloud`, `cloud_finished` and `cloud_failed`) and tell its parent about a gone lane.
     const current = await this.opts.client.getSession(row.session_id);
@@ -189,12 +416,13 @@ export class CloudPoller {
     }
     const org = readOrg(dir);
     let r: Outcome;
+    const label = route.replace(/session_[A-Za-z0-9]+/, "<id>");
     try {
-      r = await this.request(route, token, org);
+      r = await this.request(this.base + route, apiHeaders(token, org), label);
       if (r.kind === "status" && r.status === 401) {
         // The CLI refreshes the token in that file; it may have done so since it was read.
         token = readToken(dir);
-        r = token ? await this.request(route, token, org) : r;
+        r = token ? await this.request(this.base + route, apiHeaders(token, org), label) : r;
       }
     } catch (e) {
       if (!(e instanceof ShapeError)) throw e;
@@ -202,21 +430,22 @@ export class CloudPoller {
       return null;
     }
     if (r.kind === "status") {
-      const why = r.status === 401 ? `the account ${account} token was refused (401) twice; run claude once on that account so it refreshes the token` : `HTTP ${r.status} from ${route.replace(/session_[A-Za-z0-9]+/, "<id>")}`;
+      const why = r.status === 401 ? `the account ${account} token was refused (401) twice; run claude once on that account so it refreshes the token` : `HTTP ${r.status} from ${label}`;
       this.unavailable(row, st, new Error(why));
       return null;
     }
     return r.json;
   }
 
-  private async request(route: string, token: string, org: string | null): Promise<Outcome> {
-    const res = await this.fetchFn(this.base + route, { headers: apiHeaders(token, org), signal: AbortSignal.timeout(20_000) });
+  /** One GET. `label` names the route in messages without ids; the headers (and the token in them) are never logged. */
+  private async request(url: string, headers: Record<string, string>, label: string): Promise<Outcome> {
+    const res = await this.fetchFn(url, { headers, signal: AbortSignal.timeout(20_000) });
     if (!res.ok) return { kind: "status", status: res.status };
     const text = await res.text();
     try {
       return { kind: "ok", json: JSON.parse(text) };
     } catch {
-      throw new ShapeError(`the response from ${route.replace(/session_[A-Za-z0-9]+/, "<id>")} is not JSON`);
+      throw new ShapeError(`the response from ${label} is not JSON`);
     }
   }
 
@@ -226,7 +455,9 @@ export class CloudPoller {
     st.nextAt = this.passAt + this.idleInterval;
     if (!this.once(row, st, `unavailable:${why}`, `lane ${row.session_id}: ${POLL_NOTE_UNAVAILABLE}: ${why}`)) return;
     const ep = { ...((row.channel_endpoint ?? {}) as Record<string, unknown>), reply_path_note: `${POLL_NOTE_UNAVAILABLE}: ${why}` };
-    void this.saveEndpoint(row.session_id, ep).catch(() => undefined);
+    const save = this.saveEndpoint(row.session_id, ep).catch(() => undefined);
+    this.saves.add(save);
+    void save.finally(() => this.saves.delete(save));
   }
 
   /**
@@ -268,4 +499,33 @@ function readOrg(dir: string): string | null {
 /** Whether the poller should run: remote access on, the comms contract on (it delivers through /v1/notify), and not switched off. */
 export function cloudPollEnabled(remote: boolean, comms: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
   return remote && comms && env.AGENT_HUB_CLOUD_POLL !== "0";
+}
+
+/**
+ * Whether the daemon's poller reads Antigravity lanes: it runs (cloudPollEnabled, decided the way daemon-entry.ts does)
+ * and agy's token source exists here (the Windows Credential Manager), judged from this process's environment. `doctor`
+ * uses it; a summon asks the daemon instead (`cloud_poll` on /v1/health), since the daemon is what polls.
+ */
+export function agyPollerActive(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32" && cloudPollEnabled(remoteEnabled(defaultConfigPath(env), env), env.AGENT_HUB_COMMS === "1", env);
+}
+
+/** The providers the poller reads on this platform; the daemon reports them on /v1/health as `cloud_poll`. */
+export function polledProviders(platform: NodeJS.Platform = process.platform): string[] {
+  return platform === "win32" ? ["claude", "antigravity"] : ["claude"];
+}
+
+/** The lane's short id, which the hub writes into the prompt as `[agent-hub] lane=<id>`. */
+function agentIdOf(row: SessionRecord): string {
+  return row.agent_id ?? row.session_id.replace(/^cloud-/, "");
+}
+
+/** `agy usage`: read-only, and it refreshes agy's stored token (audit agy-pull). Its output is not read or logged. */
+async function defaultAgyRefresh(): Promise<void> {
+  await runCli(agyCommand(), ["usage"], { timeoutMs: 30_000 });
+}
+
+async function defaultAgyVersion(): Promise<string | null> {
+  const r = await runCli(agyCommand(), ["--version"], { timeoutMs: 15_000 });
+  return /\d+\.\d+\.\d+/.exec(r.stdout)?.[0] ?? null;
 }
