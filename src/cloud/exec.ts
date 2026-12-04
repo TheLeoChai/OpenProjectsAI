@@ -155,7 +155,8 @@ export function spawnDirect(
 
 /** CreateProcess's limit on a whole command line, in characters, counting the terminating null. */
 export const WINDOWS_COMMAND_LINE_MAX = 32_767;
-/** Linux's limit on one argument (MAX_ARG_STRLEN, 32 pages of 4 KiB), in bytes, counting the terminating null. */
+/** Linux's limit on one argument (MAX_ARG_STRLEN, 32 pages of 4 KiB), in bytes, counting the terminating null. Used for every
+ * non-Windows platform: macOS has no per-argument limit (only ARG_MAX, about 1 MiB in all), so there it is merely cautious. */
 const POSIX_ARG_MAX = 131_072;
 
 /**

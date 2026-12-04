@@ -1011,7 +1011,9 @@ test("deliver declines a message too long for `codex queue --message`, says why,
   const app = await startFakeAppServer({ loaded: [THREAD], status: "idle" });
   t.after(() => app.close());
   const ch = createCodexChannels({ launch: SPY, requestTimeoutMs: 1000, queueConfirmMs: 400 });
-  const envelope = "[agent-hub] msg_id=big\n" + "naïve ✓ 日本語 🚀 \"q\"\r\n".repeat(2500);
+  // Over 128 KiB of UTF-8 too, so it is declined on Linux and macOS (per-argument limit) as well as on Windows.
+  const envelope = "[agent-hub] msg_id=big\n" + "naïve ✓ 日本語 🚀 \"q\"\r\n".repeat(7000);
+  assert.ok(Buffer.byteLength(envelope) > 131_072);
   assert.ok(envelope.length > 32_767);
   const r = await ch.ops.deliver.run({ ...request(sessionOf(app.url)), envelope });
   assert.equal(r.ok, false);

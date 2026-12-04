@@ -1341,3 +1341,24 @@ test("cloud_push that cannot start claude fails the message once with the reason
   assert.equal(out.permanent, true, "final: the sender gets one FAILED notice, not endless retries");
   assert.match(out.detail, /^claude could not be started \(.*ENOENT.*\); nothing was sent to the cloud session$/s);
 });
+
+// Audit round 10 F1, end to end: the ladder's cloud rung dropped the channel's `permanent`, so a cloud push that could not
+// start claude was retried and stayed queued for good. Now the message is failed once and the sender gets one notice.
+test("a cloud push that cannot start claude fails the message once, with one FAILED notice to the sender", async (t) => {
+  const { client, dir } = await start(t, { channelOptions: { command: { command: path.join(os.tmpdir(), "no-such-claude-audit10.exe"), args: [] } } });
+  await reg(client, "sender");
+  await reg(client, "lane", { status: "cloud", provider_session_id: "session_01X", channel_type: "mcp_poll", channel_endpoint: { cloud: true, provider: "claude", cloud_session_id: "session_01X" } });
+  const sent = await send(client, "sender", "lane", "hello cloud", { kind: "question" });
+  const id = sent.message.msg_id;
+  let row;
+  for (const end = Date.now() + 15_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+    row = (await client.getInbox("lane", false)).messages.find((m) => m.msg_id === id);
+    const st = row?.delivery_status;
+    if (st && st !== "queued" && st !== "pending") break;
+  }
+  await new Promise((r) => setTimeout(r, 500)); // a retry would have run by now (retry.baseMs is 20 ms)
+  const notes = (await client.getInbox("sender", false)).messages.filter((m) => String(m.body).includes(id));
+  assert.equal(notes.length, 1, JSON.stringify(notes.map((m) => m.body)));
+  assert.match(notes[0].body, /FAILED: cloud push failed \(.*claude could not be started .*nothing was sent to the cloud session/s);
+  void dir;
+});
