@@ -9,7 +9,7 @@ export const codexDescriptor: ProviderDescriptor = defineProvider({
       evidence: "config.ts, production use",
       alternatives: [{ mechanism: "codex exec \"<prompt>\" --json", verified: "confirmed", evidence: "--help" }],
     }),
-    start_cloud: ok("codex cloud exec --env <ENV_ID> [--branch <b>] \"<query>\"; codex cloud list, status, diff, apply", "unverified", {
+    start_cloud: ok("codex cloud exec --env <ENV_ID> [--branch <b>] - (the query on stdin); codex cloud list, status, diff, apply", "unverified", {
       evidence: "subcommands exist in --help 0.165.0, marked experimental",
       test: "codex cloud exec --env <id> \"print hello\" then codex cloud status (needs a Codex Cloud environment on the ChatGPT account)",
     }),

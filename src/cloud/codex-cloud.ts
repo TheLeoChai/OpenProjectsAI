@@ -3,7 +3,7 @@ import { brief, runCli, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
 /**
- * Codex Cloud tasks (comms-contract.md 2.2, 4.2). `codex cloud exec --env <ENV_ID> [--branch <b>] "<query>"`.
+ * Codex Cloud tasks (comms-contract.md 2.2, 4.2). `codex cloud exec --env <ENV_ID> [--branch <b>] -` with the query on stdin.
  * The subcommand is marked EXPERIMENTAL in the CLI. A running task cannot be messaged (no documented
  * way), so the push operation is declared unsupported with `start_cloud` as the fallback: a new task.
  * Reports come back through the GitHub relay; MCP inside Codex Cloud tasks is undocumented.
@@ -22,7 +22,7 @@ export function codexCloud(run: CliRunner = runCli): CloudProvider {
     accounts: () => ["main"],
     start_cloud: {
       supported: true,
-      mechanism: "codex cloud exec --env <ENV_ID> [--branch <b>] -- <prompt>",
+      mechanism: "codex cloud exec --env <ENV_ID> [--branch <b>] -, the prompt on stdin",
       verified: "unverified",
       run: async (spec) => {
         if (!spec.environmentId) {
@@ -30,9 +30,12 @@ export function codexCloud(run: CliRunner = runCli): CloudProvider {
         }
         const args = ["cloud", "exec", "--env", spec.environmentId];
         if (spec.branch) args.push("--branch", spec.branch);
-        args.push("--", spec.prompt);
-        const r = await run("codex", args, { cwd: spec.cwd, timeoutMs: 90_000 });
-        const out: CloudStarted = { ok: false, cloudSessionId: null, url: null, detail: brief(r), unavailable: r.notFound };
+        // The prompt goes on stdin, so a task over the command-line limit (32,767 characters on Windows) still starts.
+        // codex-cli 0.165.0, codex-rs/cloud-tasks/src/lib.rs `resolve_query_input`: a QUERY of "-" reads the query from
+        // stdin ("Pass one as an argument or pipe it via stdin"), and it is read before the environment is looked up.
+        args.push("-");
+        const r = await run("codex", args, { cwd: spec.cwd, timeoutMs: 90_000, input: spec.prompt });
+        const out: CloudStarted = { ok: false, cloudSessionId: null, url: null, detail: brief(r), unavailable: r.notFound || r.spawnError !== undefined };
         if (r.code !== 0 || r.notFound) return out;
         const parsed = parseCodexCloudOutput(r.stdout);
         // A zero exit means the task was submitted even when the output has no id we recognise.

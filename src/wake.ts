@@ -134,6 +134,12 @@ export interface ChannelOutcome {
    */
   permanent?: boolean;
   /**
+   * The program that carries the message could not be started, so nothing was sent, and the cause may pass (a binary
+   * missing part way through an upgrade, an npm shim whose script is not there yet). Without `permanent` it is retried
+   * inside the same bound as a failed resume (`unresumableMs`), then failed with one notice.
+   */
+  notStarted?: boolean;
+  /**
    * The final reply of the turn this delivery started, for a channel whose recipient has no agent-hub tools (a session the
    * provider resumed in a process of its own). The engine sends it back to the sender as a reply. Never rejects; null when
    * the turn ended without text or could not be read.

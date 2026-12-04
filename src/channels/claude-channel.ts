@@ -573,8 +573,12 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         timeoutMs: 60_000,
         input: req.envelope,
       });
-      // Nothing was started, so nothing reached the session: a final failure with its reason, not a silent retry.
-      if (r.spawnError) return { ok: false, permanent: true, detail: `claude could not be started (${r.spawnError}); nothing was sent to the cloud session` };
+      // Nothing was started, so nothing reached the session. The rule of a local resume or start: only a refused binary
+      // (a .cmd that is not an npm shim) is final; anything else (claude missing part way through an upgrade, an npm shim
+      // whose script is not there yet) is retried inside the ladder's bound, then failed with one notice.
+      if (r.spawnError) {
+        return { ok: false, ...(r.refused ? { permanent: true } : { notStarted: true }), detail: `claude could not be started (${r.spawnError}); nothing was sent to the cloud session` };
+      }
       if (r.timedOut) return { ok: false, ambiguous: true, detail: "claude -p --cloud did not answer in time" };
       return r.code === 0 ? { ok: true, detail: "queued into the cloud session" } : { ok: false, detail: `claude -p --cloud failed: ${(r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}`}` };
     },
