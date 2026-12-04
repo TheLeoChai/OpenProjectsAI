@@ -8,14 +8,13 @@ import {
   AGY_API_BASE,
   agyConversationPath,
   agyHeaders,
-  agyLaneMatches,
-  agyListPath,
   agyNextPage,
   agyTurnsSince,
   agyUserAgent,
+  findAgyConversationId,
   parseAgyConversation,
-  parseAgyList,
   readAgyToken,
+  AGY_MAX_STEP_PAGES,
   type AgyToken,
   type AgyTokenResult,
   type AgyTurnState,
@@ -85,8 +84,8 @@ interface RowState {
 
 /** How long before a lane's backend conversation not being found is worth a warning (agy creates it at once). */
 const AGY_FIND_WARN_MS = 10 * 60_000;
-/** At most this many pages of the conversation list (20 each) are read to find a lane, and of one conversation's steps. */
-const AGY_MAX_PAGES = 10;
+/** At most this many pages of one conversation's steps are read. */
+const AGY_MAX_PAGES = AGY_MAX_STEP_PAGES;
 
 type Outcome = { kind: "ok"; json: unknown } | { kind: "status"; status: number };
 
@@ -250,46 +249,17 @@ export class CloudPoller {
   }
 
   /**
-   * The backend id of the lane's conversation: the newest listed conversations created since the lane (less a minute
-   * for clock skew) are read until one's first prompt carries `[agent-hub] lane=<id>`. Null when none does yet;
+   * The backend id of the lane's conversation (findAgyConversationId). Null when none carries the lane's tag yet;
    * undefined when the API could not be read (already reported).
    */
   private async findAgyConversation(row: SessionRecord, st: RowState): Promise<string | null | undefined> {
-    const agentId = agentIdOf(row);
-    const cutoff = (Date.parse(row.created_at ?? "") || 0) - 60_000;
-    const notMine = (st.notMine ??= new Set<string>());
-    let pageToken: string | undefined;
-    for (let page = 0; page < AGY_MAX_PAGES; page++) {
-      const body = await this.agyGet(row, agyListPath(pageToken), st);
-      if (body === null) return undefined;
-      let list;
-      try {
-        list = parseAgyList(body);
-      } catch (e) {
-        this.unavailable(row, st, e);
-        return undefined;
-      }
-      for (const c of list.conversations) {
-        // Newest first: once one is older than the lane, the rest are too.
-        if (c.createdAt !== null && c.createdAt < cutoff) return null;
-        if (notMine.has(c.id)) continue;
-        const conv = await this.agyGet(row, agyConversationPath(c.id), st);
-        if (conv === null) return undefined;
-        let mine: boolean | null;
-        try {
-          mine = agyLaneMatches(conv, agentId);
-        } catch (e) {
-          this.unavailable(row, st, e);
-          return undefined;
-        }
-        if (mine) return c.id;
-        // Only a conversation whose first prompt is there and names another lane is skipped from now on.
-        if (mine === false) notMine.add(c.id);
-      }
-      if (!list.nextPageToken) return null;
-      pageToken = list.nextPageToken;
+    try {
+      return await findAgyConversationId((route) => this.agyGet(row, route, st), agentIdOf(row), Date.parse(row.created_at ?? "") || 0, (st.notMine ??= new Set<string>()));
+    } catch (e) {
+      if (!(e instanceof ShapeError)) throw e;
+      this.unavailable(row, st, e);
+      return undefined;
     }
-    return null;
   }
 
   /** Every page of one conversation's steps (page order is UNVERIFIED, so the reader sorts by time). Null when not read. */
@@ -516,16 +486,16 @@ export function polledProviders(platform: NodeJS.Platform = process.platform): s
 }
 
 /** The lane's short id, which the hub writes into the prompt as `[agent-hub] lane=<id>`. */
-function agentIdOf(row: SessionRecord): string {
+export function agentIdOf(row: SessionRecord): string {
   return row.agent_id ?? row.session_id.replace(/^cloud-/, "");
 }
 
 /** `agy usage`: read-only, and it refreshes agy's stored token (audit agy-pull). Its output is not read or logged. */
-async function defaultAgyRefresh(): Promise<void> {
+export async function defaultAgyRefresh(): Promise<void> {
   await runCli(agyCommand(), ["usage"], { timeoutMs: 30_000 });
 }
 
-async function defaultAgyVersion(): Promise<string | null> {
+export async function defaultAgyVersion(): Promise<string | null> {
   const r = await runCli(agyCommand(), ["--version"], { timeoutMs: 15_000 });
   return /\d+\.\d+\.\d+/.exec(r.stdout)?.[0] ?? null;
 }
