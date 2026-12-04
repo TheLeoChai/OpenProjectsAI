@@ -114,6 +114,12 @@ export interface EngineOptions {
   uncertainRecheckForMs?: number;
   /** How often the daemon checks whether each registered hub's pid is still alive. Default 30 s; 0 turns the timer off. */
   hubSweepMs?: number;
+  /**
+   * How often a message held for `agent_resume` (its vendor refused to resume a hub-dispatched agent whose hub still runs)
+   * looks again at whether that hub is alive. When the hub is gone the message is tried as any message to a stopped
+   * session. Default (and 0) 30 s: nothing else says the hub exited, as the hub sweep skips rows already stopped.
+   */
+  heldRecheckMs?: number;
   /** How long an earlier resume that ended without an answer blocks another one. Default 30 s. */
   resumeSettleMs?: number;
   /**
@@ -164,6 +170,8 @@ export interface AttemptResult {
    * For a step that ran and failed where waiting for an event would wait for good (a resume the provider refused).
    */
   bounded?: boolean;
+  /** Held for `agent_resume` in the hub that started the recipient (holdForHub): no attempt counted, no bound, the sender told once. */
+  held?: boolean;
 }
 
 type Step =
@@ -187,6 +195,8 @@ type Step =
       permanent?: boolean;
       /** The channel's program could not be started (ChannelOutcome.notStarted): nothing was sent. */
       notStarted?: boolean;
+      /** ChannelOutcome.hubCanResume: a live hub that started the recipient can bring it back with agent_resume. */
+      hubCanResume?: boolean;
     };
 
 /** What an op returned after the engine had already given up on it. */
@@ -281,6 +291,12 @@ export class DeliveryEngine {
    * failure parks the message again.
    */
   private readonly parked = new Map<string, LiveState | null>();
+  /**
+   * Messages held for `agent_resume` (holdForHub): the vendor refused to resume a hub-dispatched agent for a reason the hub's
+   * own resume does not have, and that hub still runs. While it does, a later pass looks only at the hub, not at the vendor
+   * again. In memory: after a daemon start the vendor is asked once more, and its refusal holds the message again.
+   */
+  private readonly heldForHub = new Set<string>();
   /** Cloud lanes this engine has already seen as `cloud`: a session that has just become one is forced once (onLivenessChange). */
   private readonly cloudSeen = new Set<string>();
   private readonly settleMs: number;
@@ -895,6 +911,7 @@ export class DeliveryEngine {
     }
     this.last.set(m.msg_id, r);
     if (this.last.size > 500) this.last.delete(this.last.keys().next().value as string);
+    if (!r.held) this.heldForHub.delete(m.msg_id);
     // The bound covers one unbroken run of bounded failures. Any other outcome (a plain failure, a recheck, a delivery)
     // ends that run, so a later bounded failure starts a full bound of its own instead of inheriting an old start.
     // A refused resume claim (another resume of the session is in flight) ran no step: it leaves the run as it is.
@@ -1023,9 +1040,9 @@ export class DeliveryEngine {
   }
 
   /** Tell the sender, once per event, if it asked to be told. Notices never produce notices. */
-  private tell(m: SessionMessage, event: "delivered" | "failed", text: string): void {
+  private tell(m: SessionMessage, event: "delivered" | "failed", text: string, always = false): void {
     if (m.metadata?.system === true || m.from_session_id === DAEMON_SENDER) return;
-    if (!m.notify.includes(event)) return;
+    if (!always && !m.notify.includes(event)) return;
     if (!this.opts.db.markNotified(m.msg_id, event)) return;
     this.opts.db.enqueueIdempotent({
       msg_id: `notice:${m.msg_id}:${event}`,
@@ -1395,7 +1412,9 @@ export class DeliveryEngine {
       const op = provider?.ops[name];
       if (op) own[name] = op;
     }
-    // A hub-held agent (channel `webhook`) whose hub is gone: its vendor's channel can still resume the session.
+    // A hub-held agent (channel `webhook`) that is stopped, because its hub is gone or stopped it (agent_stop): its vendor's
+    // channel can still resume the session. A refusal only the vendor has (Claude's folder trust) is held for agent_resume
+    // while that hub runs (resumeRung).
     if (!own.resume) {
       const resume = this.opts.channels?.forResume?.(session)?.ops.resume;
       if (resume) own.resume = resume;
@@ -1552,6 +1571,7 @@ export class DeliveryEngine {
       ambiguous: out.ambiguous === true,
       permanent: out.permanent === true && out.ambiguous !== true,
       notStarted: out.notStarted === true && out.ambiguous !== true,
+      hubCanResume: out.hubCanResume === true && out.ambiguous !== true,
     };
   }
 
@@ -1757,6 +1777,12 @@ export class DeliveryEngine {
       return this.result("resume", { ...base, detail: `recipient is stopped and cannot be resumed automatically: ${op.reason}`, unreachable: true });
     }
 
+    if (this.heldForHub.has(m.msg_id)) {
+      // Already held: the vendor's answer will not change while the hub runs, so only the hub is looked at.
+      if (await this.hubHolds(session)) return this.holdForHub(m, base);
+      this.heldForHub.delete(m.msg_id);
+    }
+
     const claimed = this.acquireResumeClaim(session);
     if (!("claim_id" in claimed)) {
       return this.result("resume", { ...base, detail: claimed.refused, retry: claimed.retry });
@@ -1791,6 +1817,9 @@ export class DeliveryEngine {
       return this.result("resume", { ...base, detail: `resume outcome unknown (${s.detail}); not sent again, waiting to see whether the session comes up`, pending: true });
     }
     this.opts.claims.remove(key, claimed.claim_id);
+    if (s.kind === "failed" && s.hubCanResume && !s.permanent && (await this.hubHolds(session))) {
+      return this.holdForHub(m, base, `resume failed (${s.detail})`);
+    }
     return this.result("resume", {
       ...base,
       detail: s.kind === "failed" ? `resume failed (${s.detail})` : `resume unsupported (${s.reason})`,
@@ -1801,6 +1830,47 @@ export class DeliveryEngine {
       bounded: s.kind === "failed",
       permanent: s.kind === "failed" && s.permanent === true,
     });
+  }
+
+  /** Whether the hub that dispatched this agent over ACP still runs, so its agent_resume can bring the agent back. */
+  private async hubHolds(session: SessionRecord): Promise<boolean> {
+    const current = this.opts.db.getSession(session.session_id) ?? session;
+    if (current.channel_type !== "webhook" || !/^acp-/i.test(current.cli_type) || !current.hub_pid) return false;
+    // A hub on another host cannot be seen from here (hubGone says "not gone"): holding for it could hold for good.
+    if (current.host && current.host !== os.hostname()) return false;
+    return !(await this.hubGone(current));
+  }
+
+  /**
+   * Keep a message to a stopped hub-dispatched agent for agent_resume in the hub that started it, instead of failing it on
+   * a vendor refusal that hub's own resume does not have. Not an attempt and not bounded: agent_resume registers the agent
+   * again, and that liveness change delivers it through the hub. The sender is told once (`why` is the first hold); if the
+   * hub exits first, the message is tried again as any message to a stopped session.
+   */
+  private holdForHub(m: SessionMessage, base: { state: LiveState; evidence: Evidence[] }, why?: string): AttemptResult {
+    this.heldForHub.add(m.msg_id);
+    if (this.heldForHub.size > 5000) this.heldForHub.delete(this.heldForHub.values().next().value as string);
+    const who = this.nameOf(m.to_session_id);
+    if (why) {
+      this.tell(
+        m,
+        "failed",
+        `Message ${m.msg_id} to ${who} is held, not delivered yet: ${who} is stopped and its provider would not resume it (${why}). ` +
+          `The hub that started ${who} is still running: the message is delivered once when ${who} is brought back there with agent_resume. ` +
+          `If that hub exits first, it is tried again and, if it still cannot be delivered, marked failed and you get one more notice.`,
+        // The hold has no bound while the hub runs, so its sender is told whatever it asked for (a reply asks for nothing).
+        true,
+      );
+    }
+    const every = this.opts.heldRecheckMs || 30_000;
+    return {
+      ...this.result("resume", {
+        ...base,
+        detail: `held for agent_resume: ${who} is stopped, its provider refused to resume it${why ? ` (${why})` : ""}, and the hub that started it is still running`,
+      }),
+      held: true,
+      recheckMs: every,
+    };
   }
 
   /**

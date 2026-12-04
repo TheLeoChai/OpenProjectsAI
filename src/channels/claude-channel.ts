@@ -91,9 +91,11 @@ export function wireRefusal(version: [number, number, number], range: WireRange 
 }
 
 /**
- * What `claude --bg --resume` refusing means. Some answers are final until a person changes something (trust the folder,
- * sign in, the session is gone): those fail the message now, with what to do, instead of being retried for minutes while
- * the sender's later messages wait behind it. Anything else is left to the ladder's bounded retry.
+ * What `claude --bg --resume` refusing means. Some answers are final until a person changes something (sign in, the
+ * session is gone): those fail the message now, with what to do, instead of being retried for minutes while the sender's
+ * later messages wait behind it. An untrusted folder is not final: the hub dispatched the agent there over ACP, which
+ * asks for no trust, so a hub that still runs can bring it back with agent_resume (the ladder holds the message for
+ * that); without such a hub it is retried inside the ladder's bound like anything else.
  */
 export function classifyResumeRefusal(why: string, session: SessionRecord, sid: string): ChannelOutcome {
   const who = session.provider ?? `claude (${session.account ?? "main"})`;
@@ -102,7 +104,7 @@ export function classifyResumeRefusal(why: string, session: SessionRecord, sid: 
   if (/workspace not trusted|trust prompt|trust this folder/i.test(why)) {
     return {
       ok: false,
-      permanent: true,
+      hubCanResume: true,
       detail: `${who} does not trust ${cwd}; open it once in ${who} (run \`claude\` in that folder and accept the trust prompt) or dispatch the agent with a cwd ${who} already trusts (${base})`,
     };
   }
