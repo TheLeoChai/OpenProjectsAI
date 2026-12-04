@@ -29,6 +29,9 @@ import type { AgySendOptions, AgySendSpec, AgySent } from "./agy-remote-send.js"
  * log where the hub can read it, so the id comes from the log first and the screen second.
  * FINDING (audit agy-pull, 3-4 Dec 2026): the remote agent answers within seconds and its replies can be read from
  * agy's undocumented API; the daemon's cloud reply poller delivers them as turn_end notices (poller.ts).
+ * FINDING (4 Dec 2026, agy 1.5.23): a follow-up cannot go in through the CLI's stdin (`--remote-agent --conversation <id>
+ * --input-format stream-json` exits 2, "--remote-agent does not support --print yet"), so cloud_deliver sends it with the
+ * same API (agy-remote-send.ts) and counts it delivered once the conversation shows it.
  */
 
 /** `agy` on PATH, else where the installer puts it on Windows (`%LOCALAPPDATA%\agy\bin`), which a fresh shell may not list yet. */
@@ -183,7 +186,7 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
     cloud_deliver: {
       supported: true,
       mechanism: AGY_SEND_MECHANISM,
-      verified: "unverified",
+      verified: "confirmed",
       timeoutMs: AGY_SEND_TIMEOUT_MS,
       // The same send as the provider module's cloud_push (channels/antigravity.ts): the CLI cannot take a message for a
       // remote agent off the command line, and gives no sign it arrived.

@@ -74,7 +74,7 @@ export function agyCloudPushOp(send?: AgySendOptions | ((spec: AgySendSpec) => P
   return {
     supported: true,
     mechanism: AGY_SEND_MECHANISM,
-    verified: "unverified",
+    verified: "confirmed",
     timeoutMs: AGY_SEND_TIMEOUT_MS,
     run: async (req) => (await get())({ session: req.session, envelope: req.envelope, msgId: req.message.msg_id, signal: req.signal }),
   };
