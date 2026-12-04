@@ -116,19 +116,20 @@ test("not signed in: resume and start refuse before spawning anything", async (t
 
 // ---------------------------------------------------------------- resume and start, fake agy
 
-test("resume runs `agy --conversation <id> -p <envelope>` with the envelope intact and reports the pid", async (t) => {
+// Audit round 10 F2: the envelope was `-p <envelope>`, so one over Windows' 32,767-character command-line limit could
+// never start (spawn ENAMETOOLONG) and a large message to a stopped agy agent always failed. It now goes on stdin.
+test("resume runs `agy --conversation <id>` with the envelope on stdin, intact even past the command-line limit, and reports the pid", async (t) => {
   const sb = sandbox(t, true);
   const ch = createAntigravityChannels(sb.opts);
-  const envelope = "[agent-hub] message from peer msg_id=m1\nline two with \"quotes\" and %PATH%\nthree";
+  const envelope = "[agent-hub] message from peer msg_id=m1\nline two with \"quotes\" and %PATH%\n" + "naïve café ✓ 日本語 🚀 \\ `bt`\r\n".repeat(1500) + "END";
+  assert.ok(envelope.length > 32_767);
   const out = await ch.ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope, mode: "queue" });
   assert.equal(out.ok, true, out.detail);
   assert.ok(out.session.pid > 0);
   assert.equal(out.session.provider_session_id, "c1");
   const [run] = sb.runs();
-  assert.deepEqual(run.args.slice(0, 2), ["--conversation", "c1"]);
-  assert.equal(run.args.at(-2), "-p");
-  assert.equal(run.args.at(-1), envelope, "a multi-line envelope survives as one argument");
-  assert.ok(run.args.includes("stream-json"));
+  assert.deepEqual(run.args, ["--conversation", "c1", "--input-format", "stream-json", "--output-format", "stream-json"]);
+  assert.equal(run.prompt, envelope, "the whole envelope, unicode and line breaks intact");
 });
 
 test("a resumed agy run hands its final answer back as the reply (result.response, else the last agent step)", async (t) => {
@@ -162,22 +163,24 @@ test("after its hub exits, three messages to an agy worker are each resumed once
     await new Promise((r) => setTimeout(r, 100));
   }
   const runs = sb.runs();
-  assert.equal(runs.length, 3, `one resume per message: ${JSON.stringify(runs.map((r) => r.args.at(-1).slice(0, 80)))}`);
+  assert.equal(runs.length, 3, `one resume per message: ${JSON.stringify(runs.map((r) => r.prompt.slice(0, 80)))}`);
   for (const [i, id] of sent.entries()) {
-    assert.equal(runs.filter((r) => r.args.at(-1).includes(id)).length, 1, `${id} resumed exactly once`);
-    assert.match(runs[i].args.at(-1), /Put your answer in your final reply/);
-    assert.doesNotMatch(runs[i].args.at(-1), /peer_send/);
+    assert.equal(runs.filter((r) => r.prompt.includes(id)).length, 1, `${id} resumed exactly once`);
+    assert.match(runs[i].prompt, /Put your answer in your final reply/);
+    assert.doesNotMatch(runs[i].prompt, /peer_send/);
   }
   assert.deepEqual(relays.map((r) => r.reply_to_msg_id).sort(), [...sent].sort());
   assert.ok(relays.every((r) => r.body.trim() === "ANSWERED"));
 });
 
-test("start runs `agy -p` without a conversation", async (t) => {
+test("start runs agy without a conversation, the first prompt on stdin", async (t) => {
   const sb = sandbox(t, true);
   const ch = createAntigravityChannels(sb.opts);
   const out = await ch.ops.start.run({ session: { session_id: "n", cwd: sb.dir }, message: {}, envelope: "first prompt", mode: "queue" });
   assert.equal(out.ok, true, out.detail);
   assert.equal(sb.runs()[0].args.includes("--conversation"), false);
+  assert.equal(sb.runs()[0].args.includes("-p"), false, "nothing of the prompt on the command line");
+  assert.equal(sb.runs()[0].prompt, "first prompt");
   assert.equal(out.session.provider_session_id, undefined, "the conversation id of a fresh start is only known to the hook");
 });
 
@@ -267,7 +270,7 @@ test("a conversation open in the TUI waits in the inbox; the Stop hook delivers 
   assert.equal(resumed.rung, "resume");
   const last = sb.runs().at(-1);
   assert.deepEqual(last.args.slice(0, 2), ["--conversation", "conv-2"]);
-  assert.match(last.args.at(-1), /wake PEAR/);
+  assert.match(last.prompt, /wake PEAR/);
   assert.ok((await client.getSession("agy:conv-2")).adapter_pid > 0, "the new pid is recorded so it is not resumed twice");
 });
 

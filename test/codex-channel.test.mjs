@@ -1002,3 +1002,21 @@ test("PR #44 review: a codex .cmd that is missing or half installed is not a fin
     assert.notEqual(r.permanent, true, cmd);
   }
 });
+
+// Audit round 10 (round 8 nit): `codex queue` takes the message only as `--message <TEXT>`, so one over the Windows
+// command-line limit could not start (spawn ENAMETOOLONG, reported as "codex queue exited null"). It is now declined
+// before anything starts, with the reason, and waits for the Stop hook or `exec resume` (stdin).
+test("deliver declines a message too long for `codex queue --message`, says why, and starts nothing", async (t) => {
+  const spy = spyLog(t);
+  const app = await startFakeAppServer({ loaded: [THREAD], status: "idle" });
+  t.after(() => app.close());
+  const ch = createCodexChannels({ launch: SPY, requestTimeoutMs: 1000, queueConfirmMs: 400 });
+  const envelope = "[agent-hub] msg_id=big\n" + "naïve ✓ 日本語 🚀 \"q\"\r\n".repeat(2500);
+  assert.ok(envelope.length > 32_767);
+  const r = await ch.ops.deliver.run({ ...request(sessionOf(app.url)), envelope });
+  assert.equal(r.ok, false);
+  assert.notEqual(r.ambiguous, true, "nothing was started, so nothing may have arrived");
+  assert.notEqual(r.permanent, true, "the Stop hook or a resume can still deliver it");
+  assert.match(r.detail, /too long for the command line `codex queue --message` needs/);
+  assert.equal(spy.calls().length, 0, "codex queue was not run");
+});

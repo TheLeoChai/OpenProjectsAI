@@ -283,6 +283,22 @@ test("an unknown argument or a value flag without its value prints the usage and
   assert.equal(badArgument(["--home", "--apply"]), "--home needs a value");
   assert.equal(badArgument(["--claude-profile", "a", "--claude-profile", "b", "--apply", "--home", "x"]), null);
   assert.equal(badArgument(["--undo", "--apply", "--home", "x"]), null);
+  // Audit round 10 F4: an empty --home made every target relative to the current folder.
+  assert.equal(badArgument(["--home", ""]), "--home needs a value");
+  assert.equal(badArgument(["--undo", "--home", "  "]), "--home needs a value");
+  assert.equal(badArgument(["--token-file", ""]), "--token-file needs a value");
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "audit10-emptyhome-"));
+  try {
+    for (const args of [["--home", ""], ["--home", "", "--apply"], ["--undo", "--home", ""]]) {
+      const r = spawnSync(process.execPath, [script, ...args], { encoding: "utf8", cwd: scratch });
+      assert.equal(r.status, 2, `${JSON.stringify(args)}: exit 2`);
+      assert.equal(r.stdout, "");
+      assert.match(r.stderr, /--home needs a value\n.*usage: node scripts\/sync-cli-configs\.mjs/s);
+    }
+    assert.deepEqual(fs.readdirSync(scratch), [], "nothing written to the current folder");
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 // Audit round 8, I1: with CODEX_HOME set (and no --home), the Codex MCP entry goes where the hooks and the compaction

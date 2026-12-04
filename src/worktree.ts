@@ -155,8 +155,12 @@ export async function releaseWorktree(info: WorktreeInfo): Promise<WorktreeRelea
   return { path: info.path, branch: info.branch, removed: true };
 }
 
-/** git's words for a folder or file another process still has open (Windows), as opposed to a refusal such as a locked worktree. */
-const HELD = /Permission denied|Device or resource busy|being used by another process|Directory not empty/i;
+/**
+ * git's words for a folder or file another process still has open (Windows), as opposed to a refusal such as a locked
+ * worktree. "Invalid argument" is what git 2.52.0.windows.1 says for a tracked file held open without delete sharing
+ * (audit round 10 F3: "error: failed to delete '…/worktrees/…': Invalid argument").
+ */
+const HELD = /Permission denied|Device or resource busy|being used by another process|Directory not empty|Invalid argument/i;
 
 /**
  * `git worktree remove --force`, allowing for a folder that Windows still holds for a moment: the agent's adapter was

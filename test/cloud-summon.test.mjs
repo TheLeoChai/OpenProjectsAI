@@ -19,7 +19,8 @@ import { CODEX_ENV_KEY, codexEnvMissing, loadCloudSettings } from "../dist/cloud
 import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-cloud.js";
 import { AGY_NO_REPLY_PATH, agySignInCheck, antigravityDeliverArgs, antigravityStartArgs, parseAntigravityLog, parseAntigravityOutput, removeLogDir } from "../dist/cloud/antigravity-remote.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
-import { renderScreen, runCli, runInPty, stripTerminal } from "../dist/cloud/exec.js";
+import * as exec from "../dist/cloud/exec.js";
+const { renderScreen, runCli, runInPty, stripTerminal } = exec;
 
 const DAEMON_TOKEN = "daemon-token-for-cloud-tests-123456";
 
@@ -27,7 +28,7 @@ const DAEMON_TOKEN = "daemon-token-for-cloud-tests-123456";
 function recorder(replies = {}) {
   const calls = [];
   const run = async (command, args, opts = {}) => {
-    calls.push({ command, args, env: opts.env, cwd: opts.cwd, unsetEnv: opts.unsetEnv, stopOnMatch: opts.stopOnMatch, idleSec: opts.idleSec, send: opts.send });
+    calls.push({ command, args, env: opts.env, cwd: opts.cwd, unsetEnv: opts.unsetEnv, stopOnMatch: opts.stopOnMatch, idleSec: opts.idleSec, send: opts.send, input: opts.input });
     const r = replies[path.basename(command).replace(/.(exe|cmd)$/i, "")];
     const out = typeof r === "function" ? r(args) : r;
     return { code: 0, stdout: "", stderr: "", timedOut: false, notFound: false, ...out };
@@ -645,14 +646,17 @@ test("a launch that fails marks the lane crashed; a launch that works leaves a c
   assert.equal((await client.getSession(failed.session_id)).status, "crashed");
 });
 
-test("cloud_push for Claude sends `claude -p <envelope> --cloud <id>` on the lane's account; a lane without an id is reported", async () => {
+test("cloud_push for Claude sends `claude -p --cloud <id>` with the envelope on stdin, on the lane's account; a lane without an id is reported", async () => {
   const { run, calls } = recorder({ claude: { stdout: "{}" } });
   const claude = cloudChannels(cloudProviders(run)).find((c) => c.key === "claude");
   assert.equal(claude.ops.cloud_push.supported, true);
   const session = { session_id: "cloud-1", provider_session_id: "session_01OK", account: "main" };
-  const out = await claude.ops.cloud_push.run({ session, envelope: "[agent-hub] message from example", message: {}, mode: "queue" });
+  // Audit round 10 F1: over 32,767 characters a command-line argument cannot start on Windows; stdin has no such limit.
+  const big = "[agent-hub] message from example\n" + "naïve ✓ 日本語 🚀\r\n".repeat(3000);
+  const out = await claude.ops.cloud_push.run({ session, envelope: big, message: {}, mode: "queue" });
   assert.equal(out.ok, true);
-  assert.deepEqual(calls[0].args.slice(0, 4), ["-p", "[agent-hub] message from example", "--cloud", "session_01OK"]);
+  assert.deepEqual(calls[0].args, ["-p", "--cloud", "session_01OK", "--output-format", "json"]);
+  assert.equal(calls[0].input, big, "the envelope goes on stdin, whole");
   const none = await claude.ops.cloud_push.run({ session: { ...session, provider_session_id: null }, envelope: "x", message: {}, mode: "queue" });
   assert.equal(none.ok, false);
 });
@@ -920,4 +924,25 @@ test("Antigravity: with no tunnel the summon result and the lane say plainly the
   const claude = await startCloudLane({ providers: cloudProviders(recorder({ claude: { stdout: real } }).run) }, { provider: "claude", account: "main", task: "t", cwd: process.cwd() });
   assert.equal(claude.ok, true);
   assert.equal(claude.note, undefined);
+});
+
+// Audit round 10 F1/F2: the shared pieces behind sending a long message without the command line.
+test("runCli writes `input` to the program's stdin whole; spawnDirect says a too-long command line is final; fitsCommandLine draws the line", async () => {
+  const big = "naïve café ✓ 日本語 🚀\r\n".repeat(3000);
+  const r = await runCli("node", ["-e", "let s='';process.stdin.setEncoding('utf8');process.stdin.on('data',d=>s+=d).on('end',()=>process.stdout.write(String(s.length)))"], { input: big, timeoutMs: 30_000 });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, String(big.length));
+
+  if (process.platform === "win32") {
+    const refused = exec.spawnDirect(process.execPath, ["-e", "0", "x".repeat(40_000)], { stdio: ["ignore", "pipe", "pipe"] });
+    assert.ok("refused" in refused, "Windows refuses a command line over 32,767 characters");
+    assert.equal(refused.final, true, "and the same refusal repeats, so it is final");
+    assert.match(refused.refused, /command line is longer than the system allows/);
+  }
+
+  assert.equal(exec.fitsCommandLine("codex", ["queue", "--message", "x".repeat(32_000)], true), true);
+  assert.equal(exec.fitsCommandLine("codex", ["queue", "--message", "x".repeat(32_767)], true), false);
+  assert.equal(exec.fitsCommandLine("codex", ["queue", "--message", '"'.repeat(17_000)], true), false, "escaped quotes count");
+  assert.equal(exec.fitsCommandLine("codex", ["queue", "--message", "x".repeat(40_000)], false), true, "Linux allows 128 KiB per argument");
+  assert.equal(exec.fitsCommandLine("codex", ["queue", "--message", "x".repeat(140_000)], false), false);
 });

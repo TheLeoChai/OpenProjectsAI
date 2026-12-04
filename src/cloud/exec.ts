@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
+import { spawn, type ChildProcessByStdio, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -29,6 +30,8 @@ export interface RunOptions {
   /** PTY runner only: text to type into the program once, `sendAfterSec` seconds after it starts. */
   send?: string;
   sendAfterSec?: number;
+  /** runCli only: written to the program's stdin, which is then closed (stdin is otherwise closed from the start). */
+  input?: string;
 }
 
 /** How a cloud adapter runs a CLI. Tests substitute a fake; production uses `runCli`. */
@@ -141,9 +144,30 @@ export function spawnDirect(
   try {
     return { child: spawn(program, argv, options) as ChildProcessWithoutNullStreams };
   } catch (e) {
+    // A command line over the limit is refused the same way every time, so it is final (audit round 10 F1, F2).
+    if ((e as NodeJS.ErrnoException).code === "ENAMETOOLONG") {
+      return { refused: `${program} could not be started: its command line is longer than the system allows (${(e as Error).message})`, final: true };
+    }
     // Not known to repeat (Node throws synchronously for a few errno values), so retried like an async spawn error.
     return { refused: `${program} could not be started: ${(e as Error).message}`, final: false };
   }
+}
+
+/** CreateProcess's limit on a whole command line, in characters, counting the terminating null. */
+export const WINDOWS_COMMAND_LINE_MAX = 32_767;
+/** Linux's limit on one argument (MAX_ARG_STRLEN, 32 pages of 4 KiB), in bytes, counting the terminating null. */
+const POSIX_ARG_MAX = 131_072;
+
+/**
+ * Whether `program args...` can be started at all: Windows refuses a command line over 32,767 characters (Node throws
+ * ENAMETOOLONG), Linux an argument over 128 KiB. The Windows length is an upper bound of how Node quotes each argument
+ * (wrapped in quotes, every quote and backslash escaped). For a CLI that takes a message only as an argument
+ * (`codex queue --message`), so it can say why before trying.
+ */
+export function fitsCommandLine(program: string, args: string[], windows = WINDOWS): boolean {
+  if (!windows) return args.every((a) => Buffer.byteLength(a) < POSIX_ARG_MAX);
+  const quoted = (s: string) => s.length + 2 + (s.match(/["\\]/g)?.length ?? 0);
+  return quoted(program) + args.reduce((n, a) => n + 1 + quoted(a), 0) < WINDOWS_COMMAND_LINE_MAX;
 }
 
 /**
@@ -167,9 +191,13 @@ export const runCli: CliRunner = (command, args, opts = {}) =>
     const child = spawn(program, argv, {
       cwd: opts.cwd,
       env: childEnv(opts),
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [opts.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       windowsHide: true,
-    });
+    }) as ChildProcessByStdio<Writable | null, Readable, Readable>;
+    if (opts.input !== undefined) {
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(opts.input);
+    }
     let stdout = "";
     let stderr = "";
     let timedOut = false;

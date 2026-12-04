@@ -42,5 +42,13 @@ if (args[0] === "--version") {
 } else if (args[0] === "stop") {
   process.stdout.write(`stopped ${args[1]}\n`);
 } else if (args[0] === "-p") {
+  // What arrived on stdin (`claude -p --cloud <id>` takes the message there), kept in `<state>.stdin`.
+  let input = "";
+  try {
+    input = fs.readFileSync(0, "utf8");
+  } catch {
+    // stdin closed or not readable: nothing arrived
+  }
+  fs.writeFileSync(`${stateFile}.stdin`, input);
   process.stdout.write(JSON.stringify({ ok: true }) + "\n");
 }

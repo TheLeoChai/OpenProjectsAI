@@ -318,13 +318,16 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
     },
     cloud_deliver: {
       supported: true,
-      mechanism: "claude -p <message> --cloud <session id>",
+      mechanism: "claude -p --cloud <session id>, the message on stdin",
       verified: "confirmed", // run for real on 3 Dec 2026 (example): {"ok":true,"session_id":...}; also example's 18 Nov test
       run: async (spec) => {
-        const r = await run("claude", ["-p", spec.message, "--cloud", spec.cloudSessionId, "--output-format", "json"], {
+        // On stdin, not the command line (Windows caps it at 32,767 characters; audit round 10 F1). Documented:
+        // `echo "your message" | claude -p --cloud <session-id>` (code.claude.com/docs/en/claude-code-on-the-web).
+        const r = await run("claude", ["-p", "--cloud", spec.cloudSessionId, "--output-format", "json"], {
           env: claudeEnvFor(spec.account, configPath),
           unsetEnv: claudeEnvToScrub(),
           timeoutMs: 90_000,
+          input: spec.message,
         });
         return { ok: r.code === 0 && !r.notFound, detail: r.code === 0 ? "queued into the cloud session" : brief(r) };
       },
