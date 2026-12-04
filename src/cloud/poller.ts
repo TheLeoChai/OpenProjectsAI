@@ -10,7 +10,7 @@ import {
   agyHeaders,
   agyNextPage,
   agyTurnsSince,
-  agyUserAgent,
+  agyUserAgentProvider,
   findAgyConversationId,
   parseAgyConversation,
   readAgyToken,
@@ -18,6 +18,7 @@ import {
   type AgyToken,
   type AgyTokenResult,
   type AgyTurnState,
+  type AgyUserAgentProvider,
 } from "./agy-remote-api.js";
 import { agyCommand } from "./antigravity-remote.js";
 import { runCli } from "./exec.js";
@@ -47,7 +48,8 @@ import { defaultConfigPath, remoteEnabled } from "../remote/callers.js";
  * the first read finds the backend conversation whose first prompt carries `[agent-hub] lane=<id>` and keeps it in
  * `channel_endpoint.remote_conversation_id`. Each planner response completed since the last one delivered is a
  * `turn_end` notice, with the same `event_id` and `last_turn_ended_at` bookkeeping. A 401 runs `agy usage` once (it
- * refreshes agy's token) and retries.
+ * refreshes agy's token) and retries; a 403 builds the User-Agent again (agyUserAgentProvider, shared with the sender)
+ * and retries once.
  */
 
 /** What the agy reader needs; tests replace each part. */
@@ -108,12 +110,13 @@ export class CloudPoller {
   private readonly agyBase: string;
   /** agy's token, held in memory only (never logged), re-read when it expires or is refused. */
   private agyToken: AgyToken | null = null;
-  private agyUa: string | null = null;
+  private readonly agyUa: AgyUserAgentProvider;
   /** Reply-path notes being written (unavailable); a pass waits for them. */
   private readonly saves = new Set<Promise<unknown>>();
 
   constructor(private readonly opts: PollerOptions) {
     this.agyBase = (opts.agy?.baseUrl ?? AGY_API_BASE).replace(/\/$/, "");
+    this.agyUa = agyUserAgentProvider(opts.agy?.version ?? defaultAgyVersion);
     this.fetchFn = opts.fetch ?? fetch;
     this.base = (opts.baseUrl ?? CLAUDE_API_BASE).replace(/\/$/, "");
     this.interval = opts.intervalMs ?? 15_000;
@@ -287,7 +290,9 @@ export class CloudPoller {
 
   /**
    * GET from agy's API with agy's token and User-Agent. A 401 runs `agy usage` once (it refreshes the token in the
-   * Credential Manager), re-reads the token and retries. Null when it did not work (reported once on the lane).
+   * Credential Manager), re-reads the token and retries. A 403 builds the User-Agent again from `agy --version` (agy
+   * may have been upgraded) and retries once if it changed; when that retry works the lane's note is cleared. Null
+   * when it did not work (reported once on the lane).
    */
   private async agyGet(row: SessionRecord, route: string, st: RowState): Promise<unknown | null> {
     const label = route.replace(/conversationId=[^&]+/, "conversationId=<id>").replace(/pageToken=[^&]+/, "pageToken=<t>");
@@ -296,7 +301,7 @@ export class CloudPoller {
       this.unavailable(row, st, new Error(token.why));
       return null;
     }
-    const ua = await this.agyUserAgent();
+    let ua = await this.agyUa.get(token.token.authMethod);
     if (!ua) {
       this.unavailable(row, st, new Error("could not read the installed agy version (agy --version), which the API's User-Agent must name"));
       return null;
@@ -312,6 +317,15 @@ export class CloudPoller {
           return null;
         }
         r = await this.request(this.agyBase + route, agyHeaders(token.token.accessToken, ua), label);
+      }
+      // A 403 after an agy upgrade that moved the version gate: build the User-Agent again and retry once.
+      if (r.kind === "status" && r.status === 403) {
+        const fresh = await this.agyUa.rebuild(ua, token.token.authMethod);
+        if (fresh) {
+          ua = fresh;
+          r = await this.request(this.agyBase + route, agyHeaders(token.token.accessToken, ua), label);
+          if (r.kind === "ok") await this.recovered(row, st);
+        }
       }
     } catch (e) {
       if (!(e instanceof ShapeError)) throw e;
@@ -339,12 +353,18 @@ export class CloudPoller {
     return got;
   }
 
-  private async agyUserAgent(): Promise<string | null> {
-    if (this.agyUa) return this.agyUa;
-    const version = await (this.opts.agy?.version ?? defaultAgyVersion)().catch(() => null);
-    if (!version) return null;
-    this.agyUa = agyUserAgent(version, this.agyToken?.authMethod ?? "consumer");
-    return this.agyUa;
+  /**
+   * A read worked again after the User-Agent was built again: drop the lane's reply-path note now (not only at the
+   * next delivered turn), and forget the reasons already warned so a later failure is reported again.
+   */
+  private async recovered(row: SessionRecord, st: RowState): Promise<void> {
+    for (const k of [...st.warned]) if (k.startsWith("unavailable:")) st.warned.delete(k);
+    const fresh = await this.opts.client.getSession(row.session_id).catch(() => null);
+    const ep = fresh?.channel_endpoint as Record<string, unknown> | undefined;
+    if (!ep || ep.reply_path_note === undefined) return;
+    const endpoint = { ...ep };
+    delete endpoint.reply_path_note;
+    await this.saveEndpoint(row.session_id, endpoint).catch(() => undefined);
   }
 
   /** Post each turn as a notice (once, by `event_id`), then save the latest turn's time and clear any reply-path note. */

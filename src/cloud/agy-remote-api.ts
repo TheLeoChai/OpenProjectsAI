@@ -49,6 +49,39 @@ export function agyUserAgent(version: string, authMethod = "consumer", platform:
   return `antigravity/cli/${version} (aidev_client; os_type=${osType}; arch=${a}; auth_method=${authMethod})`;
 }
 
+/** The User-Agent for agy's API, shared by the reply poller and the sender (agyUserAgentProvider). */
+export interface AgyUserAgentProvider {
+  /** The User-Agent from the installed agy version, read once and kept. Null when the version could not be read. */
+  get(authMethod: string | null): Promise<string | null>;
+  /**
+   * After a 403 to `refused` (the User-Agent that was sent): read `agy --version` again (agy may have been upgraded
+   * while the hub runs) and keep it. The new User-Agent when it differs from `refused`, so the caller retries once
+   * with it; null when it is the same or the version could not be read.
+   */
+  rebuild(refused: string, authMethod: string | null): Promise<string | null>;
+}
+
+export function agyUserAgentProvider(version: () => Promise<string | null>): AgyUserAgentProvider {
+  let cached: string | null = null;
+  let reading: Promise<string | null> | null = null;
+  // One `agy --version` at a time: lanes refused in the same pass share the read.
+  const read = () => (reading ??= version().catch(() => null).finally(() => (reading = null)));
+  const ua = (v: string, authMethod: string | null) => agyUserAgent(v, authMethod ?? "consumer");
+  return {
+    async get(authMethod) {
+      cached ??= await read();
+      return cached ? ua(cached, authMethod) : null;
+    },
+    async rebuild(refused, authMethod) {
+      const v = await read();
+      if (!v) return null;
+      cached = v;
+      const fresh = ua(v, authMethod);
+      return fresh !== refused ? fresh : null;
+    },
+  };
+}
+
 /** The headers agy sends. The token is never logged. */
 export function agyHeaders(token: string, userAgent: string): Record<string, string> {
   return { Authorization: `Bearer ${token}`, Accept: "application/json", "User-Agent": userAgent };

@@ -56,12 +56,13 @@ async function fakeApi(t) {
     },
     raw: null,
     goodToken: "good-token",
+    uaGate: "antigravity/cli/",
     hits: [],
   };
   const server = http.createServer((req, res) => {
     const u = new URL(req.url, "http://x");
     state.hits.push({ path: u.pathname, id: u.searchParams.get("conversationId"), auth: req.headers.authorization ?? "", ua: req.headers["user-agent"] ?? "" });
-    if (!String(req.headers["user-agent"]).startsWith("antigravity/cli/")) return res.writeHead(403).end('{"error":{"code":403}}');
+    if (!String(req.headers["user-agent"]).startsWith(state.uaGate)) return res.writeHead(403).end('{"error":{"code":403}}');
     if (req.headers.authorization !== `Bearer ${state.goodToken}`) return res.writeHead(401).end('{"error":{"code":401}}');
     if (u.pathname === "/v1alpha/remote:listConversations") {
       const list = Object.entries(state.convs)
@@ -83,7 +84,7 @@ async function fakeApi(t) {
   return { state, base: `http://127.0.0.1:${server.address().port}`, gets: (id) => state.hits.filter((h) => h.id === id).length, lists: () => state.hits.filter((h) => h.path.endsWith("listConversations")).length };
 }
 
-async function setup(t, { laneStatus = "cloud", endpoint = {}, token = "good-token", tokenSource } = {}) {
+async function setup(t, { laneStatus = "cloud", endpoint = {}, token = "good-token", tokenSource, version = async () => "1.5.23" } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-poller-"));
   const d = new SessionDaemon({ port: 0, dbPath: path.join(dir, "s.db"), token: TOKEN, comms: true, stateDir: dir });
   await d.start();
@@ -99,7 +100,7 @@ async function setup(t, { laneStatus = "cloud", endpoint = {}, token = "good-tok
       tok.refreshes++;
       tok.value = "good-token";
     },
-    version: async () => "1.5.23",
+    version,
   };
   const make = () => new CloudPoller({ client: c, accountDirs: () => ({}), now: () => now, warn: (m) => warnings.push(m), agy });
   const poller = make();
@@ -311,6 +312,53 @@ test("agy: a token still refused after the refresh is one warning and a note, ne
   s.advance(120_000);
   await s.poller.tick();
   assert.equal(s.warnings.length, 1, "the same reason is not warned twice");
+});
+
+test("agy: a 403 after agy is upgraded past the version gate builds the User-Agent again, retries once and delivers the reply once (audit 13 F1)", async (t) => {
+  // The API wants antigravity/cli/1.6; agy --version answers 1.5.23 first, then 1.6.0 (upgraded while the hub runs).
+  let versions = 0;
+  const s = await setup(t, { version: async () => (++versions === 1 ? "1.5.23" : "1.6.0") });
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.equal(versions, 2, "agy --version is read again once, on the 403");
+  const n = s.notices();
+  assert.equal(n.length, 1, JSON.stringify(n));
+  assert.equal(n[0].notice, "turn_end");
+  assert.match(n[0].body, /Last message:\nPONG/);
+  assert.deepEqual(s.warnings, []);
+  assert.equal((await s.lane()).channel_endpoint.reply_path_note, undefined);
+  assert.equal(s.api.state.hits.filter((h) => h.ua.startsWith("antigravity/cli/1.5.23")).length, 1, "the old User-Agent is refused once, then not sent again");
+  s.advance(20_000);
+  await s.poller.tick();
+  assert.equal(s.notices().length, 1, "not delivered twice");
+  assert.equal(versions, 2, "the new User-Agent is kept");
+});
+
+test("agy: a 403 the rebuilt User-Agent does not fix is one warning and a note; once agy is upgraded the retry works and the note is cleared", async (t) => {
+  let version = "1.5.23";
+  let reads = 0;
+  // Nothing new to deliver, so only the retry can clear the note.
+  const s = await setup(t, { endpoint: { remote_conversation_id: REMOTE, last_turn_ended_at: Date.parse(new Date(T0 + 4000).toISOString()) }, version: async () => (reads++, version) });
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.equal(reads, 2, "read once, then again on the 403; the same version is not retried");
+  assert.equal(s.warnings.length, 1);
+  assert.match(s.warnings[0], /HTTP 403 .*User-Agent or version gate/);
+  assert.match((await s.lane()).channel_endpoint.reply_path_note, /reply path unavailable: HTTP 403/);
+  version = "1.6.0";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal(s.notices().length, 0);
+  const lane = await s.lane();
+  assert.equal(lane.channel_endpoint.reply_path_note, undefined, "the note is cleared when the retry works");
+  assert.equal(lane.channel_endpoint.remote_conversation_id, REMOTE, "the rest of the endpoint is kept");
+  assert.equal(s.warnings.length, 1);
+  // A later 403 that cannot be fixed is reported again.
+  s.api.state.uaGate = "antigravity/cli/9.9";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal(s.warnings.length, 2);
+  assert.match((await s.lane()).channel_endpoint.reply_path_note, /HTTP 403/);
 });
 
 test("agy: malformed JSON or an unknown shape is one warning and a reply_path_note; the lane is not delivered", async (t) => {

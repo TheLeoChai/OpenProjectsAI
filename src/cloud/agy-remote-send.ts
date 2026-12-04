@@ -38,7 +38,7 @@ import {
   agyHeaders,
   agyNextPage,
   agySendBody,
-  agyUserAgent,
+  agyUserAgentProvider,
   agyUserInputs,
   findAgyConversationId,
   readAgyToken,
@@ -104,18 +104,13 @@ export function agyRemoteSender(opts: AgySendOptions = {}): AgySender {
   const remoteIds = new Map<string, string>();
   const notMine = new Map<string, Set<string>>();
   let token: AgyToken | null = null;
-  let ua: string | null = null;
+  const uas = agyUserAgentProvider(opts.version ?? defaultAgyVersion);
 
   const readToken = async (force: boolean): Promise<AgyTokenResult> => {
     if (!force && token && (token.expiresAt === null || token.expiresAt - 60_000 > Date.now())) return { ok: true, token };
     const got = await (opts.readToken ?? readAgyToken)().catch((e): AgyTokenResult => ({ ok: false, why: `could not read agy's token: ${e instanceof Error ? e.message : String(e)}` }));
     token = got.ok ? got.token : null;
     return got;
-  };
-
-  const buildUa = async (authMethod: string | null): Promise<string | null> => {
-    const v = await (opts.version ?? defaultAgyVersion)().catch(() => null);
-    return v ? agyUserAgent(v, authMethod ?? "consumer") : null;
   };
 
   /**
@@ -125,7 +120,7 @@ export function agyRemoteSender(opts: AgySendOptions = {}): AgySender {
   const call = async (method: "GET" | "POST", route: string, body: string | undefined, signal?: AbortSignal): Promise<Res | { why: string }> => {
     let t = await readToken(false);
     if (!t.ok) return { why: t.why };
-    if (!ua) ua = await buildUa(t.token.authMethod);
+    let ua = await uas.get(t.token.authMethod);
     if (!ua) return { why: "could not read the installed agy version (agy --version), which the API's User-Agent must name" };
     const once = async (tok: string): Promise<Res> => {
       const timeout = AbortSignal.timeout(30_000);
@@ -152,8 +147,8 @@ export function agyRemoteSender(opts: AgySendOptions = {}): AgySender {
       r = await once(t.token.accessToken);
     }
     if (r.status === 403) {
-      const fresh = await buildUa(t.token.authMethod);
-      if (fresh && fresh !== ua) {
+      const fresh = await uas.rebuild(ua, t.token.authMethod);
+      if (fresh) {
         ua = fresh;
         r = await once(t.token.accessToken);
       }
