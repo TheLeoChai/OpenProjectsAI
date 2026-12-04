@@ -9,8 +9,8 @@ import path from "node:path";
 import test from "node:test";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
-import { CloudPoller, agyPollerActive } from "../dist/cloud/poller.js";
-import { agyLaneMatches, agyTurnsSince, agyUserAgent, parseAgyConversation, parseAgyList, readAgyToken, ShapeError } from "../dist/cloud/agy-remote-api.js";
+import { CloudPoller, agyPollerActive, defaultAgyUserAgents } from "../dist/cloud/poller.js";
+import { agyLaneMatches, agyTurnsSince, agyUserAgent, agyUserAgentProvider, parseAgyConversation, parseAgyList, readAgyToken, ShapeError } from "../dist/cloud/agy-remote-api.js";
 
 const TOKEN = "agy-poller-daemon-token-1234567";
 const AGENT = "ab12cd34";
@@ -404,6 +404,36 @@ test("agy: an agy upgrade and an expired token together (403, then 401 with the 
   assert.equal(versions, 2);
   assert.equal(s.notices().length, 1);
   assert.deepEqual(s.warnings, []);
+});
+
+test("agy: a 403 note is cleared once the list is read again, even before the lane's conversation exists", async (t) => {
+  let version = "1.5.23";
+  const s = await setup(t, { version: async () => version });
+  delete s.api.state.convs[REMOTE];
+  delete s.api.state.convs[OLD];
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.match((await s.lane()).channel_endpoint.reply_path_note, /HTTP 403/);
+  version = "1.6.0";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal((await s.lane()).channel_endpoint.reply_path_note, undefined);
+  assert.equal(s.warnings.length, 1);
+});
+
+test("agyUserAgentProvider: one instance per process for the real agy --version; a rebuild never joins a read that started before the 403", async () => {
+  assert.equal(defaultAgyUserAgents(), defaultAgyUserAgents(), "the poller and every sender share one provider");
+  let release;
+  let calls = 0;
+  const p = agyUserAgentProvider(() => (++calls === 1 ? new Promise((r) => (release = r)) : Promise.resolve("1.6.0")));
+  const first = p.get("consumer"); // starts reading before the upgrade
+  const stuck = new Promise((_, reject) => setTimeout(() => reject(new Error("the rebuild waited on the read that started before the 403")), 2000).unref());
+  const rebuilt = await Promise.race([p.rebuild("antigravity/cli/1.5.23 (x)", "consumer"), stuck]);
+  assert.match(rebuilt, /^antigravity\/cli\/1\.6\.0 /, "its own read, not the older one in flight");
+  release("1.5.23");
+  assert.match(await first, /^antigravity\/cli\/1\.6\.0 /, "the older read does not overwrite the rebuilt version");
+  assert.match(await p.get("consumer"), /^antigravity\/cli\/1\.6\.0 /);
+  assert.equal(calls, 2);
 });
 
 test("agy: malformed JSON or an unknown shape is one warning and a reply_path_note; the lane is not delivered", async (t) => {

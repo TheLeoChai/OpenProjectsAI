@@ -223,6 +223,8 @@ export class CloudPoller {
       const found = await this.findAgyConversation(row, st);
       if (found === undefined) return; // the API could not be read; already reported
       if (found === null) {
+        // The list was read, so an earlier failed read's note no longer holds.
+        if (noted(ep, st)) await this.recovered(row, st);
         st.nextAt = this.passAt + this.interval;
         const age = this.now() - (Date.parse(row.created_at ?? "") || this.now());
         if (age > AGY_FIND_WARN_MS) this.once(row, st, "agy-not-found", `lane ${row.session_id}: no remote agy conversation carries [agent-hub] lane=${agentIdOf(row)} yet; still looking`);
@@ -248,7 +250,7 @@ export class CloudPoller {
     }
     // Read and understood: a note or warning from an earlier failed pass no longer holds, whichever lane's 403 retry
     // (or which other change) fixed it.
-    if (ep.reply_path_note !== undefined || [...st.warned].some((k) => k.startsWith("unavailable:"))) await this.recovered(row, st);
+    if (noted(ep, st)) await this.recovered(row, st);
     const quietSince = Math.max(state.turnEndedAt ?? 0, state.lastEventAt ?? 0, Date.parse(row.created_at ?? "") || 0);
     st.nextAt = this.passAt + (this.now() - quietSince > this.idleAfter ? this.idleInterval : this.interval);
     if (!state.idle || state.turnEndedAt === null || state.turnEndedAt <= last || !turns.length) return;
@@ -470,6 +472,11 @@ export class CloudPoller {
     this.warn(msg);
     return true;
   }
+}
+
+/** Whether a lane carries a reply-path note or a warned failure that a good read should clear. */
+function noted(ep: Record<string, unknown>, st: RowState): boolean {
+  return ep.cloud === true && (ep.reply_path_note !== undefined || [...st.warned].some((k) => k.startsWith("unavailable:")));
 }
 
 function readToken(dir: string): string | null {

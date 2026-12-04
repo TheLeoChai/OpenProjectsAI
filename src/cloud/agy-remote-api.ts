@@ -55,25 +55,30 @@ export interface AgyUserAgentProvider {
   get(authMethod: string | null): Promise<string | null>;
   /**
    * After a 403 to `refused` (the User-Agent that was sent): read `agy --version` again (agy may have been upgraded
-   * while the hub runs) and keep it. The new User-Agent when it differs from `refused`, so the caller retries once
-   * with it; null when it is the same or the version could not be read.
+   * while the hub runs) and keep it. The new User-Agent when it differs from `refused` in any part (version or auth
+   * method), so the caller retries once with it; null when it is identical or the version could not be read.
    */
   rebuild(refused: string, authMethod: string | null): Promise<string | null>;
 }
 
 export function agyUserAgentProvider(version: () => Promise<string | null>): AgyUserAgentProvider {
   let cached: string | null = null;
-  let reading: Promise<string | null> | null = null;
-  // One `agy --version` at a time: lanes refused in the same pass share the read.
-  const read = () => (reading ??= version().catch(() => null).finally(() => (reading = null)));
+  // Shared reads, one for first use and one for rebuilds: callers refused at the same moment share one
+  // `agy --version`, and a rebuild never joins a first-use read that may have started before the upgrade.
+  let first: Promise<string | null> | null = null;
+  let again: Promise<string | null> | null = null;
+  const run = () => version().catch(() => null);
   const ua = (v: string, authMethod: string | null) => agyUserAgent(v, authMethod ?? "consumer");
   return {
     async get(authMethod) {
-      cached ??= await read();
+      if (cached === null) {
+        const v = await (first ??= run().finally(() => (first = null)));
+        cached ??= v; // a rebuild that finished meanwhile is newer
+      }
       return cached ? ua(cached, authMethod) : null;
     },
     async rebuild(refused, authMethod) {
-      const v = await read();
+      const v = await (again ??= run().finally(() => (again = null)));
       if (!v) return null;
       cached = v;
       const fresh = ua(v, authMethod);
