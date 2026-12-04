@@ -117,7 +117,7 @@ export interface EngineOptions {
   /**
    * How often a message held for `agent_resume` (its vendor refused to resume a hub-dispatched agent whose hub still runs)
    * looks again at whether that hub is alive. When the hub is gone the message is tried as any message to a stopped
-   * session. Default 30 s; 0 leaves it to events.
+   * session. Default (and 0) 30 s: nothing else says the hub exited, as the hub sweep skips rows already stopped.
    */
   heldRecheckMs?: number;
   /** How long an earlier resume that ended without an answer blocks another one. Default 30 s. */
@@ -1040,9 +1040,9 @@ export class DeliveryEngine {
   }
 
   /** Tell the sender, once per event, if it asked to be told. Notices never produce notices. */
-  private tell(m: SessionMessage, event: "delivered" | "failed", text: string): void {
+  private tell(m: SessionMessage, event: "delivered" | "failed", text: string, always = false): void {
     if (m.metadata?.system === true || m.from_session_id === DAEMON_SENDER) return;
-    if (!m.notify.includes(event)) return;
+    if (!always && !m.notify.includes(event)) return;
     if (!this.opts.db.markNotified(m.msg_id, event)) return;
     this.opts.db.enqueueIdempotent({
       msg_id: `notice:${m.msg_id}:${event}`,
@@ -1836,6 +1836,8 @@ export class DeliveryEngine {
   private async hubHolds(session: SessionRecord): Promise<boolean> {
     const current = this.opts.db.getSession(session.session_id) ?? session;
     if (current.channel_type !== "webhook" || !/^acp-/i.test(current.cli_type) || !current.hub_pid) return false;
+    // A hub on another host cannot be seen from here (hubGone says "not gone"): holding for it could hold for good.
+    if (current.host && current.host !== os.hostname()) return false;
     return !(await this.hubGone(current));
   }
 
@@ -1856,16 +1858,18 @@ export class DeliveryEngine {
         `Message ${m.msg_id} to ${who} is held, not delivered yet: ${who} is stopped and its provider would not resume it (${why}). ` +
           `The hub that started ${who} is still running: the message is delivered once when ${who} is brought back there with agent_resume. ` +
           `If that hub exits first, it is tried again and, if it still cannot be delivered, marked failed and you get one more notice.`,
+        // The hold has no bound while the hub runs, so its sender is told whatever it asked for (a reply asks for nothing).
+        true,
       );
     }
-    const every = this.opts.heldRecheckMs ?? 30_000;
+    const every = this.opts.heldRecheckMs || 30_000;
     return {
       ...this.result("resume", {
         ...base,
         detail: `held for agent_resume: ${who} is stopped, its provider refused to resume it${why ? ` (${why})` : ""}, and the hub that started it is still running`,
       }),
       held: true,
-      ...(every > 0 ? { recheckMs: every } : {}),
+      recheckMs: every,
     };
   }
 
