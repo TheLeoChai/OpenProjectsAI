@@ -193,10 +193,11 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
         const screen = r.stdout + r.stderr;
         if (r.notFound) return { ok: false, notStarted: true, detail: brief(r) };
         // agy could not be started: only a refused binary is final, as for the local resume and start.
-        if (r.spawnError) return { ok: false, ...(r.refused ? { permanent: true } : { notStarted: true }), detail: `agy could not be started (${brief(r)}); nothing was sent to the remote conversation` };
+        if (r.spawnError) return { ok: false, ...(r.refused ? { permanent: true } : { notStarted: true }), detail: `agy could not be started (${brief(r, 600)}); nothing was sent to the remote conversation` };
         if (NOT_SIGNED_IN.test(screen)) return { ok: false, detail: `agy is not signed in: ${AGY_SIGN_IN_ADVICE}` };
         // Whether this reached the remote conversation cannot be told from the screen alone, so it is reported as sent, not delivered.
-        return { ok: r.code === 0 || r.idle === true, detail: "sent to the remote conversation (UNVERIFIED: no delivery confirmation exists)" };
+        if (r.code === 0 || r.idle === true) return { ok: true, detail: "sent to the remote conversation (UNVERIFIED: no delivery confirmation exists)" };
+        return { ok: false, detail: `agy --remote-agent did not finish the send: ${brief(r)}` };
       },
     },
     callback: "webhook_relay",

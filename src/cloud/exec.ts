@@ -304,9 +304,13 @@ export const runInPty: CliRunner = async (command, args, opts = {}) => {
     const found = resolveOnPath(command);
     if (found && /\.(cmd|bat)$/i.test(found)) {
       const shim = resolveShim(found);
-      if ("refused" in shim) return { code: 126, stdout: "", stderr: shim.refused, timedOut: false, notFound: false };
+      // Refused the way spawnDirect refuses it: final only for a file that is not the npm shape (a half-installed shim is not).
+      if ("refused" in shim) return { code: 126, stdout: "", stderr: shim.refused, timedOut: false, notFound: false, spawnError: shim.refused, refused: shim.final };
       program = shim.command;
       programArgs = [...shim.prefixArgs, ...args];
+    } else if (found) {
+      // The helper puts the resolved path on the command line, so that is what the length check counts.
+      program = found;
     }
     // Over the limit CreateProcess fails inside the helper, which can only exit 127 ("not found"): say why instead.
     if (!fitsCommandLine(program, programArgs, true)) {
@@ -342,6 +346,11 @@ export const runInPty: CliRunner = async (command, args, opts = {}) => {
     }
   }
   if (!resolveOnPath("script")) return { code: null, stdout: "", stderr: "script(1) was not found", timedOut: false, notFound: true };
+  // script(1) runs the command through sh, which would answer a missing program with exit 127 and no other sign: say so here.
+  if (!resolveOnPath(command)) {
+    const why = `${command} was not found on PATH`;
+    return { code: null, stdout: "", stderr: why, timedOut: false, notFound: true, spawnError: why };
+  }
   if (!fitsPtyCommandLine(command, args)) {
     const why = `${command} could not be started: its command line is longer than the system allows`;
     return { code: 126, stdout: "", stderr: why, timedOut: false, notFound: false, spawnError: why, refused: true };

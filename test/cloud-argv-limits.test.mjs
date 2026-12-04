@@ -9,6 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { cloudChannels, cloudProviders, startCloudLane } from "../dist/cloud/index.js";
 import { codexCloudStatus } from "../dist/cloud/codex-cloud.js";
+import { antigravityRemote } from "../dist/cloud/antigravity-remote.js";
 import * as exec from "../dist/cloud/exec.js";
 
 const WIN = process.platform === "win32";
@@ -46,10 +47,11 @@ test("Claude: a summon task over the command-line limit is refused before anythi
   const small = recorder({ claude: { stdout: "Created cloud session https://claude.ai/code/session_01SMALL" } });
   const ok = await startCloudLane({ providers: cloudProviders(small.run) }, { provider: "claude", task: "short", cwd: process.cwd(), account: "main" });
   assert.equal(small.calls.length >= 1, true, "a task that fits still runs");
-  void ok;
+  assert.equal(ok.ok, true, JSON.stringify(ok));
 });
 
-test("Codex: a summon task over the command-line limit goes whole on stdin, through a fake codex CLI", async (t) => {
+/** A fake `codex` first on PATH, installed the way npm installs one, that records its argv and stdin and prints a task URL. */
+function fakeCodexOnPath(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ff10-codex-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   // A fake `codex` that records its argv and stdin and prints a task URL, installed the way npm installs one.
@@ -73,7 +75,11 @@ test("Codex: a summon task over the command-line limit goes whole on stdin, thro
   const oldPath = process.env.PATH;
   process.env.PATH = dir + path.delimiter + oldPath;
   t.after(() => (process.env.PATH = oldPath));
+  return dir;
+}
 
+test("Codex: a summon task over the command-line limit goes whole on stdin, through a fake codex CLI", async (t) => {
+  const dir = fakeCodexOnPath(t);
   const r = await startCloudLane({ providers: cloudProviders() }, { provider: "codex", task: BIG, cwd: process.cwd(), environmentId: "env_ff10" });
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(r.cloud_session_id, "task_e_ff10");
@@ -137,7 +143,7 @@ test("runInPty refuses a command line over the limit with the reason instead of 
 });
 
 // Before: runCli called spawn outside a try, so a synchronous throw rejected its promise and every caller threw.
-test("runCli returns an error result, never throws, when the process cannot be started", async () => {
+test("runCli returns an error result, never throws, when the process cannot be started", async (t) => {
   // A NUL byte in an argument makes spawn throw synchronously on every platform (ERR_INVALID_ARG_VALUE).
   const r = await runCliSettled(process.execPath, ["-e", "0", "a\0b"]);
   assert.equal(r.code, 126);
@@ -161,9 +167,11 @@ test("runCli returns an error result, never throws, when the process cannot be s
   assert.equal(nowhere.code, null);
   assert.ok(nowhere.spawnError, JSON.stringify(nowhere));
 
-  // A caller: the status check reports the failure instead of throwing.
+  // A caller, against a fake codex on PATH so the spawn itself throws: the status check reports it instead of throwing.
+  fakeCodexOnPath(t);
   const status = await codexCloudStatus("task\0x");
   assert.equal(status.ok, false);
+  assert.match(status.detail, /could not be started/);
 });
 
 /** runCli, failing the test (not crashing it) if the promise rejects. */
@@ -174,3 +182,30 @@ async function runCliSettled(command, args, opts) {
     assert.fail(`runCli rejected: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
+
+// Senior review: runInPty's own .cmd refusal carried no spawnError, so the agy push read it as a send that went wrong
+// ("sent to the remote conversation") and retried it without end. Real runInPty, real files, no agy.
+test("agy remote push through the real terminal runner: a refused .bat is final, a half-installed npm shim is retried in the bound", { skip: !WIN && "Windows only" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ff10-agy-cmd-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const bat = path.join(dir, "agy.bat");
+  fs.writeFileSync(bat, "@echo off\r\necho hi\r\n");
+  const half = path.join(dir, "half.cmd");
+  fs.writeFileSync(half, ["@echo off", '"%_prog%" "%dp0%\\node_modules\\gone\\cli.js" %*', ""].join("\r\n"));
+  const spec = { account: "main", cloudSessionId: "c-1", message: "[agent-hub] hi" };
+  const final = await antigravityRemote(exec.runCli, bat, exec.runInPty).cloud_deliver.run(spec);
+  assert.equal(final.ok, false);
+  assert.equal(final.permanent, true);
+  assert.match(final.detail, /\.cmd or \.bat file.*nothing was sent to the remote conversation/s);
+  const retried = await antigravityRemote(exec.runCli, half, exec.runInPty).cloud_deliver.run(spec);
+  assert.equal(retried.ok, false);
+  assert.equal(retried.notStarted, true);
+  assert.notEqual(retried.permanent, true);
+  assert.match(retried.detail, /does not exist/);
+});
+
+test("runInPty reports a program that is not there as not found, with the reason, on every platform", async () => {
+  const r = await exec.runInPty("definitely-not-a-real-binary-ff10", ["x"], { timeoutMs: 20_000 });
+  assert.equal(r.notFound, true, JSON.stringify(r));
+  assert.match(r.stderr, /not found/);
+});

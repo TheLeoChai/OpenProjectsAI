@@ -337,7 +337,7 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
         });
         // As the provider module's cloud_push: only a refused binary is final; any other start failure is retried in the ladder's bound.
         if (r.spawnError) {
-          return { ok: false, ...(r.refused ? { permanent: true } : { notStarted: true }), detail: `claude could not be started (${brief(r)}); nothing was sent to the cloud session` };
+          return { ok: false, ...(r.refused ? { permanent: true } : { notStarted: true }), detail: `claude could not be started (${brief(r, 600)}); nothing was sent to the cloud session` };
         }
         return { ok: r.code === 0, detail: r.code === 0 ? "queued into the cloud session" : brief(r) };
       },
