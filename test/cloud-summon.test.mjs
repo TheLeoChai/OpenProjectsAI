@@ -415,7 +415,7 @@ test("Claude: an unknown account is refused before any command runs", async () =
   assert.equal(calls.length, 0);
 });
 
-test("Codex: summon needs an environment id and runs `codex cloud exec --env <id> [--branch b] -- <envelope>`", async () => {
+test("Codex: summon needs an environment id and runs `codex cloud exec --env <id> [--branch b] -` with the envelope on stdin", async () => {
   const { run, calls } = recorder({ codex: { stdout: "Submitted https://chatgpt.com/codex/tasks/task_e_0123abcd\n" } });
   const providers = cloudProviders(run);
   const noEnv = await startCloudLane({ providers, settings: {} }, { provider: "codex", task: "t", cwd: process.cwd() });
@@ -428,9 +428,10 @@ test("Codex: summon needs an environment id and runs `codex cloud exec --env <id
   assert.equal(r.cloud_session_id, "task_e_0123abcd");
   assert.equal(r.verified, "unverified", "declared unverified until a real task has run");
   assert.deepEqual(calls[0].args.slice(0, 6), ["cloud", "exec", "--env", "env_123", "--branch", "main"]);
-  assert.equal(calls[0].args[6], "--", "the prompt cannot be read as an option");
-  assert.match(calls[0].args[7], /^\[agent-hub\] lane=/);
-  assert.match(calls[0].args[7], /agent-hub:[0-9a-f]{8}\]/, "the PR-title marker the relay maps by is in the envelope");
+  assert.equal(calls[0].args[6], "-", "QUERY `-` makes codex read the task from stdin");
+  assert.equal(calls[0].args.length, 7, "nothing of the task is on the command line");
+  assert.match(calls[0].input, /^\[agent-hub\] lane=/);
+  assert.match(calls[0].input, /agent-hub:[0-9a-f]{8}\]/, "the PR-title marker the relay maps by is in the envelope");
 });
 
 test("Codex: pushing a message into a running task is declared unsupported with start_cloud as the fallback", () => {

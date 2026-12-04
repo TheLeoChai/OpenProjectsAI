@@ -1331,34 +1331,81 @@ test("cloud_push sends a message over the command-line limit on stdin, intact, w
   assert.equal(fs.readFileSync(path.join(dir, "fake-claude.json.stdin"), "utf8"), BIG, "the whole message, unicode and line breaks intact");
 });
 
-test("cloud_push that cannot start claude fails the message once with the reason, instead of an empty retry", async (t) => {
+// Follow-up to #47: a cloud push follows the rule of a local resume or start. A claude that is missing (part way through an
+// upgrade) or an npm shim whose script is not there yet can start a moment later, so it is not final; it is marked
+// `notStarted`, which the ladder retries inside its bound. Only a refused binary (a .cmd that is not an npm shim) is final.
+test("cloud_push that cannot start claude says why; a missing claude is not final, it is retried in the ladder's bound", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audit10-cloud-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const missing = path.join(dir, "no-such-claude.exe");
   const channel = createClaudeChannels({ command: { command: missing, args: [] }, profiles: () => [{ account: "main", configDir: null }], home: dir });
   const out = await channel.ops.cloud_push.run({ session: { session_id: "lane", provider_session_id: "session_01X", account: "main" }, envelope: "hi", message: { msg_id: "m" }, mode: "queue" });
   assert.equal(out.ok, false);
-  assert.equal(out.permanent, true, "final: the sender gets one FAILED notice, not endless retries");
+  assert.notEqual(out.permanent, true, "a binary missing mid-upgrade can start a moment later");
+  assert.equal(out.notStarted, true);
   assert.match(out.detail, /^claude could not be started \(.*ENOENT.*\); nothing was sent to the cloud session$/s);
 });
 
-// Audit round 10 F1, end to end: the ladder's cloud rung dropped the channel's `permanent`, so a cloud push that could not
-// start claude was retried and stayed queued for good. Now the message is failed once and the sender gets one notice.
-test("a cloud push that cannot start claude fails the message once, with one FAILED notice to the sender", async (t) => {
-  const { client, dir } = await start(t, { channelOptions: { command: { command: path.join(os.tmpdir(), "no-such-claude-audit10.exe"), args: [] } } });
+test("cloud_push: a refused .cmd claude is final; a half-installed npm shim is not (the #44/#46 rule)", { skip: process.platform !== "win32" ? "Windows only" : false }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ff10-cloud-cmd-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const refused = path.join(dir, "claude.bat");
+  fs.writeFileSync(refused, "@echo off\r\necho hi\r\n");
+  const half = path.join(dir, "half.cmd");
+  fs.writeFileSync(half, ["@echo off", '"%_prog%" "%dp0%\\node_modules\\gone\\cli.js" %*', ""].join("\r\n"));
+  const push = (command) =>
+    createClaudeChannels({ command: { command, args: [] }, profiles: () => [{ account: "main", configDir: null }], home: dir }).ops.cloud_push.run({
+      session: { session_id: "lane", provider_session_id: "session_01X", account: "main" },
+      envelope: "hi",
+      message: { msg_id: "m" },
+      mode: "queue",
+    });
+  const final = await push(refused);
+  assert.equal(final.permanent, true);
+  assert.notEqual(final.notStarted, true);
+  assert.match(final.detail, /\.cmd or \.bat file.*nothing was sent to the cloud session$/s);
+  const retried = await push(half);
+  assert.notEqual(retried.permanent, true);
+  assert.equal(retried.notStarted, true);
+  assert.match(retried.detail, /does not exist/);
+});
+
+async function cloudPushNotices(t, command, unresumableMs) {
+  const { client } = await start(t, { channelOptions: { command: { command, args: [] } }, options: { unresumableMs } });
   await reg(client, "sender");
   await reg(client, "lane", { status: "cloud", provider_session_id: "session_01X", channel_type: "mcp_poll", channel_endpoint: { cloud: true, provider: "claude", cloud_session_id: "session_01X" } });
   const sent = await send(client, "sender", "lane", "hello cloud", { kind: "question" });
   const id = sent.message.msg_id;
   let row;
-  for (const end = Date.now() + 15_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+  for (const end = Date.now() + 20_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
     row = (await client.getInbox("lane", false)).messages.find((m) => m.msg_id === id);
     const st = row?.delivery_status;
     if (st && st !== "queued" && st !== "pending") break;
   }
   await new Promise((r) => setTimeout(r, 500)); // a retry would have run by now (retry.baseMs is 20 ms)
   const notes = (await client.getInbox("sender", false)).messages.filter((m) => String(m.body).includes(id));
+  return { row, notes };
+}
+
+// End to end through the ladder: a claude that cannot be started is retried, as a local resume is, inside the bound, and
+// then the message is failed with exactly one notice (the unread interim one is withdrawn). Before, it was failed at once.
+test("a cloud push whose claude is missing is retried inside the bound, then failed with one FAILED notice to the sender", async (t) => {
+  const { row, notes } = await cloudPushNotices(t, path.join(os.tmpdir(), "no-such-claude-ff10.exe"), 600);
+  assert.equal(row.delivery_status, "failed", JSON.stringify(row));
+  assert.ok(row.attempts >= 2, `retried before failing (attempts ${row.attempts})`);
   assert.equal(notes.length, 1, JSON.stringify(notes.map((m) => m.body)));
-  assert.match(notes[0].body, /FAILED: cloud push failed \(.*claude could not be started .*nothing was sent to the cloud session/s);
-  void dir;
+  assert.match(notes[0].body, /FAILED: cloud push failed \(.*claude could not be started .*nothing was sent to the cloud session.*Send it again once that is fixed\./s);
+});
+
+test("a cloud push whose claude is a refused .cmd is failed at once, with one FAILED notice and no retry", { skip: process.platform !== "win32" ? "Windows only" : false }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ff10-cloud-bat-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const bat = path.join(dir, "claude.bat");
+  fs.writeFileSync(bat, "@echo off\r\necho hi\r\n");
+  // A long bound: a refused binary must not wait for it.
+  const { row, notes } = await cloudPushNotices(t, bat, 60_000);
+  assert.equal(row.delivery_status, "failed", JSON.stringify(row));
+  assert.ok(row.attempts <= 1, `not retried (attempts ${row.attempts})`);
+  assert.equal(notes.length, 1, JSON.stringify(notes.map((m) => m.body)));
+  assert.match(notes[0].body, /FAILED: cloud push failed \(.*\.cmd or \.bat file.*will not be retried/s);
 });

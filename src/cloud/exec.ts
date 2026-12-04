@@ -15,6 +15,10 @@ export interface RunResult {
   notFound: boolean;
   /** PTY runner only: stopped because the terminal went quiet (the program is waiting for something, usually a person). */
   idle?: boolean;
+  /** The program could not be started at all (not found, refused, or the start itself failed): nothing ran. */
+  spawnError?: string;
+  /** With spawnError: refused for good before any start (spawnDirect `final`), so every retry is refused the same way. */
+  refused?: boolean;
 }
 
 export interface RunOptions {
@@ -175,26 +179,28 @@ export function fitsCommandLine(program: string, args: string[], windows = WINDO
  * Run a CLI with its arguments as an argv array: no shell string, so a prompt cannot become a command.
  * A `.cmd` shim on Windows is resolved to the node script it launches (see resolveShim) and never goes through cmd.exe.
  * stdin is closed so a CLI that wants to prompt fails instead of hanging.
+ * Never rejects: a program that cannot be started (missing, a refused `.cmd`, or a `spawn` that throws, such as
+ * ENAMETOOLONG for a command line over the limit) comes back as a result with `spawnError` set and nothing run.
  */
 export const runCli: CliRunner = (command, args, opts = {}) =>
   new Promise((resolve) => {
     const file = resolveOnPath(command);
-    if (!file) return resolve({ code: null, stdout: "", stderr: `${command} was not found on PATH`, timedOut: false, notFound: true });
-    let program = file;
-    let argv = args;
-    if (WINDOWS && /\.(cmd|bat)$/i.test(file)) {
-      const shim = resolveShim(file);
-      if ("refused" in shim) return resolve({ code: 126, stdout: "", stderr: shim.refused, timedOut: false, notFound: false });
-      program = shim.command;
-      argv = [...shim.prefixArgs, ...args];
+    if (!file) {
+      const why = `${command} was not found on PATH`;
+      return resolve({ code: null, stdout: "", stderr: why, timedOut: false, notFound: true, spawnError: why });
     }
     // No shell: the arguments are an argv array, quoted by Node for the Windows C runtime, which reads them back exactly.
-    const child = spawn(program, argv, {
+    // spawnDirect resolves a .cmd shim (or refuses it) and returns a synchronous spawn throw as a refusal, never a throw.
+    const started = spawnDirect(file, args, {
       cwd: opts.cwd,
       env: childEnv(opts),
       stdio: [opts.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       windowsHide: true,
-    }) as ChildProcessByStdio<Writable | null, Readable, Readable>;
+    });
+    if ("refused" in started) {
+      return resolve({ code: 126, stdout: "", stderr: started.refused, timedOut: false, notFound: false, spawnError: started.refused, refused: started.final });
+    }
+    const child = started.child as unknown as ChildProcessByStdio<Writable | null, Readable, Readable>;
     if (opts.input !== undefined) {
       child.stdin?.on("error", () => undefined);
       child.stdin?.end(opts.input);
@@ -202,6 +208,13 @@ export const runCli: CliRunner = (command, args, opts = {}) =>
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let settled = false;
+    const done = (r: RunResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
     const cap = (s: string, d: Buffer) => (s.length > 200_000 ? s : s + d.toString("utf8"));
     child.stdout.on("data", (d: Buffer) => (stdout = cap(stdout, d)));
     child.stderr.on("data", (d: Buffer) => (stderr = cap(stderr, d)));
@@ -209,14 +222,11 @@ export const runCli: CliRunner = (command, args, opts = {}) =>
       timedOut = true;
       child.kill();
     }, opts.timeoutMs ?? 120_000);
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      resolve({ code: null, stdout, stderr: stderr || e.message, timedOut, notFound: false });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr, timedOut, notFound: false });
-    });
+    // An asynchronous start failure (ENOENT for a file removed since it was found, EACCES) arrives here, with no pid.
+    child.on("error", (e) =>
+      done({ code: null, stdout, stderr: stderr || e.message, timedOut, notFound: false, ...(child.pid === undefined ? { spawnError: e.message } : {}) }),
+    );
+    child.on("close", (code) => done({ code, stdout, stderr, timedOut, notFound: false }));
   });
 
 function childEnv(opts: RunOptions): NodeJS.ProcessEnv {
@@ -242,6 +252,40 @@ function shellQuote(s: string): string {
 }
 
 /**
+ * Whether runInPty can start `command args...` at all. Windows: the ConPTY helper hands CreateProcess one command line
+ * (32,767 characters at most), built from the resolved program (an npm shim's node and script) and every argument;
+ * over that, CreateProcess fails and the helper could only say "not found". Linux: script(1) gets the whole command as
+ * one `-c` argument (128 KiB at most); macOS: each argument separately. For a CLI that takes a prompt only as an argument
+ * under a terminal (`claude --cloud`, `agy --remote-agent -i`), so it can refuse a too-long one before starting.
+ */
+export function fitsPtyCommandLine(command: string, args: string[], platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === "win32") {
+    let program = resolveOnPath(command) ?? command;
+    let argv = args;
+    if (/\.(cmd|bat)$/i.test(program)) {
+      const shim = resolveShim(program);
+      // A refused shim is reported by the runner itself; only the length is judged here.
+      if (!("refused" in shim)) {
+        program = shim.command;
+        argv = [...shim.prefixArgs, ...args];
+      }
+    }
+    return fitsCommandLine(program, argv, true);
+  }
+  if (platform === "darwin") return fitsCommandLine(command, args, false);
+  return fitsCommandLine("script", [[command, ...args].map(shellQuote).join(" ")], false);
+}
+
+/** The refusal for a prompt that a CLI takes only as a command-line argument and that is too long for one. */
+export function tooLongForArgv(what: string, length: number, cli: string, why: string, sent = "nothing was started"): string {
+  return (
+    `the ${what} is ${length} characters, too long for \`${cli}\`, which takes it only as a command-line argument (${why}), ` +
+    `and the system limits a command line (32,767 characters on Windows); ${sent}. Shorten it, for example by putting the detail ` +
+    `in a file in the repository and naming that file in the ${what}`
+  );
+}
+
+/**
  * Run a program with a real terminal on its stdout, for the CLIs that refuse to do their job when piped
  * (`claude --cloud "<prompt>"`: "--cloud requires an interactive terminal"). Windows: a ConPTY pseudo-console
  * through `conpty-run.ps1` (PowerShell 7 or Windows PowerShell; nothing to install). Linux and macOS: script(1)
@@ -264,6 +308,11 @@ export const runInPty: CliRunner = async (command, args, opts = {}) => {
       program = shim.command;
       programArgs = [...shim.prefixArgs, ...args];
     }
+    // Over the limit CreateProcess fails inside the helper, which can only exit 127 ("not found"): say why instead.
+    if (!fitsCommandLine(program, programArgs, true)) {
+      const why = `${command} could not be started: its command line is longer than the system allows (32,767 characters)`;
+      return { code: 126, stdout: "", stderr: why, timedOut: false, notFound: false, spawnError: why, refused: true };
+    }
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-pty-"));
     const tag = randomBytes(4).toString("hex");
     const argvFile = path.join(dir, `argv-${tag}.json`);
@@ -275,7 +324,8 @@ export const runInPty: CliRunner = async (command, args, opts = {}) => {
       if (opts.idleSec) psArgs.push("-IdleSec", String(opts.idleSec));
       if (opts.send) psArgs.push("-Send", opts.send, "-SendAfterSec", String(opts.sendAfterSec ?? 3));
       const r = await runCli(shell, psArgs, { ...opts, timeoutMs: timeoutMs + 30_000 });
-      if (r.notFound) return r;
+      // The helper itself could not be started (missing, refused, or the spawn failed): nothing ran.
+      if (r.notFound || r.spawnError) return r;
       const text = fs.existsSync(outFile) ? renderScreen(fs.readFileSync(outFile, "utf8")) : "";
       // 125: stopped on a match (success). 124: the helper's own timeout. 123: the terminal went quiet.
       // 127: the program was not found. 126: it could not be supervised.
@@ -292,6 +342,10 @@ export const runInPty: CliRunner = async (command, args, opts = {}) => {
     }
   }
   if (!resolveOnPath("script")) return { code: null, stdout: "", stderr: "script(1) was not found", timedOut: false, notFound: true };
+  if (!fitsPtyCommandLine(command, args)) {
+    const why = `${command} could not be started: its command line is longer than the system allows`;
+    return { code: 126, stdout: "", stderr: why, timedOut: false, notFound: false, spawnError: why, refused: true };
+  }
   const invocation = process.platform === "darwin" ? ["-q", "/dev/null", command, ...args] : ["-qec", [command, ...args].map(shellQuote).join(" "), "/dev/null"];
   const r = await runCli("script", invocation, { ...opts, timeoutMs });
   return { ...r, stdout: stripTerminal(r.stdout) };

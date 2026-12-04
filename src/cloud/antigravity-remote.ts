@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { resolveAntigravityCommand } from "../config.js";
 import { AGY_SIGN_IN_ADVICE, agyUsageVerdict } from "../channels/antigravity.js";
-import { brief, notEchoed, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
+import { brief, fitsPtyCommandLine, notEchoed, runCli, runInPty, screenTail, tooLongForArgv, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
 /**
@@ -87,7 +87,10 @@ export function antigravityDeliverArgs(conversationId: string, message: string):
   return ["--remote-agent", `--conversation=${conversationId}`, "-i", message];
 }
 
-const NOT_SIGNED_IN = /sign in|signed in|log ?in|authenticat/i;
+/** Why a remote agent's prompt cannot go on stdin (agy --help 1.5.23; audit round 1 for --print). */
+const AGY_REMOTE_NO_STDIN = "its stdin form, --input-format stream-json, is for print mode only, and agy rejects --print with --remote-agent";
+
+const NOT_SIGNED_IN =/sign in|signed in|log ?in|authenticat/i;
 
 /**
  * Whether agy is signed in, from `agy usage`: it lists quotas when signed in and asks to sign in otherwise, and it
@@ -122,6 +125,12 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
       mechanism: "agy --remote-agent [--project <p>] -i <prompt> under a pseudo terminal (agy rejects --print with --remote-agent)",
       verified: "unverified",
       run: async (spec) => {
+        // A remote agent takes its first prompt only as `-i <prompt>`: `--input-format stream-json` (the stdin form the local
+        // resume uses) is "Input format for print mode" (agy --help, 1.5.23), and agy rejects --print with --remote-agent.
+        // Over the command-line limit nothing could start, so it is refused before anything runs, the sign-in check included.
+        if (!fitsPtyCommandLine(cmd(), antigravityStartArgs(spec.prompt, spec.environmentId, path.join(os.tmpdir(), "agent-hub-agy-XXXXXX", "agy.log")))) {
+          return { ok: false, cloudSessionId: null, url: null, unavailable: true, detail: tooLongForArgv("task", spec.prompt.length, "agy --remote-agent -i", AGY_REMOTE_NO_STDIN) };
+        }
         // The precondition, checked before anything starts on the provider's side.
         const auth = await agySignInCheck(run, cmd());
         if (!auth.ok) return { ok: false, cloudSessionId: null, url: null, detail: auth.detail, unavailable: true };
@@ -159,12 +168,12 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
           url: null,
           detail: signedOut
             ? `agy is not signed in: ${AGY_SIGN_IN_ADVICE}, then summon again`
-            : r.notFound
+            : r.notFound || r.spawnError
               ? brief(r)
               : `agy stopped without naming a remote conversation. Its screen ended with: ${screenTail(screen)}`,
-          unavailable: r.notFound || signedOut,
+          unavailable: r.notFound || r.spawnError !== undefined || signedOut,
         };
-        if (r.notFound) return out;
+        if (r.notFound || r.spawnError) return out;
         // A conversation id on the screen is the only sign a remote agent was started; without one this reports a failure.
         return parsed.cloudSessionId ? { ...out, ...parsed, ok: true, detail: "started under a pseudo terminal" } : out;
       },
@@ -174,9 +183,17 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
       mechanism: "agy --remote-agent --conversation=<id> -i <message> under a pseudo terminal (UNVERIFIED)",
       verified: "unverified",
       run: async (spec) => {
-        const r = await term(cmd(), antigravityDeliverArgs(spec.cloudSessionId, spec.message), { timeoutMs: 120_000, idleSec: 30 });
+        const args = antigravityDeliverArgs(spec.cloudSessionId, spec.message);
+        // Only `-i <message>` reaches a remote conversation (see start_cloud), so a message over the command-line limit can
+        // never be sent this way: failed once, with the reason, instead of retried.
+        if (!fitsPtyCommandLine(cmd(), args)) {
+          return { ok: false, permanent: true, detail: tooLongForArgv("message", spec.message.length, "agy --remote-agent --conversation=<id> -i", AGY_REMOTE_NO_STDIN, "nothing was sent to the remote conversation") };
+        }
+        const r = await term(cmd(), args, { timeoutMs: 120_000, idleSec: 30 });
         const screen = r.stdout + r.stderr;
-        if (r.notFound) return { ok: false, detail: brief(r) };
+        if (r.notFound) return { ok: false, notStarted: true, detail: brief(r) };
+        // agy could not be started: only a refused binary is final, as for the local resume and start.
+        if (r.spawnError) return { ok: false, ...(r.refused ? { permanent: true } : { notStarted: true }), detail: `agy could not be started (${brief(r)}); nothing was sent to the remote conversation` };
         if (NOT_SIGNED_IN.test(screen)) return { ok: false, detail: `agy is not signed in: ${AGY_SIGN_IN_ADVICE}` };
         // Whether this reached the remote conversation cannot be told from the screen alone, so it is reported as sent, not delivered.
         return { ok: r.code === 0 || r.idle === true, detail: "sent to the remote conversation (UNVERIFIED: no delivery confirmation exists)" };

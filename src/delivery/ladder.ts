@@ -178,7 +178,16 @@ type Step =
       seq: number;
     }
   | { kind: "unsupported"; fallback: DeliveryOpName | "stop" | "notify" | "none"; reason: string }
-  | { kind: "failed"; detail: string; ambiguous: boolean; /** The engine gave up on the op (timeout, daemon stop); it may still finish. */ abandoned?: boolean; permanent?: boolean };
+  | {
+      kind: "failed";
+      detail: string;
+      ambiguous: boolean;
+      /** The engine gave up on the op (timeout, daemon stop); it may still finish. */
+      abandoned?: boolean;
+      permanent?: boolean;
+      /** The channel's program could not be started (ChannelOutcome.notStarted): nothing was sent. */
+      notStarted?: boolean;
+    };
 
 /** What an op returned after the engine had already given up on it. */
 type LateResult = { ok: true; out: ChannelOutcome } | { ok: false; err: unknown };
@@ -883,7 +892,9 @@ export class DeliveryEngine {
     if (waitEndsAt !== null && Date.now() >= waitEndsAt) {
       const why = `${r.detail}; it was not delivered and will not be retried`;
       if (db.markUndeliverable(m.msg_id, why)) {
-        this.tellFinalFailure(m, `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} FAILED: ${why}. ${this.resendAdvice(m.from_session_id)}`);
+        // A cloud lane is not resumed by agent_resume: what has to change is whatever kept the push from starting.
+        const advice = r.rung === "cloud_push" ? "Send it again once that is fixed." : this.resendAdvice(m.from_session_id);
+        this.tellFinalFailure(m, `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} FAILED: ${why}. ${advice}`);
       }
       return false;
     }
@@ -1478,7 +1489,13 @@ export class DeliveryEngine {
     }
     if (out.ok && out.reply) this.relayReply(m, ctx.session.session_id, out.reply);
     if (out.ok) return { kind: "ok", via: name, mechanism: op.mechanism, mode: out.mode, detail: out.detail, outcome: out, seq };
-    return { kind: "failed", detail: `${op.mechanism}: ${out.detail ?? "refused"}`, ambiguous: out.ambiguous === true, permanent: out.permanent === true && out.ambiguous !== true };
+    return {
+      kind: "failed",
+      detail: `${op.mechanism}: ${out.detail ?? "refused"}`,
+      ambiguous: out.ambiguous === true,
+      permanent: out.permanent === true && out.ambiguous !== true,
+      notStarted: out.notStarted === true && out.ambiguous !== true,
+    };
   }
 
   /** The mode a successful step actually used, for the delivery record. */
@@ -1620,8 +1637,17 @@ export class DeliveryEngine {
         const c = await this.invoke(ctx, "cloud_push", m, "queue");
         if (c.kind === "ok") return ok(c, "queue");
         if (c.kind === "failed" && c.ambiguous) return unknown("cloud_push", c.detail);
-        // A final answer (the push could not even start) fails the message once with one notice instead of retrying forever.
-        if (c.kind === "failed") return this.result("cloud_push", { ...base, detail: `cloud push failed (${c.detail})`, retry: c.permanent !== true, permanent: c.permanent === true });
+        // The same rule as a local resume or start: a refused binary is final (failed now, one notice); a push whose program
+        // could not be started for a cause that may pass is retried inside the same bound, then failed with one notice.
+        if (c.kind === "failed") {
+          return this.result("cloud_push", {
+            ...base,
+            detail: `cloud push failed (${c.detail})`,
+            retry: c.permanent !== true,
+            permanent: c.permanent === true,
+            bounded: c.notStarted === true && c.permanent !== true,
+          });
+        }
         return this.result("cloud_push", { ...base, detail: `cloud delivery unsupported (${c.reason})`, unreachable: true });
       }
 

@@ -39,13 +39,23 @@ export interface CloudDeliverSpec {
   message: string;
 }
 
+/** A push's result, read by the ladder's cloud rung as a ChannelOutcome. */
+export interface CloudDelivered {
+  ok: boolean;
+  detail: string;
+  /** Refused for a reason no retry changes (a refused binary, a message too long for the only form the CLI takes): failed now, one notice. */
+  permanent?: boolean;
+  /** The CLI could not be started for a cause that may pass: retried inside the ladder's bound, then failed with one notice. */
+  notStarted?: boolean;
+}
+
 export interface CloudProvider {
   key: string;
   /** Accounts this provider can start sessions under, as the contract's account ids. */
   accounts: () => string[];
   start_cloud: CloudOp<StartCloudSpec, CloudStarted>;
   /** Push a message into a running cloud session (the ladder's `cloud_push`). */
-  cloud_deliver: CloudOp<CloudDeliverSpec, { ok: boolean; detail: string }>;
+  cloud_deliver: CloudOp<CloudDeliverSpec, CloudDelivered>;
   callback: CallbackKind;
   /**
    * Set when the hub has no way to read the lane's replies without a tunnel (AGENT_HUB_PUBLIC_URL): the words the summon

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defaultConfigPath } from "../remote/callers.js";
-import { brief, lastJson, notEchoed, runCli, runInPty, screenTail, type CliRunner } from "./exec.js";
+import { brief, fitsPtyCommandLine, lastJson, notEchoed, runCli, runInPty, screenTail, tooLongForArgv, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
 
 /**
@@ -278,6 +278,12 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
         if (spec.environmentId) args.push("--environment", spec.environmentId);
         const configDir = claudeAccountDirs(configPath)[spec.account];
         const refuse = (detail: string): CloudStarted => ({ ok: false, cloudSessionId: null, url: null, unavailable: true, detail });
+        // Creating a session takes the task only as an argument: `claude --cloud "<task>"` is the documented form, the CLI
+        // refuses `--cloud` with `--print` when creating, and only a follow-up to an existing session reads stdin
+        // (code.claude.com/docs/en/claude-code-on-the-web). Over the command-line limit nothing could start: say so first.
+        if (!fitsPtyCommandLine("claude", args)) {
+          return refuse(tooLongForArgv("task", spec.prompt.length, "claude --cloud", "creating a cloud session reads no stdin; only a follow-up to an existing session does"));
+        }
         // Fail at once, without starting anything, when the account's own state says the folder is not trusted.
         if (configDir && trust(spec.account, configDir, spec.cwd) === "untrusted") {
           return refuse(trustMessage(spec.account, configDir, spec.cwd));
@@ -296,7 +302,7 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
           const text = viaPty.stdout + viaPty.stderr;
           const parsed = parseClaudeCloudOutput(text, spec.prompt);
           if (parsed.cloudSessionId) return { ok: true, ...parsed, detail: "created under a pseudo-terminal" };
-          if (viaPty.code === 126) return refuse(brief({ ...viaPty, stdout: text }));
+          if (viaPty.code === 126 || viaPty.spawnError) return refuse(brief({ ...viaPty, stdout: text }));
           const why = classifyClaudeScreen(text, { account: spec.account, configDir: configDir ?? "", cwd: spec.cwd });
           return { ok: false, cloudSessionId: null, url: null, unavailable: why.blocker, detail: why.message };
         }
@@ -309,7 +315,7 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
           cloudSessionId: null,
           url: null,
           detail: needsTty ? brief(r) + way : brief(r),
-          unavailable: r.notFound || needsTty,
+          unavailable: r.notFound || needsTty || r.spawnError !== undefined,
         };
         if (r.code !== 0 || r.notFound) return out;
         const parsed = parseClaudeCloudOutput(r.stdout, spec.prompt);
@@ -329,7 +335,11 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
           timeoutMs: 90_000,
           input: spec.message,
         });
-        return { ok: r.code === 0 && !r.notFound, detail: r.code === 0 ? "queued into the cloud session" : brief(r) };
+        // As the provider module's cloud_push: only a refused binary is final; any other start failure is retried in the ladder's bound.
+        if (r.spawnError) {
+          return { ok: false, ...(r.refused ? { permanent: true } : { notStarted: true }), detail: `claude could not be started (${brief(r)}); nothing was sent to the cloud session` };
+        }
+        return { ok: r.code === 0, detail: r.code === 0 ? "queued into the cloud session" : brief(r) };
       },
     },
     callback: "mcp_over_tunnel",
