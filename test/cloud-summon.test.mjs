@@ -934,23 +934,16 @@ test("Antigravity: with no tunnel the summon result and the lane say plainly the
   assert.equal(tunneled.ok, true);
   assert.equal(tunneled.note, undefined);
 
-  // With the cloud reply poller reading agy lanes (Windows, remote access and comms on), there is a reply path: no note.
-  if (process.platform === "win32") {
-    delete process.env.AGENT_HUB_PUBLIC_URL;
-    const savedRemote = process.env.AGENT_HUB_REMOTE;
-    process.env.AGENT_HUB_REMOTE = "1";
-    process.env.AGENT_HUB_COMMS = "1";
-    try {
-      const polled = await startCloudLane({ client, providers: cloudProviders(agy.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: dir, callback: "none" });
-      assert.equal(polled.ok, true, polled.error);
-      assert.equal(polled.note, undefined);
-      assert.equal((await client.getSession(polled.session_id)).channel_endpoint.reply_path_note, undefined);
-    } finally {
-      if (savedRemote === undefined) delete process.env.AGENT_HUB_REMOTE;
-      else process.env.AGENT_HUB_REMOTE = savedRemote;
-      delete process.env.AGENT_HUB_COMMS;
-    }
-  }
+  // When the daemon the lane is registered with says (on /v1/health) that its poller reads agy lanes, there is a reply
+  // path: no note. The summon asks the daemon, not its own environment.
+  delete process.env.AGENT_HUB_PUBLIC_URL;
+  assert.deepEqual((await client.health()).cloud_poll, []);
+  daemon.cloudPoll = ["claude", "antigravity"];
+  const polled = await startCloudLane({ client, providers: cloudProviders(agy.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: dir, callback: "none" });
+  assert.equal(polled.ok, true, polled.error);
+  assert.equal(polled.note, undefined);
+  assert.equal((await client.getSession(polled.session_id)).channel_endpoint.reply_path_note, undefined);
+  daemon.cloudPoll = [];
 
   // Claude has a reply path (the poller), so its summon carries no such note.
   delete process.env.AGENT_HUB_PUBLIC_URL;

@@ -35,7 +35,8 @@ import { ShapeError } from "./claude-sessions-api.js";
 
 export { ShapeError };
 
-export const AGY_API_BASE = process.env.AGENT_HUB_AGY_API_BASE ?? "https://aicode.googleapis.com";
+// Fixed, not taken from the environment: the bearer token goes to this host. Tests pass their own base to the poller.
+export const AGY_API_BASE = "https://aicode.googleapis.com";
 export const AGY_CREDENTIAL_TARGET = "gemini:antigravity";
 export const agyListPath = (pageToken?: string) => `/v1alpha/remote:listConversations?pageSize=20${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
 export const agyConversationPath = (id: string, pageToken?: string) =>
@@ -166,6 +167,8 @@ interface AgyStep {
   type: string;
   status: string;
   completedAt: number | null;
+  /** completedAt, else createdAt: where the step sits in time (a user input has no completedAt). */
+  at: number | null;
   text: string | null;
 }
 
@@ -185,7 +188,9 @@ function stepsOf(body: unknown): { update: Record<string, unknown>; steps: AgySt
       const type = strOf(s?.type);
       if (!s || !type) throw new ShapeError("a conversation step has no type");
       const text = type === "CORTEX_STEP_TYPE_PLANNER_RESPONSE" ? strOf(obj(s.plannerResponse)?.response) : type === "CORTEX_STEP_TYPE_USER_INPUT" ? strOf(obj(s.userInput)?.userResponse) : null;
-      return { type, status: strOf(s.status) ?? "", completedAt: timeOf(obj(s.metadata)?.completedAt), text };
+      const meta = obj(s.metadata);
+      const completedAt = timeOf(meta?.completedAt);
+      return { type, status: strOf(s.status) ?? "", completedAt, at: completedAt ?? timeOf(meta?.createdAt), text };
     }),
   };
 }
@@ -195,10 +200,13 @@ export function agyNextPage(body: unknown): string | null {
   return stepsOf(body).nextPageToken;
 }
 
-/** Whether the conversation's first user input carries the hub's tag for this lane (`[agent-hub] lane=<id> `). */
-export function agyLaneMatches(body: unknown, agentId: string): boolean {
+/**
+ * Whether the conversation's first user input carries the hub's tag for this lane (`[agent-hub] lane=<id> `). Null
+ * when the conversation has no user input with text yet (just created): it cannot be told apart, so ask again later.
+ */
+export function agyLaneMatches(body: unknown, agentId: string): boolean | null {
   const first = stepsOf(body).steps.find((s) => s.type === "CORTEX_STEP_TYPE_USER_INPUT");
-  if (!first?.text) return false;
+  if (!first?.text) return null;
   const esc = agentId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`\\[agent-hub\\] lane=${esc}(?:\\s|$)`).test(first.text);
 }
@@ -243,8 +251,14 @@ export function parseAgyConversation(pages: unknown[]): AgyTurnState {
   const errText = typeof err === "string" ? err || null : obj(err) && Object.keys(obj(err)!).length ? JSON.stringify(err).slice(0, 300) : null;
   const replies = steps.filter(REPLY).sort((a, b) => a.completedAt! - b.completedAt!);
   const latest = replies.at(-1) ?? null;
-  const failed = errText !== null || latest?.status === "CORTEX_STEP_STATUS_ERROR";
-  const waiting = steps.some((s) => s.status === "CORTEX_STEP_STATUS_WAITING");
+  // Failed and waiting describe the current turn only: the steps since the last user input. Older steps (an error two
+  // turns ago, a wait that was answered) must not label later replies.
+  const lastInput = Math.max(-Infinity, ...steps.filter((s) => s.type === "CORTEX_STEP_TYPE_USER_INPUT" && s.at !== null).map((s) => s.at!));
+  const current = steps.filter((s) => s.type !== "CORTEX_STEP_TYPE_USER_INPUT" && (s.at === null || s.at >= lastInput));
+  const endedWell = latest !== null && latest.status === "CORTEX_STEP_STATUS_DONE" && current.includes(latest);
+  // lastStepError is conversation-wide, so it counts only when the turn did not end in a good reply.
+  const failed = current.some((s) => s.status === "CORTEX_STEP_STATUS_ERROR") || (errText !== null && !endedWell);
+  const waiting = current.some((s) => s.status === "CORTEX_STEP_STATUS_WAITING");
   const times = steps.map((s) => s.completedAt).filter((t): t is number => t !== null);
   return {
     turnEndedAt: latest?.completedAt ?? null,

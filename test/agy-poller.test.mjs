@@ -215,6 +215,82 @@ test("agy: a lane whose conversation is not listed yet is looked for again, with
   assert.equal(s.api.gets(OTHER), 1, "a conversation found not to be the lane's is not read again");
 });
 
+test("agy: a conversation read before its first prompt is stored is read again, not skipped for good", async (t) => {
+  const s = await setup(t);
+  const full = s.api.state.convs[REMOTE].pages[""];
+  s.api.state.convs[REMOTE].pages[""] = conversation(REMOTE, [], { status: "CASCADE_RUN_STATUS_RUNNING", fullyIdle: false });
+  await s.poller.tick();
+  assert.equal((await s.lane()).channel_endpoint.remote_conversation_id, undefined);
+  s.api.state.convs[REMOTE].pages[""] = full;
+  s.advance(20_000);
+  await s.poller.tick();
+  assert.equal((await s.lane()).channel_endpoint.remote_conversation_id, REMOTE);
+  assert.equal(s.notices().length, 1);
+});
+
+test("agy: more step pages than the cap is one warning and a note, never a silent partial read", async (t) => {
+  const s = await setup(t, { endpoint: { remote_conversation_id: REMOTE } });
+  const pages = {};
+  for (let i = 0; i < 12; i++) pages[i ? `p${i}` : ""] = conversation(REMOTE, [replyStep(`R${i}`, T0 + 1000 * (i + 1))], { nextPageToken: `p${i + 1}` });
+  s.api.state.convs[REMOTE].pages = pages;
+  await s.poller.tick();
+  assert.equal(s.notices().length, 0);
+  assert.equal(s.warnings.length, 1);
+  assert.match(s.warnings[0], /more than 10 pages/);
+  const ep = (await s.lane()).channel_endpoint;
+  assert.match(ep.reply_path_note, /reply path unavailable/);
+  assert.equal(ep.remote_conversation_id, REMOTE, "the note does not drop the saved id");
+});
+
+test("agy: a failed read in the pass that found the id keeps the id on the lane", async (t) => {
+  const s = await setup(t);
+  // The search's read of the lane's conversation is served normally; the next read of it (agyPages) is not JSON.
+  let reads = 0;
+  const server = s.api;
+  const realHits = server.state.hits;
+  const push = realHits.push.bind(realHits);
+  realHits.push = (h) => {
+    if (h.id === REMOTE && ++reads === 2) server.state.raw = "not json";
+    return push(h);
+  };
+  await s.poller.tick();
+  const ep = (await s.lane()).channel_endpoint;
+  assert.equal(ep.remote_conversation_id, REMOTE);
+  assert.match(ep.reply_path_note, /is not JSON/);
+  assert.equal(s.notices().length, 0);
+});
+
+test("agy: a wait or error from an earlier turn does not label a later good reply", async (t) => {
+  const s = await setup(t, { endpoint: { remote_conversation_id: REMOTE } });
+  s.api.state.convs[REMOTE].pages[""] = conversation(
+    REMOTE,
+    [
+      userStep(prompt(AGENT), T0 + 100),
+      { ...replyStep("needs approval", T0 + 1000), status: "CORTEX_STEP_STATUS_WAITING" },
+      replyStep("first", T0 + 1500, "CORTEX_STEP_STATUS_ERROR"),
+      userStep("go on", T0 + 2000),
+      replyStep("PONG", T0 + 3000),
+    ],
+    { lastStepError: { message: "old error" } },
+  );
+  await s.c.updateSession(LANE, { channel_endpoint: { ...(await s.lane()).channel_endpoint, last_turn_ended_at: T0 + 1600 } });
+  await s.poller.tick();
+  const n = s.notices();
+  assert.equal(n.length, 1, JSON.stringify(n));
+  assert.equal(n[0].notice, "turn_end");
+  assert.match(n[0].body, /PONG/);
+  assert.equal((await s.lane()).status, "cloud");
+});
+
+test("agy: a token that cannot be read again after the refresh says why", async (t) => {
+  let calls = 0;
+  const s = await setup(t, { token: "old-token", tokenSource: async () => (++calls === 1 ? { ok: true, token: { accessToken: "old-token", expiresAt: null, authMethod: null } } : { ok: false, why: "no credential gemini:antigravity" }) });
+  await s.poller.tick();
+  assert.equal(s.tok.refreshes, 1);
+  assert.equal(s.warnings.length, 1);
+  assert.match(s.warnings[0], /could not be read again after agy usage: no credential gemini:antigravity/);
+});
+
 test("agy: a 401 runs the refresh (agy usage) once, re-reads the token and retries", async (t) => {
   const s = await setup(t, { token: "old-token" });
   await s.poller.tick();
@@ -299,8 +375,10 @@ test("agy-remote-api: the parser reads the live shape and refuses others with Sh
   assert.deepEqual(agyTurnsSince([live], st.turnEndedAt), []);
   assert.equal(agyLaneMatches(live, AGENT), true);
   assert.equal(agyLaneMatches(live, AGENT.slice(0, 6)), false, "a prefix of the id is not a match");
+  assert.equal(agyLaneMatches(conversation(REMOTE, []), AGENT), null, "no prompt yet: cannot tell");
   assert.equal(parseAgyConversation([conversation(REMOTE, [replyStep("x", T0, "CORTEX_STEP_STATUS_ERROR")])]).outcome, "failed");
-  assert.equal(parseAgyConversation([conversation(REMOTE, [replyStep("x", T0)], { lastStepError: { message: "boom" } })]).outcome, "failed");
+  assert.equal(parseAgyConversation([conversation(REMOTE, [userStep("go", T0 - 10)], { lastStepError: { message: "boom" } })]).outcome, "failed");
+  assert.equal(parseAgyConversation([conversation(REMOTE, [userStep("go", T0 - 10), replyStep("x", T0)], { lastStepError: { message: "boom" } })]).outcome, "turn_end", "a turn that ended in a good reply is not failed by a conversation-wide error");
   // A planner step with no text (tool calls only) is not a reply unless it closes the turn.
   const tools = conversation(REMOTE, [replyStep("", T0 + 1), replyStep("done", T0 + 2)]);
   assert.deepEqual(agyTurnsSince([tools], 0).map((x) => x.text), ["done"]);

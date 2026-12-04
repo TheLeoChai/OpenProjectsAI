@@ -180,6 +180,8 @@ export class SessionDaemon {
   private readonly host: string;
   private readonly token: string;
   private readonly comms: boolean;
+  /** The providers whose cloud lanes this daemon's reply poller reads (set by daemon-entry when it starts the poller). */
+  cloudPoll: string[] = [];
   private readonly sendWaitMs: number;
   private readonly extension: DaemonExtension | null = null;
 
@@ -1103,6 +1105,7 @@ export class SessionDaemon {
         db: this.db.dbPath,
         sessions: this.db.countSessions(),
         comms: this.comms,
+        cloud_poll: this.cloudPoll,
       });
       return;
     }

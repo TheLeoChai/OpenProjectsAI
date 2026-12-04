@@ -110,6 +110,8 @@ export class CloudPoller {
   /** agy's token, held in memory only (never logged), re-read when it expires or is refused. */
   private agyToken: AgyToken | null = null;
   private agyUa: string | null = null;
+  /** Reply-path notes being written (unavailable); a pass waits for them. */
+  private readonly saves = new Set<Promise<unknown>>();
 
   constructor(private readonly opts: PollerOptions) {
     this.agyBase = (opts.agy?.baseUrl ?? AGY_API_BASE).replace(/\/$/, "");
@@ -168,6 +170,8 @@ export class CloudPoller {
         st.nextAt = this.passAt + this.idleInterval;
       }
     }
+    // Notes written during the pass are on the lane before the pass counts as done.
+    await Promise.all(this.saves);
     // Lanes that ended or were stopped are forgotten: they are not polled again.
     for (const id of [...this.rows.keys()]) if (!live.has(id)) this.rows.delete(id);
   }
@@ -225,6 +229,8 @@ export class CloudPoller {
       const fresh = await this.opts.client.getSession(row.session_id).catch(() => row);
       ep = { ...((fresh.channel_endpoint ?? ep) as Record<string, unknown>), remote_conversation_id: remoteId };
       await this.saveEndpoint(row.session_id, ep);
+      // A failed read later in this pass writes its note onto this endpoint, not the one read before the id was saved.
+      row = { ...row, channel_endpoint: ep };
     }
     const pages = await this.agyPages(row, remoteId, st);
     if (!pages) return;
@@ -269,13 +275,16 @@ export class CloudPoller {
         if (notMine.has(c.id)) continue;
         const conv = await this.agyGet(row, agyConversationPath(c.id), st);
         if (conv === null) return undefined;
+        let mine: boolean | null;
         try {
-          if (agyLaneMatches(conv, agentId)) return c.id;
+          mine = agyLaneMatches(conv, agentId);
         } catch (e) {
           this.unavailable(row, st, e);
           return undefined;
         }
-        notMine.add(c.id);
+        if (mine) return c.id;
+        // Only a conversation whose first prompt is there and names another lane is skipped from now on.
+        if (mine === false) notMine.add(c.id);
       }
       if (!list.nextPageToken) return null;
       pageToken = list.nextPageToken;
@@ -298,10 +307,12 @@ export class CloudPoller {
         this.unavailable(row, st, e);
         return null;
       }
-      if (!next) break;
+      if (!next) return pages;
       pageToken = next;
     }
-    return pages;
+    // Stopping silently could leave the newest replies unread (page order is UNVERIFIED).
+    this.unavailable(row, st, new Error(`the conversation has more than ${AGY_MAX_PAGES} pages of steps; not all were read`));
+    return null;
   }
 
   /**
@@ -326,7 +337,11 @@ export class CloudPoller {
       if (r.kind === "status" && r.status === 401) {
         await (this.opts.agy?.refresh ?? defaultAgyRefresh)().catch(() => undefined);
         token = await this.agyCurrentToken(true);
-        if (token.ok) r = await this.request(this.agyBase + route, agyHeaders(token.token.accessToken, ua), label);
+        if (!token.ok) {
+          this.unavailable(row, st, new Error(`agy's token was refused (401) and could not be read again after agy usage: ${token.why}`));
+          return null;
+        }
+        r = await this.request(this.agyBase + route, agyHeaders(token.token.accessToken, ua), label);
       }
     } catch (e) {
       if (!(e instanceof ShapeError)) throw e;
@@ -440,7 +455,9 @@ export class CloudPoller {
     st.nextAt = this.passAt + this.idleInterval;
     if (!this.once(row, st, `unavailable:${why}`, `lane ${row.session_id}: ${POLL_NOTE_UNAVAILABLE}: ${why}`)) return;
     const ep = { ...((row.channel_endpoint ?? {}) as Record<string, unknown>), reply_path_note: `${POLL_NOTE_UNAVAILABLE}: ${why}` };
-    void this.saveEndpoint(row.session_id, ep).catch(() => undefined);
+    const save = this.saveEndpoint(row.session_id, ep).catch(() => undefined);
+    this.saves.add(save);
+    void save.finally(() => this.saves.delete(save));
   }
 
   /**
@@ -486,11 +503,16 @@ export function cloudPollEnabled(remote: boolean, comms: boolean, env: NodeJS.Pr
 
 /**
  * Whether the daemon's poller reads Antigravity lanes: it runs (cloudPollEnabled, decided the way daemon-entry.ts does)
- * and agy's token source exists here (the Windows Credential Manager). The summon and `doctor` drop the "no reply path"
- * note only when this is true.
+ * and agy's token source exists here (the Windows Credential Manager), judged from this process's environment. `doctor`
+ * uses it; a summon asks the daemon instead (`cloud_poll` on /v1/health), since the daemon is what polls.
  */
 export function agyPollerActive(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
   return platform === "win32" && cloudPollEnabled(remoteEnabled(defaultConfigPath(env), env), env.AGENT_HUB_COMMS === "1", env);
+}
+
+/** The providers the poller reads on this platform; the daemon reports them on /v1/health as `cloud_poll`. */
+export function polledProviders(platform: NodeJS.Platform = process.platform): string[] {
+  return platform === "win32" ? ["claude", "antigravity"] : ["claude"];
 }
 
 /** The lane's short id, which the hub writes into the prompt as `[agent-hub] lane=<id>`. */

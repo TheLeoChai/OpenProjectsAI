@@ -146,10 +146,10 @@ export class SessionClient {
     return parsed as T;
   }
 
-  async health(timeoutMs = this.timeouts.health): Promise<{ ok: boolean; pid: number; sessions: number; comms?: boolean }> {
+  async health(timeoutMs = this.timeouts.health): Promise<{ ok: boolean; pid: number; sessions: number; comms?: boolean; cloud_poll?: string[] }> {
     const res = await fetch(`${this.baseUrl}/v1/health`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new Error(`health HTTP ${res.status}`);
-    return (await res.json()) as { ok: boolean; pid: number; sessions: number; comms?: boolean };
+    return (await res.json()) as { ok: boolean; pid: number; sessions: number; comms?: boolean; cloud_poll?: string[] };
   }
 
   registerSession(input: RegisterSessionInput): Promise<SessionRecord> {

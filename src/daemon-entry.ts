@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { cloudChannels, withCloudPush } from "./cloud/index.js";
-import { CloudPoller, cloudPollEnabled } from "./cloud/poller.js";
+import { CloudPoller, cloudPollEnabled, polledProviders } from "./cloud/poller.js";
 import { SessionClient } from "./session-client.js";
 import { remoteEnabled } from "./remote/callers.js";
 import { createGateway } from "./remote/gateway.js";
@@ -67,7 +67,11 @@ daemon
   .then(() => {
     // The no-tunnel reply path for Claude cloud lanes (src/cloud/poller.ts). It also runs with a tunnel: lanes a webhook
     // already ended are not polled, and a turn is delivered once (channel_endpoint.last_turn_ended_at).
-    if (cloudPollEnabled(remote, comms)) poller = new CloudPoller({ client: new SessionClient(daemon.address, token) }).start();
+    if (cloudPollEnabled(remote, comms)) {
+      poller = new CloudPoller({ client: new SessionClient(daemon.address, token) }).start();
+      // A summon asks /v1/health whether its lane will be read before it drops the "no reply path" note.
+      daemon.cloudPoll = polledProviders();
+    }
   })
   .catch((e) => {
     if ((e as NodeJS.ErrnoException)?.code === "EADDRINUSE") {
