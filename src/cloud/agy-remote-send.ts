@@ -9,19 +9,26 @@
  * mode"). So the hub uses the backend's own send RPC, UNDOCUMENTED (agy-remote-api.ts, AGY_SEND_PATH), with agy's
  * token and User-Agent, the same as the reply poller. Nothing of the message is on a command line.
  *
- * Delivered means seen. A push counts as delivered only once `getConversation` shows a new user input carrying the
- * message (its `msg_id=<id>` header token, else its exact text). Before sending, the conversation is read: a message
- * already there (an earlier attempt that landed after its result was lost) is reported delivered and not sent again.
- * A send the API accepted that does not show up in time, or a send whose answer was lost, is `ambiguous`: it may have
- * arrived, so the ladder never sends it again. Refusals no retry changes (400, 403, 404, no token source) are
- * `permanent` (one FAILED notice); the rest (401 after a refresh, 429, 5xx, the conversation not found yet) are
- * retried inside the ladder's bound, then failed with one notice.
+ * Delivered means seen. A push counts as delivered only once `getConversation` shows a new user input whose first
+ * line is the hub's envelope header naming the message (`[agent-hub] ... msg_id=<id>`; a later message that quotes
+ * the token in its body does not count), else its exact text. Before sending, the conversation is read: a message
+ * already there (an earlier attempt that landed after its answer was lost) is reported delivered and not sent again.
+ *
+ * Outcomes, read by the ladder's cloud rung:
+ * - `ambiguous` (never sent again): the API accepted the send, or answered 500, 502 or 504 (the backend may have taken
+ *   it and then timed out), and the message did not show in time; or the send's answer was lost. The channel's
+ *   `confirm` (the sender's `confirm`) settles it as delivered later if it shows up.
+ * - `permanent` (one FAILED notice): 400, 403 even with a freshly built User-Agent, 404, a non-Windows machine.
+ * - retried inside the ladder's bound, then one FAILED notice: a 401 after one refresh, 429, 503, a token that cannot
+ *   be read, the conversation not found yet, reads before the send that fail or take longer than their budget, and a
+ *   push while the kill switch is on (the cloud rung has no hold for it).
+ * NOT HANDLED: a conversation with more than 10 pages of steps cannot be read (the poller has the same cap), so every
+ * message to it fails with one notice.
  *
  * The token is never printed, logged or written; failure details name the route without ids.
  */
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome } from "../wake.js";
-import { messageIdPresent } from "../channels/claude-transcript.js";
 import { defaultKillSwitchPath, killSwitchActive } from "../remote/callers.js";
 import {
   AGY_API_BASE,
@@ -54,12 +61,16 @@ export interface AgySendOptions {
   confirmEveryMs?: number;
   killed?: () => boolean;
   platform?: NodeJS.Platform;
+  /** How long the reads before the send may take before the attempt is given up as "nothing was sent". Default 35 s. */
+  preSendMs?: number;
+  /** The whole attempt's budget, kept under the op's timeout (120 s) so the engine never abandons a push. Default 110 s. */
+  budgetMs?: number;
 }
 
 export interface AgySendSpec {
   session: SessionRecord;
   envelope: string;
-  /** The hub message id; the envelope carries it as `msg_id=<id>`, which is how the message is found again. */
+  /** The hub message id; the envelope's header carries it as `msg_id=<id>`, which is how the message is found again. */
   msgId?: string;
   signal?: AbortSignal;
 }
@@ -67,17 +78,31 @@ export interface AgySendSpec {
 /** Both a ChannelOutcome (the provider module's cloud_push) and a CloudDelivered (the cloud module's cloud_deliver). */
 export type AgySent = ChannelOutcome & { detail: string };
 
+/** The sender, plus `confirm`: whether the lane's conversation already shows message `msgId` (the ladder's evidence). */
+export type AgySender = ((spec: AgySendSpec) => Promise<AgySent>) & { confirm: (session: SessionRecord, msgId: string) => Promise<boolean> };
+
 type Res = { status: number; json: unknown };
 
-/** A sender with its own token cache and backend-id cache (one per daemon). */
-export function agyRemoteSender(opts: AgySendOptions = {}): (spec: AgySendSpec) => Promise<AgySent> {
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Whether a user input is the hub's envelope for `msgId`: its first line is an `[agent-hub` header naming that id. */
+export function agyInputIsMessage(text: string, msgId: string): boolean {
+  const first = text.trimStart().split("\n", 1)[0];
+  return first.startsWith("[agent-hub") && new RegExp(`msg_id=${escapeRe(msgId)}(?![\\w-])`).test(first);
+}
+
+/** A sender with its own token, User-Agent, backend-id and lookup caches (one per daemon). */
+export function agyRemoteSender(opts: AgySendOptions = {}): AgySender {
   const base = (opts.baseUrl ?? AGY_API_BASE).replace(/\/$/, "");
   const fetchFn = opts.fetch ?? fetch;
   const killed = opts.killed ?? (() => killSwitchActive(defaultKillSwitchPath()));
   const platform = opts.platform ?? process.platform;
   const confirmMs = opts.confirmMs ?? 45_000;
   const every = opts.confirmEveryMs ?? 1_500;
+  const preSendMs = opts.preSendMs ?? 35_000;
+  const budgetMs = opts.budgetMs ?? 110_000;
   const remoteIds = new Map<string, string>();
+  const notMine = new Map<string, Set<string>>();
   let token: AgyToken | null = null;
   let ua: string | null = null;
 
@@ -88,15 +113,20 @@ export function agyRemoteSender(opts: AgySendOptions = {}): (spec: AgySendSpec) 
     return got;
   };
 
-  /** One call; a 401 refreshes the token once (`agy usage`) and retries. Throws only on a lost answer (network, abort). */
+  const buildUa = async (authMethod: string | null): Promise<string | null> => {
+    const v = await (opts.version ?? defaultAgyVersion)().catch(() => null);
+    return v ? agyUserAgent(v, authMethod ?? "consumer") : null;
+  };
+
+  /**
+   * One call. A 401 refreshes the token once (`agy usage`) and retries; a 403 builds the User-Agent again from
+   * `agy --version` (agy may have been upgraded) and retries once if it changed. Throws only on a lost answer.
+   */
   const call = async (method: "GET" | "POST", route: string, body: string | undefined, signal?: AbortSignal): Promise<Res | { why: string }> => {
     let t = await readToken(false);
     if (!t.ok) return { why: t.why };
-    if (!ua) {
-      const v = await (opts.version ?? defaultAgyVersion)().catch(() => null);
-      if (!v) return { why: "could not read the installed agy version (agy --version), which the API's User-Agent must name" };
-      ua = agyUserAgent(v, t.token.authMethod ?? "consumer");
-    }
+    if (!ua) ua = await buildUa(t.token.authMethod);
+    if (!ua) return { why: "could not read the installed agy version (agy --version), which the API's User-Agent must name" };
     const once = async (tok: string): Promise<Res> => {
       const timeout = AbortSignal.timeout(30_000);
       const r = await fetchFn(base + route, {
@@ -120,6 +150,13 @@ export function agyRemoteSender(opts: AgySendOptions = {}): (spec: AgySendSpec) 
       t = await readToken(true);
       if (!t.ok) return { why: `agy's token was refused (401) and could not be read again after agy usage: ${t.why}` };
       r = await once(t.token.accessToken);
+    }
+    if (r.status === 403) {
+      const fresh = await buildUa(t.token.authMethod);
+      if (fresh && fresh !== ua) {
+        ua = fresh;
+        r = await once(t.token.accessToken);
+      }
     }
     return r;
   };
@@ -148,66 +185,101 @@ export function agyRemoteSender(opts: AgySendOptions = {}): (spec: AgySendSpec) 
     return null;
   };
 
-  return async (spec) => {
+  /** The lane's backend id: saved on the lane by the reply poller, else found the same way and kept. */
+  const remoteIdOf = async (session: SessionRecord, signal?: AbortSignal): Promise<string | { why: string }> => {
+    const ep = (session.channel_endpoint ?? {}) as Record<string, unknown>;
+    const known = (typeof ep.remote_conversation_id === "string" && ep.remote_conversation_id) || remoteIds.get(session.session_id);
+    if (known) return known;
+    lastWhy = "";
+    const skip = notMine.get(session.session_id) ?? new Set<string>();
+    notMine.set(session.session_id, skip);
+    const found = await findAgyConversationId((r) => get(r, signal), agentIdOf(session), Date.parse(session.created_at ?? "") || 0, skip);
+    if (found === undefined) return { why: `could not look up the lane's remote conversation (${lastWhy})` };
+    if (found === null) return { why: `no remote agy conversation carries [agent-hub] lane=${agentIdOf(session)} yet` };
+    remoteIds.set(session.session_id, found);
+    return found;
+  };
+
+  const send = async (spec: AgySendSpec): Promise<AgySent> => {
     const { session, envelope, msgId, signal } = spec;
-    // Nothing is pushed to a cloud session while the kill switch is on; the message stays queued.
+    const started = Date.now();
+    // The cloud rung has no hold: a push refused here is retried inside the bound, then failed with one notice.
     if (killed()) return { ok: false, detail: "remote access is switched off: nothing is pushed to cloud sessions" };
     if (platform !== "win32") return { ok: false, permanent: true, detail: `agy's token is read from the Windows Credential Manager; on ${platform} the hub cannot send to an agy remote conversation. Nothing was sent` };
-    const matches = (text: string) => (msgId ? messageIdPresent(text, msgId) : text.trim() === envelope.trim());
+    const matches = (text: string) => (msgId ? agyInputIsMessage(text, msgId) : text.trim() === envelope.trim());
+
+    // The reads before the send have their own budget, so a slow API cannot use up the op's timeout before the POST
+    // (the engine would then call a push that never went out "ambiguous").
+    const pre = signal ? AbortSignal.any([signal, AbortSignal.timeout(preSendMs)]) : AbortSignal.timeout(preSendMs);
+    let remoteId: string;
+    let seen: number;
     try {
-      // The backend id: saved on the lane by the reply poller, else found here the same way.
-      const ep = (session.channel_endpoint ?? {}) as Record<string, unknown>;
-      let remoteId = (typeof ep.remote_conversation_id === "string" && ep.remote_conversation_id) || remoteIds.get(session.session_id) || null;
-      if (!remoteId) {
-        lastWhy = "";
-        const found = await findAgyConversationId((r) => get(r, signal), agentIdOf(session), Date.parse(session.created_at ?? "") || 0);
-        if (found === undefined) return { ok: false, detail: `could not look up the lane's remote conversation (${lastWhy}); nothing was sent` };
-        if (found === null) return { ok: false, detail: `no remote agy conversation carries [agent-hub] lane=${agentIdOf(session)} yet; nothing was sent` };
-        remoteId = found;
-        remoteIds.set(session.session_id, found);
-      }
-
+      const id = await remoteIdOf(session, pre);
+      if (typeof id !== "string") return { ok: false, detail: `${id.why}; nothing was sent` };
+      remoteId = id;
       // Already there (an earlier attempt landed after its answer was lost): delivered, never sent twice.
-      const before = await pagesOf(remoteId, signal);
+      const before = await pagesOf(remoteId, pre);
       if (!before) return { ok: false, detail: `could not read the remote conversation before sending (${lastWhy}); nothing was sent` };
-      const seen = agyUserInputs(before).filter((u) => matches(u.text)).length;
+      seen = agyUserInputs(before).filter((u) => matches(u.text)).length;
       if (msgId && seen > 0) return { ok: true, mode: "queue", detail: "already in the remote conversation (an earlier attempt landed); not sent again" };
-
-      let sent: Res | { why: string };
-      try {
-        sent = await call("POST", AGY_SEND_PATH, agySendBody(remoteId, envelope, msgId), signal);
-      } catch (e) {
-        if (e instanceof ShapeError) return { ok: false, ambiguous: true, detail: `the send was answered in a shape the hub does not know (${e.message}); it may have arrived` };
-        return { ok: false, ambiguous: true, detail: `the send's answer was lost (${e instanceof Error ? e.message : String(e)}); it may have arrived, so it is not sent again` };
-      }
-      if ("why" in sent) return { ok: false, detail: `${sent.why}; nothing was sent` };
-      if (sent.status < 200 || sent.status > 299) {
-        const why = httpWhy(sent.status, labelOf(AGY_SEND_PATH));
-        const permanent = sent.status === 400 || sent.status === 403 || sent.status === 404;
-        return { ok: false, ...(permanent ? { permanent: true } : {}), detail: `${why}; nothing was sent` };
-      }
-
-      // Delivered only once the conversation shows it.
-      const deadline = Date.now() + confirmMs;
-      while (Date.now() < deadline) {
-        if (signal?.aborted) break;
-        await sleep(every, signal);
-        // After the send, a failed read is not a failed send: keep looking until the deadline.
-        const pages = await pagesOf(remoteId, signal).catch(() => null);
-        if (!pages) continue;
-        const now = agyUserInputs(pages).filter((u) => matches(u.text));
-        if (now.length > seen) {
-          const at = now.at(-1)!.at;
-          return { ok: true, mode: "queue", detail: `delivered: the remote conversation shows the message${at ? ` (user input at ${new Date(at).toISOString()})` : ""}` };
-        }
-      }
-      return { ok: false, ambiguous: true, detail: `the API accepted the send (HTTP ${sent.status}) but the conversation did not show it within ${Math.round(confirmMs / 1000)} s; it may still arrive, so it is not sent again` };
     } catch (e) {
       if (e instanceof ShapeError) return { ok: false, detail: `agy's API answered in a shape the hub does not know (${e.message}); nothing was sent` };
-      // A read before the send that lost its answer: nothing was sent yet.
-      return { ok: false, detail: `could not reach agy's API (${e instanceof Error ? e.message : String(e)}); nothing was sent` };
+      // A read before the send that lost its answer or ran out of time: nothing was sent yet.
+      return { ok: false, detail: `could not reach agy's API before sending (${e instanceof Error ? e.message : String(e)}); nothing was sent` };
+    }
+    if (signal?.aborted || Date.now() - started > preSendMs) return { ok: false, detail: `the reads before the send took longer than ${Math.round(preSendMs / 1000)} s; nothing was sent` };
+
+    let sent: Res | { why: string };
+    try {
+      sent = await call("POST", AGY_SEND_PATH, agySendBody(remoteId, envelope, msgId), signal);
+    } catch (e) {
+      if (e instanceof ShapeError) return { ok: false, ambiguous: true, detail: `the send was answered in a shape the hub does not know (${e.message}); it may have arrived` };
+      return { ok: false, ambiguous: true, detail: `the send's answer was lost (${e instanceof Error ? e.message : String(e)}); it may have arrived, so it is not sent again` };
+    }
+    if ("why" in sent) return { ok: false, detail: `${sent.why}; nothing was sent` };
+    // A 500, 502 or 504 can come from a backend that took the message and then timed out: look for it first.
+    const maybeTaken = sent.status === 500 || sent.status === 502 || sent.status === 504;
+    if ((sent.status < 200 || sent.status > 299) && !maybeTaken) {
+      const why = httpWhy(sent.status, labelOf(AGY_SEND_PATH));
+      const permanent = sent.status === 400 || sent.status === 403 || sent.status === 404;
+      return { ok: false, ...(permanent ? { permanent: true } : {}), detail: `${why}; nothing was sent` };
+    }
+
+    // Delivered only once the conversation shows it. The wait ends inside the attempt's budget.
+    const deadline = Math.min(Date.now() + confirmMs, started + budgetMs);
+    while (Date.now() < deadline && !signal?.aborted) {
+      await sleep(Math.min(every, Math.max(0, deadline - Date.now())), signal);
+      const left = deadline - Date.now();
+      if (left <= 0 || signal?.aborted) break;
+      const read = signal ? AbortSignal.any([signal, AbortSignal.timeout(left)]) : AbortSignal.timeout(left);
+      // After the send, a failed read is not a failed send: keep looking until the deadline.
+      const pages = await pagesOf(remoteId, read).catch(() => null);
+      if (!pages) continue;
+      const now = agyUserInputs(pages).filter((u) => matches(u.text));
+      if (now.length > seen) {
+        const at = now.at(-1)!.at;
+        return { ok: true, mode: "queue", detail: `delivered: the remote conversation shows the message${at ? ` (user input at ${new Date(at).toISOString()})` : ""}` };
+      }
+    }
+    const answer = maybeTaken ? `the API answered HTTP ${sent.status} (the backend may have taken the message)` : `the API accepted the send (HTTP ${sent.status})`;
+    return { ok: false, ambiguous: true, detail: `${answer} but the conversation did not show it in time; it may still arrive, so it is not sent again` };
+  };
+
+  /** The ladder's evidence for an ambiguous push: the lane's conversation shows a user input that is message `msgId`. */
+  const confirm = async (session: SessionRecord, msgId: string): Promise<boolean> => {
+    if (platform !== "win32" || killed()) return false;
+    try {
+      const signal = AbortSignal.timeout(30_000);
+      const id = await remoteIdOf(session, signal);
+      if (typeof id !== "string") return false;
+      const pages = await pagesOf(id, signal);
+      return !!pages && agyUserInputs(pages).some((u) => agyInputIsMessage(u.text, msgId));
+    } catch {
+      return false;
     }
   };
+
+  return Object.assign(send, { confirm });
 }
 
 function labelOf(route: string): string {
@@ -224,6 +296,7 @@ function httpWhy(status: number, label: string): string {
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
     const t = setTimeout(done, ms);
     function done() {
       clearTimeout(t);

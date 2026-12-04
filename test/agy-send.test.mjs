@@ -67,13 +67,16 @@ async function fakeApi(t, over = {}) {
       }
       if (u.pathname === "/v1alpha/remote:getConversation") {
         if (u.searchParams.get("conversationId") !== REMOTE) return json(404, { error: { code: 404 } });
-        return json(200, conv(state.steps, state.idle));
+        const snapshot = conv(state.steps, state.idle);
+        if (state.getDelayMs) return void setTimeout(() => json(200, snapshot), state.getDelayMs);
+        return json(200, snapshot);
       }
+      if (state.uaGate && !String(req.headers["user-agent"]).startsWith(state.uaGate)) return res.writeHead(403).end('{"error":{"code":403}}');
       if (req.method === "POST" && u.pathname === AGY_SEND_PATH) {
         const b = JSON.parse(body);
         state.sends.push(b);
         if (b.cascadeId !== REMOTE) return json(404, { error: { code: 404, status: "NOT_FOUND" } });
-        if (state.sendStatus !== 200) return json(state.sendStatus, { error: { code: state.sendStatus } });
+        if (state.sendStatus !== 200 && !state.takenThen) return json(state.sendStatus, { error: { code: state.sendStatus } });
         const at = Date.now();
         if (state.show) {
           setTimeout(() => {
@@ -82,6 +85,8 @@ async function fakeApi(t, over = {}) {
           }, state.showAfterMs);
         }
         if (state.dropAnswer) return req.socket.destroy();
+        // takenThen: the backend takes the message and then answers an error (a gateway timeout).
+        if (state.sendStatus !== 200) return json(state.sendStatus, { error: { code: state.sendStatus } });
         return json(200, { cascadeId: REMOTE });
       }
       json(404, {});
@@ -175,7 +180,7 @@ test("agy send: accepted but never shown is ambiguous (may have arrived, not res
   assert.equal(out.ok, false);
   assert.equal(out.ambiguous, true);
   assert.notEqual(out.permanent, true);
-  assert.match(out.detail, /accepted the send \(HTTP 200\) but the conversation did not show it within 0 s; it may still arrive/);
+  assert.match(out.detail, /accepted the send \(HTTP 200\) but the conversation did not show it in time; it may still arrive/);
   api.state.dropAnswer = true;
   const lost = await send({ session: lane({ remote_conversation_id: REMOTE }), envelope: envelope("m-y"), msgId: "m-y" });
   assert.equal(lost.ok, false);
@@ -246,6 +251,66 @@ test("agy send helpers: the body shape and the user inputs read back (userRespon
   assert.deepEqual(JSON.parse(agySendBody("r-1", "hi")), { cascadeId: "r-1", messageText: "hi" });
   const items = { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { createdAt: iso(T0) }, userInput: { items: [{ text: "a" }, { text: "b" }] } };
   assert.deepEqual(agyUserInputs([conv([userStep("x", T0 + 5), items, replyStep("r", T0 + 9)])]).map((u) => u.text), ["ab", "x"]);
+});
+
+test("agy send (review): a 502/504 after the backend took the message is looked for, not retried: delivered if it shows, else ambiguous", async (t) => {
+  const api = await fakeApi(t, { sendStatus: 504, takenThen: true });
+  const { send } = senderFor(api);
+  const s = lane({ remote_conversation_id: REMOTE });
+  const out = await send({ session: s, envelope: envelope("m-504"), msgId: "m-504" });
+  assert.equal(out.ok, true, out.detail);
+  assert.match(out.detail, /^delivered/);
+  api.state.sendStatus = 502;
+  api.state.show = false;
+  const lost = await senderFor(api, { confirmMs: 300 }).send({ session: s, envelope: envelope("m-502"), msgId: "m-502" });
+  assert.equal(lost.ok, false);
+  assert.equal(lost.ambiguous, true);
+  assert.match(lost.detail, /HTTP 502 \(the backend may have taken the message\).*not sent again/);
+  assert.equal(api.posts(), 2, "never posted twice");
+});
+
+test("agy send (review): a later message quoting msg_id=<id> in its body does not make an earlier one count as delivered", async (t) => {
+  const api = await fakeApi(t);
+  api.state.steps.push(userStep(envelope("m-other", "see msg_id=m-q kind=question above"), Date.now() - 1000));
+  const { send } = senderFor(api);
+  const out = await send({ session: lane({ remote_conversation_id: REMOTE }), envelope: envelope("m-q"), msgId: "m-q" });
+  assert.equal(out.ok, true, out.detail);
+  assert.match(out.detail, /^delivered/, "it was sent, not taken as already there");
+  assert.equal(api.posts(), 1);
+});
+
+test("agy send (review): a 403 after an agy upgrade builds the User-Agent again from agy --version and sends once", async (t) => {
+  const api = await fakeApi(t, { uaGate: "antigravity/cli/1.5.24 " });
+  // agy is upgraded after the User-Agent was built: the first `agy --version` says 1.5.23, later ones 1.5.24.
+  let calls = 0;
+  const { send } = senderFor(api, { version: async () => (calls++ === 0 ? "1.5.23" : "1.5.24") });
+  const out = await send({ session: lane({ remote_conversation_id: REMOTE }), envelope: envelope("m-ua"), msgId: "m-ua" });
+  assert.equal(out.ok, true, out.detail);
+  assert.equal(api.state.hits.filter((h) => h.method === "POST").length, 2, "the refused POST and the one with the new User-Agent");
+  assert.equal(api.posts(), 1, "only the second reached the send");
+  assert.equal(api.state.steps.filter((s) => s.type === "CORTEX_STEP_TYPE_USER_INPUT" && s.userInput.userResponse.includes("msg_id=m-ua")).length, 1, "delivered once");
+});
+
+test("agy send (review): reads before the send that run past their budget give a retried failure with no POST", async (t) => {
+  const api = await fakeApi(t, { getDelayMs: 400 });
+  const { send } = senderFor(api, { preSendMs: 150 });
+  const out = await send({ session: lane({ remote_conversation_id: REMOTE }), envelope: envelope("m-slow"), msgId: "m-slow" });
+  assert.equal(out.ok, false);
+  assert.notEqual(out.ambiguous, true);
+  assert.notEqual(out.permanent, true);
+  assert.match(out.detail, /nothing was sent/);
+  assert.equal(api.posts(), 0);
+});
+
+test("agy channel confirm (review): true once the lane's conversation shows the message, false otherwise and for a local agy session", async (t) => {
+  const api = await fakeApi(t);
+  const opts = { baseUrl: api.base, readToken: async () => ({ ok: true, token: { accessToken: "good-token", expiresAt: null, authMethod: "consumer" } }), version: async () => "1.5.23", killed: () => false, platform: "win32" };
+  const ch = createAntigravityChannels({ cloudSend: opts });
+  const s = lane({ remote_conversation_id: REMOTE });
+  assert.equal(await ch.confirm(s, { msg_id: "m-c", body: "x" }), false);
+  api.state.steps.push(userStep(envelope("m-c"), Date.now()));
+  assert.equal(await ch.confirm(s, { msg_id: "m-c", body: "x" }), true);
+  assert.equal(await ch.confirm({ ...s, channel_endpoint: null }, { msg_id: "m-c", body: "x" }), false, "a local agy conversation has nothing to read");
 });
 
 // ---------------------------------------------------------------- the channel tables
