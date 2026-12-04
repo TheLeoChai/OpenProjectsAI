@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
-import { spawnDirect } from "../cloud/exec.js";
+import { fitsCommandLine, spawnDirect } from "../cloud/exec.js";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels } from "../wake.js";
 
@@ -409,10 +409,20 @@ export function detach(child: ChildProcess): void {
 export async function codexQueue(opts: CodexChannelOptions, session: SessionRecord, text: string, signal?: AbortSignal): Promise<ChannelOutcome> {
   const url = appServerUrlOf(opts, session);
   const threadId = threadIdOf(session);
+  // `codex queue` takes the message only as `--message <TEXT>` (codex-cli 0.165.0 `codex queue --help`: no stdin or file
+  // form), so a message over the command-line limit cannot go this way (audit round 10). Said before anything is started;
+  // the message stays queued for the thread's Stop hook or, once stopped, `exec resume`, which reads it from stdin.
   if (!url) {
     return {
       ok: false,
       detail: codexCapabilityGap(opts, session) ?? "no app-server address for this thread, so it cannot be shown to be loaded; codex queue would be lost if nothing holds it",
+    };
+  }
+  const launch = opts.launch ?? resolveCodexLaunch();
+  if (!fitsCommandLine(launch.command, [...launch.args, "queue", "--thread", threadId, "--message", text])) {
+    return {
+      ok: false,
+      detail: `the message is ${text.length} characters, too long for the command line \`codex queue --message\` needs; it waits for the thread's turn end (Stop hook) or a resume, which take it on stdin`,
     };
   }
   let client: CodexAppServer;

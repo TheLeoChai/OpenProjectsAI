@@ -817,7 +817,8 @@ export function badArgument(args) {
   for (let i = 0; i < args.length; i++) {
     if (SWITCHES.includes(args[i])) continue;
     if (VALUE_FLAGS.includes(args[i])) {
-      if (i + 1 >= args.length || args[i + 1].startsWith("--")) return `${args[i]} needs a value`;
+      // An empty value (`--home ""`) counts as missing: as a home it made every target relative to the current folder.
+      if (i + 1 >= args.length || args[i + 1].startsWith("--") || args[i + 1].trim() === "") return `${args[i]} needs a value`;
       i++;
       continue;
     }

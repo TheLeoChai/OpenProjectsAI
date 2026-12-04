@@ -292,3 +292,31 @@ test("an agent name with consecutive dots gets a worktree instead of a git error
   assert.equal(git(agent.worktree.path, "rev-parse", "--abbrev-ref", "HEAD"), agent.worktree.branch);
   await registry.shutdown();
 });
+
+// Audit round 10 F3: a tracked file held open without delete sharing (how a scanner or the indexer holds a new file)
+// makes git 2.52.0.windows.1 stop with "error: failed to delete '…': Invalid argument" after it has unregistered the
+// worktree. That was not counted as held, so the folder and branch were left for good. A Windows PowerShell process
+// holds pkg/a.txt (FileShare.ReadWrite, no Delete) for 2 s here; elsewhere nothing holds a file and the test passes trivially.
+test("agent_stop removes an untouched worktree whose tracked file another process holds open for a moment", { skip: process.platform !== "win32" && "Windows sharing modes only" }, async (t) => {
+  const { dir, repo } = setup(t);
+  const registry = new AgentRegistry(hubConfig(dir));
+  t.after(() => registry.shutdown());
+  const run = await registry.spawn({ name: "heldfile", cwd: repo, isolation: "worktree" });
+  const ready = path.join(dir, "file-holder-ready");
+  const file = path.join(run.worktree.path, "pkg", "a.txt");
+  const { spawn } = await import("node:child_process");
+  const ps = `$f = [IO.File]::Open('${file.replaceAll("'", "''")}', 'Open', 'Read', 'ReadWrite'); Set-Content -LiteralPath '${ready.replaceAll("'", "''")}' 1; Start-Sleep -Milliseconds 2000; $f.Close()`;
+  const holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { stdio: "ignore", windowsHide: true });
+  const exited = new Promise((r) => holder.once("exit", r));
+  t.after(() => holder.kill());
+  for (const end = Date.now() + 20_000; !fs.existsSync(ready); ) {
+    assert.ok(Date.now() < end, "the holder never started");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  const gone = await registry.remove(run.id);
+  assert.deepEqual(gone.worktree, { path: run.worktree.path, branch: run.worktree.branch, removed: true });
+  assert.ok(!fs.existsSync(run.worktree.path));
+  assert.ok(!branches(repo).includes(run.worktree.branch), "its branch is deleted too");
+  await exited;
+});

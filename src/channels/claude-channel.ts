@@ -565,12 +565,18 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     run: async (req): Promise<ChannelOutcome> => {
       const cloudId = claudeSessionId(req.session);
       if (!cloudId) return { ok: false, detail: "no cloud session id" };
-      const r = await runClaude(cmd, ["-p", req.envelope, "--cloud", cloudId, "--output-format", "json"], {
+      // The message goes on stdin, never the command line: Windows caps a command line at 32,767 characters, so a long
+      // message as an argument could never start (audit round 10 F1). "You can also pipe the message on stdin instead of
+      // passing it as an argument: echo "your message" | claude -p --cloud <session-id>" (code.claude.com/docs/en/claude-code-on-the-web).
+      const r = await runClaude(cmd, ["-p", "--cloud", cloudId, "--output-format", "json"], {
         env: profileEnv(configDirOf(req.session, profiles())),
         timeoutMs: 60_000,
+        input: req.envelope,
       });
+      // Nothing was started, so nothing reached the session: a final failure with its reason, not a silent retry.
+      if (r.spawnError) return { ok: false, permanent: true, detail: `claude could not be started (${r.spawnError}); nothing was sent to the cloud session` };
       if (r.timedOut) return { ok: false, ambiguous: true, detail: "claude -p --cloud did not answer in time" };
-      return r.code === 0 ? { ok: true, detail: "queued into the cloud session" } : { ok: false, detail: `claude -p --cloud failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}` };
+      return r.code === 0 ? { ok: true, detail: "queued into the cloud session" } : { ok: false, detail: `claude -p --cloud failed: ${(r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}`}` };
     },
   };
 

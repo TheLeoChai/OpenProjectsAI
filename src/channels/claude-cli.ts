@@ -114,7 +114,7 @@ export interface RunResult {
 export function runClaude(
   cmd: ClaudeCommand,
   args: string[],
-  opts: { env?: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number } = {},
+  opts: { env?: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number; input?: string } = {},
 ): Promise<RunResult> {
   return new Promise((resolve) => {
     let stdout = "";
@@ -130,12 +130,17 @@ export function runClaude(
     const started = spawnDirect(cmd.command, [...cmd.args, ...args], {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      // stdin is closed unless `input` is given: a prompt that may pass the command-line limit goes there instead.
+      stdio: [opts.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       windowsHide: true,
       ...treeSpawnOptions,
     });
     if ("refused" in started) return resolve({ stdout: "", stderr: "", timedOut: false, code: null, spawnError: started.refused, refused: started.final });
     const { child } = started;
+    if (opts.input !== undefined) {
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(opts.input);
+    }
     const timer = setTimeout(() => {
       timedOut = true;
       void killTree(child, 300).finally(() => finish({ code: null }));

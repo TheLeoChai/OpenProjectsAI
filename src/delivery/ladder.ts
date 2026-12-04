@@ -1620,7 +1620,8 @@ export class DeliveryEngine {
         const c = await this.invoke(ctx, "cloud_push", m, "queue");
         if (c.kind === "ok") return ok(c, "queue");
         if (c.kind === "failed" && c.ambiguous) return unknown("cloud_push", c.detail);
-        if (c.kind === "failed") return this.result("cloud_push", { ...base, detail: `cloud push failed (${c.detail})`, retry: true });
+        // A final answer (the push could not even start) fails the message once with one notice instead of retrying forever.
+        if (c.kind === "failed") return this.result("cloud_push", { ...base, detail: `cloud push failed (${c.detail})`, retry: c.permanent !== true, permanent: c.permanent === true });
         return this.result("cloud_push", { ...base, detail: `cloud delivery unsupported (${c.reason})`, unreachable: true });
       }
 

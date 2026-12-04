@@ -1313,3 +1313,52 @@ test("PR #44 review: a claude .cmd that is missing or half installed is not a fi
     }
   }
 });
+
+// Audit round 10 F1: cloud push passed the message as a command-line argument, so one over Windows' 32,767-character
+// limit could never start (spawn ENAMETOOLONG), and the spawn error was dropped: the detail read "claude -p --cloud failed: ".
+const BIG = "[agent-hub] message from peer msg_id=big1\r\n" + Array.from({ length: 1100 }, (_, i) => `${i} naïve café ✓ 日本語 🚀 "q" \ %PATH%`).join("\n") + "\nEND";
+
+test("cloud_push sends a message over the command-line limit on stdin, intact, with nothing of it on the command line", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audit10-cloud-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const cli = fakeCli(dir);
+  const channel = createClaudeChannels({ command: cli.command, profiles: () => [{ account: "main", configDir: null }], home: dir });
+  assert.ok(BIG.length > 32_767, `${BIG.length}`);
+  const out = await channel.ops.cloud_push.run({ session: { session_id: "lane", provider_session_id: "session_01X", account: "main" }, envelope: BIG, message: { msg_id: "big1" }, mode: "queue" });
+  assert.equal(out.ok, true, out.detail);
+  const [call] = cli.callsOf("-p");
+  assert.deepEqual(call.args, ["-p", "--cloud", "session_01X", "--output-format", "json"]);
+  assert.equal(fs.readFileSync(path.join(dir, "fake-claude.json.stdin"), "utf8"), BIG, "the whole message, unicode and line breaks intact");
+});
+
+test("cloud_push that cannot start claude fails the message once with the reason, instead of an empty retry", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audit10-cloud-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const missing = path.join(dir, "no-such-claude.exe");
+  const channel = createClaudeChannels({ command: { command: missing, args: [] }, profiles: () => [{ account: "main", configDir: null }], home: dir });
+  const out = await channel.ops.cloud_push.run({ session: { session_id: "lane", provider_session_id: "session_01X", account: "main" }, envelope: "hi", message: { msg_id: "m" }, mode: "queue" });
+  assert.equal(out.ok, false);
+  assert.equal(out.permanent, true, "final: the sender gets one FAILED notice, not endless retries");
+  assert.match(out.detail, /^claude could not be started \(.*ENOENT.*\); nothing was sent to the cloud session$/s);
+});
+
+// Audit round 10 F1, end to end: the ladder's cloud rung dropped the channel's `permanent`, so a cloud push that could not
+// start claude was retried and stayed queued for good. Now the message is failed once and the sender gets one notice.
+test("a cloud push that cannot start claude fails the message once, with one FAILED notice to the sender", async (t) => {
+  const { client, dir } = await start(t, { channelOptions: { command: { command: path.join(os.tmpdir(), "no-such-claude-audit10.exe"), args: [] } } });
+  await reg(client, "sender");
+  await reg(client, "lane", { status: "cloud", provider_session_id: "session_01X", channel_type: "mcp_poll", channel_endpoint: { cloud: true, provider: "claude", cloud_session_id: "session_01X" } });
+  const sent = await send(client, "sender", "lane", "hello cloud", { kind: "question" });
+  const id = sent.message.msg_id;
+  let row;
+  for (const end = Date.now() + 15_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+    row = (await client.getInbox("lane", false)).messages.find((m) => m.msg_id === id);
+    const st = row?.delivery_status;
+    if (st && st !== "queued" && st !== "pending") break;
+  }
+  await new Promise((r) => setTimeout(r, 500)); // a retry would have run by now (retry.baseMs is 20 ms)
+  const notes = (await client.getInbox("sender", false)).messages.filter((m) => String(m.body).includes(id));
+  assert.equal(notes.length, 1, JSON.stringify(notes.map((m) => m.body)));
+  assert.match(notes[0].body, /FAILED: cloud push failed \(.*claude could not be started .*nothing was sent to the cloud session/s);
+  void dir;
+});

@@ -22,8 +22,8 @@ import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wa
  *   once the conversation has stopped. A hub-spawned `agy acp` session is woken by ACP
  *   `session/prompt`, which is the ACP channel's job, not this module's.
  * - deliver (running): no steer, no queue. Same declared fallback: the inbox and the Stop hook.
- * - resume (stopped): `agy --conversation <id> -p "<envelope>"`, stdin closed, `--output-format
- *   stream-json`. Needs a signed-in agy; without one this module refuses before spawning anything.
+ * - resume (stopped): `agy --conversation <id> --input-format stream-json --output-format stream-json`,
+ *   the envelope as one stream-json line on stdin (never on the command line). Needs a signed-in agy; without one this module refuses before spawning anything.
  *   The resumed process has no agent-hub tools, so the turn's final answer (the `result` event's
  *   `response`) is relayed to the sender, and the envelope says to answer in the final reply.
  *   Run live on a signed-in agy 1.5.23.
@@ -117,9 +117,18 @@ export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ sig
 }
 
 /**
- * `agy [--conversation <id>] -p <prompt>`, left running after its first output. The prompt is an
- * argument (agy's `-p` takes it as its value), so it is passed without a shell. Refuses, spawning
- * nothing, when agy is not signed in.
+ * The one stdin line of `agy --input-format stream-json` that carries a user turn. agy 1.5.23 documents no schema; this is
+ * the shape it accepts (`{"event":"user","message":{"content":"..."}}`), found from its own errors: without `event` it says
+ * "stream input message is missing the \"event\" field", with `event: "user"` and no message "is missing the \"message\"
+ * field", with an empty message "has no content". Run live on 3 Dec 2026: a 37,118-character resume answered as asked.
+ */
+export function agyStdinPrompt(prompt: string): string {
+  return JSON.stringify({ event: "user", message: { content: prompt } }) + "\n";
+}
+
+/**
+ * `agy [--conversation <id>] --input-format stream-json --output-format stream-json`, the prompt on stdin, left running
+ * after its first output. Refuses, spawning nothing, when agy is not signed in.
  */
 /** Run `fn` if `signal` aborts (the engine's cancellation, when the interface carries one); returns the function that stops listening. */
 function onAbortSignal(signal: AbortSignal, fn: () => void): () => void {
@@ -142,18 +151,24 @@ async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, p
   }
   const launch = opts.launch ?? resolveAgyLaunch();
   const waitMs = opts.resumeStartTimeoutMs ?? 60_000;
-  const args = [...launch.args, ...(conversation ? ["--conversation", conversation] : []), "--output-format", "stream-json", "-p", prompt];
+  // The prompt goes on stdin, never the command line: Windows caps a command line at 32,767 characters, so a long message
+  // as `-p <prompt>` could never start (audit round 10 F2). `agy --help` (1.5.23): "--input-format  Input format for print
+  // mode (text, stream-json). stream-json reads one NDJSON message per line from stdin and runs a turn for each; it requires
+  // --output-format stream-json". One line, then stdin is closed, so agy runs exactly one turn and exits.
+  const args = [...launch.args, ...(conversation ? ["--conversation", conversation] : []), "--input-format", "stream-json", "--output-format", "stream-json"];
   const what = conversation ? `agy --conversation ${conversation}` : "agy";
   return new Promise((resolve) => {
     const started = spawnDirect(launch.command, args, {
       env: agyEnv(opts),
       cwd: session.cwd && fs.existsSync(session.cwd) ? session.cwd : undefined,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       ...treeSpawnOptions,
     });
     if ("refused" in started) return resolve({ ok: false, ...(started.final ? { permanent: true } : {}), detail: `${what} could not be started (${started.refused}); nothing was started` });
     const { child } = started;
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(agyStdinPrompt(prompt));
     let settled = false;
     let stderr = "";
     // A resumed conversation runs in a process with no agent-hub tools, so its final answer is handed back
@@ -266,7 +281,7 @@ export function createAntigravityChannels(opts: AntigravityChannelOptions = {}):
   return {
     key: "antigravity",
     ops: {
-      start: { supported: true, mechanism: "agy -p", verified: "unverified", run: (req) => agyStart(opts, req.session, req.envelope, signalOf(req)) },
+      start: { supported: true, mechanism: "agy --input-format stream-json (prompt on stdin)", verified: "unverified", run: (req) => agyStart(opts, req.session, req.envelope, signalOf(req)) },
       wake: inboxOnly("start a turn"),
       steer: inboxOnly("splice into a running turn (the ACP server advertises no steering)"),
       deliver: {
@@ -274,7 +289,7 @@ export function createAntigravityChannels(opts: AntigravityChannelOptions = {}):
         fallback: "none",
         reason: "agy has no queue; the message waits in the inbox for the Stop hook (decision continue)",
       },
-      resume: { supported: true, mechanism: "agy --conversation <id> -p", relaysReply: true, verified: "confirmed", run: (req) => agyResume(opts, req.session, req.envelope, signalOf(req)) },
+      resume: { supported: true, mechanism: "agy --conversation <id> --input-format stream-json (prompt on stdin)", relaysReply: true, verified: "confirmed", run: (req) => agyResume(opts, req.session, req.envelope, signalOf(req)) },
       cloud_push: {
         supported: false,
         fallback: "none",
