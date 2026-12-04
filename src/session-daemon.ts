@@ -97,6 +97,8 @@ export interface SessionDaemonOptions {
   /** See EngineOptions.uncertainRecheckMs. */
   uncertainRecheckMs?: number;
   uncertainRecheckForMs?: number;
+  /** See EngineOptions.heldRecheckMs. */
+  heldRecheckMs?: number;
   /** How often hub pids are checked for a hub killed without a word (see EngineOptions). */
   hubSweepMs?: number;
   /** How long one channel op may run before the engine abandons it (see EngineOptions). */
@@ -212,6 +214,7 @@ export class SessionDaemon {
         unresumableMs: opts.unresumableMs,
         uncertainRecheckMs: opts.uncertainRecheckMs,
         uncertainRecheckForMs: opts.uncertainRecheckForMs,
+        heldRecheckMs: opts.heldRecheckMs,
         hubSweepMs: opts.hubSweepMs,
         opTimeoutMs: opts.opTimeoutMs,
         resumeTimeoutMs: opts.resumeTimeoutMs,

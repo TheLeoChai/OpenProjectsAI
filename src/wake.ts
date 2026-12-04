@@ -128,11 +128,18 @@ export interface ChannelOutcome {
    */
   ambiguous?: boolean;
   /**
-   * The provider refused for a reason no retry fixes (a workspace it does not trust, a signed-out account, a session
+   * The provider refused for a reason no retry fixes (a signed-out account, a session
    * it no longer has). `detail` says why and what to do. The ladder fails the message at once and tells its sender, so
    * the sender's later messages are not held behind it.
    */
   permanent?: boolean;
+  /**
+   * The vendor's own resume refused for a reason the hub's ACP resume does not have (Claude's folder trust: the hub
+   * dispatched the agent in that folder over ACP). While the hub that started the agent still runs, `agent_resume` there
+   * brings it back, so the ladder holds the message for that instead of failing it; otherwise it is an ordinary
+   * refused resume, retried inside the `unresumableMs` bound.
+   */
+  hubCanResume?: boolean;
   /**
    * The program that carries the message could not be started, so nothing was sent, and the cause may pass (a binary
    * missing part way through an upgrade, an npm shim whose script is not there yet). Without `permanent` it is retried

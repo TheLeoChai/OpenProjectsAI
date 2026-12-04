@@ -26,6 +26,14 @@ const hooksDir = path.join(repoRoot, "hooks", "claude");
 const TOKEN = "claude-channel-test-token-123456";
 
 const rand = () => Math.random().toString(36).slice(2, 10);
+async function until(pred, ms = 5000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await pred()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.fail("condition not met in time");
+}
 
 /**
  * A stand-in inbox: records every connection's lines as Claude Code's socket would receive them, and, like a session that
@@ -334,20 +342,111 @@ test("resume that finds the session already running: the copy claude started is 
   assert.deepEqual(fake.callsOf("stop")[0].args, ["stop", "3077957d"]);
 });
 
-test("resume in an untrusted workspace is refused with claude's own words, not retried as a hang", async (t) => {
-  const { client, fake } = await start(t);
+test("resume in an untrusted workspace is refused with claude's own words; with no hub to bring it back it is retried inside the bound, then failed with one notice", async (t) => {
+  const { client, fake, daemon } = await start(t, { options: { unresumableMs: 400 } });
   await reg(client, "sender");
   await reg(client, "sleeper", { provider_session_id: "sess-untrust-001", status: "stopped", cwd: os.tmpdir() });
   fake.set({ listing: [], resume: "untrusted" });
-  const r = await send(client, "sender", "sleeper", "hello");
+  const r = await send(client, "sender", "sleeper", "hello", { notify: ["failed"] });
   assert.equal(r.delivered, false);
   assert.match(r.detail, /Workspace not trusted/);
-  // Re-audit 2b F1: the refusal is final, so the message fails now, with what to do, and the sender's next one is not held.
-  assert.equal(r.message.delivery_status, "failed");
   assert.match(r.detail, /claude does not trust .*; open it once in claude .*or dispatch the agent with a cwd claude already trusts/);
-  const r2 = await send(client, "sender", "sleeper", "hello again");
-  assert.doesNotMatch(r2.detail, /waiting behind/);
-  assert.equal(fake.callsOf("--bg").length, 2, "each message tried once, neither retried");
+  // Audit 12 F2: an untrusted folder is not a refused binary, so it is not final (the #44/#46/#48 rule).
+  assert.equal(r.message.delivery_status, "queued", "not failed at once");
+  await until(() => daemon.db.getMessage(r.message.msg_id).delivery_status === "failed", 5000);
+  const finals = daemon.db.db.prepare("SELECT * FROM messages WHERE msg_id = ?").all(`notice:${r.message.msg_id}:undeliverable`);
+  assert.equal(finals.length, 1, "one final notice");
+  assert.match(finals[0].body, /does not trust/);
+});
+
+test("audit 12 F2: a stopped hub-dispatched agent in a folder claude does not trust has its message held while its hub runs, and agent_resume delivers it once", async (t) => {
+  const { client, fake, daemon } = await start(t, { options: { unresumableMs: 300, heldRecheckMs: 50 } });
+  // The hub that dispatched the agent: a live process of its own (agent_stop leaves the hub running).
+  const hub = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e9)"], { stdio: "ignore", windowsHide: true });
+  t.after(() => hub.kill());
+  await new Promise((r) => hub.once("spawn", r));
+  const hits = [];
+  const http = await import("node:http");
+  const inbox = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (d) => (b += d));
+    req.on("end", () => {
+      hits.push(JSON.parse(b).msg_id);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true,"action":"wake"}');
+    });
+  });
+  await new Promise((r) => inbox.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => (inbox.closeAllConnections(), inbox.close(r))));
+  const url = `http://127.0.0.1:${inbox.address().port}/deliver`;
+  const hubHeld = (status) => ({ cli_type: "acp-claude", provider: "claude", provider_session_id: "sess-untrust-hub1", status, cwd: os.tmpdir(), channel_type: "webhook", channel_endpoint: { url, token: "t" }, hub_pid: hub.pid, host: os.hostname() });
+  await reg(client, "sender");
+  await reg(client, "w1", hubHeld("stopped"));
+  fake.set({ listing: [], resume: "untrusted" });
+
+  const r = await send(client, "sender", "w1", "HELD", { kind: "question", notify: ["failed", "delivered"] });
+  assert.equal(r.delivered, false);
+  assert.equal(r.message.delivery_status, "queued", "held, not failed");
+  assert.match(r.detail, /held for agent_resume/);
+  // Well past the unresumable bound and several rechecks: still held, the vendor was asked once, the sender told once.
+  await new Promise((res) => setTimeout(res, 900));
+  const m = daemon.db.getMessage(r.message.msg_id);
+  assert.equal(m.delivery_status, "queued");
+  assert.equal(fake.callsOf("--bg").length, 1, "claude --bg --resume was tried once, not on every recheck");
+  const toSender = daemon.db.db.prepare("SELECT * FROM messages WHERE to_session_id = 'sender'").all();
+  const held = toSender.filter((n) => n.msg_id === `notice:${r.message.msg_id}:failed`);
+  assert.equal(held.length, 1, "one held notice");
+  assert.match(held[0].body, /is held, not delivered yet: .*agent_resume/);
+  assert.equal(toSender.filter((n) => n.msg_id === `notice:${r.message.msg_id}:undeliverable`).length, 0, "not failed");
+  assert.deepEqual(hits, [], "nothing reached the hub yet");
+
+  // agent_resume: the hub registers the agent again (idle, its inbox). That delivers the held message through the hub, once.
+  await reg(client, "w1", hubHeld("idle"));
+  await until(() => daemon.db.getMessage(r.message.msg_id).delivery_status === "delivered", 5000);
+  await new Promise((res) => setTimeout(res, 300));
+  assert.deepEqual(hits, [r.message.msg_id], "delivered exactly once, through the hub");
+  assert.equal(fake.callsOf("--bg").length, 1, "no second claude --bg");
+  const delivered = daemon.db.db.prepare("SELECT * FROM messages WHERE msg_id = ?").all(`notice:${r.message.msg_id}:delivered`);
+  assert.equal(delivered.length, 1);
+});
+
+test("audit 12 F2: a held message whose hub exits is tried again as any message to a stopped session, then failed with one more notice", async (t) => {
+  const { client, fake, daemon } = await start(t, { options: { unresumableMs: 300, heldRecheckMs: 50, hubSweepMs: 0 } });
+  const hub = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e9)"], { stdio: "ignore", windowsHide: true });
+  t.after(() => hub.kill());
+  await new Promise((r) => hub.once("spawn", r));
+  await reg(client, "sender");
+  await reg(client, "w2", { cli_type: "acp-claude", provider: "claude", provider_session_id: "sess-untrust-hub2", status: "stopped", cwd: os.tmpdir(), channel_type: "webhook", channel_endpoint: { url: "http://127.0.0.1:1/deliver", token: "t" }, hub_pid: hub.pid, host: os.hostname() });
+  fake.set({ listing: [], resume: "untrusted" });
+  const r = await send(client, "sender", "w2", "HELD2", { kind: "question", notify: ["failed"] });
+  assert.equal(r.message.delivery_status, "queued");
+  hub.kill();
+  await new Promise((res) => hub.once("exit", res));
+  await until(() => daemon.db.getMessage(r.message.msg_id).delivery_status === "failed", 8000);
+  assert.ok(fake.callsOf("--bg").length >= 2, "the vendor was asked again once the hub was gone");
+  const toSender = daemon.db.db.prepare("SELECT * FROM messages WHERE to_session_id = 'sender'").all();
+  assert.equal(toSender.filter((n) => n.msg_id === `notice:${r.message.msg_id}:undeliverable`).length, 1, "one final notice");
+});
+
+test("audit 12 F2 (round 3 F1 still holds): a notice to a stopped hub-dispatched agent never resumes it, the held notice included", async (t) => {
+  const { client, fake, daemon } = await start(t, { options: { unresumableMs: 300, heldRecheckMs: 50 } });
+  const hub = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e9)"], { stdio: "ignore", windowsHide: true });
+  t.after(() => hub.kill());
+  await new Promise((r) => hub.once("spawn", r));
+  const stoppedHubAgent = (psid) => ({ cli_type: "acp-claude", provider: "claude", provider_session_id: psid, status: "stopped", cwd: os.tmpdir(), channel_type: "webhook", channel_endpoint: { url: "http://127.0.0.1:1/deliver", token: "t" }, hub_pid: hub.pid, host: os.hostname() });
+  // The sender is itself a stopped hub agent: the held notice about its message goes to it and must not resume it.
+  await reg(client, "a1", stoppedHubAgent("sess-untrust-a1"));
+  await reg(client, "w3", stoppedHubAgent("sess-untrust-w3"));
+  fake.set({ listing: [], resume: "untrusted" });
+  const r = await send(client, "a1", "w3", "HELD3", { kind: "question", notify: ["failed"] });
+  assert.equal(r.message.delivery_status, "queued");
+  await new Promise((res) => setTimeout(res, 500));
+  const notice = daemon.db.getMessage(`notice:${r.message.msg_id}:failed`);
+  assert.ok(notice, "the held notice was written");
+  assert.equal(notice.delivery_status, "queued", "and waits; it is not delivered by a resume");
+  const resumed = fake.callsOf("--bg").map((c) => c.args.join(" "));
+  assert.equal(resumed.length, 1, `only the real message asked claude to resume (${resumed.join(" | ")})`);
+  assert.ok(resumed.every((a) => a.includes("sess-untrust-w3")), "never the sender");
 });
 
 test("re-audit 2b F2: a resumed background session that never registers a socket gets the next message by another resume, confirmed in its transcript, once each, and the one after is not blocked", async (t) => {
