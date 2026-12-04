@@ -361,6 +361,51 @@ test("agy: a 403 the rebuilt User-Agent does not fix is one warning and a note; 
   assert.match((await s.lane()).channel_endpoint.reply_path_note, /HTTP 403/);
 });
 
+test("agy: when one lane's 403 retry rebuilds the User-Agent, every lane noted for the 403 gets its note cleared and is warned again later", async (t) => {
+  let version = "1.5.23";
+  const s = await setup(t, { endpoint: { remote_conversation_id: REMOTE, last_turn_ended_at: Date.parse(new Date(T0 + 4000).toISOString()) }, version: async () => version });
+  const LANE2 = "cloud-ffffffff";
+  await s.c.registerSession({
+    session_id: LANE2,
+    parent_session_id: "parent",
+    cli_type: "antigravity",
+    provider: "antigravity",
+    account: "main",
+    agent_id: "ffffffff",
+    name: "antigravity-cloud-ffffffff",
+    status: "cloud",
+    provider_session_id: "9cfd33ff-0000-4000-8000-000000000002",
+    channel_type: "mcp_poll",
+    channel_endpoint: { cloud: true, provider: "antigravity", cloud_session_id: "9cfd33ff-0000-4000-8000-000000000002", remote_conversation_id: OTHER, last_turn_ended_at: Date.parse(new Date(T0 + 2000).toISOString()) },
+  });
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.equal(s.warnings.length, 2, JSON.stringify(s.warnings));
+  assert.match((await s.lane()).channel_endpoint.reply_path_note, /HTTP 403/);
+  assert.match((await s.c.getSession(LANE2)).channel_endpoint.reply_path_note, /HTTP 403/);
+  version = "1.6.0";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal(s.notices().length, 0);
+  assert.equal((await s.lane()).channel_endpoint.reply_path_note, undefined);
+  assert.equal((await s.c.getSession(LANE2)).channel_endpoint.reply_path_note, undefined, "the lane read with the already rebuilt User-Agent is cleared too");
+  s.api.state.uaGate = "antigravity/cli/9.9";
+  s.advance(120_000);
+  await s.poller.tick();
+  assert.equal(s.warnings.length, 4, "both lanes are warned again");
+});
+
+test("agy: an agy upgrade and an expired token together (403, then 401 with the new User-Agent) refresh and rebuild once each and deliver once", async (t) => {
+  let versions = 0;
+  const s = await setup(t, { token: "old-token", version: async () => (++versions === 1 ? "1.5.23" : "1.6.0") });
+  s.api.state.uaGate = "antigravity/cli/1.6";
+  await s.poller.tick();
+  assert.equal(s.tok.refreshes, 1);
+  assert.equal(versions, 2);
+  assert.equal(s.notices().length, 1);
+  assert.deepEqual(s.warnings, []);
+});
+
 test("agy: malformed JSON or an unknown shape is one warning and a reply_path_note; the lane is not delivered", async (t) => {
   const s = await setup(t, { endpoint: { remote_conversation_id: REMOTE } });
   s.api.state.raw = "<html>not json";

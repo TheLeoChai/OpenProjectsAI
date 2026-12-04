@@ -51,7 +51,7 @@ export function agyUserAgent(version: string, authMethod = "consumer", platform:
 
 /** The User-Agent for agy's API, shared by the reply poller and the sender (agyUserAgentProvider). */
 export interface AgyUserAgentProvider {
-  /** The User-Agent from the installed agy version, read once and kept. Null when the version could not be read. */
+  /** The User-Agent from the installed agy version, read once and kept. Null when the version could not be read (read again next call). */
   get(authMethod: string | null): Promise<string | null>;
   /**
    * After a 403 to `refused` (the User-Agent that was sent): read `agy --version` again (agy may have been upgraded
@@ -80,6 +80,41 @@ export function agyUserAgentProvider(version: () => Promise<string | null>): Agy
       return fresh !== refused ? fresh : null;
     },
   };
+}
+
+/**
+ * One call to agy's API with the recovery the poller and the sender share. A 401 refreshes the token (`agy usage`,
+ * then a re-read) and a 403 builds the User-Agent again (agy may have been upgraded); each at most once, in either
+ * order (an upgrade and an expired token can meet), retrying the call after each. Returns the last answer, or `why`
+ * when the token could not be read again after the refresh.
+ */
+export async function agyCallWithRecovery<R>(c: {
+  token: AgyToken;
+  ua: string;
+  send: (accessToken: string, userAgent: string) => Promise<R>;
+  status: (r: R) => number | null;
+  refreshToken: () => Promise<AgyTokenResult>;
+  userAgents: AgyUserAgentProvider;
+}): Promise<R | { why: string }> {
+  let { token, ua } = c;
+  let refreshed = false;
+  let rebuilt = false;
+  let r = await c.send(token.accessToken, ua);
+  for (;;) {
+    const s = c.status(r);
+    if (s === 401 && !refreshed) {
+      refreshed = true;
+      const t = await c.refreshToken();
+      if (!t.ok) return { why: `agy's token was refused (401) and could not be read again after agy usage: ${t.why}` };
+      token = t.token;
+    } else if (s === 403 && !rebuilt) {
+      rebuilt = true;
+      const fresh = await c.userAgents.rebuild(ua, token.authMethod);
+      if (!fresh) return r;
+      ua = fresh;
+    } else return r;
+    r = await c.send(token.accessToken, ua);
+  }
 }
 
 /** The headers agy sends. The token is never logged. */
