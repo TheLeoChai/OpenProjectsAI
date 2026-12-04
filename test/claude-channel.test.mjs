@@ -1370,8 +1370,8 @@ test("cloud_push: a refused .cmd claude is final; a half-installed npm shim is n
   assert.match(retried.detail, /does not exist/);
 });
 
-async function cloudPushNotices(t, command, unresumableMs) {
-  const { client } = await start(t, { channelOptions: { command: { command, args: [] } }, options: { unresumableMs } });
+async function cloudPushNotices(t, command, unresumableMs, args = []) {
+  const { client } = await start(t, { channelOptions: { command: { command, args } }, options: { unresumableMs } });
   await reg(client, "sender");
   await reg(client, "lane", { status: "cloud", provider_session_id: "session_01X", channel_type: "mcp_poll", channel_endpoint: { cloud: true, provider: "claude", cloud_session_id: "session_01X" } });
   const sent = await send(client, "sender", "lane", "hello cloud", { kind: "question" });
@@ -1408,4 +1408,82 @@ test("a cloud push whose claude is a refused .cmd is failed at once, with one FA
   assert.ok(row.attempts <= 1, `not retried (attempts ${row.attempts})`);
   assert.equal(notes.length, 1, JSON.stringify(notes.map((m) => m.body)));
   assert.match(notes[0].body, /FAILED: cloud push failed \(.*\.cmd or \.bat file.*will not be retried/s);
+});
+
+// Audit round 11 F1: a cloud push that starts and then fails (claude exit 1 after reading the message) was retried without
+// bound: `retry: true`, never bounded, parked with no retry time once its attempts ran out, and then tried again by every
+// drain. The poller PATCHes the lane's endpoint and reports a turn end each time it sees one, and each forced a drain, so a
+// push that landed before failing drove itself for ever. Now it is retried inside the same bound as a push that could not
+// start, then failed with one FAILED notice, and nothing about the lane re-drives it before its time.
+test("a cloud push that starts and then fails is bounded: no loop from the poller's turn ends, one FAILED notice, then silence", async (t) => {
+  const { mock } = await import("node:test");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audit11-loop-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const cli = fakeCli(dir, { push: "fail" });
+  // The default 60 s bound; maxAttempts 4 is what used to park the message after 4 tries.
+  const { client, daemon } = await start(t, { cli });
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  const endpoint = { cloud: true, provider: "claude", cloud_session_id: "session_01X" };
+  await reg(client, "sender");
+  await reg(client, "lane", { status: "cloud", provider_session_id: "session_01X", channel_type: "mcp_poll", channel_endpoint: endpoint });
+  const id = (await send(client, "sender", "lane", "hello cloud", { kind: "question" })).message.msg_id;
+  const pushes = () => cli.callsOf("-p").length;
+  const row = () => daemon.db.getMessage(id);
+  const settle = () => new Promise((r) => setTimeout(r, 250));
+  await settle();
+  assert.ok(pushes() >= 1, "the push started");
+
+  // The poller every 10 s of fake time for 5 minutes: each tick reports a turn end on the lane (as a push that landed would
+  // cause) and PATCHes its endpoint with last_turn_ended_at, exactly what CloudPoller does.
+  const perTick = [];
+  let failedAtTick = -1;
+  for (let tick = 0; tick < 30; tick++) {
+    mock.timers.tick(10_000);
+    await client.notify({ event: "turn_end", session_id: "lane", event_id: `cloud-poll:lane:${Date.now()}` });
+    await client.updateSession("lane", { channel_endpoint: { ...endpoint, last_turn_ended_at: Date.now() } });
+    await settle();
+    perTick.push(pushes());
+    if (failedAtTick < 0 && row().delivery_status === "failed") failedAtTick = tick;
+  }
+  assert.equal(row().delivery_status, "failed", JSON.stringify(row()));
+  assert.ok(failedAtTick >= 0 && failedAtTick <= 7, `failed once the 60 s bound passed (tick ${failedAtTick}, pushes per tick ${perTick})`);
+  assert.ok(pushes() <= 12, `attempts bounded (${pushes()} pushes over 5 min, per tick ${perTick})`);
+  // Nothing after the failure: the last 20 ticks of turn ends and PATCHes started no push.
+  assert.equal(perTick.at(-1), perTick[failedAtTick], `no push after the failure (per tick ${perTick})`);
+  const notes = (await client.getInbox("sender", false)).messages.filter((m) => String(m.body).includes(id));
+  assert.equal(notes.length, 1, `one notice, the interim one withdrawn: ${JSON.stringify(notes.map((m) => m.body))}`);
+  assert.match(notes[0].body, /FAILED: cloud push failed \(.*simulated failure after start.*will not be retried.*Send it again once that is fixed\./s);
+});
+
+test("a cloud push that starts and then fails is retried inside the bound with backoff, then failed with one FAILED notice", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audit11-bound-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const cli = fakeCli(dir, { push: "fail" });
+  const { row, notes } = await cloudPushNotices(t, cli.command.command, 600, cli.command.args);
+  assert.equal(row.delivery_status, "failed", JSON.stringify(row));
+  assert.ok(row.attempts >= 2, `retried before failing (attempts ${row.attempts})`);
+  assert.equal(cli.callsOf("-p").length, row.attempts + 1, "one push per counted attempt, plus the last one that settled it");
+  assert.equal(notes.length, 1, JSON.stringify(notes.map((m) => m.body)));
+  assert.match(notes[0].body, /FAILED: cloud push failed \(.*simulated failure after start.*Send it again once that is fixed\./s);
+});
+
+test("a poller turn end and endpoint PATCH do not push a cloud message that is waiting for its backoff", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audit11-due-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const cli = fakeCli(dir, { push: "fail" });
+  const { client, daemon } = await start(t, { cli, options: { retry: { baseMs: 10_000, maxMs: 10_000, maxAttempts: 4 } } });
+  const endpoint = { cloud: true, provider: "claude", cloud_session_id: "session_01X" };
+  await reg(client, "sender");
+  await reg(client, "lane", { status: "cloud", provider_session_id: "session_01X", channel_type: "mcp_poll", channel_endpoint: endpoint });
+  const id = (await send(client, "sender", "lane", "hello cloud", { kind: "question" })).message.msg_id;
+  for (const end = Date.now() + 5000; daemon.db.getMessage(id).attempts < 1 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cli.callsOf("-p").length, 1);
+  assert.ok(Date.parse(daemon.db.getMessage(id).next_attempt_at) > Date.now() + 5000, "waiting for its backoff");
+  for (let i = 0; i < 3; i++) {
+    await client.notify({ event: "turn_end", session_id: "lane", event_id: `cloud-poll:lane:${i}` });
+    await client.updateSession("lane", { channel_endpoint: { ...endpoint, last_turn_ended_at: Date.now() + i } });
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(cli.callsOf("-p").length, 1, "not pushed before its time");
 });

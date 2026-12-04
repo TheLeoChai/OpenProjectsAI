@@ -274,6 +274,15 @@ function pidAlive(pid: number): boolean {
 export class DeliveryEngine {
   private readonly retry: RetryPolicy;
   private readonly boundStart = new Map<string, number>();
+  /**
+   * Messages whose retries ran out on a step that ran and failed (parked), with the recipient's state when they were:
+   * tried again only on a forced drain or once that state has changed (isDue). Null: no probed state (a ladder error),
+   * so only a forced drain moves it. Kept in memory: a daemon start tries everything once anyway (recover), and a
+   * failure parks the message again.
+   */
+  private readonly parked = new Map<string, LiveState | null>();
+  /** Cloud lanes this engine has already seen as `cloud`: a session that has just become one is forced once (onLivenessChange). */
+  private readonly cloudSeen = new Set<string>();
   private readonly settleMs: number;
   private readonly holder = randomUUID();
   private readonly tails = new Map<string, Promise<void>>();
@@ -446,12 +455,24 @@ export class DeliveryEngine {
     return this.withLock(sessionId, () => this.drainLocked(sessionId, opts.force === true));
   }
 
-  /** A recipient's liveness may have changed (registered, status or channel patched, turn ended). */
+  /**
+   * A recipient's liveness may have changed (registered, status or channel patched, turn ended): everything queued for it
+   * is tried now, backoff or not. `changed` false is only something new to deliver (a notice, a lane released): a plain
+   * drain, so a message waiting for its backoff or parked for an event is not tried again because of it.
+   *
+   * A cloud lane is never forced. A push goes into the cloud session whatever its turn is doing, so nothing reported
+   * about the lane (a turn end, the poller's PATCH of its endpoint) makes a failed push work; and a push that landed
+   * before failing starts a cloud turn whose end would drive it again, without bound. Its messages keep their own backoff.
+   */
   onLivenessChange(sessionId: string, changed = true): void {
     if (this.stopped) return;
-    // A notice only gives a recipient something new to read; nothing about any session changed.
     if (changed) this.invalidateStatus();
-    void this.drain(sessionId, { force: true }).catch((e) => this.log(`drain ${sessionId}: ${String(e)}`));
+    const cloud = this.opts.db.getSession(sessionId)?.status === "cloud";
+    // A session that has just become a cloud lane is forced once: its messages may be in a local backoff of minutes.
+    const force = changed && !(cloud && this.cloudSeen.has(sessionId));
+    if (cloud) this.cloudSeen.add(sessionId);
+    else this.cloudSeen.delete(sessionId);
+    void this.drain(sessionId, { force }).catch((e) => this.log(`drain ${sessionId}: ${String(e)}`));
   }
 
   /**
@@ -510,6 +531,8 @@ export class DeliveryEngine {
     const before = db.getMessage(msgId);
     if (!before) return null;
     this.clearConfirm(msgId);
+    this.parked.delete(msgId);
+    this.boundStart.delete(msgId);
     if (before.delivery_status === "queued" || before.delivery_status === "pending_confirmation") {
       if (db.markDelivered(msgId, "hook_inbox", "acked by the session's Stop hook", before.mode_used ?? "queue")) {
         this.noteDelivered(db.getMessage(msgId)!);
@@ -808,10 +831,12 @@ export class DeliveryEngine {
         }
         if (this.stopped) return;
         if (this.inflight.has(m.msg_id)) continue;
-        const due = force || !m.next_attempt_at || Date.parse(m.next_attempt_at) <= Date.now();
+        const due = await this.isDue(m, force);
+        if (this.stopped) return;
         if (!due) {
           if (m.mode === "steer") continue;
-          this.schedule(sessionId, Date.parse(m.next_attempt_at!) - Date.now());
+          // Parked (its retries ran out): only an event moves it (isDue). Its sender's later messages still wait behind it.
+          if (m.next_attempt_at) this.schedule(sessionId, Date.parse(m.next_attempt_at) - Date.now());
           this.noteBehind(lanes.get(key)!, m);
           break; // This sender's head is waiting for its backoff; this sender's later messages may not overtake it.
         }
@@ -826,6 +851,27 @@ export class DeliveryEngine {
         break;
       }
     }
+  }
+
+  /**
+   * Whether a queued message is tried on this drain. One waiting for its backoff is due when its time comes. One whose
+   * retries ran out on a step that ran and failed (parked) is due only on a forced drain, that is a change of the
+   * recipient's liveness or a daemon start: an unrelated drain (a new message, a notice, another sender's timer) would
+   * otherwise run its failing step again every time. A plain drain still moves it once the recipient's state is no longer
+   * the one it was parked in (a state can change with no event, as a resumed process that never showed up and is no
+   * longer counted as live); a cloud lane stays `cloud`, so its parked message is not pushed again. Any other message with
+   * no retry time is due on any drain: it waits for an event, and looking again runs nothing that failed.
+   */
+  private async isDue(m: SessionMessage, force: boolean): Promise<boolean> {
+    if (force) return true;
+    if (m.next_attempt_at) return Date.parse(m.next_attempt_at) <= Date.now();
+    if (!this.parked.has(m.msg_id)) return true;
+    const parkedIn = this.parked.get(m.msg_id);
+    if (parkedIn === null || parkedIn === undefined) return false;
+    const session = this.opts.db.getSession(m.to_session_id);
+    if (!session) return true;
+    const now = await probeLiveness(session, this.livenessDeps(session)).catch(() => null);
+    return now !== null && now.state !== parkedIn;
   }
 
   /** Say why the rest of a sender's messages are not moving, so `status` shows it instead of a bare "queued". */
@@ -849,6 +895,13 @@ export class DeliveryEngine {
     }
     this.last.set(m.msg_id, r);
     if (this.last.size > 500) this.last.delete(this.last.keys().next().value as string);
+    // The bound covers one unbroken run of bounded failures. Any other outcome (a plain failure, a recheck, a delivery)
+    // ends that run, so a later bounded failure starts a full bound of its own instead of inheriting an old start.
+    // A refused resume claim (another resume of the session is in flight) ran no step: it leaves the run as it is.
+    const boundedFailure = !r.delivered && !r.pending && !r.permanent && ((r.unreachable && r.rung === "resume") || r.bounded === true);
+    const claimRefused = r.rung === "resume" && r.retry && !r.bounded && !r.unreachable && !r.pending && !r.delivered;
+    if (!boundedFailure && !claimRefused) this.boundStart.delete(m.msg_id);
+    this.parked.delete(m.msg_id); // set again below if this attempt parks it
 
     if (r.delivered) {
       const marked = db.markDelivered(m.msg_id, r.channel ?? r.rung, `${r.rung}: ${r.detail}`, r.modeUsed);
@@ -887,7 +940,7 @@ export class DeliveryEngine {
     // sender's queue for good.
     // The bound runs from the first refused resume, not from when the message was written: a message that waited behind
     // a resumed run (agy, held by its live pid) for longer than the bound must still get its own tries.
-    const boundFrom = (r.unreachable && r.rung === "resume") || r.bounded ? this.boundSince(m.msg_id) : null;
+    const boundFrom = boundedFailure ? this.boundSince(m.msg_id) : null;
     const waitEndsAt = boundFrom !== null ? boundFrom + (this.opts.unresumableMs ?? 60_000) : null;
     if (waitEndsAt !== null && Date.now() >= waitEndsAt) {
       const why = `${r.detail}; it was not delivered and will not be retried`;
@@ -903,6 +956,10 @@ export class DeliveryEngine {
         ? r.retry ? Math.min(waitEndsAt, Date.now() + this.backoff(attempts)) : waitEndsAt
         : r.retry && !exhausted ? Date.now() + this.backoff(attempts) : null;
     db.recordAttempt(m.msg_id, `${r.rung}: ${r.detail}`, next ? new Date(next).toISOString() : null);
+    if (!next && r.retry && exhausted) {
+      this.parked.set(m.msg_id, r.rung === "none" ? null : r.state);
+      if (this.parked.size > 5000) this.parked.delete(this.parked.keys().next().value as string);
+    }
     if (next) this.schedule(m.to_session_id, next - Date.now());
     if (r.unreachable || r.bounded || exhausted) {
       // The time left, not the whole bound: a message tried first near its deadline must not promise a minute more.
@@ -920,7 +977,7 @@ export class DeliveryEngine {
     return false;
   }
 
-  /** When this message's resume was first refused (kept in memory: after a daemon restart the bound starts again). */
+  /** When this message's current run of bounded failures began (kept in memory: after a daemon restart the bound starts again). */
   private boundSince(msgId: string): number {
     let at = this.boundStart.get(msgId);
     if (at === undefined) {
@@ -1637,15 +1694,17 @@ export class DeliveryEngine {
         const c = await this.invoke(ctx, "cloud_push", m, "queue");
         if (c.kind === "ok") return ok(c, "queue");
         if (c.kind === "failed" && c.ambiguous) return unknown("cloud_push", c.detail);
-        // The same rule as a local resume or start: a refused binary is final (failed now, one notice); a push whose program
-        // could not be started for a cause that may pass is retried inside the same bound, then failed with one notice.
+        // The same rule as a local resume or start: a refused binary is final (failed now, one notice); any other failure,
+        // whether the program could not be started or started and then failed, is retried inside the same bound, then
+        // failed with one notice. A cloud lane has no event that would make a failing push work later, and a push that
+        // landed before failing starts a cloud turn whose end would otherwise drive it again.
         if (c.kind === "failed") {
           return this.result("cloud_push", {
             ...base,
             detail: `cloud push failed (${c.detail})`,
             retry: c.permanent !== true,
             permanent: c.permanent === true,
-            bounded: c.notStarted === true && c.permanent !== true,
+            bounded: c.permanent !== true,
           });
         }
         return this.result("cloud_push", { ...base, detail: `cloud delivery unsupported (${c.reason})`, unreachable: true });

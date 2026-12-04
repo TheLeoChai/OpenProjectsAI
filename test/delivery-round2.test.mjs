@@ -517,3 +517,93 @@ test("R1m when the provider listing says the session is busy, no identity probe 
   for (let i = 0; i < 5; i++) await send(c, "A", "B", "m" + i);
   assert.equal(probes, 0);
 });
+
+// ------------------------------------------------------------------ audit round 11 F1: nothing is due on every drain
+
+const wakesOf = (p, id) => p.calls.filter((x) => x === "wake:" + id).length;
+
+test("A11 a message whose tries ran out is not tried again by an unrelated drain (another sender's message and timers), only by a liveness change", async (t) => {
+  const { c, d, p } = await start(t, { statusTtlMs: 0 });
+  await reg(c, "A");
+  await reg(c, "B");
+  await reg(c, "S");
+  p.hooks.wake = async () => ({ ok: false, detail: "wake broke" });
+  const id = (await send(c, "A", "S", "one")).message.msg_id;
+  await until(() => d.db.getMessage(id).attempts >= 5, 5000); // maxAttempts 5: parked, no retry time
+  assert.equal(d.db.getMessage(id).next_attempt_at, null);
+  const parked = wakesOf(p, id);
+
+  // Another sender's message to the same recipient, and its own backoff timers: none of them is about A's message.
+  const other = (await send(c, "B", "S", "two")).message.msg_id;
+  await until(() => d.db.getMessage(other).attempts >= 5, 5000);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(wakesOf(p, id), parked, `the parked message was not tried again: ${p.calls.join(",")}`);
+
+  // A change of the recipient's liveness is an event: it is tried again, once.
+  await c.updateSession("S", { status: "idle" });
+  await until(() => wakesOf(p, id) === parked + 1);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(wakesOf(p, id), parked + 1);
+});
+
+test("A11b something new to read (onLivenessChange with changed=false) does not pull a message out of its backoff", async (t) => {
+  const { c, d, p } = await start(t, { statusTtlMs: 0, retry: { baseMs: 3000, maxMs: 3000, maxAttempts: 5 } });
+  await reg(c, "A");
+  await reg(c, "S");
+  p.hooks.wake = async () => ({ ok: false, detail: "wake broke" });
+  const id = (await send(c, "A", "S", "one")).message.msg_id;
+  await until(() => d.db.getMessage(id).attempts === 1);
+  assert.ok(Date.parse(d.db.getMessage(id).next_attempt_at) > Date.now() + 1000, "waiting for its backoff");
+  d.engine.onLivenessChange("S", false); // what a notice for S, or a released lane, does
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(wakesOf(p, id), 1, `not tried before its time: ${p.calls.join(",")}`);
+});
+
+test("A11c the bound restarts after a plain failure: a bounded failure after it gets a full bound, not the rest of an old one", async (t) => {
+  const { c, d, p } = await start(t, { statusTtlMs: 0, unresumableMs: 600, retry: { baseMs: 20, maxMs: 40, maxAttempts: 1000 } });
+  await reg(c, "A");
+  await reg(c, "S", { status: "stopped", adapter_pid: DEAD });
+  p.listing.set("S", { state: "notLoaded" });
+  p.hooks.resume = async () => ({ ok: false, detail: "resume broke" }); // ran and failed: bounded
+  p.hooks.wake = async () => ({ ok: false, detail: "wake broke" }); // a plain failure
+  const id = (await send(c, "A", "S", "one")).message.msg_id;
+  await new Promise((r) => setTimeout(r, 400)); // 400 of the 600 ms bound used by resume failures
+  p.listing.set("S", { state: "idle" }); // loaded again: wake, which fails plainly
+  await until(() => p.calls.filter((x) => x === "wake:" + id).length >= 2);
+  await new Promise((r) => setTimeout(r, 400)); // the old bound would now have run out
+  assert.equal(d.db.getMessage(id).delivery_status, "queued");
+  const resumesBefore = p.calls.filter((x) => x === "resume:" + id).length;
+  p.listing.set("S", { state: "notLoaded" }); // stopped again: resume refused once more, a new run of bounded failures
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(d.db.getMessage(id).delivery_status, "queued", "the new run has its own 600 ms, not the 0 ms left of the old one");
+  assert.ok(p.calls.filter((x) => x === "resume:" + id).length - resumesBefore >= 2, `retried in the new bound: ${p.calls.join(",")}`);
+  await until(() => d.db.getMessage(id).delivery_status === "failed", 3000);
+  const notes = (await c.getInbox("A", false)).messages.filter((m) => String(m.body).includes(id) && /FAILED/.test(m.body));
+  assert.equal(notes.length, 1);
+});
+
+test("A11d a parked message handed to a Stop hook that never acks comes back when the lease ends, and is tried again", async (t) => {
+  const { c, d, p } = await start(t, { statusTtlMs: 0, leaseMs: 200 });
+  await reg(c, "A");
+  await reg(c, "S");
+  p.hooks.wake = async () => ({ ok: false, detail: "wake broke" });
+  const id = (await send(c, "A", "S", "one")).message.msg_id;
+  await until(() => d.db.getMessage(id).attempts >= 5, 5000); // parked
+  const parked = wakesOf(p, id);
+  const held = await d.engine.drainForHook("S");
+  assert.deepEqual(held.messages.map((m) => m.msg_id), [id]);
+  // No ack: once the lease ends the message is queued again and the ladder looks at it, with no other event.
+  await until(() => wakesOf(p, id) > parked, 3000);
+});
+
+test("A11e a session that has just become a cloud lane is tried at once, not after its local backoff", async (t) => {
+  const { c, d, p } = await start(t, { statusTtlMs: 0, retry: { baseMs: 60_000, maxMs: 60_000, maxAttempts: 5 } });
+  await reg(c, "A");
+  await reg(c, "S");
+  p.hooks.wake = async () => ({ ok: false, detail: "wake broke" });
+  const id = (await send(c, "A", "S", "one")).message.msg_id;
+  await until(() => d.db.getMessage(id).attempts === 1);
+  await c.updateSession("S", { status: "cloud" });
+  await until(() => p.calls.includes("cloud_push:" + id));
+  assert.equal(d.db.getMessage(id).delivery_status, "delivered");
+});

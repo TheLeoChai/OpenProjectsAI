@@ -838,10 +838,11 @@ export class SessionDb {
     return rows.map(toMessage);
   }
 
+  /** Hand a message to a Stop hook until `untilIso`. If no ack comes it is due again then, even if it had been parked. */
   leaseMessage(msgId: string, untilIso: string): void {
     this.db
-      .prepare("UPDATE messages SET lease_until = ? WHERE msg_id = ? AND delivery_status = 'queued'")
-      .run(untilIso, msgId);
+      .prepare("UPDATE messages SET lease_until = ?, next_attempt_at = ? WHERE msg_id = ? AND delivery_status = 'queued'")
+      .run(untilIso, untilIso, msgId);
   }
 
   /** Every lease ends: what a hook was holding when the daemon went away is queued again. Returns the recipients affected. */

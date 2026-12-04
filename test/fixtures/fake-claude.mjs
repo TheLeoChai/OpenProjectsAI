@@ -1,6 +1,6 @@
 // A stand-in for the `claude` command, for tests that must not start a session or spend tokens.
 // argv[2] is a JSON state file the test edits between calls:
-//   { "listing": [ {pid, sessionId, id, kind, status, name, cwd} ], "resume": "ok" | "copy" | "untrusted" | "hang", "short": "abcd1234" }
+//   { "listing": [ {pid, sessionId, id, kind, status, name, cwd} ], "resume": "ok" | "copy" | "untrusted" | "hang", "short": "abcd1234", "push": "fail" }
 // Every call is appended to `<state>.calls` as one JSON line {args, cwd, configDir}.
 import fs from "node:fs";
 
@@ -50,5 +50,10 @@ if (args[0] === "--version") {
     // stdin closed or not readable: nothing arrived
   }
   fs.writeFileSync(`${stateFile}.stdin`, input);
+  // state.push "fail": the push started (stdin read) and then failed, as a network or output error after the send would.
+  if (state.push === "fail") {
+    process.stderr.write("Error: simulated failure after start\n");
+    process.exit(1);
+  }
   process.stdout.write(JSON.stringify({ ok: true }) + "\n");
 }
