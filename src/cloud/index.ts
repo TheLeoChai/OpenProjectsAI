@@ -10,6 +10,7 @@ import { codexCloud } from "./codex-cloud.js";
 import { codexEnvMissing, configuredEnvironment, loadCloudSettings, type CloudSettings } from "./config.js";
 import { runCli, runInPty, type CliRunner } from "./exec.js";
 import type { CallbackKind, CloudProvider } from "./types.js";
+import { agyPollerActive } from "./poller.js";
 
 export { claudeCloud, codexCloud, antigravityRemote };
 export type { CloudProvider } from "./types.js";
@@ -186,8 +187,10 @@ export async function startCloudLane(
     started = { ok: false, cloudSessionId: null, url: null, detail: e instanceof Error ? e.message : String(e) };
   }
 
-  // No tunnel and no way to read the lane's replies: the lane stays `cloud`, and says so plainly.
-  const noReplyPath = provider.noReplyPathWithoutTunnel && !process.env.AGENT_HUB_PUBLIC_URL ? provider.noReplyPathWithoutTunnel : null;
+  // No tunnel and no way to read the lane's replies: the lane stays `cloud`, and says so plainly. An Antigravity lane has
+  // a reply path when the daemon's poller reads agy lanes (poller.ts agyPollerActive), so it gets no such note then.
+  const polled = spec.provider === "antigravity" && agyPollerActive();
+  const noReplyPath = provider.noReplyPathWithoutTunnel && !process.env.AGENT_HUB_PUBLIC_URL && !polled ? provider.noReplyPathWithoutTunnel : null;
   if (deps.client) {
     await deps.client
       .updateSession(
