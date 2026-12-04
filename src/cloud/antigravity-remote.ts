@@ -5,6 +5,8 @@ import { resolveAntigravityCommand } from "../config.js";
 import { AGY_SIGN_IN_ADVICE, agyUsageVerdict } from "../channels/antigravity.js";
 import { brief, fitsPtyCommandLine, notEchoed, runCli, runInPty, screenTail, tooLongForArgv, type CliRunner } from "./exec.js";
 import type { CloudProvider, CloudStarted } from "./types.js";
+import { AGY_SEND_MECHANISM, AGY_SEND_TIMEOUT_MS } from "./agy-remote-api.js";
+import type { AgySendOptions, AgySendSpec, AgySent } from "./agy-remote-send.js";
 
 /**
  * Antigravity Remote Agents (comms-contract.md 2.3, 4.2). From `agy --help` on agy 1.5.22 (read on this machine):
@@ -27,6 +29,9 @@ import type { CloudProvider, CloudStarted } from "./types.js";
  * log where the hub can read it, so the id comes from the log first and the screen second.
  * FINDING (audit agy-pull, 3-4 Dec 2026): the remote agent answers within seconds and its replies can be read from
  * agy's undocumented API; the daemon's cloud reply poller delivers them as turn_end notices (poller.ts).
+ * FINDING (4 Dec 2026, agy 1.5.23): a follow-up cannot go in through the CLI's stdin (`--remote-agent --conversation <id>
+ * --input-format stream-json` exits 2, "--remote-agent does not support --print yet"), so cloud_deliver sends it with the
+ * same API (agy-remote-send.ts) and counts it delivered once the conversation shows it.
  */
 
 /** `agy` on PATH, else where the installer puts it on Windows (`%LOCALAPPDATA%\agy\bin`), which a fresh shell may not list yet. */
@@ -82,11 +87,6 @@ export function removeLogDir(dir: string, rm: typeof fs.rmSync = fs.rmSync): voi
   }
 }
 
-/** The arguments of a message into an existing remote conversation. */
-export function antigravityDeliverArgs(conversationId: string, message: string): string[] {
-  return ["--remote-agent", `--conversation=${conversationId}`, "-i", message];
-}
-
 /** Why a remote agent's prompt cannot go on stdin (agy --help 1.5.23; audit round 1 for --print). */
 const AGY_REMOTE_NO_STDIN = "its stdin form, --input-format stream-json, is for print mode only, and agy rejects --print with --remote-agent";
 
@@ -116,8 +116,10 @@ export async function agySignInCheck(run: CliRunner = runCli, command: string = 
 export const AGY_NO_REPLY_PATH =
   "reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, remote access and AGENT_HUB_COMMS=1, and AGENT_HUB_CLOUD_POLL not 0)";
 
-export function antigravityRemote(run: CliRunner = runCli, command: string | (() => string) = agyCommand, pty: CliRunner = runInPty): CloudProvider {
+export function antigravityRemote(run: CliRunner = runCli, command: string | (() => string) = agyCommand, pty: CliRunner = runInPty, send?: AgySendOptions): CloudProvider {
   const cmd = () => (typeof command === "function" ? command() : command);
+  // Loaded on first use: the sender imports the poller, which imports this module.
+  let sender: Promise<(spec: AgySendSpec) => Promise<AgySent>> | undefined;
   // A test that substitutes only `run` gets its recorder used for the terminal run too.
   const term = run === runCli ? pty : run;
   return {
@@ -183,24 +185,15 @@ export function antigravityRemote(run: CliRunner = runCli, command: string | (()
     },
     cloud_deliver: {
       supported: true,
-      mechanism: "agy --remote-agent --conversation=<id> -i <message> under a pseudo terminal (UNVERIFIED)",
-      verified: "unverified",
+      mechanism: AGY_SEND_MECHANISM,
+      verified: "confirmed",
+      timeoutMs: AGY_SEND_TIMEOUT_MS,
+      // The same send as the provider module's cloud_push (channels/antigravity.ts): the CLI cannot take a message for a
+      // remote agent off the command line, and gives no sign it arrived.
       run: async (spec) => {
-        const args = antigravityDeliverArgs(spec.cloudSessionId, spec.message);
-        // Only `-i <message>` reaches a remote conversation (see start_cloud), so a message over the command-line limit can
-        // never be sent this way: failed once, with the reason, instead of retried.
-        if (!fitsPtyCommandLine(cmd(), args)) {
-          return { ok: false, permanent: true, detail: tooLongForArgv("message", spec.message.length, "agy --remote-agent --conversation=<id> -i", AGY_REMOTE_NO_STDIN, "nothing was sent to the remote conversation") };
-        }
-        const r = await term(cmd(), args, { timeoutMs: 120_000, idleSec: 30 });
-        const screen = r.stdout + r.stderr;
-        if (r.notFound) return { ok: false, notStarted: true, detail: brief(r) };
-        // agy could not be started: only a refused binary is final, as for the local resume and start.
-        if (r.spawnError) return { ok: false, ...(r.refused ? { permanent: true } : { notStarted: true }), detail: `agy could not be started (${brief(r, 600)}); nothing was sent to the remote conversation` };
-        if (NOT_SIGNED_IN.test(screen)) return { ok: false, detail: `agy is not signed in: ${AGY_SIGN_IN_ADVICE}` };
-        // Whether this reached the remote conversation cannot be told from the screen alone, so it is reported as sent, not delivered.
-        if (r.code === 0 || r.idle === true) return { ok: true, detail: "sent to the remote conversation (UNVERIFIED: no delivery confirmation exists)" };
-        return { ok: false, detail: `agy --remote-agent did not finish the send: ${brief(r)}` };
+        if (!spec.session) return { ok: false, permanent: true, detail: "the lane is unknown, so its remote conversation cannot be found; nothing was sent" };
+        sender ??= import("./agy-remote-send.js").then((m) => m.agyRemoteSender(send));
+        return (await sender)({ session: spec.session, envelope: spec.message, msgId: spec.msgId, signal: spec.signal });
       },
     },
     callback: "webhook_relay",

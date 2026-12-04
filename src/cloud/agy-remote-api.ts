@@ -280,3 +280,85 @@ export function agyTurnsSince(pages: unknown[], sinceMs: number): AgyTurn[] {
     .filter((s, i) => s.completedAt! > sinceMs && (s.text || i === replies.length - 1))
     .map((s) => ({ endedAt: s.completedAt!, text: s.text?.trim() || null }));
 }
+
+/** At most this many pages of the conversation list (20 each) are read to find a lane, and of one conversation's steps. */
+export const AGY_MAX_STEP_PAGES = 10;
+
+/**
+ * The backend id of a lane's conversation: the newest listed conversations created since the lane (less a minute for
+ * clock skew) are read until one's first prompt carries `[agent-hub] lane=<agentId>`. Null when none does yet;
+ * undefined when `get` could not read the API (it reported why). `notMine` keeps conversations already found to be
+ * another lane's, so they are not read again. Throws `ShapeError` on a shape this file does not know.
+ */
+export async function findAgyConversationId(
+  get: (route: string) => Promise<unknown | null>,
+  agentId: string,
+  laneCreatedAt: number,
+  notMine: Set<string> = new Set(),
+): Promise<string | null | undefined> {
+  const cutoff = laneCreatedAt - 60_000;
+  let pageToken: string | undefined;
+  for (let page = 0; page < AGY_MAX_STEP_PAGES; page++) {
+    const body = await get(agyListPath(pageToken));
+    if (body === null) return undefined;
+    const list = parseAgyList(body);
+    for (const c of list.conversations) {
+      // Newest first: once one is older than the lane, the rest are too.
+      if (c.createdAt !== null && c.createdAt < cutoff) return null;
+      if (notMine.has(c.id)) continue;
+      const conv = await get(agyConversationPath(c.id));
+      if (conv === null) return undefined;
+      const mine = agyLaneMatches(conv, agentId);
+      if (mine) return c.id;
+      // Only a conversation whose first prompt is there and names another lane is skipped from now on.
+      if (mine === false) notMine.add(c.id);
+    }
+    if (!list.nextPageToken) return null;
+    pageToken = list.nextPageToken;
+  }
+  return null;
+}
+
+/**
+ * The send: `POST /v1alpha/remote:sendUserCascadeMessage` (service JetskiRemoteAgentProxyService, rpc
+ * SendUserCascadeMessage, `google.api.http` post with body `*`, from the descriptors in the agy 1.5.23 binary).
+ * Request `google.gca.aicode.v1main.SendUserCascadeMessageRequest`: `cascade_id` (1), `message_text` (2),
+ * `client_message_id` (13), among others the hub does not set. Seen for real (4 Dec 2026): an unknown `cascadeId`
+ * answers 404 NOT_FOUND, an unknown field 400 INVALID_ARGUMENT, so nothing is sent on either.
+ * UNVERIFIED: whether the server de-duplicates by `clientMessageId`; the hub does not rely on it (see agy-remote-send.ts).
+ */
+export const AGY_SEND_PATH = "/v1alpha/remote:sendUserCascadeMessage";
+
+/** What the ladder shows for an agy lane's `cloud_push` (agy-remote-send.ts). */
+export const AGY_SEND_MECHANISM =
+  "POST remote:sendUserCascadeMessage on agy's remote-agent API (undocumented; the CLI refuses stdin with --remote-agent), delivered once the conversation shows the message";
+
+/** The push's own timeout: the confirmation wait (45 s) plus the reads and the send around it. */
+export const AGY_SEND_TIMEOUT_MS = 120_000;
+
+export function agySendBody(conversationId: string, text: string, clientMessageId?: string): string {
+  return JSON.stringify({ cascadeId: conversationId, messageText: text, ...(clientMessageId ? { clientMessageId } : {}) });
+}
+
+export interface AgyUserInput {
+  text: string;
+  /** createdAt (ms), or null. */
+  at: number | null;
+}
+
+/** Every user input across all pages, oldest first, with its text (`userResponse`, else the items' text joined). */
+export function agyUserInputs(pages: unknown[]): AgyUserInput[] {
+  const out: AgyUserInput[] = [];
+  for (const body of pages) {
+    const steps = obj(obj(obj(obj(body)?.update)?.mainTrajectoryUpdate)?.stepsUpdate)?.steps;
+    stepsOf(body); // the shape check
+    for (const raw of Array.isArray(steps) ? steps : []) {
+      const s = obj(raw)!;
+      if (s.type !== "CORTEX_STEP_TYPE_USER_INPUT") continue;
+      const ui = obj(s.userInput);
+      const items = Array.isArray(ui?.items) ? (ui!.items as unknown[]).map((i) => strOf(obj(i)?.text) ?? "").join("") : "";
+      out.push({ text: strOf(ui?.userResponse) ?? items, at: timeOf(obj(s.metadata)?.createdAt) });
+    }
+  }
+  return out.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+}

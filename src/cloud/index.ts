@@ -261,6 +261,7 @@ export function cloudChannels(
             supported: true as const,
             mechanism: p.cloud_deliver.mechanism,
             verified: p.cloud_deliver.verified,
+            ...(p.cloud_deliver.timeoutMs ? { timeoutMs: p.cloud_deliver.timeoutMs } : {}),
             run: async (req) => {
               // Nothing is pushed to a cloud session while the kill switch is on; the message stays queued.
               if (killed()) return { ok: false, detail: "remote access is switched off: nothing is pushed to cloud sessions" };
@@ -268,7 +269,7 @@ export function cloudChannels(
               if (!id) return { ok: false, detail: "the lane has no provider session id yet" };
               const op = p.cloud_deliver;
               if (!op.supported) return { ok: false, detail: "unsupported" };
-              return op.run({ account: req.session.account ?? "main", cloudSessionId: id, message: req.envelope });
+              return op.run({ account: req.session.account ?? "main", cloudSessionId: id, message: req.envelope, session: req.session, msgId: req.message.msg_id, signal: req.signal });
             },
           }
         : { supported: false as const, fallback: "none" as const, reason: p.cloud_deliver.reason },

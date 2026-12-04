@@ -17,7 +17,7 @@ import { buildLanePrompt, cloudChannels, cloudProviders, startCloudLane, withClo
 import { accountIdForDir, claudeAccountDirs, claudeEnvToScrub, claudeFolderTrust, claudeStateFile, claudeTrustCommand, classifyClaudeScreen, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
 import { CODEX_ENV_KEY, codexEnvMissing, loadCloudSettings } from "../dist/cloud/config.js";
 import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-cloud.js";
-import { AGY_NO_REPLY_PATH, agySignInCheck, antigravityDeliverArgs, antigravityStartArgs, parseAntigravityLog, parseAntigravityOutput, removeLogDir } from "../dist/cloud/antigravity-remote.js";
+import { AGY_NO_REPLY_PATH, agySignInCheck, antigravityStartArgs, parseAntigravityLog, parseAntigravityOutput, removeLogDir } from "../dist/cloud/antigravity-remote.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
 import * as exec from "../dist/cloud/exec.js";
 const { renderScreen, runCli, runInPty, stripTerminal } = exec;
@@ -363,7 +363,7 @@ test("Codex: the environment id comes from the config file or the variable, and 
 });
 
 test("Antigravity: the command line never combines --remote-agent with --print or --output-format", async () => {
-  for (const args of [antigravityStartArgs("do it"), antigravityStartArgs("do it", "my-project"), antigravityDeliverArgs("c-1", "hi")]) {
+  for (const args of [antigravityStartArgs("do it"), antigravityStartArgs("do it", "my-project")]) {
     assert.ok(args.includes("--remote-agent"));
     assert.equal(args.includes("-p") || args.includes("--print") || args.includes("--prompt"), false, "agy rejects --print with --remote-agent");
     assert.equal(args.includes("--output-format"), false, "--output-format belongs to print mode");
@@ -371,7 +371,6 @@ test("Antigravity: the command line never combines --remote-agent with --print o
   }
   assert.deepEqual(antigravityStartArgs("do it", "my-project"), ["--remote-agent", "--project", "my-project", "-i", "do it"]);
   assert.deepEqual(antigravityStartArgs("do it", "p", "C:/t/agy.log"), ["--remote-agent", "--project", "p", "--log-file", "C:/t/agy.log", "-i", "do it"]);
-  assert.deepEqual(antigravityDeliverArgs("c-1", "hi"), ["--remote-agent", "--conversation=c-1", "-i", "hi"]);
 });
 
 test("Claude: the interactive-terminal refusal is reported with the way out when no pseudo-terminal helper exists, and a dry run prints the envelope without running anything", async () => {
@@ -463,8 +462,8 @@ test("Antigravity: summon runs `agy --remote-agent -i <envelope>` under a pseudo
   assert.equal(p2.ok, true);
   assert.deepEqual(withProject.calls[1].args.slice(0, 3), ["--remote-agent", "--project", "my-remote-project"]);
   const push = cloudChannels(cloudProviders(withProject.run)).find((c) => c.key === "antigravity");
-  await push.ops.cloud_push.run({ session: { session_id: "x", provider_session_id: "c-1", account: "main" }, envelope: "[agent-hub] hi", message: {}, mode: "queue" });
-  assert.deepEqual(withProject.calls[2].args.slice(0, 3), ["--remote-agent", "--conversation=c-1", "-i"]);
+  // A message into the conversation runs no agy at all: it is the remote-agent API send (agy-send.test.mjs).
+  assert.match(push.ops.cloud_push.mechanism, /remote:sendUserCascadeMessage/);
 
   // What agy 1.5.23 prints for `agy usage` when signed out: the precondition refuses and no remote start is attempted.
   const signedOut = recorder({ agy: (args) => (args[0] === "usage" ? { code: 1, stdout: "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in." } : { stdout: "conversation 3f2b8c1e-1111-4222-8333-444455556666" }) });

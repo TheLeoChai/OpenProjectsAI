@@ -6,6 +6,8 @@ import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { detach } from "./codex.js";
 import { spawnDirect } from "../cloud/exec.js";
 import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wake.js";
+import { AGY_SEND_MECHANISM, AGY_SEND_TIMEOUT_MS } from "../cloud/agy-remote-api.js";
+import type { AgySender, AgySendOptions } from "../cloud/agy-remote-send.js";
 
 /**
  * Antigravity (`agy`) channels of the communication contract (comms-contract.md 2.3, WP4).
@@ -27,8 +29,9 @@ import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wa
  *   The resumed process has no agent-hub tools, so the turn's final answer (the `result` event's
  *   `response`) is relayed to the sender, and the envelope says to answer in the final reply.
  *   Run live on a signed-in agy 1.5.23.
- * - cloud_push: `agy --remote-agent --conversation=<id> -p` is untested, so it is declared
- *   unsupported until a test shows it queues a message.
+ * - cloud_push (a lane whose agent is an agy Remote Agent): agy's remote-agent API send, delivered once the
+ *   conversation shows the message (cloud/agy-remote-send.ts). The CLI's stdin form is refused with --remote-agent
+ *   ("--remote-agent does not support --print yet", agy 1.5.23), and `-i <message>` puts the message on the command line.
  *
  * The unit tests use a fake `agy` that prints the stream-json events agy 1.5.23 prints.
  */
@@ -57,6 +60,29 @@ export interface AntigravityChannelOptions {
   /** How long `agy usage` (the sign-in check) may take. Default 30 s. */
   usageTimeoutMs?: number;
   onResumeSpawn?: (pid: number, session: SessionRecord) => void;
+  /** The remote send's API, token and timing (tests point it at a fake API). */
+  cloudSend?: AgySendOptions;
+}
+
+/**
+ * The cloud_push op for agy Remote Agent lanes, and the `confirm` that settles an ambiguous push once the lane's
+ * conversation shows it. One sender serves both; it is loaded on first use (it pulls in the cloud poller's modules,
+ * which import this one) and keeps one token and backend-id cache for the daemon.
+ */
+export function agyCloud(send?: AgySendOptions): { cloud_push: Op<ChannelRequest>; confirm: (session: SessionRecord, message: { msg_id: string }) => Promise<boolean> } {
+  let sender: Promise<AgySender> | undefined;
+  const get = () => (sender ??= import("../cloud/agy-remote-send.js").then((m) => m.agyRemoteSender(send)));
+  return {
+    cloud_push: {
+      supported: true,
+      mechanism: AGY_SEND_MECHANISM,
+      verified: "confirmed",
+      timeoutMs: AGY_SEND_TIMEOUT_MS,
+      run: async (req) => (await get())({ session: req.session, envelope: req.envelope, msgId: req.message.msg_id, signal: req.signal }),
+    },
+    // Only a cloud lane has a remote conversation to read; a local agy conversation still has no readable transcript.
+    confirm: async (session, message) => ((session.channel_endpoint as Record<string, unknown> | null)?.cloud === true ? (await get()).confirm(session, message.msg_id) : false),
+  };
 }
 
 function agyEnv(opts: AntigravityChannelOptions): NodeJS.ProcessEnv {
@@ -267,12 +293,12 @@ export function checkAgyNotify(opts: AntigravityChannelOptions): ChannelOutcome 
 }
 
 /**
- * No `confirm` here, deliberately: the optional ambiguous-delivery check (comms-wp2b) needs a readable
- * transcript, and agy's was not inspectable (agy was not signed in, so no conversation exists to read, and
- * `agy conversations list` shows none). An ambiguous agy message therefore settles at the deadline as
- * unconfirmed. Add `confirm` once a signed-in agy shows where a conversation's turns can be read.
+ * `confirm` (the ambiguous-delivery check, comms-wp2b) answers only for Remote Agent lanes, whose conversation is read
+ * from agy's remote-agent API (agyCloud). A local agy conversation has no readable transcript, so an ambiguous message
+ * to one still settles at the deadline as unconfirmed.
  */
 export function createAntigravityChannels(opts: AntigravityChannelOptions = {}): ProviderChannels {
+  const cloud = agyCloud(opts.cloudSend);
   const inboxOnly = (what: string): Op<ChannelRequest> => ({
     supported: false,
     fallback: "deliver",
@@ -290,15 +316,12 @@ export function createAntigravityChannels(opts: AntigravityChannelOptions = {}):
         reason: "agy has no queue; the message waits in the inbox for the Stop hook (decision continue)",
       },
       resume: { supported: true, mechanism: "agy --conversation <id> --input-format stream-json (prompt on stdin)", relaysReply: true, verified: "confirmed", run: (req) => agyResume(opts, req.session, req.envelope, signalOf(req)) },
-      cloud_push: {
-        supported: false,
-        fallback: "none",
-        reason: "UNVERIFIED: `agy --remote-agent --conversation=<id> -p` is untested until agy is signed in",
-      },
+      cloud_push: cloud.cloud_push,
       stop: { supported: false, fallback: "none", reason: "agy documents no stop; a hub-spawned ACP session is closed with session/close by the ACP channel" },
       notify: { supported: true, mechanism: "Stop hook in ~/.gemini/config/hooks.json", verified: "unverified", run: async () => checkAgyNotify(opts) },
     },
     // `agy conversations list` shows saved conversations, not whether one is loaded: liveness comes from the hook-reported pid.
     status: async () => null,
+    confirm: cloud.confirm,
   };
 }

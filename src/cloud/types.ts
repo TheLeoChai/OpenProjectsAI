@@ -6,7 +6,7 @@ import type { CliRunner } from "./exec.js";
  * it unsupported and names the operation to use instead. The provider descriptors (WP1) wrap these.
  */
 export type CloudOp<S, R> =
-  | { supported: true; mechanism: string; verified: "confirmed" | "unverified"; run: (s: S) => Promise<R> }
+  | { supported: true; mechanism: string; verified: "confirmed" | "unverified"; run: (s: S) => Promise<R>; timeoutMs?: number }
   | { supported: false; fallback: "start_local" | "start_cloud" | "none"; reason: string };
 
 export type CallbackKind = "mcp_over_tunnel" | "provider_push" | "webhook_relay" | "status_poll_bounded";
@@ -37,6 +37,10 @@ export interface CloudDeliverSpec {
   cloudSessionId: string;
   /** The envelope the lane should see. */
   message: string;
+  /** The lane and the hub message id, for a provider that must find the conversation or the message again (agy). */
+  session?: import("../session-db.js").SessionRecord;
+  msgId?: string;
+  signal?: AbortSignal;
 }
 
 /** A push's result, read by the ladder's cloud rung as a ChannelOutcome. */
@@ -47,6 +51,8 @@ export interface CloudDelivered {
   permanent?: boolean;
   /** The CLI could not be started for a cause that may pass: retried inside the ladder's bound, then failed with one notice. */
   notStarted?: boolean;
+  /** It may have arrived (the send was accepted but not yet seen, or its answer was lost): never sent again. */
+  ambiguous?: boolean;
 }
 
 export interface CloudProvider {

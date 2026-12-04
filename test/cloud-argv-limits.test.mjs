@@ -9,7 +9,6 @@ import path from "node:path";
 import test from "node:test";
 import { cloudChannels, cloudProviders, startCloudLane } from "../dist/cloud/index.js";
 import { codexCloudStatus } from "../dist/cloud/codex-cloud.js";
-import { antigravityRemote } from "../dist/cloud/antigravity-remote.js";
 import * as exec from "../dist/cloud/exec.js";
 
 const WIN = process.platform === "win32";
@@ -96,26 +95,13 @@ test("Antigravity: a summon task over the command-line limit is refused before a
   assert.match(r.error, /too long for `agy --remote-agent -i`.*--input-format stream-json, is for print mode only/s);
 });
 
-test("Antigravity: a cloud push over the command-line limit fails once with the reason (permanent), and nothing runs", async () => {
-  const { run, calls } = recorder({ agy: {} });
-  const push = cloudChannels(cloudProviders(run)).find((c) => c.key === "antigravity");
-  const out = await push.ops.cloud_push.run({ session: { session_id: "x", provider_session_id: "c-1", account: "main" }, envelope: BIG, message: {}, mode: "queue" });
-  assert.equal(out.ok, false);
-  assert.equal(out.permanent, true);
-  assert.equal(calls.length, 0);
-  assert.match(out.detail, /the message is \d+ characters.*nothing was sent to the remote conversation/s);
-  // A message that fits is still sent.
-  const fine = await push.ops.cloud_push.run({ session: { session_id: "x", provider_session_id: "c-1", account: "main" }, envelope: "[agent-hub] hi", message: {}, mode: "queue" });
-  assert.equal(fine.ok, true, fine.detail);
-  assert.equal(calls.length, 1);
-});
-
-test("Antigravity and Claude (cloud module): a push whose CLI cannot start is notStarted, a refused one permanent", async () => {
+// The agy push runs no CLI any more (agy-send.test.mjs): only Claude's cloud module push is checked here.
+test("Claude (cloud module): a push whose CLI cannot start is notStarted, a refused one permanent", async () => {
   const providers = (r) => cloudProviders(recorder({ agy: r, claude: r }).run);
   const missing = { code: null, notFound: true, stderr: "x was not found on PATH", spawnError: "x was not found on PATH" };
   const refused = { code: 126, stderr: "x.cmd is a .cmd or .bat file", spawnError: "x.cmd is a .cmd or .bat file", refused: true };
   const session = { session_id: "x", provider_session_id: "session_01X", account: "main" };
-  for (const key of ["antigravity", "claude"]) {
+  for (const key of ["claude"]) {
     const a = await cloudChannels(providers(missing)).find((c) => c.key === key).ops.cloud_push.run({ session, envelope: "[agent-hub] hi", message: {}, mode: "queue" });
     assert.equal(a.ok, false, key);
     assert.equal(a.notStarted, true, key);
@@ -182,27 +168,6 @@ async function runCliSettled(command, args, opts) {
     assert.fail(`runCli rejected: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
-
-// Senior review: runInPty's own .cmd refusal carried no spawnError, so the agy push read it as a send that went wrong
-// ("sent to the remote conversation") and retried it without end. Real runInPty, real files, no agy.
-test("agy remote push through the real terminal runner: a refused .bat is final, a half-installed npm shim is retried in the bound", { skip: !WIN && "Windows only" }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ff10-agy-cmd-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const bat = path.join(dir, "agy.bat");
-  fs.writeFileSync(bat, "@echo off\r\necho hi\r\n");
-  const half = path.join(dir, "half.cmd");
-  fs.writeFileSync(half, ["@echo off", '"%_prog%" "%dp0%\\node_modules\\gone\\cli.js" %*', ""].join("\r\n"));
-  const spec = { account: "main", cloudSessionId: "c-1", message: "[agent-hub] hi" };
-  const final = await antigravityRemote(exec.runCli, bat, exec.runInPty).cloud_deliver.run(spec);
-  assert.equal(final.ok, false);
-  assert.equal(final.permanent, true);
-  assert.match(final.detail, /\.cmd or \.bat file.*nothing was sent to the remote conversation/s);
-  const retried = await antigravityRemote(exec.runCli, half, exec.runInPty).cloud_deliver.run(spec);
-  assert.equal(retried.ok, false);
-  assert.equal(retried.notStarted, true);
-  assert.notEqual(retried.permanent, true);
-  assert.match(retried.detail, /does not exist/);
-});
 
 test("runInPty reports a program that is not there as not found, with the reason, on every platform", async () => {
   const r = await exec.runInPty("definitely-not-a-real-binary-ff10", ["x"], { timeoutMs: 20_000 });

@@ -89,10 +89,11 @@ test("antigravity declares what agy cannot do, with the fallback the ladder foll
   assert.deepEqual([ops.wake.supported, ops.wake.fallback], [false, "deliver"]);
   assert.deepEqual([ops.steer.supported, ops.steer.fallback], [false, "deliver"]);
   assert.deepEqual([ops.deliver.supported, ops.deliver.fallback], [false, "none"]);
-  assert.deepEqual([ops.cloud_push.supported, ops.cloud_push.fallback], [false, "none"]);
   assert.deepEqual([ops.stop.supported, ops.stop.fallback], [false, "none"]);
-  for (const o of [ops.wake, ops.steer, ops.deliver, ops.cloud_push, ops.stop]) assert.ok(o.reason.length > 10);
-  for (const name of ["start", "resume", "notify"]) assert.equal(ops[name].supported, true);
+  for (const o of [ops.wake, ops.steer, ops.deliver, ops.stop]) assert.ok(o.reason.length > 10);
+  for (const name of ["start", "resume", "notify", "cloud_push"]) assert.equal(ops[name].supported, true);
+  // cloud_push is agy's remote-agent API send (agy-send.test.mjs).
+  assert.match(ops.cloud_push.mechanism, /remote:sendUserCascadeMessage/);
   for (const name of ["start", "notify"]) assert.equal(ops[name].verified, "unverified", `${name} has not been run live`);
   // Resume was run live on a signed-in agy 1.5.23 (audit round 5 and the G1 live check).
   assert.equal(ops.resume.verified, "confirmed");
