@@ -437,7 +437,7 @@ test("Codex: pushing a message into a running task is declared unsupported with 
   const p = cloudProviders(recorder().run).codex;
   assert.equal(p.cloud_deliver.supported, false);
   assert.equal(p.cloud_deliver.fallback, "start_cloud");
-  assert.match(p.cloud_deliver.reason, /new task/);
+  assert.match(p.cloud_deliver.reason, /do not accept follow-ups.*Summon a new Codex Cloud lane/s);
   const ch = cloudChannels(cloudProviders(recorder().run)).find((c) => c.key === "codex");
   assert.equal(ch.ops.cloud_push.supported, false);
   assert.ok(ch.ops.cloud_push.reason);

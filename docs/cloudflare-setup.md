@@ -292,7 +292,7 @@ Sources: [Cloud environments](https://code.claude.com/docs/en/cloud-environments
 
 ### Codex Cloud tasks (the relay path)
 
-MCP inside Codex Cloud tasks is undocumented, and a community report says a configured server was not exposed, so Codex lanes report back through GitHub instead (step 8). If you try MCP in a Codex Cloud environment anyway, allow `hub.example.com` in the environment's internet allowlist with all methods (an allowlist limited to GET, HEAD and OPTIONS blocks MCP's POST requests), and record what happens.
+MCP inside Codex Cloud tasks is undocumented, and a community report says a configured server was not exposed, so Codex lanes report back through GitHub instead (step 8). With or without a tunnel, the daemon's cloud reply poller also reads each Codex lane's task with `codex cloud list --json` and `codex cloud status`, and tells the parent once when it finishes (see "Replies without a tunnel" in [reference.md](reference.md)); `doctor` shows it as "codex reply path". A Codex Cloud task takes no follow-ups, so a message to a running Codex lane is declined with a note to summon a new lane. If you try MCP in a Codex Cloud environment anyway, allow `hub.example.com` in the environment's internet allowlist with all methods (an allowlist limited to GET, HEAD and OPTIONS blocks MCP's POST requests), and record what happens.
 
 ### Antigravity Remote Agents (test first)
 
