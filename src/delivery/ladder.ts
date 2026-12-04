@@ -165,6 +165,8 @@ export interface AttemptResult {
   unreachable: boolean;
   /** The provider refused for good: the message is failed now and its sender told why. */
   permanent?: boolean;
+  /** With `permanent`: what the sender is told to do instead of "Send it again once that is fixed." ("" says nothing more). */
+  advice?: string;
   /**
    * Retried, but only inside the `unresumableMs` bound from the message's first refused resume; then failed and the sender told.
    * For a step that ran and failed where waiting for an event would wait for good (a resume the provider refused).
@@ -940,7 +942,8 @@ export class DeliveryEngine {
       // The provider's answer is final (it says what has to change first): waiting would only hold the sender's queue.
       const why = `${r.detail}; it was not delivered and will not be retried`;
       if (db.markUndeliverable(m.msg_id, why)) {
-        this.tellFinalFailure(m, `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} FAILED: ${why}. Send it again once that is fixed.`);
+        const advice = r.advice ?? "Send it again once that is fixed.";
+        this.tellFinalFailure(m, `Message ${m.msg_id} to ${this.nameOf(m.to_session_id)} FAILED: ${why}.${advice ? ` ${advice}` : ""}`);
       }
       return false;
     }
@@ -1727,7 +1730,11 @@ export class DeliveryEngine {
             bounded: c.permanent !== true,
           });
         }
-        return this.result("cloud_push", { ...base, detail: `cloud delivery unsupported (${c.reason})`, unreachable: true });
+        // A provider that declares it cannot push into a running cloud task (Codex Cloud) never will: waiting for the lane
+        // to change state would only hold the message, so it is failed now with one notice that carries the provider's
+        // reason. A provider with no cloud_push op at all (say, a module that failed to load) keeps the message queued.
+        const declared = ctx.ops.cloud_push !== undefined && !ctx.ops.cloud_push.supported;
+        return this.result("cloud_push", { ...base, detail: `cloud delivery unsupported (${c.reason})`, unreachable: true, ...(declared ? { permanent: true, advice: "" } : {}) });
       }
 
       case "unknown":

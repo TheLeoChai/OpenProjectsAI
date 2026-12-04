@@ -2,7 +2,7 @@ import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActiv
 import { AGY_NO_REPLY_PATH, agyCommand, agySignInCheck } from "./antigravity-remote.js";
 import { CODEX_ENV_KEY, CODEX_ENV_VAR, loadCloudSettings } from "./config.js";
 import { resolveOnPath } from "./exec.js";
-import { agyPollerActive } from "./poller.js";
+import { agyPollerActive, codexPollerActive } from "./poller.js";
 
 export interface DoctorLine {
   status: "ok" | "WARN" | "FAIL" | "UNVERIFIED" | "info";
@@ -69,10 +69,27 @@ export async function cloudDoctor(
     }
   }
 
+  const codexEnv = loadCloudSettings(defaultConfigPath(env), env).codexEnvironmentId;
   out.push(
-    loadCloudSettings(defaultConfigPath(env), env).codexEnvironmentId
+    codexEnv
       ? { status: "ok", name: "codex environment", detail: `${CODEX_ENV_KEY} is set` }
-      : { status: "WARN", name: "codex environment", detail: `not set: Codex lanes cannot start. Set "${CODEX_ENV_KEY}" in the config file or ${CODEX_ENV_VAR}` },
+      : { status: "WARN", name: "codex environment", detail: `not set: Codex Cloud lanes cannot start. Set "${CODEX_ENV_KEY}" in the config file or ${CODEX_ENV_VAR} (the id is listed by \`codex cloud\`)` },
+  );
+  // How a Codex Cloud lane's result comes back. The reader starts no CLI here; it runs in the daemon.
+  out.push(
+    codexPollerActive(env)
+      ? {
+          status: codexEnv ? "ok" : "WARN",
+          name: "codex reply path",
+          detail:
+            "the daemon's cloud reply poller reads Codex Cloud tasks with `codex cloud list --json` and `codex cloud status` (a finished task arrives as a completed or failed notice; tasks take no follow-ups)" +
+            (codexEnv ? "" : `; it has nothing to read until an environment id is set (${CODEX_ENV_KEY} or ${CODEX_ENV_VAR})`),
+        }
+      : {
+          status: "WARN",
+          name: "codex reply path",
+          detail: `the daemon's cloud reply poller is off (it needs remote access on, AGENT_HUB_COMMS=1, and AGENT_HUB_CLOUD_POLL not 0): a Codex Cloud task's result arrives only through the GitHub relay`,
+        },
   );
 
   const publicUrl = env.AGENT_HUB_PUBLIC_URL?.replace(/\/$/, "");

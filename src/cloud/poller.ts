@@ -22,7 +22,8 @@ import {
   type AgyUserAgentProvider,
 } from "./agy-remote-api.js";
 import { agyCommand } from "./antigravity-remote.js";
-import { runCli } from "./exec.js";
+import { parseCodexCloudList, parseCodexCloudStatus, type CodexTaskState } from "./codex-cloud.js";
+import { brief, runCli, type CliRunner, type RunResult } from "./exec.js";
 import { defaultConfigPath, remoteEnabled } from "../remote/callers.js";
 
 /**
@@ -51,7 +52,22 @@ import { defaultConfigPath, remoteEnabled } from "../remote/callers.js";
  * `turn_end` notice, with the same `event_id` and `last_turn_ended_at` bookkeeping. A 401 runs `agy usage` once (it
  * refreshes agy's token) and retries; a 403 builds the User-Agent again (agyUserAgentProvider, shared with the sender)
  * and retries once.
+ *
+ * Codex Cloud lanes (provider `codex`) are read with the documented CLI, which needs no token of the hub's own: one
+ * `codex cloud list --json` per pass for every Codex lane due ("Use `--json` for automation",
+ * https://learn.chatgpt.com/docs/developer-commands), and `codex cloud status <id>` for a task that is not among the 20
+ * most recent. A Codex Cloud task runs once and takes no follow-ups, so a `ready` or `applied` task is delivered as
+ * `completed` and an `error` task as `failed`, each once (`event_id` `cloud-poll:<lane>:codex:<task>`), with the task's
+ * title, diff summary and URL as the preview. Either ends the lane (`cloud_finished` or `cloud_failed`), so it is not
+ * read again, after a restart too. A `pending` task is read again next interval. A missing CLI or output the reader does
+ * not understand is reported once on the lane, like the other readers, and read again at the idle interval.
  */
+
+/** What the Codex reader needs; tests replace the CLI. */
+export interface CodexPollerOptions {
+  /** Runs `codex`. Default: runCli. */
+  run?: CliRunner;
+}
 
 /** What the agy reader needs; tests replace each part. */
 export interface AgyPollerOptions {
@@ -76,7 +92,14 @@ export interface PollerOptions {
   now?: () => number;
   warn?: (msg: string) => void;
   agy?: AgyPollerOptions;
+  codex?: CodexPollerOptions;
 }
+
+/** One `codex cloud list --json` read, shared by every Codex lane in a pass. */
+type CodexList =
+  | { ok: true; tasks: CodexTaskState[]; unreadable: Map<string, string> }
+  /** `final`: the CLI is missing or did not answer in time, so `codex cloud status` is not tried either this pass. */
+  | { ok: false; why: string; final: boolean; key: string };
 
 interface RowState {
   nextAt: number;
@@ -114,6 +137,9 @@ export class CloudPoller {
   private readonly agyUa: AgyUserAgentProvider;
   /** Reply-path notes being written (unavailable); a pass waits for them. */
   private readonly saves = new Set<Promise<unknown>>();
+  /** This pass's `codex cloud list --json`, read on the first Codex lane due. */
+  private codexList: Promise<CodexList> | null = null;
+  private readonly codexRun: CliRunner;
 
   constructor(private readonly opts: PollerOptions) {
     this.agyBase = (opts.agy?.baseUrl ?? AGY_API_BASE).replace(/\/$/, "");
@@ -126,6 +152,7 @@ export class CloudPoller {
     this.now = opts.now ?? Date.now;
     this.warn = opts.warn ?? ((m) => console.error(`[cloud-poller] ${m}`));
     this.dirs = opts.accountDirs ?? (() => claudeAccountDirs());
+    this.codexRun = opts.codex?.run ?? runCli;
   }
 
   start(): this {
@@ -153,11 +180,12 @@ export class CloudPoller {
 
   private async pass(): Promise<void> {
     this.passAt = this.now();
+    this.codexList = null;
     const { sessions } = await this.opts.client.listSessions({ status: "cloud", limit: 500 });
     const live = new Set<string>();
     for (const row of sessions) {
       const provider = row.provider ?? row.cli_type;
-      if (row.status !== "cloud" || row.ended_at || (provider !== "claude" && provider !== "antigravity")) continue;
+      if (row.status !== "cloud" || row.ended_at || (provider !== "claude" && provider !== "antigravity" && provider !== "codex")) continue;
       const ep = (row.channel_endpoint ?? {}) as Record<string, unknown>;
       const cloudId = typeof ep.cloud_session_id === "string" ? ep.cloud_session_id : row.provider_session_id;
       if (!cloudId) continue;
@@ -167,6 +195,7 @@ export class CloudPoller {
       if (this.now() < st.nextAt) continue;
       try {
         if (provider === "antigravity") await this.pollAgyRow(row, ep, st);
+        else if (provider === "codex") await this.pollCodexRow(row, cloudId, ep, st);
         else await this.pollRow(row, cloudId, ep, st);
       } catch (e) {
         this.once(row, st, "error", `lane ${row.session_id}: ${e instanceof Error ? e.message : String(e)}`);
@@ -255,6 +284,76 @@ export class CloudPoller {
     st.nextAt = this.passAt + (this.now() - quietSince > this.idleAfter ? this.idleInterval : this.interval);
     if (!state.idle || state.turnEndedAt === null || state.turnEndedAt <= last || !turns.length) return;
     await this.deliver(row, ep, state, turns);
+  }
+
+  /**
+   * Codex lanes: the task's state from this pass's `codex cloud list --json`, or from `codex cloud status <id>` when the
+   * list does not have it (older than the 20 most recent, or the list could not be understood). A finished task is
+   * delivered once and ends the lane; a pending one is read again next interval.
+   */
+  private async pollCodexRow(row: SessionRecord, taskId: string, ep: Record<string, unknown>, st: RowState): Promise<void> {
+    const listed = await (this.codexList ??= this.readCodexList());
+    // A missing or hung CLI: every Codex lane is told so, and no `status` is run behind it (each would wait its timeout).
+    if (!listed.ok && listed.final) return this.unavailable(row, st, new Error(listed.why), listed.key);
+    const odd = listed.ok ? listed.unreadable.get(taskId) : undefined;
+    if (odd) return this.unavailable(row, st, new Error(odd), "codex-status-unknown");
+    let task = listed.ok ? listed.tasks.find((t) => t.id === taskId || (t.url !== null && t.url.endsWith(`/${taskId}`))) : undefined;
+    if (!task) {
+      const r = await this.runCodex(["cloud", "status", taskId], 20_000);
+      if (r.notFound || r.spawnError !== undefined || r.timedOut) return this.unavailable(row, st, new Error(codexMissing(r)), "codex-cli");
+      try {
+        task = { ...parseCodexCloudStatus(r.stdout), id: taskId };
+      } catch (e) {
+        const listWhy = listed.ok ? "" : `; ${listed.why}`;
+        // Warned once per kind of failure, not per wording: the CLI's own text may differ from run to run.
+        return this.unavailable(row, st, new Error(`${e instanceof Error ? e.message : String(e)} (codex said: ${brief(r, 200)})${listWhy}`), `codex-status-unreadable${listed.ok ? "" : `+${listed.key}`}`);
+      }
+    }
+    // Read and understood: an earlier failed read's note no longer holds.
+    if (noted(ep, st)) await this.recovered(row, st);
+    if (task.status === "pending") {
+      const quietSince = Date.parse(row.created_at ?? "") || this.now();
+      st.nextAt = this.passAt + (this.now() - quietSince > this.idleAfter ? this.idleInterval : this.interval);
+      return;
+    }
+    // The lane may have been stopped or ended while the CLI ran: nothing is said about a gone lane.
+    const current = await this.opts.client.getSession(row.session_id);
+    if (current.status !== "cloud" || current.ended_at) return;
+    const failed = task.status === "error";
+    const url = task.url ?? (typeof ep.url === "string" ? ep.url : null);
+    const preview = [`Codex Cloud task ${task.status}: ${task.title || taskId}`, task.diff, url].filter(Boolean).join("\n");
+    await this.opts.client.notify({
+      event: failed ? "failed" : "completed",
+      session_id: row.session_id,
+      last_assistant_message: preview,
+      ...(failed ? { error: `Codex Cloud reported the task as error${url ? `; see ${url}` : ""}` } : {}),
+      event_id: `cloud-poll:${row.session_id}:codex:${taskId}`,
+    });
+    // `completed` and `failed` end the lane (cloud_finished, cloud_failed), so it is not listed or read again.
+    st.nextAt = Number.POSITIVE_INFINITY;
+  }
+
+  /** `codex cloud list --json` for the 20 most recent tasks (the CLI's most). Never throws. */
+  private async readCodexList(): Promise<CodexList> {
+    const r = await this.runCodex(["cloud", "list", "--json", "--limit", "20"], 30_000);
+    if (r.notFound || r.spawnError !== undefined || r.timedOut) return { ok: false, why: codexMissing(r), final: true, key: "codex-cli" };
+    if (r.code !== 0) return { ok: false, why: `\`codex cloud list --json\` failed: ${brief(r, 200)}`, final: false, key: "codex-list-failed" };
+    try {
+      const parsed = parseCodexCloudList(r.stdout);
+      return { ok: true, tasks: parsed.tasks, unreadable: parsed.unreadable };
+    } catch (e) {
+      return { ok: false, why: e instanceof Error ? e.message : String(e), final: false, key: "codex-list-unreadable" };
+    }
+  }
+
+  /** One `codex` run; a runner that throws reads as a program that could not be started. */
+  private async runCodex(args: string[], timeoutMs: number): Promise<RunResult> {
+    try {
+      return await this.codexRun("codex", args, { timeoutMs });
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      return { code: null, stdout: "", stderr: why, timedOut: false, notFound: false, spawnError: why };
+    }
   }
 
   /**
@@ -445,11 +544,14 @@ export class CloudPoller {
     }
   }
 
-  /** One warning per lane and reason, a note on the lane, and a slower poll. Never throws. */
-  private unavailable(row: SessionRecord, st: RowState, e: unknown): void {
+  /**
+   * One warning per lane and reason, a note on the lane, and a slower poll. Never throws. `key` names the reason when
+   * its wording carries text that may change from run to run (a CLI's own output); by default the wording is the key.
+   */
+  private unavailable(row: SessionRecord, st: RowState, e: unknown, key?: string): void {
     const why = e instanceof Error ? e.message : String(e);
     st.nextAt = this.passAt + this.idleInterval;
-    if (!this.once(row, st, `unavailable:${why}`, `lane ${row.session_id}: ${POLL_NOTE_UNAVAILABLE}: ${why}`)) return;
+    if (!this.once(row, st, `unavailable:${key ?? why}`,`lane ${row.session_id}: ${POLL_NOTE_UNAVAILABLE}: ${why}`)) return;
     const ep = { ...((row.channel_endpoint ?? {}) as Record<string, unknown>), reply_path_note: `${POLL_NOTE_UNAVAILABLE}: ${why}` };
     const save = this.saveEndpoint(row.session_id, ep).catch(() => undefined);
     this.saves.add(save);
@@ -513,7 +615,21 @@ export function agyPollerActive(env: NodeJS.ProcessEnv = process.env, platform: 
 
 /** The providers the poller reads on this platform; the daemon reports them on /v1/health as `cloud_poll`. */
 export function polledProviders(platform: NodeJS.Platform = process.platform): string[] {
-  return platform === "win32" ? ["claude", "antigravity"] : ["claude"];
+  return platform === "win32" ? ["claude", "antigravity", "codex"] : ["claude", "codex"];
+}
+
+/**
+ * Whether the daemon's poller reads Codex Cloud lanes: whether it runs at all (cloudPollEnabled, decided the way
+ * daemon-entry.ts does). The Codex reader needs only the `codex` CLI, so it runs on every platform. `doctor` uses it.
+ */
+export function codexPollerActive(env: NodeJS.ProcessEnv = process.env): boolean {
+  return cloudPollEnabled(remoteEnabled(defaultConfigPath(env), env), env.AGENT_HUB_COMMS === "1", env);
+}
+
+function codexMissing(r: RunResult): string {
+  if (r.notFound) return "the codex CLI was not found on PATH";
+  if (r.timedOut && r.spawnError === undefined) return "the codex CLI did not answer in time";
+  return `the codex CLI could not be started: ${r.spawnError ?? r.stderr}`;
 }
 
 /** The lane's short id, which the hub writes into the prompt as `[agent-hub] lane=<id>`. */

@@ -5,6 +5,7 @@ import path from "node:path";
 import { WebSocket } from "ws";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { fitsCommandLine, spawnDirect } from "../cloud/exec.js";
+import { CODEX_CLOUD_NO_FOLLOWUP } from "../cloud/codex-cloud.js";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels } from "../wake.js";
 
@@ -780,7 +781,7 @@ export function createCodexChannels(opts: CodexChannelOptions = {}): CodexChanne
       steer,
       deliver,
       resume,
-      cloud_push: { supported: false, fallback: "none", reason: "a running Codex cloud task has no documented way to take a message; start a new cloud task instead" },
+      cloud_push: { supported: false, fallback: "none", reason: CODEX_CLOUD_NO_FOLLOWUP },
       stop,
       notify,
     },
