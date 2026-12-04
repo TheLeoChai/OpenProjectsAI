@@ -276,10 +276,13 @@ export class DeliveryEngine {
   private readonly boundStart = new Map<string, number>();
   /**
    * Messages whose retries ran out on a step that ran and failed (parked), with the recipient's state when they were:
-   * tried again only on a forced drain or once that state has changed (isDue). Kept in memory: a daemon start tries
-   * everything once anyway (recover), and a failure parks the message again.
+   * tried again only on a forced drain or once that state has changed (isDue). Null: no probed state (a ladder error),
+   * so only a forced drain moves it. Kept in memory: a daemon start tries everything once anyway (recover), and a
+   * failure parks the message again.
    */
-  private readonly parked = new Map<string, LiveState>();
+  private readonly parked = new Map<string, LiveState | null>();
+  /** Cloud lanes this engine has already seen as `cloud`: a session that has just become one is forced once (onLivenessChange). */
+  private readonly cloudSeen = new Set<string>();
   private readonly settleMs: number;
   private readonly holder = randomUUID();
   private readonly tails = new Map<string, Promise<void>>();
@@ -464,7 +467,11 @@ export class DeliveryEngine {
   onLivenessChange(sessionId: string, changed = true): void {
     if (this.stopped) return;
     if (changed) this.invalidateStatus();
-    const force = changed && this.opts.db.getSession(sessionId)?.status !== "cloud";
+    const cloud = this.opts.db.getSession(sessionId)?.status === "cloud";
+    // A session that has just become a cloud lane is forced once: its messages may be in a local backoff of minutes.
+    const force = changed && !(cloud && this.cloudSeen.has(sessionId));
+    if (cloud) this.cloudSeen.add(sessionId);
+    else this.cloudSeen.delete(sessionId);
     void this.drain(sessionId, { force }).catch((e) => this.log(`drain ${sessionId}: ${String(e)}`));
   }
 
@@ -524,6 +531,8 @@ export class DeliveryEngine {
     const before = db.getMessage(msgId);
     if (!before) return null;
     this.clearConfirm(msgId);
+    this.parked.delete(msgId);
+    this.boundStart.delete(msgId);
     if (before.delivery_status === "queued" || before.delivery_status === "pending_confirmation") {
       if (db.markDelivered(msgId, "hook_inbox", "acked by the session's Stop hook", before.mode_used ?? "queue")) {
         this.noteDelivered(db.getMessage(msgId)!);
@@ -822,7 +831,9 @@ export class DeliveryEngine {
         }
         if (this.stopped) return;
         if (this.inflight.has(m.msg_id)) continue;
-        if (!(await this.isDue(m, force))) {
+        const due = await this.isDue(m, force);
+        if (this.stopped) return;
+        if (!due) {
           if (m.mode === "steer") continue;
           // Parked (its retries ran out): only an event moves it (isDue). Its sender's later messages still wait behind it.
           if (m.next_attempt_at) this.schedule(sessionId, Date.parse(m.next_attempt_at) - Date.now());
@@ -854,8 +865,9 @@ export class DeliveryEngine {
   private async isDue(m: SessionMessage, force: boolean): Promise<boolean> {
     if (force) return true;
     if (m.next_attempt_at) return Date.parse(m.next_attempt_at) <= Date.now();
+    if (!this.parked.has(m.msg_id)) return true;
     const parkedIn = this.parked.get(m.msg_id);
-    if (parkedIn === undefined) return true;
+    if (parkedIn === null || parkedIn === undefined) return false;
     const session = this.opts.db.getSession(m.to_session_id);
     if (!session) return true;
     const now = await probeLiveness(session, this.livenessDeps(session)).catch(() => null);
@@ -885,8 +897,10 @@ export class DeliveryEngine {
     if (this.last.size > 500) this.last.delete(this.last.keys().next().value as string);
     // The bound covers one unbroken run of bounded failures. Any other outcome (a plain failure, a recheck, a delivery)
     // ends that run, so a later bounded failure starts a full bound of its own instead of inheriting an old start.
+    // A refused resume claim (another resume of the session is in flight) ran no step: it leaves the run as it is.
     const boundedFailure = !r.delivered && !r.pending && !r.permanent && ((r.unreachable && r.rung === "resume") || r.bounded === true);
-    if (!boundedFailure) this.boundStart.delete(m.msg_id);
+    const claimRefused = r.rung === "resume" && r.retry && !r.bounded && !r.unreachable && !r.pending && !r.delivered;
+    if (!boundedFailure && !claimRefused) this.boundStart.delete(m.msg_id);
     this.parked.delete(m.msg_id); // set again below if this attempt parks it
 
     if (r.delivered) {
@@ -943,8 +957,8 @@ export class DeliveryEngine {
         : r.retry && !exhausted ? Date.now() + this.backoff(attempts) : null;
     db.recordAttempt(m.msg_id, `${r.rung}: ${r.detail}`, next ? new Date(next).toISOString() : null);
     if (!next && r.retry && exhausted) {
-      this.parked.set(m.msg_id, r.state);
-      if (this.parked.size > 5000) this.parked.delete(this.parked.values().next().value as string);
+      this.parked.set(m.msg_id, r.rung === "none" ? null : r.state);
+      if (this.parked.size > 5000) this.parked.delete(this.parked.keys().next().value as string);
     }
     if (next) this.schedule(m.to_session_id, next - Date.now());
     if (r.unreachable || r.bounded || exhausted) {

@@ -595,3 +595,15 @@ test("A11d a parked message handed to a Stop hook that never acks comes back whe
   // No ack: once the lease ends the message is queued again and the ladder looks at it, with no other event.
   await until(() => wakesOf(p, id) > parked, 3000);
 });
+
+test("A11e a session that has just become a cloud lane is tried at once, not after its local backoff", async (t) => {
+  const { c, d, p } = await start(t, { statusTtlMs: 0, retry: { baseMs: 60_000, maxMs: 60_000, maxAttempts: 5 } });
+  await reg(c, "A");
+  await reg(c, "S");
+  p.hooks.wake = async () => ({ ok: false, detail: "wake broke" });
+  const id = (await send(c, "A", "S", "one")).message.msg_id;
+  await until(() => d.db.getMessage(id).attempts === 1);
+  await c.updateSession("S", { status: "cloud" });
+  await until(() => p.calls.includes("cloud_push:" + id));
+  assert.equal(d.db.getMessage(id).delivery_status, "delivered");
+});

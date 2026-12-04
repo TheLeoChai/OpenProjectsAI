@@ -1467,3 +1467,23 @@ test("a cloud push that starts and then fails is retried inside the bound with b
   assert.equal(notes.length, 1, JSON.stringify(notes.map((m) => m.body)));
   assert.match(notes[0].body, /FAILED: cloud push failed \(.*simulated failure after start.*Send it again once that is fixed\./s);
 });
+
+test("a poller turn end and endpoint PATCH do not push a cloud message that is waiting for its backoff", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audit11-due-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const cli = fakeCli(dir, { push: "fail" });
+  const { client, daemon } = await start(t, { cli, options: { retry: { baseMs: 10_000, maxMs: 10_000, maxAttempts: 4 } } });
+  const endpoint = { cloud: true, provider: "claude", cloud_session_id: "session_01X" };
+  await reg(client, "sender");
+  await reg(client, "lane", { status: "cloud", provider_session_id: "session_01X", channel_type: "mcp_poll", channel_endpoint: endpoint });
+  const id = (await send(client, "sender", "lane", "hello cloud", { kind: "question" })).message.msg_id;
+  for (const end = Date.now() + 5000; daemon.db.getMessage(id).attempts < 1 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cli.callsOf("-p").length, 1);
+  assert.ok(Date.parse(daemon.db.getMessage(id).next_attempt_at) > Date.now() + 5000, "waiting for its backoff");
+  for (let i = 0; i < 3; i++) {
+    await client.notify({ event: "turn_end", session_id: "lane", event_id: `cloud-poll:lane:${i}` });
+    await client.updateSession("lane", { channel_endpoint: { ...endpoint, last_turn_ended_at: Date.now() + i } });
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(cli.callsOf("-p").length, 1, "not pushed before its time");
+});
