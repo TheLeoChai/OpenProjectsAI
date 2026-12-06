@@ -89,8 +89,8 @@ Status: built and audited for agents the hub started, on all three. Partly built
 
 Evidence:
 
-- `agent_send(to)`, `peer_send`, `reply_to` and `agent_notify` (`src/hub.ts:1070`, registered only with the switch on), the delivery ladder in `src/delivery/ladder.ts` and the channels in `src/channels/`.
-- Audit round 12 passed idle wake exactly once, four ordered agent pairs (agy to codex, claude to example, example to claude, codex to agy), turn end, done, failed and waiting for input notices, and delivery to a stopped agent, on all four providers. Round 13 passed the held message to a stopped Claude agent in an untrusted folder (PR #50).
+- `agent_send(to)`, `peer_send`, `reply_to` and `agent_notify` (`agent_notify` at `src/hub.ts:1070` and `peer_send` at `src/uplink.ts:96` are registered only with the switch on), the delivery ladder in `src/delivery/ladder.ts` and the channels in `src/channels/`.
+- Audit round 12 passed idle wake exactly once, four ordered agent pairs (agy to codex, claude to example, example to claude, codex to agy), turn end, done, failed and waiting for input notices, and delivery to a stopped agent in a trusted folder, on all four providers. The untrusted folder case failed for Claude in round 12 (F2), was fixed in PR #50 and passed in round 13.
 - A CLI's own session, not started by the hub: Claude on the example account is woken live through its inbox socket; the main account is covered by tests only. A Codex TUI started with `--remote` is woken at once; a plain `codex` TUI gets the message at its next turn end. An agy terminal relies on its Stop hook, checked against a stub only, so it is UNVERIFIED.
 
 ### A5
@@ -107,7 +107,7 @@ Status: built and audited, with two deviations.
 
 Evidence:
 
-- `AGENT_HUB_COMMS`: `src/comms.ts:47`, `src/config.ts:174` and `src/daemon-entry.ts:18` are on only for the value `1`, or `comms: true` in the config file.
+- `AGENT_HUB_COMMS`: `src/comms.ts:47` and `src/config.ts:174` are on only for the value `1`, or `comms: true` in the config file (`src/config.ts:216`). The daemon reads only `AGENT_HUB_COMMS=1` (`src/daemon-entry.ts:18`).
 - `AGENT_HUB_REMOTE`: the remote gateway is mounted only when the switch or `remoteMcp.enabled` is on (`src/daemon-entry.ts:24`, `src/remote/gateway.ts`). `summon` refuses without it (`src/cloud/cli.ts:35`). The cloud poller needs both switches (`src/cloud/poller.ts:613`).
 - The live hub at `example\mcp-agent-hub` was not redeployed. It waits for example's OK.
 
@@ -155,7 +155,7 @@ Status: not started. The 70% trigger exists through B2 for Claude and Codex. Not
 
 (Earlier ask) custom compaction that keeps a share of the conversation, auto-adds to working memory and can update high level goals. Transcript rewriting is optional; a fresh session seeded from memory tiers is the portable default (research done 3 Dec).
 
-Status: designed, not built. Design: `docs/design/long-memory-agents.md` (memory tiers, templates, wake). The transcript research of 3 December is in the orchestrator's audit folder (`transcripts-research.md`), not in this repository.
+Status: designed, not built. Design: `docs/design/long-memory-agents.md` (memory tiers, templates, wake). The transcript research of 3 December is kept outside the repository, in the orchestrator's audit folder (`transcripts-research.md`).
 
 ## D. Directives
 
@@ -185,7 +185,7 @@ A cloud MCP server exposes named tools only, never a terminal. The existing MCP 
 
 Status: the hub's own remote MCP endpoint is built, not tested live. Azure tools: not started.
 
-Evidence: `src/remote/mcp-http.ts:177` to `:300` registers five named tools (`session_whoami`, `parent_message`, `parent_inbox`, `agent_send`, `agent_status`), each only when the caller's token allows it, and nothing that runs a command. Access control, audit log and kill switch: `src/remote/callers.ts`, `src/remote/audit.ts`, `src/remote/kill.ts`. It needs a public URL; the Cloudflare Tunnel in `docs/cloudflare-setup.md` has not been run end to end. The MCP db server is a separate project and is not in this repository.
+Evidence: `src/remote/mcp-http.ts:177` to `:300` registers five named tools (`session_whoami`, `parent_message`, `parent_inbox`, `agent_send`, `agent_status`), each only when the caller's token allows it, and nothing that runs a command. Access control, audit log and kill switch: `src/remote/callers.ts`, `src/remote/audit.ts`, `src/remote/kill.ts`. It needs a public URL; the Cloudflare Tunnel in `docs/cloudflare-setup.md` has not been run end to end. The MCP db server is a separate project kept outside this repository.
 
 ## F. Host and cloud handoff
 
@@ -227,20 +227,20 @@ Status: followed since PR #40. Every merged PR from #40 to #55 and PR #1 in this
 
 Things example asked for that we do not know how to build are raised to him as decisions, not guessed.
 
-Status: followed. Open decisions are kept in the orchestrator state and in PR bodies, not in this file.
+Status: followed. Open decisions are kept in the orchestrator state and in PR bodies.
 
 ## Compliance
 
 Checked on main at 6f116bc for every built spec. Deviations found:
 
-1. A6. The hub updates itself at startup by default. When it runs from a git checkout of `main`, `src/self-update.ts:545` enables the startup update unless `AGENT_HUB_SELF_UPDATE=0` or `selfUpdate: false` is set in the config file. A restart of a live hub that runs from such a checkout would pull and rebuild without example's OK.
-2. A6. Hub started Claude workers load only the hub's MCP servers (`src/agent-run.ts:82`, `strictMcpConfig: true`, and `--strict-mcp-config` in `src/channels/claude-channel.ts:397`). This came in with PR #40 and is not behind a switch.
+1. A6. The hub updates itself at startup by default. When it runs from a git checkout of `main` (`src/self-update.ts:432`), `src/self-update.ts:557` to `:563` enable the startup update unless `AGENT_HUB_SELF_UPDATE=0` or `selfUpdate: false` is set in the config file. A restart of a live hub that runs from such a checkout would pull and rebuild without example's OK.
+2. A6. Hub started Claude workers load only the hub's MCP servers (`src/agent-run.ts:87`, `strictMcpConfig: true`, and `--strict-mcp-config` in `src/channels/claude-channel.ts:397`). This came in with PR #40 and is not behind a switch.
 3. A1. Waking a CLI's own terminal session, resuming by vendor command and cloud sessions need code per provider (`src/channels/`, `src/cloud/`). Only hub started sessions work with no code for a new ACP provider.
 4. A1 and A4. The agy terminal wake through its Stop hook is UNVERIFIED, and the main Claude account's inbox socket wake is covered by tests only.
 5. A1 and A3. Codex Cloud is not tested live, and cannot take follow up messages. The agy cloud reply poller is Windows only.
 6. B2. agy gets no compaction setting, because agy documents none (`docs/install/cli-settings.md`, Antigravity section).
-7. B2. On Claude models with a native 1M window, the override makes the window 1M, so 70% means about 700K tokens. Claude's own default compacts near 400K, so the install makes compaction later on those models, not earlier (`docs/install/cli-settings.md`, caveat 1).
+7. B2. On Claude models with a native 1M window, the override makes the window 1M, so 70% means about 700K tokens. Claude's own default compacts near 400K, so on those models the install delays compaction (`docs/install/cli-settings.md`, caveat 1).
 8. B2. Codex takes an absolute token count. The 70% value is tied to the model in `config.toml` at install time and is stale after a model change until the script runs again.
 9. B1. The installer was audited in a sandbox only. No audit installed into a real profile.
-10. G1. Simple mode still registers 22 tools. Only `agent_notify` is hidden when the switch is off (`src/hub.ts:1070`). `PROPOSAL-tool-surface.md` suggests about 9.
+10. G1. Simple mode still registers 22 tools. Only `agent_notify` is hidden when the switch is off (`src/hub.ts:1070`). [PROPOSAL-tool-surface.md](../PROPOSAL-tool-surface.md) at the repository root suggests about 9.
 11. A3. PR #54 (Codex reply poller) and PR #53 (agy User-Agent refresh) came after the last audit round.
