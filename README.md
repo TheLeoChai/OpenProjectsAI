@@ -15,6 +15,15 @@ If you prefer to learn by doing, follow the guides in [docs/learn](docs/learn):
 
 [How it works](docs/learn/how-it-works.md) has one diagram of the pieces.
 
+## Specifications
+
+example's specifications for the hub, A1 to H3, are in [docs/SPECIFICATIONS.md](docs/SPECIFICATIONS.md). Each one is in his words, with its status and the evidence for it, followed by the places where the code does not yet follow them. In short:
+
+- Built and audited: agents on Claude, Codex and agy that wake each other, message each other and send notices (A1, A2, A4), cloud sessions for Claude and agy (A3), new features behind switches that are off by default (A6), and the install through an AI session that sets compaction to 70% (B1, B2).
+- Built, not tested live: Codex Cloud (A3) and the hub's own remote MCP tools (E3).
+- Designed, not built: compaction that seeds a fresh session from memory (C4) and moving a session to the cloud when the host goes off (F1, [docs/design/host-handoff.md](docs/design/host-handoff.md)).
+- Not started: 1M models only (C1), the memory switch and context budget (C2, C3), directives (D1), approvals up to example (E1), and Azure access (E2, and the Azure part of E3).
+
 ## Part 1. Simple mode: orchestrate other agents
 
 Simple mode needs no switches. `AGENT_HUB_COMMS` and `AGENT_HUB_REMOTE` stay off.
