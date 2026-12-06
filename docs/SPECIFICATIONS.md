@@ -17,7 +17,7 @@ The audit rounds are independent runs against a fresh clone. Their reports are k
 |---|---|---|
 | A1 | Works on all three CLIs, new providers need little code | Built and audited, with gaps listed below |
 | A2 | Communication first | Built and audited |
-| A3 | Summon cloud sessions on all three CLIs | Built and audited for Claude and agy. Codex: built, not tested live |
+| A3 | Summon cloud sessions on all three CLIs | Built and audited for Claude and agy. Codex start and reply: built, not tested live. Codex follow-ups: not supported by the Codex CLI |
 | A4 | Wake a waiting agent, agents talk, everyone notified | Built and audited for hub started agents on all three. A CLI's own terminal session: partly |
 | A5 | Several audit rounds before done | Followed: 13 audit rounds |
 | A6 | New features behind switches, off by default | Built and audited, with two deviations |
@@ -79,7 +79,7 @@ Evidence:
 - `src/cloud/claude-cloud.ts`, `src/cloud/antigravity-remote.ts`, `src/cloud/codex-cloud.ts`, started by `node dist/cloud/cli.js summon`.
 - Replies without a tunnel: `src/cloud/poller.ts`, with `src/cloud/claude-sessions-api.ts` and `src/cloud/agy-remote-api.ts`. Follow ups: `claude -p --cloud` and `src/cloud/agy-remote-send.ts`. PRs #43, #49, #51, #52, #53, #54.
 - Audit round 13 ran Claude (reused example session) and agy (one new summon) end to end: summon, one reply, short and 41,320 character follow ups, no redelivery after a restart, and the poll switch.
-- Codex Cloud needs an environment id. example chose to skip the live Codex test. The Codex reply poller (PR #54) has tests only.
+- Codex Cloud start and reply are built, not tested live. They need an environment id, and example has decided to skip the live Codex test for now. The Codex reply poller (PR #54) has tests only. Follow-up messages to a Codex Cloud task are not supported by the Codex CLI, which has no command to send one, so the hub declines them with one notice.
 
 ### A4
 

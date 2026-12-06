@@ -15,14 +15,41 @@ If you prefer to learn by doing, follow the guides in [docs/learn](docs/learn):
 
 [How it works](docs/learn/how-it-works.md) has one diagram of the pieces.
 
-## Specifications
+## What is finished and what is not
 
-example's specifications for the hub, A1 to H3, are in [docs/SPECIFICATIONS.md](docs/SPECIFICATIONS.md). Each one is in his words, with its status and the evidence for it, followed by the places where the code does not yet follow them. In short:
+example's specifications, A1 to H3, are in [docs/SPECIFICATIONS.md](docs/SPECIFICATIONS.md), each in his words with its status and evidence. This section is the short version, for anyone who wants to help.
 
-- Built and audited: agents on Claude, Codex and agy that wake each other, message each other and send notices (A1, A2, A4), cloud sessions for Claude and agy (A3), new features behind switches that are off by default (A6), and the install through an AI session that sets compaction to 70% (B1, B2).
-- Built, not tested live: Codex Cloud (A3) and the hub's own remote MCP tools (E3).
-- Designed, not built: compaction that seeds a fresh session from memory (C4) and moving a session to the cloud when the host goes off (F1, [docs/design/host-handoff.md](docs/design/host-handoff.md)).
-- Not started: 1M models only (C1), the memory switch and context budget (C2, C3), directives (D1), approvals up to example (E1), and Azure access (E2, and the Azure part of E3).
+A full implementation means the code exists and an independent audit ran it against the real service and passed it.
+
+### Full implementation
+
+- Local agents on Claude, Codex and Antigravity (agy): start, follow up, wait, stop (`agent_dispatch`, `agent_ask`, `agent_send`, `agent_wait`, `agent_stop`).
+- Agents the hub started, on all three: waking an idle agent, messages by name between agents, notices of turn end, done, failed and waiting for input, delivery to a stopped agent (A2, A4).
+- Cloud sessions for Claude and agy: start, reply without a tunnel, follow-up messages (A3). The agy reply poller runs on Windows only. Its User-Agent refresh after a 403 (PR #53) has not been audited yet.
+- New features behind `AGENT_HUB_COMMS` and `AGENT_HUB_REMOTE`, both off by default (A6).
+- Install through an AI session that shows every change and sets auto compaction to 70% for Claude and Codex (B1, B2). Audited in a sandbox home.
+
+### Not finished, and how to help
+
+Each item says what is missing and where the code would go. Items marked "needs a decision" wait for a product choice from example; please open an issue before writing code for them.
+
+| Item | State | How to help |
+|---|---|---|
+| Codex Cloud start and reply (A3) | Built, not tested live. example has decided to skip the live Codex test for now. | Code: `src/cloud/codex-cloud.ts`, `src/cloud/poller.ts`. Missing: one run against a real Codex Cloud environment. If you have one, follow [guide 3](docs/learn/03-cloud-session.md) with `--provider codex` and report what happened in an issue. |
+| Codex Cloud follow-up messages (A3) | Not supported by the Codex CLI. `codex cloud` has no command that sends a message to an existing task, so the hub declines with one notice. | Nothing to build in the hub until Codex adds such a command. Then it goes beside the decline in `src/cloud/codex-cloud.ts`. |
+| agy cloud reply on Linux and macOS (A3) | Windows only. agy's token is read from the Windows Credential Manager. | Code: `readAgyToken` in `src/cloud/agy-remote-api.ts`. Missing: where agy keeps its token on other systems. |
+| Waking a CLI's own terminal session (A4) | Partly. Claude on the main account is tested with fakes only; agy's Stop hook is checked against a stub only. | Code: `src/channels/claude-socket.ts`, `hooks/antigravity/stop.mjs`, `src/channels/antigravity.ts`. Missing: a live run with the hooks installed (`node scripts/sync-cli-configs.mjs --claude-hooks --hooks --apply`), reported in an issue. |
+| Cursor, Gemini and OpenCode in agent messaging (A1) | Work as hub-started agents only. They have no channel, so a session the hub did not start cannot be woken or resumed. | Add a file in `src/channels/` modelled on `codex.ts` and register it in `src/channels/index.ts`. The contract is [docs/design/comms-contract.md](docs/design/comms-contract.md). |
+| agy auto compaction (B2) | No setting exists in agy, so the install changes nothing. | Depends on the memory work below. |
+| Installer on real profiles (B1) | Audited in a sandbox only. | Run the dry run in [docs/install/INSTALL-PROMPT.md](docs/install/INSTALL-PROMPT.md) on your machine and report anything wrong. Code: `scripts/sync-cli-configs.mjs`. |
+| Remote MCP endpoint and tunnel (E3) | Built, not tested live. Five named tools, no terminal. | Code: `src/remote/`. Missing: an end to end run through the Cloudflare Tunnel in [docs/cloudflare-setup.md](docs/cloudflare-setup.md). |
+| Memory system, 1M models, context budget (C1 to C4) | C4 designed, not built. C1 to C3 not started. Needs a decision. | Design: [docs/design/long-memory-agents.md](docs/design/long-memory-agents.md). The switch would go in `src/config.ts`; nothing in `src` reads a model's context window yet. |
+| Directives to every agent (D1) | Not started. Needs a decision. | Would live in the session daemon (`src/session-daemon.ts`, `src/session-db.ts`) and be added to each new agent's prompt. |
+| Approvals up the chain to example (E1) | Not started. Needs a decision. | Would build on the permission park (`agent_permission` in `src/hub.ts`) and the session tree in the daemon. Today a parked request goes up one level only. |
+| Azure access (E2, E3) | Not started. Needs a decision. | Named Azure tools would join the remote MCP in `src/remote/mcp-http.ts`, with access control per token. |
+| Moving a session to the cloud when the host goes off (F1) | Designed, not built. Needs a decision. | Design: [docs/design/host-handoff.md](docs/design/host-handoff.md), with its open questions in section 10. `/hub-restart` comes first. |
+| Smaller tool set in simple mode (G1) | Simple mode works but still registers 22 tools. | Tool registration is in `src/hub.ts`. Proposal: [PROPOSAL-tool-surface.md](PROPOSAL-tool-surface.md). |
+| Learning material (G2) | Built, not tried by a new user. | Follow the guides in [docs/learn](docs/learn) and open an issue where you got stuck. |
 
 ## Part 1. Simple mode: orchestrate other agents
 
@@ -156,9 +183,9 @@ A lane can also call the hub back through a token guarded MCP endpoint, and GitH
 | Wake an idle session | Live on the example account (inbox socket). The main account is covered by tests only. | Hub-started agents: live. A conversation open in agy's own terminal: Stop hook checked against a stub only, so it is UNVERIFIED. | Live for hub-started agents and a TUI started with `--remote`. A plain `codex` TUI waits for its next turn. |
 | Messaging by name (`agent_send(to)`, `peer_send`) | Built. Resume of a stopped session (`claude --bg --resume`) run live by hand. | Built. Resume with the reply relay run live. | Built. Wake and `codex exec resume` run live in an audit. |
 | Notices (`agent_notify`, `notify_on`) | Built. For hub-started agents the hub reports turn ends itself, the same for every provider. | Built, same path | Built, same path |
-| Cloud start (`summon`) | Live (second account `example`, provider `example`) | Live | Built, not tested live. Needs an environment id. |
+| Cloud start (`summon`) | Live (second account `example`, provider `example`) | Live | Built, not tested live. Needs an environment id. example has decided to skip the live test for now. |
 | Cloud reply (no tunnel) | Live, through the undocumented sessions API | Live on Windows, through the undocumented agy API | Built, not tested live. Needs an environment id. |
-| Cloud follow-up (`agent_send` to the lane) | Live (`claude -p --cloud`) | Live (agy API) | Declined by design. Summon a new lane. |
+| Cloud follow-up (`agent_send` to the lane) | Live (`claude -p --cloud`) | Live (agy API) | Not supported by the Codex CLI. The hub declines with one notice. Summon a new lane. |
 
 ## Part 4. Reference
 
