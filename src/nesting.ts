@@ -37,6 +37,9 @@ export interface StdioMcpServer {
 /** The name the child sees this server under, and the tool prefix it gets there. */
 export const ORCHESTRATION_SERVER_NAME = "agent-hub";
 
+/** Lightweight uplink server injected into every spawned subagent for parent messaging. */
+export const UPLINK_SERVER_NAME = "agent-hub-uplink";
+
 export const DEFAULT_MAX_NESTING_DEPTH = 1;
 
 /** Depth settings arrive as env strings; garbage must not read as "no limit". */
@@ -87,12 +90,28 @@ export function orchestrationRefusal(
   return null;
 }
 
+export interface SessionLinkEnv {
+  daemonUrl: string;
+  daemonToken: string;
+  parentSessionId: string;
+  selfSessionId: string;
+  clientCli?: string;
+  /** The communication contract is on: the child gets the tools that use it (agent_send `to`, peer_send). */
+  comms?: boolean;
+  /** What the uplink authenticates with instead of the daemon token: this session's own secret (contract on). */
+  uplinkToken?: string;
+}
+
 /**
  * The MCP server entry that gives a child session this hub's tools. Spawned fresh
  * inside the child rather than shared with this process: MCP stdio is one client per
  * server, and the child's own state stays in its own directory.
  */
-export function hubMcpServer(config: HubConfig, agentId: string): StdioMcpServer {
+export function hubMcpServer(
+  config: HubConfig,
+  agentId: string,
+  sessionLink?: SessionLinkEnv,
+): StdioMcpServer {
   const env: Record<string, string> = {
     AGENT_HUB_DEPTH: String(config.hubDepth + 1),
     AGENT_HUB_MAX_NESTING_DEPTH: String(config.maxNestingDepth),
@@ -101,13 +120,45 @@ export function hubMcpServer(config: HubConfig, agentId: string): StdioMcpServer
     // The bus and the npm check belong to the top-level hub; a nested one would only
     // take a second port and a second round-trip to the registry.
     AGENT_HUB_EVENTS_PORT: "0",
+    AGENT_HUB_DAEMON_PORT: "0",
     AGENT_HUB_UPDATE_CHECK: "0",
     AGENT_HUB_AUTO_UPDATE: "0",
   };
   if (process.env.AGENT_HUB_CONFIG) env.AGENT_HUB_CONFIG = process.env.AGENT_HUB_CONFIG;
+  if (sessionLink) {
+    env.AGENT_HUB_DAEMON_URL = sessionLink.daemonUrl;
+    env.AGENT_HUB_DAEMON_TOKEN = sessionLink.daemonToken;
+    env.AGENT_HUB_PARENT_SESSION_ID = sessionLink.parentSessionId;
+    env.AGENT_HUB_SELF_SESSION_ID = sessionLink.selfSessionId;
+    if (sessionLink.clientCli) env.AGENT_HUB_CLIENT_CLI = sessionLink.clientCli;
+    if (sessionLink.comms) env.AGENT_HUB_COMMS = "1";
+  }
 
   return {
     name: ORCHESTRATION_SERVER_NAME,
+    command: process.execPath,
+    args: [...process.execArgv, hubEntryPoint()],
+    env: Object.entries(env).map(([name, value]) => ({ name, value })),
+  };
+}
+
+/**
+ * Lightweight uplink MCP server injected into every spawned subagent so it can message
+ * its parent session (`parent_message`, `parent_inbox`, `session_whoami`) without
+ * gaining the power to spawn more agents.
+ */
+export function uplinkMcpServer(link: SessionLinkEnv): StdioMcpServer {
+  const env: Record<string, string> = {
+    AGENT_HUB_MODE: "uplink",
+    AGENT_HUB_DAEMON_URL: link.daemonUrl,
+    AGENT_HUB_DAEMON_TOKEN: link.uplinkToken ?? link.daemonToken,
+    AGENT_HUB_PARENT_SESSION_ID: link.parentSessionId,
+    AGENT_HUB_SELF_SESSION_ID: link.selfSessionId,
+    AGENT_HUB_SELF_UPDATE: "0",
+    ...(link.comms ? { AGENT_HUB_COMMS: "1" } : {}),
+  };
+  return {
+    name: UPLINK_SERVER_NAME,
     command: process.execPath,
     args: [...process.execArgv, hubEntryPoint()],
     env: Object.entries(env).map(([name, value]) => ({ name, value })),

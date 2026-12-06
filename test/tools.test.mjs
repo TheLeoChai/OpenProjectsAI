@@ -71,6 +71,48 @@ test("an allowlisted agent has other kinds denied, and the denials are in its tr
   await registry.shutdown();
 });
 
+test("permission_mode ask puts the session in a mode where the adapter asks the client; auto and an already asking mode are left alone", async (t) => {
+  // Codex's catalogue: the default `agent` has an automatic reviewer, so nothing would reach the hub to park.
+  const codexDir = tempDir(t);
+  const codexLike = new AgentRegistry(hubConfig(codexDir, { FAKE_ACP_MODES: "agent,read-only,workspace-write,agent-full-access" }));
+  t.after(() => codexLike.shutdown());
+  const cx = await codexLike.spawn({ permissionMode: "ask" });
+  assert.ok(calls(codexDir).some((c) => c.method === "session/set_config_option" && c.config?.mode === "workspace-write"), "codex-like: workspace-write");
+  // The request the adapter now sends is parked, and agent_permission's answer reaches it.
+  cx.startTurn("write outside TOOL:edit");
+  const end = Date.now() + 10_000;
+  while (cx.state !== "awaiting_permission" && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cx.state, "awaiting_permission");
+
+  // Claude's catalogue: the adapter starts in `auto` (or the profile's defaultMode).
+  const claudeDir = tempDir(t);
+  const claudeLike = new AgentRegistry(hubConfig(claudeDir, { FAKE_ACP_MODES: "auto,default,acceptEdits,plan" }));
+  t.after(() => claudeLike.shutdown());
+  await claudeLike.spawn({ permissionMode: "ask" });
+  assert.ok(calls(claudeDir).some((c) => c.method === "session/set_config_option" && c.config?.mode === "default"), "claude-like: default");
+
+  const autoDir = tempDir(t);
+  const autoReg = new AgentRegistry(hubConfig(autoDir, { FAKE_ACP_MODES: "auto,default" }));
+  t.after(() => autoReg.shutdown());
+  await autoReg.spawn({ permissionMode: "auto" });
+  assert.ok(!calls(autoDir).some((c) => c.method === "session/set_config_option"), "auto keeps the adapter's own mode");
+
+  const askingDir = tempDir(t);
+  const asking = new AgentRegistry(hubConfig(askingDir, { FAKE_ACP_MODES: "default,auto" }));
+  t.after(() => asking.shutdown());
+  await asking.spawn({ permissionMode: "ask" });
+  assert.ok(!calls(askingDir).some((c) => c.method === "session/set_config_option"), "a session already asking is left alone");
+});
+
+test("every adapter the hub spawns carries AGENT_HUB_OWNED_SESSION=1, so the vendor's hooks leave it to the hub", async (t) => {
+  const dir = tempDir(t);
+  const registry = new AgentRegistry(hubConfig(dir, { FAKE_ACP_ENV_OUT: path.join(dir, "env.json") }));
+  t.after(() => registry.shutdown());
+  await registry.spawn({});
+  const env = JSON.parse(fs.readFileSync(path.join(dir, "env.json"), "utf8"));
+  assert.equal(env.AGENT_HUB_OWNED_SESSION, "1");
+});
+
 test("enforcement is full only when every excluded kind is one the adapter must ask for", async (t) => {
   const dir = tempDir(t);
   const withModes = new AgentRegistry(hubConfig(dir, { FAKE_ACP_MODES: "default,acceptEdits" }));

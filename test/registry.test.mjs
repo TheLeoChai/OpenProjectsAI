@@ -104,3 +104,33 @@ test("ephemeral spawns are never recorded", async (t) => {
   await reg.remove(run.id);
   assert.deepEqual(new AgentStore(path.join(dir, "runs", "agents.json")).list(), []);
 });
+
+test("a hub-started Claude worker is strict about MCP servers on session/new and on resume; other adapters get no _meta", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-registry-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const config = () => {
+    const c = hubConfig(dir);
+    // A second Claude account the way config.json names one: its own key and CLAUDE_CONFIG_DIR.
+    c.providers["example"] = {
+      command: process.execPath,
+      args: [fixture],
+      env: { FAKE_ACP_STATE: path.join(dir, "example.json"), CLAUDE_CONFIG_DIR: path.join(dir, "example") },
+    };
+    return c;
+  };
+  const strict = { claudeCode: { options: { strictMcpConfig: true } } };
+
+  const first = new AgentRegistry(config());
+  await first.spawn({ name: "cb", provider: "example" });
+  await first.spawn({ name: "other", provider: "fake" });
+  await first.shutdown();
+  const second = new AgentRegistry(config());
+  await second.resolve("cb");
+  await second.shutdown();
+
+  const cb = JSON.parse(fs.readFileSync(path.join(dir, "example.json"), "utf8")).calls;
+  assert.deepEqual(cb.find((c) => c.method === "session/new").meta, strict);
+  assert.deepEqual(cb.find((c) => c.method === "session/resume").meta, strict);
+  const other = JSON.parse(fs.readFileSync(path.join(dir, "fake-provider.json"), "utf8")).calls;
+  assert.equal(other.find((c) => c.method === "session/new").meta, undefined);
+});

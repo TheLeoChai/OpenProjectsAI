@@ -31,7 +31,8 @@ async function catalogue(provider) {
     await client.callTool({ name: "agent_models", arguments: { provider } }, undefined, BLOCKING),
   );
   const ids = res.models.map((m) => m.modelId);
-  console.log(`\n=== ${provider} (${res.agent_info.title} ${res.agent_info.version}) ===`);
+  const label = res.agent_info?.title ?? res.agent_info?.name ?? provider;
+  console.log(`\n=== ${provider} (${label} ${res.agent_info?.version ?? ""}) ===`);
   console.log("current:", res.current_model);
   console.log("models :", ids.join(", "));
   const opts = (res.config_options ?? []).map((o) => `${o.id}=${o.current}`);
@@ -66,7 +67,22 @@ for (const level of ["low", "max"]) {
   if (!effort.values?.includes(level)) throw new Error(`effort is missing "${level}"`);
 }
 
-// --- selection actually binds, on both shapes ----------------------------------
+// --- antigravity: Gemini 4 Argon + thought_level present -----------------------
+const antigravity = await catalogue("antigravity");
+for (const want of ["gemini-4-argon", "gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high"]) {
+  if (!antigravity.ids.includes(want)) {
+    throw new Error(
+      `no "${want}" model advertised by antigravity. Got: ${antigravity.ids.join(", ")}`,
+    );
+  }
+}
+const thoughtLevel = (antigravity.res.config_options ?? []).find((o) => o.id === "thought_level");
+if (!thoughtLevel) throw new Error("antigravity no longer exposes a thought_level option");
+for (const level of ["low", "medium", "high"]) {
+  if (!thoughtLevel.values?.includes(level)) throw new Error(`thought_level is missing "${level}"`);
+}
+
+// --- selection actually binds, on all shapes -----------------------------------
 console.log("\n=== binding a model on each provider ===");
 const fable = claude.ids.find((m) => m.toLowerCase().includes("fable"));
 const astra = gpt6.find((m) => m.endsWith("[low]"));
@@ -74,6 +90,7 @@ const astra = gpt6.find((m) => m.endsWith("[low]"));
 for (const [agent, provider, model, extra] of [
   ["gpt6", "codex", astra, {}],
   ["fab", "claude", fable, { effort: "max" }],
+  ["agy", "antigravity", "gemini-4-argon", { effort: "high" }],
 ]) {
   const res = data(
     await client.callTool(

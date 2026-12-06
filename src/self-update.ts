@@ -46,6 +46,8 @@ export interface SelfUpdateOptions {
   /** Awaited right before dist/ is replaced. */
   beforeSwap?: () => Promise<void>;
   log?: (message: string) => void;
+  /** Removes the replaced build after a swap; tests stand in one that fails as a held folder does on Windows. */
+  rm?: typeof fs.rmSync;
 }
 
 const INSTALL_TIMEOUT_MS = 5 * 60_000;
@@ -154,6 +156,22 @@ async function defaultBuild(outDir: string, root: string): Promise<void> {
 }
 
 /**
+ * Remove a scratch folder and never throw. On Windows a process that has just been killed, an antivirus scanner or
+ * the search indexer can still hold a file or the folder itself, so `rmSync` fails with EPERM, EBUSY or ENOTEMPTY for
+ * a moment. Node retries those itself (`maxRetries`); if the folder is still held after that it is left for the OS
+ * temp cleaner, because a leftover scratch folder must never abort an update or crash the MCP server. Returns whether
+ * the folder is gone. (Defined here, not in fs-retry.ts: this module may import node builtins only.)
+ */
+export function removeQuietly(dir: string, rm: typeof fs.rmSync = fs.rmSync): boolean {
+  try {
+    rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Start the staged build as an MCP server on a scratch state dir and ask it for its tools. This is
  * what a client does first, so a build that passes is one a client can at least connect to.
  */
@@ -185,8 +203,13 @@ export function mcpSmokeCheck(outDir: string, timeoutMs = CHECK_TIMEOUT_MS): Pro
       finished = true;
       clearTimeout(timer);
       child.stdin.end();
+      // The scratch folder is the child's working directory, and Windows refuses to delete it (EPERM) until the killed
+      // process is really gone: remove it once the child has exited, and never let a failed removal throw here, where
+      // it would escape as an uncaught exception and take the MCP server down with it.
+      const exited = child.exitCode !== null || child.signalCode !== null;
       child.kill();
-      fs.rmSync(scratch, { recursive: true, force: true });
+      if (exited) removeQuietly(scratch);
+      else child.once("exit", () => removeQuietly(scratch));
       if (err) reject(new StepError("check", `${err.message}${stderr ? `; stderr: ${tail(stderr, 400)}` : ""}`));
       else resolve();
     };
@@ -343,7 +366,7 @@ function renameRetrying(from: string, to: string) {
  * build or the new one, never a mix of files from both — which is what compiling into dist/ in
  * place would risk. Hubs already running are unaffected: their modules are in memory.
  */
-function swapInto(staged: string, dist: string, root: string) {
+function swapInto(staged: string, dist: string, root: string, rm?: typeof fs.rmSync): string | null {
   const old = path.join(root, `.dist-old-${process.pid}-${Date.now()}`);
   const hadDist = fs.existsSync(dist);
   if (hadDist) renameRetrying(dist, old);
@@ -353,7 +376,9 @@ function swapInto(staged: string, dist: string, root: string) {
     if (hadDist) renameRetrying(old, dist);
     throw e;
   }
-  if (hadDist) fs.rmSync(old, { recursive: true, force: true, maxRetries: 3 });
+  // The swap is done once dist/ is the new build. A scanner or a process still holding a file in the old build must not
+  // turn that into a failure: the old folder is left, and the next update's removeLeftovers deletes it.
+  return hadDist && !removeQuietly(old, rm) ? old : null;
 }
 
 /** Leftovers from an update that was killed part-way. Only called while holding the lock. */
@@ -485,7 +510,8 @@ export async function selfUpdate(opts: SelfUpdateOptions): Promise<UpdateOutcome
 
     await opts.beforeSwap?.();
     try {
-      swapInto(staged, dist, root);
+      const left = swapInto(staged, dist, root, opts.rm);
+      if (left) log(`the replaced build ${left} is still held open and was left behind; the next update removes it`);
     } catch (e) {
       throw new StepError("swap", e instanceof Error ? e.message : String(e));
     }
@@ -502,7 +528,7 @@ export async function selfUpdate(opts: SelfUpdateOptions): Promise<UpdateOutcome
       to: before?.commit ?? null,
     });
   } finally {
-    if (staged) fs.rmSync(staged, { recursive: true, force: true });
+    if (staged) removeQuietly(staged);
     lock.release();
   }
 }

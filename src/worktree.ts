@@ -31,10 +31,34 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout.trim();
 }
 
-/** Agent names are free text; branch names are git refs. */
-function branchSlug(name: string | undefined): string {
-  const slug = (name ?? "agent").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
-  return (slug || "agent").slice(0, 40);
+/**
+ * Agent names are free text; branch names are git refs.
+ *
+ * Dropping everything outside `[A-Za-z0-9._-]` is not enough on its own: a ref may not
+ * contain `..`, so an agent called `review..builder` produced a branch `git worktree add`
+ * refused (example-215). Consecutive dots collapse to one, which keeps the name readable, and
+ * the leading/trailing trim runs again after truncation, which can expose a new trailing
+ * dot or dash. The unique `-<shortId>` suffix the caller appends is what keeps two agents
+ * with the same name apart, so collapsing is safe.
+ */
+export function branchSlug(name: string | undefined): string {
+  const slug = (name ?? "agent")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 40)
+    .replace(/[-.]+$/g, "");
+  return slug || "agent";
+}
+
+/** The short, path-safe form of an agent id used for both the worktree and the branch. */
+export function shortAgentId(agentId: string): string {
+  return agentId.replace(/-/g, "").slice(0, 8);
+}
+
+/** The branch an isolated agent works on. Exported so tests can check the ref git will see. */
+export function worktreeBranch(name: string | undefined, shortId: string): string {
+  return `agent-hub/${branchSlug(name)}-${shortId}`;
 }
 
 /**
@@ -61,9 +85,9 @@ export async function createWorktree(
     throw new Error(`isolation "worktree": ${repo} has no commits yet, so there is nothing to branch from`);
   }
 
-  const shortId = agentId.replace(/-/g, "").slice(0, 8);
+  const shortId = shortAgentId(agentId);
   const wtPath = path.join(stateDir, "worktrees", shortId);
-  const branch = `agent-hub/${branchSlug(name)}-${shortId}`;
+  const branch = worktreeBranch(name, shortId);
   fs.mkdirSync(path.dirname(wtPath), { recursive: true });
   try {
     await git(repo, "worktree", "add", "-b", branch, wtPath, base);
@@ -123,12 +147,40 @@ export async function releaseWorktree(info: WorktreeInfo): Promise<WorktreeRelea
   if (commits > 0 || dirty) return { ...kept, commits, uncommitted_changes: dirty };
 
   try {
-    await git(info.repo, "worktree", "remove", "--force", info.path);
+    await removeWorktreeDir(info);
     await git(info.repo, "branch", "-D", info.branch);
   } catch (e) {
     return { ...kept, commits, uncommitted_changes: dirty, note: `cleanup failed: ${stderrOf(e)}` };
   }
   return { path: info.path, branch: info.branch, removed: true };
+}
+
+/**
+ * git's words for a folder or file another process still has open (Windows), as opposed to a refusal such as a locked
+ * worktree. "Invalid argument" is what git 2.52.0.windows.1 says for a tracked file held open without delete sharing
+ * (audit round 10 F3: "error: failed to delete '…/worktrees/…': Invalid argument").
+ */
+const HELD = /Permission denied|Device or resource busy|being used by another process|Directory not empty|Invalid argument/i;
+
+/**
+ * `git worktree remove --force`, allowing for a folder that Windows still holds for a moment: the agent's adapter was
+ * killed just before (its cwd was in the worktree), or a scanner or the indexer has a new file open. git then fails
+ * with "Permission denied" after it has already deleted what it could and unregistered the worktree, so running it
+ * again only says "not a working tree". What is left is the same untouched checkout git was deleting, so it is removed
+ * here with bounded retries (Node retries EBUSY, EPERM and ENOTEMPTY itself with a linear backoff, about 12 s in all,
+ * without blocking the event loop), then pruned. Any other failure, or a folder still held after that, is thrown as before.
+ * Why that long: stopping an agent waits only 500 ms for taskkill (killTree), and under CPU load the killed adapter was
+ * seen holding its cwd for more than 5 s.
+ */
+async function removeWorktreeDir(info: WorktreeInfo): Promise<void> {
+  try {
+    await git(info.repo, "worktree", "remove", "--force", info.path);
+    return;
+  } catch (e) {
+    if (!HELD.test(stderrOf(e)) || !fs.existsSync(info.path)) throw e;
+  }
+  await fs.promises.rm(info.path, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  await git(info.repo, "worktree", "prune");
 }
 
 function stderrOf(e: unknown): string {

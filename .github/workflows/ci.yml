@@ -14,8 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
-        # package.json engines is ">=20"; 20 stays in the matrix until engines moves past it.
-        node: [20, 22, 24]
+        # The oldest supported runtime first; package.json engines is ">=22", which
+        # test/bundled-adapters.test.mjs checks this list against.
+        node: [22, 24]
     steps:
       # Deliberately no git config step: the Windows runner keeps core.autocrlf=true, which
       # is what the worktree line-ending tests guard against.

@@ -1,4 +1,5 @@
 import type { PromptSource } from "./message-file.js";
+import type { ProviderDescriptor } from "./providers/descriptor.js";
 
 export type AgentState =
   | "starting"
@@ -44,6 +45,8 @@ export interface Turn {
   correctionOf?: number;
   /** The message body came from a file (message_file / prompt_file). */
   promptSource?: PromptSource;
+  /** The agent started this turn itself, for example when its background task finished (`prompt` says why). */
+  selfStarted?: boolean;
 }
 
 export interface PendingPermission {
@@ -67,6 +70,12 @@ export interface ProviderConfig {
   unsetEnv?: string[];
   /** Human label shown in listings. */
   label?: string;
+  /**
+   * What this provider can do for each operation of the communication contract. Optional: the
+   * hub has a descriptor for each shipped provider and a generic ACP one, and this replaces it
+   * (a new CLI needs no code). Read only while `comms` is on.
+   */
+  capabilities?: ProviderDescriptor;
 }
 
 export interface HubConfig {
@@ -83,6 +92,13 @@ export interface HubConfig {
   maxEvents: number;
   /** Port for the local wake-up event bus. 0 disables it. */
   eventsPort: number;
+  /**
+   * The communication contract (docs/design/comms-contract.md): report each provider's
+   * capability descriptor under `capabilities` and let `capabilities` blocks in provider
+   * entries take effect. Off by default, so the hub behaves as it always has. The delivery
+   * daemon reads the same AGENT_HUB_COMMS variable.
+   */
+  comms?: boolean;
   /** Optional bearer token for the event bus. */
   eventsToken?: string;
   /** Check npm for newer provider adapters at startup. Off means never phone home. */
@@ -102,6 +118,31 @@ export interface HubConfig {
    * step: its tree kill is immediate (see AgentRun.stop), and only bounds the wait on taskkill.
    */
   stopTimeoutMs?: number;
+  /**
+   * How long a running turn may go without any adapter output before agent_status and
+   * agent_wait report it as stalled. Default 120000. A hint only: nothing is cancelled.
+   */
+  stallAfterMs?: number;
   /** Largest file message_file / prompt_file will send. Default 256 KiB. */
   messageFileMaxBytes?: number;
+  /** Archive root (e.g. example\example) for offloaded runs and worktrees. */
+  archiveDir?: string;
+  /** Offload stopped runs/worktrees to archiveDir on agent_stop / hub shutdown. */
+  archiveOnStop?: boolean;
+  /** Port for the singleton cross-CLI SessionDaemon. 0 disables it. */
+  daemonPort?: number;
+  /** Explicit daemon URL (set by a parent hub for nested hubs / uplink servers). */
+  daemonUrl?: string;
+  /** Explicit daemon bearer token (set by a parent hub for nested hubs / uplink servers). */
+  daemonToken?: string;
+  /** SQLite path for the cross-CLI session registry. */
+  sessionsDbPath?: string;
+  /** Token file path for the singleton daemon. */
+  daemonTokenFile?: string;
+  /** Calling CLI identifier (e.g. claude-code, codex, antigravity, cursor, opencode). */
+  clientCli?: string;
+  /** Parent session id when this hub runs inside a spawned subagent. */
+  parentSessionId?: string;
+  /** Pre-assigned session id for this hub process in the session registry. */
+  selfSessionId?: string;
 }

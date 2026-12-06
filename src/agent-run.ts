@@ -21,6 +21,17 @@ import type {
 } from "./types.js";
 import type { WorktreeInfo } from "./worktree.js";
 import { killTree, treeSpawnOptions } from "./process-tree.js";
+import { cmdInvocation, cmdLine } from "./win-cmd.js";
+import {
+  ASYNC_TASKS_CLIENT_META,
+  BackgroundTasks,
+  isAutonomousTurn,
+  isTerminalState,
+  signalOfUpdate,
+  tapAsyncTaskUpdates,
+  type AsyncTaskSignal,
+} from "./background-wake.js";
+import { sweepCrashedAdapterChildren, type AdapterOwners } from "./adapter-owners.js";
 import {
   correctionPrompt,
   extractStructured,
@@ -29,26 +40,20 @@ import {
 } from "./structured.js";
 import {
   ASKING_MODES,
+  askPermissionModeFor,
   assessEnforcement,
   needsAskingMode,
   type ToolKind,
   type ToolsEnforcement,
 } from "./tool-kinds.js";
 import { TurnRefused, type TurnExpectation, type TurnGate } from "./claims.js";
+import { wallClockTimeout } from "./wall-clock.js";
+import { redactSecrets, redactedTail } from "./redact.js";
+import { classifyProviderError, refusedBeforeRun, type ProviderErrorKind } from "./provider-errors.js";
 
-/** Windows requires an explicit shell to spawn a .cmd/.bat file at all (EINVAL otherwise). */
-function needsShell(command: string): boolean {
+/** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
+function needsCmd(command: string): boolean {
   return process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
-}
-
-/**
- * cmd.exe-safe quoting for one argument. Node's `shell: true` + array-args combination
- * only concatenates (DEP0190) rather than escaping, so build the command line ourselves
- * instead of handing Node an args array to splice in unescaped.
- */
-function quoteCmdArg(arg: string): string {
-  if (arg !== "" && !/[\s"^&|<>()%!]/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
 }
 
 /**
@@ -58,7 +63,38 @@ function quoteCmdArg(arg: string): string {
 function buildEnv(cfg: ProviderConfig): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(cfg.env ?? {}) };
   for (const key of cfg.unsetEnv ?? []) delete env[key];
+  // The hub reports this agent's turns itself, so the vendor's own hooks (which inherit this environment) must not
+  // register it a second time. An explicit marker: the vendor's entrypoint name is the same for a hand-started `claude -p`.
+  env[HUB_OWNED_ENV] = "1";
   return env;
+}
+
+/** Set on every adapter the hub spawns; hooks/claude/lib.mjs skips a session that carries it. */
+export const HUB_OWNED_ENV = "AGENT_HUB_OWNED_SESSION";
+
+/**
+ * `_meta` for session/new, resume and load. The Claude adapter spreads `_meta.claudeCode.options` into the Agent SDK
+ * options, and without `strictMcpConfig` Claude Code adds every MCP server of the profile (user, project and local
+ * settings, plugins) to the ones the hub passes: a worker on a machine with agent-hub installed would get the hub's
+ * whole tool set beside its uplink. Strict keeps it to the servers in `mcpServers`, the same rule the resume path
+ * applies with `--strict-mcp-config` (src/channels/claude-channel.ts).
+ */
+export function adapterSessionMeta(provider: string, cfg: ProviderConfig): Record<string, unknown> | undefined {
+  const claude =
+    !!cfg.env?.CLAUDE_CONFIG_DIR ||
+    /^claude(-|$)/i.test(provider) ||
+    [cfg.command, ...(cfg.args ?? [])].some((a) => /claude-agent-acp/i.test(a));
+  return claude ? { claudeCode: { options: { strictMcpConfig: true } } } : undefined;
+}
+
+/** A running turn with no adapter output for this long is reported as stalled. */
+const DEFAULT_STALL_AFTER_MS = 120_000;
+
+/** The last thing that went wrong with an agent, kept after the state moves on. */
+export interface LastError {
+  kind: "auth_required" | "rate_limited" | "turn_failed" | "adapter_failed";
+  message: string;
+  at: string;
 }
 
 function deferred<T>() {
@@ -97,6 +133,18 @@ export interface StartOptions {
   priorTurns?: number;
   /** See HubConfig.stopTimeoutMs. */
   stopTimeoutMs?: number;
+  /** Records this adapter's pid so a hard-killed hub's orphans can be found (example-210). */
+  owners?: AdapterOwners;
+  /** See HubConfig.stallAfterMs. */
+  stallAfterMs?: number;
+  /**
+   * Wake the agent with the result when its own background task finishes while it is idle
+   * (src/background-wake.ts). Defaults to on when the communication contract is on (AGENT_HUB_COMMS=1).
+   * `graceMs` is how long to wait for the adapter to start a turn of its own before the hub does; `maxChain` (default 3)
+   * caps wake turns in a row without a turn from an orchestrator, so an agent that always starts more background work
+   * cannot loop; `retryMs` is the first delay before a wake the hub could not send is tried again (three tries, tripling).
+   */
+  backgroundWake?: boolean | { graceMs?: number; maxChain?: number; retryMs?: number };
 }
 
 export interface SessionConfigOptionInfo {
@@ -145,6 +193,8 @@ export class AgentRun {
 
   state: AgentState = "starting";
   error?: string;
+  /** Set when a turn or the adapter fails; survives a later turn that succeeds. */
+  lastError?: LastError;
   lastActivityAt = this.createdAt;
 
   events: TranscriptEvent[] = [];
@@ -154,10 +204,19 @@ export class AgentRun {
 
   /** Fired every time a turn reaches a terminal state. */
   onTurnEnd?: (payload: TurnEndPayload) => void;
+  /** Fired when a turn begins: from startTurn, or from a steer that found the agent idle and opened one. */
+  onTurnStart?: () => void;
+  /**
+   * Fired for lifecycle events that are not a turn end: the adapter process died while no turn was in flight
+   * (`failed`), or the agent is parked on a permission request a person has to answer (`waiting_input`).
+   */
+  onLifecycle?: (e: { event: "failed" | "waiting_input"; detail: string }) => void;
   /** Cross-hub reservation every new turn must take. Unset only for throwaway sessions. */
   gate?: TurnGate;
 
   private proc: ChildProcess | null = null;
+  /** Set at spawn; records this adapter so a later hub can recover it (example-210). */
+  private owners?: AdapterOwners;
   private ctx: ClientContext | null = null;
   private closeConnection: (() => void) | null = null;
   private seq = 0;
@@ -167,11 +226,36 @@ export class AgentRun {
   private activeTurn: Turn | null = null;
   private priorTurns: number;
   private readonly stopTimeoutMs: number;
+  private readonly stallAfterMs: number;
+  /** The newest adapter stderr, kept to explain a run that went quiet. */
+  private stderrTail = "";
+  /** How a failed turn ended: whether it provably never ran (see `refusedBeforeRun`), and what the error reads as. */
+  private readonly failedTurns = new WeakMap<Turn, { neverRan: boolean; kind: ProviderErrorKind }>();
+  /** Session updates and permission requests seen since the current claim's first prompt was sent (correction turns share it). */
+  private turnActivity = 0;
+  private readonly bgWake: { graceMs: number; maxChain: number; retryMs: number } | null;
+  /** Wake turns in a row (the hub's re-prompts and the adapter's own) with no turn from an orchestrator between them. */
+  private wakeChain = 0;
+  private wakeRetries = 0;
+  private firingWake = false;
+  /**
+   * Set while a steer or interrupt cancels the running turn: the turn that cancel frees belongs to its text. Without
+   * it a message queued for the turn end takes the slot first and the steer text is refused and lost.
+   */
+  private cancelReserved = 0;
+  private readonly background = new BackgroundTasks();
+  private bgTimer: NodeJS.Timeout | null = null;
+  /** The turn the adapter started on its own and has not yet reported finished. */
+  private selfTurn: Turn | null = null;
 
   constructor(opts: StartOptions) {
     this.id = opts.id ?? randomUUID();
     this.priorTurns = opts.priorTurns ?? 0;
     this.stopTimeoutMs = opts.stopTimeoutMs ?? 500;
+    this.stallAfterMs = opts.stallAfterMs ?? DEFAULT_STALL_AFTER_MS;
+    const bg = opts.backgroundWake ?? process.env.AGENT_HUB_COMMS === "1";
+    const o = typeof bg === "object" ? bg : {};
+    this.bgWake = bg ? { graceMs: o.graceMs ?? 3000, maxChain: o.maxChain ?? 3, retryMs: o.retryMs ?? 5000 } : null;
     this.provider = opts.provider;
     this.cwd = opts.cwd;
     this.model = opts.model;
@@ -187,42 +271,52 @@ export class AgentRun {
   // ---------------------------------------------------------------- lifecycle
 
   async start(opts: StartOptions): Promise<void> {
-    // Node refuses to exec .cmd/.bat directly since the CVE-2024-27980 fix — it wants an
-    // explicit shell opt-in (npx.cmd, cursor-agent.cmd). Quote the argv into one command line
-    // ourselves rather than handing Node `{shell: true}` with an args array, which only
-    // concatenates rather than escaping (DEP0190).
-    const shell = needsShell(opts.providerConfig.command);
-    const command = shell
-      ? [opts.providerConfig.command, ...opts.providerConfig.args].map(quoteCmdArg).join(" ")
-      : opts.providerConfig.command;
-    const args = shell ? [] : opts.providerConfig.args;
+    // Node refuses to exec .cmd/.bat directly since the CVE-2024-27980 fix (npx.cmd,
+    // cursor-agent.cmd), so those go through cmd.exe. Build and quote that command line
+    // ourselves — `{shell: true}` with an args array only concatenates (DEP0190), and
+    // cmd.exe would otherwise expand `%VAR%` in a provider's args and eat a trailing
+    // backslash. See src/win-cmd.ts.
+    const viaCmd = needsCmd(opts.providerConfig.command);
+    const invocation = viaCmd
+      ? cmdInvocation(cmdLine(opts.providerConfig.command, opts.providerConfig.args))
+      : { command: opts.providerConfig.command, args: opts.providerConfig.args, options: {} };
 
-    const proc = spawn(command, args, {
+    const proc = spawn(invocation.command, invocation.args, {
       cwd: opts.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       env: buildEnv(opts.providerConfig),
       windowsHide: true,
-      shell,
+      ...invocation.options,
       ...treeSpawnOptions,
     });
     this.proc = proc;
+    this.owners = opts.owners;
+    // Recorded before anything can go wrong with the session: the record is what a later hub
+    // uses to end this process if this one is killed outright (example-210).
+    this.owners?.record(this.id, proc.pid, [invocation.command, ...invocation.args].join(" "));
 
-    let stderrTail = "";
     proc.stderr?.on("data", (d: Buffer) => {
-      stderrTail = (stderrTail + d.toString()).slice(-4000);
+      this.stderrTail = (this.stderrTail + d.toString()).slice(-4000);
     });
     proc.on("error", (e) => this.fail(`adapter process error: ${e.message}`));
     proc.on("exit", (code, signal) => {
+      const exitedAt = new Date();
       if (this.state !== "stopped") {
         this.fail(
-          `adapter process exited (code=${code} signal=${signal}). stderr tail: ${stderrTail.slice(-800)}`,
+          `adapter process exited (code=${code} signal=${signal}). stderr tail: ${redactedTail(this.stderrTail, 800)}`,
         );
+        // It exited on its own, so nothing ran to take its children with it: on Windows
+        // taskkill can no longer link them to a dead parent (example-211).
+        void this.sweepOrphanedChildren(proc.pid, exitedAt);
       }
+      this.owners?.release(this.id, proc.pid);
     });
 
     const stream = ndJsonStream(
       Writable.toWeb(proc.stdin!) as WritableStream<Uint8Array>,
-      Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>,
+      this.bgWake
+        ? tapAsyncTaskUpdates(Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>)
+        : (Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>),
     );
 
     const app = client({ name: "mcp-agent-hub" })
@@ -247,6 +341,7 @@ export class AgentRun {
             clientCapabilities: {
               fs: { readTextFile: false, writeTextFile: false },
               terminal: false,
+              ...(this.bgWake ? { _meta: ASYNC_TASKS_CLIENT_META } : {}),
             },
           } as never)) as Record<string, any>;
 
@@ -264,24 +359,33 @@ export class AgentRun {
             : ((await ctx.request(AGENT_METHODS.session_new, {
                 cwd: opts.cwd,
                 mcpServers: (opts.mcpServers ?? []) as never,
+                ...this.sessionMeta(opts),
               } as never)) as Record<string, any>);
 
           this.sessionId = opts.resumeSessionId ?? session.sessionId;
           this.configOptions = (session.configOptions ?? []) as SessionConfigOptionInfo[];
 
-          // Two shapes in the wild: Codex advertises a `models` block, while the Claude
-          // adapter publishes the same choice as a `model` entry in `configOptions`.
-          // Reading only the first left newer Claude models invisible.
+          // Three shapes in the wild: Codex advertises a `models` block, the Claude
+          // adapter publishes the choice as a `model` entry in `configOptions`, and
+          // Antigravity (`agy acp`) publishes both — per-tier ids (`gemini-4-argon-high`)
+          // in `models.availableModels` and base family ids (`gemini-4-argon`) in the
+          // `model` config option alongside a `thought_level` option. Merge both when
+          // both are present so either form can be listed and selected.
           const modelOption = this.findConfigOption("model");
+          const fromOption = (modelOption?.options ?? []).map((o) => ({
+            modelId: o.value,
+            name: o.name,
+            description: o.description ?? undefined,
+          }));
           if (session.models?.availableModels?.length) {
-            this.availableModels = session.models.availableModels;
+            const seen = new Set(session.models.availableModels.map((m: { modelId: string }) => m.modelId));
+            this.availableModels = [
+              ...session.models.availableModels,
+              ...fromOption.filter((m) => !seen.has(m.modelId)),
+            ];
             if (session.models.currentModelId) this.model = session.models.currentModelId;
           } else if (modelOption) {
-            this.availableModels = (modelOption.options ?? []).map((o) => ({
-              modelId: o.value,
-              name: o.name,
-              description: o.description ?? undefined,
-            }));
+            this.availableModels = fromOption;
             if (modelOption.currentValue) this.model = String(modelOption.currentValue);
           }
 
@@ -310,6 +414,7 @@ export class AgentRun {
             );
           }
 
+          if (this.permissionMode === "ask") await this.enterAskingMode(session);
           if (this.tools) await this.gateTools(this.tools);
 
           this.state = "idle";
@@ -336,6 +441,11 @@ export class AgentRun {
     await ready.promise;
   }
 
+  private sessionMeta(opts: StartOptions): { _meta?: Record<string, unknown> } {
+    const meta = adapterSessionMeta(opts.provider, opts.providerConfig);
+    return meta ? { _meta: meta } : {};
+  }
+
   /**
    * `session/resume` reattaches without replaying history; `session/load` replays it as
    * session updates. Prefer the quiet one, and use whichever the adapter advertises.
@@ -349,6 +459,7 @@ export class AgentRun {
       sessionId: opts.resumeSessionId,
       cwd: opts.cwd,
       mcpServers: (opts.mcpServers ?? []) as never,
+      ...this.sessionMeta(opts),
     };
     if (caps.sessionCapabilities?.resume) {
       return ((await ctx.request(AGENT_METHODS.session_resume, params as never)) ?? {}) as Record<string, any>;
@@ -357,6 +468,34 @@ export class AgentRun {
       return ((await ctx.request(AGENT_METHODS.session_load, params as never)) ?? {}) as Record<string, any>;
     }
     throw new Error(`provider "${this.provider}" supports neither session/resume nor session/load`);
+  }
+
+  /**
+   * `permission_mode: "ask"` parks the requests the adapter sends, so the adapter must send them: put this session (only
+   * this one, not the profile) in a mode where it asks the client instead of approving by itself (Claude's `auto` or a
+   * profile `defaultMode`, Codex's auto-review `agent`). Through the `mode` config option, else ACP `session/set_mode`.
+   * An adapter that offers neither (agy, which asks by default) is left alone.
+   */
+  private async enterAskingMode(session: Record<string, any>): Promise<void> {
+    const option = this.findConfigOption("mode");
+    if (option) {
+      const offered = (option.options ?? []).flatMap((o: any) => (Array.isArray(o?.options) ? o.options : [o])).map((o: any) => String(o?.value));
+      const value = askPermissionModeFor(offered, option.currentValue === undefined ? undefined : String(option.currentValue));
+      if (!value) return;
+      await this.setConfigOption(option.id, value).catch((e) =>
+        this.push("config_failed", `${option.id}: ${e instanceof Error ? e.message : String(e)}`),
+      );
+      return;
+    }
+    const modes = session?.modes as { availableModes?: { id: string }[]; currentModeId?: string } | undefined;
+    const value = askPermissionModeFor((modes?.availableModes ?? []).map((m) => m.id), modes?.currentModeId);
+    if (!value || !this.ctx) return;
+    try {
+      await this.ctx.request("session/set_mode", { sessionId: this.sessionId, modeId: value } as never);
+      this.push("config_changed", `mode=${value}`);
+    } catch (e) {
+      this.push("config_failed", `mode: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /**
@@ -385,12 +524,19 @@ export class AgentRun {
     );
   }
 
-  /** Match a config option by id, or failing that by category (adapters differ). */
+  /**
+   * Match a config option by id, or failing that by category (adapters differ: Claude
+   * names its reasoning level `effort`, while Antigravity names it `thought_level`).
+   */
   findConfigOption(idOrCategory: string): SessionConfigOptionInfo | undefined {
-    return (
-      this.configOptions.find((o) => o.id === idOrCategory) ??
-      this.configOptions.find((o) => o.category === idOrCategory)
-    );
+    const aliases = idOrCategory === "effort" ? ["effort", "thought_level"] : [idOrCategory];
+    for (const key of aliases) {
+      const found =
+        this.configOptions.find((o) => o.id === key) ??
+        this.configOptions.find((o) => o.category === key);
+      if (found) return found;
+    }
+    return undefined;
   }
 
   /**
@@ -404,6 +550,8 @@ export class AgentRun {
    */
   async stop(): Promise<void> {
     this.state = "stopped";
+    if (this.bgTimer) clearTimeout(this.bgTimer);
+    this.bgTimer = null;
     try {
       if (this.ctx && this.sessionId && process.platform !== "win32") {
         let timer: NodeJS.Timeout | undefined;
@@ -417,8 +565,42 @@ export class AgentRun {
       }
     } finally {
       this.flushWaiters(null);
-      if (this.proc) await killTree(this.proc, this.stopTimeoutMs);
+      if (this.proc) {
+        const pid = this.proc.pid;
+        await killTree(this.proc, this.stopTimeoutMs);
+        // The tree is gone, so there is nothing for a later hub to recover.
+        this.owners?.release(this.id, pid);
+      }
       this.closeConnection?.();
+    }
+  }
+
+  /**
+   * Children of an adapter that crashed or exited by itself. Reported rather than silent,
+   * because a left-behind child holds a model session and a lock on the agent's worktree.
+   */
+  private async sweepOrphanedChildren(pid: number | undefined, exitedAt: Date): Promise<void> {
+    if (pid === undefined || process.platform !== "win32") return;
+    try {
+      const { killed, unproven } = await sweepCrashedAdapterChildren(
+        pid,
+        this.owners?.adapterStartedAt(pid) ?? null,
+        exitedAt,
+      );
+      if (killed.length) {
+        console.error(
+          `[agent-hub] adapter for ${this.id} exited on its own; ended ${killed.length} ` +
+            `child process(es) it left behind: ${killed.join(", ")}`,
+        );
+      }
+      if (unproven.length) {
+        console.error(
+          `[agent-hub] adapter for ${this.id} exited on its own; left ${unproven.length} ` +
+            `process(es) that could not be proven to be its children: ${unproven.join(", ")}`,
+        );
+      }
+    } catch (e) {
+      console.error(`[agent-hub] could not sweep children of the adapter for ${this.id}:`, e);
     }
   }
 
@@ -426,8 +608,11 @@ export class AgentRun {
     if (this.state === "stopped" || this.state === "failed") return;
     this.state = "failed";
     this.error = message;
+    this.lastError = { kind: "adapter_failed", message, at: new Date().toISOString() };
     this.push("error", message);
     const t = this.activeTurn;
+    // With a turn in flight the failure is that turn's end, reported as such; otherwise nothing else would say it.
+    if (!t) this.onLifecycle?.({ event: "failed", detail: message });
     if (t) {
       t.error = message;
       t.endedAt = new Date().toISOString();
@@ -447,8 +632,12 @@ export class AgentRun {
    */
   startTurn(text: string, structured?: StructuredRequest, resources?: unknown[], expect?: TurnExpectation): Turn {
     if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
+    if (!this.firingWake) this.wakeChain = 0;
     if (this.state === "running" || this.state === "awaiting_permission") {
       throw new TurnRefused("busy", `agent ${this.id} is mid-turn (${this.state}); use mode "steer" or "interrupt"`);
+    }
+    if (this.cancelReserved > 0) {
+      throw new TurnRefused("busy", `agent ${this.id} is cancelling its turn to take a steer or interrupt instruction; this waits for that turn`);
     }
     if (this.state === "failed" || this.state === "stopped") {
       throw new Error(`agent ${this.id} is ${this.state}: ${this.error ?? "no detail"}`);
@@ -485,12 +674,15 @@ export class AgentRun {
     this.turns.push(turn);
     this.activeTurn = turn;
     this.state = "running";
+    this.onTurnStart?.();
     this.push(
       correctionOf !== undefined ? "structured_correction" : "user_message",
       text,
       resources.length ? { resources } : undefined,
     );
 
+    // A correction turn runs under the first turn's claim, so what that turn did still counts.
+    if (correctionOf === undefined) this.turnActivity = 0;
     void this.ctx!
       .request(AGENT_METHODS.session_prompt, {
         sessionId: this.sessionId,
@@ -499,10 +691,26 @@ export class AgentRun {
       .then((res: any) => {
         turn.stopReason = res?.stopReason ?? "end_turn";
         turn.usage = res?.usage;
+        // The provider is working again: what went wrong earlier is history, not status.
+        this.lastError = undefined;
+        this.stderrTail = "";
       })
       .catch((e: unknown) => {
-        turn.error = e instanceof Error ? e.message : String(e);
+        const detail = redactSecrets(e instanceof Error ? e.message : String(e));
+        const { code, data } = (e ?? {}) as { code?: unknown; data?: unknown };
+        const kind = classifyProviderError(detail, data);
+        turn.error =
+          kind === "auth_required"
+            ? `provider "${this.provider}" rejected its credentials (${detail}). Sign in to it again, ` +
+              `then dispatch or resume the agent.`
+            : kind === "rate_limited"
+              ? `provider "${this.provider}" reported a usage or rate limit (${detail}). ` +
+                `Wait for the limit to reset, or use another provider.`
+              : detail;
         turn.stopReason = "failed";
+        this.lastError = { kind, message: turn.error, at: new Date().toISOString() };
+        // Only a structured refusal before any activity proves the turn never ran; text never does.
+        this.failedTurns.set(turn, { kind, neverRan: refusedBeforeRun(code, data, this.turnActivity > 0) });
       })
       .finally(() => {
         turn.endedAt = new Date().toISOString();
@@ -510,8 +718,13 @@ export class AgentRun {
         // turn end only published, once the structured result is settled.
         if (structured && this.settleStructured(turn, structured, correctionOf ?? turn.index)) return;
         if (this.state === "running" || this.state === "awaiting_permission") {
-          this.state = turn.error ? "failed" : "idle";
-          if (turn.error) this.error = turn.error;
+          // A usage limit, or a request refused as malformed, leaves the adapter and session intact, so
+          // the agent can take its next turn (the session's claim may still hold it back; see
+          // TurnGate.settle). Bad credentials do not.
+          const failure = this.failedTurns.get(turn);
+          const intact = failure !== undefined && (failure.neverRan || failure.kind === "rate_limited") && failure.kind !== "auth_required";
+          this.state = turn.error && !intact ? "failed" : "idle";
+          if (turn.error && !intact) this.error = turn.error;
         }
         this.activeTurn = null;
         this.emitTurnEnd(turn);
@@ -550,6 +763,12 @@ export class AgentRun {
    */
   async steer(text: string): Promise<{ outcome: string; turn: Turn }> {
     if (!this.ctx) throw new Error(`agent ${this.id} has no live connection`);
+    if (this.state === "awaiting_permission") {
+      throw new TurnRefused(
+        "busy",
+        `agent ${this.id} is waiting for a permission decision, so nothing can be steered into its turn; answer it with agent_permission, or use mode "interrupt" to cancel the turn`,
+      );
+    }
 
     if (this.state !== "running") {
       return { outcome: "startedNewTurn", turn: this.startTurn(text) };
@@ -575,15 +794,36 @@ export class AgentRun {
         this.turns.push(turn);
         this.activeTurn = turn;
         this.state = "running";
+        this.onTurnStart?.();
         return { outcome, turn };
       }
       if (this.activeTurn) this.activeTurn.prompt += `\n[steer] ${text}`;
       return { outcome, turn: this.activeTurn ?? this.turns[this.turns.length - 1] };
     } catch {
-      // Adapter does not implement steering — cancel and re-prompt instead.
-      await this.cancel();
-      return { outcome: "startedNewTurn", turn: this.startTurn(text) };
+      // The adapter has no steering (agy): cancel the turn and prompt again with the steer text.
+      return { outcome: "startedNewTurn", turn: await this.cancelAndStart(text) };
     }
+  }
+
+  /**
+   * Cancel the running turn and start one with `text`, which takes the freed turn ahead of anything queued for the
+   * turn end. Used by the steer fallback and by mode "interrupt".
+   */
+  async cancelAndStart(text: string, structured?: StructuredRequest): Promise<Turn> {
+    this.cancelReserved++;
+    try {
+      await this.cancel();
+    } finally {
+      this.cancelReserved--;
+    }
+    // No await from here to the prompt, so nothing queued can take the turn in between.
+    if (this.state === "running" || this.state === "awaiting_permission") {
+      throw new TurnRefused(
+        "busy",
+        `agent ${this.id} did not end its turn within 15 s of the cancel, so the instruction was not sent; send it again, or agent_stop the agent`,
+      );
+    }
+    return this.startTurn(text, structured);
   }
 
   async cancel(): Promise<void> {
@@ -632,11 +872,17 @@ export class AgentRun {
    */
   async setConfigOption(configId: string, value: string | boolean): Promise<void> {
     if (!this.ctx) throw new Error("no live connection");
-    await this.ctx.request<unknown, unknown>(AGENT_METHODS.session_set_config_option, {
-      sessionId: this.sessionId,
-      configId,
-      value,
-    });
+    const res = await this.ctx.request<{ configOptions?: SessionConfigOptionInfo[] }, unknown>(
+      AGENT_METHODS.session_set_config_option,
+      {
+        sessionId: this.sessionId,
+        configId,
+        value,
+      },
+    );
+    if (Array.isArray(res?.configOptions)) {
+      this.configOptions = res.configOptions;
+    }
     this.push("config_changed", `${configId}=${String(value)}`);
   }
 
@@ -655,23 +901,56 @@ export class AgentRun {
       const last = this.turns[this.turns.length - 1];
       return Promise.resolve(last ? { agentId: this.id, turn: last, state: this.state } : null);
     }
+    if (signal?.aborted) return Promise.resolve(null);
     return new Promise((resolve) => {
       const giveUp = () => {
-        clearTimeout(timer);
+        cancelTimer();
         signal?.removeEventListener("abort", giveUp);
         this.waiters = this.waiters.filter((w) => w !== waiter);
         resolve(null);
       };
       const waiter = (r: TurnEndPayload | null) => {
-        clearTimeout(timer);
+        cancelTimer();
         signal?.removeEventListener("abort", giveUp);
         resolve(r);
       };
-      const timer = setTimeout(giveUp, timeoutMs);
+      // Wall clock, not setTimeout: a suspended machine must not stretch the timeout.
+      const cancelTimer = wallClockTimeout(timeoutMs, giveUp);
       // Lets a wait on several agents drop the losers' waiters once one has answered.
       signal?.addEventListener("abort", giveUp);
       this.waiters.push(waiter);
     });
+  }
+
+  /**
+   * When a running turn went quiet, if it has been quiet longer than `stallAfterMs`. The
+   * adapter says nothing while it retries a failing API call (Claude's api_retry reaches
+   * clients only if they speak the JetBrains AIR extension), so silence is the only
+   * signal the hub has. It is a hint, not a verdict: a long tool call is silent too.
+   */
+  get stalledSince(): string | undefined {
+    if (this.state !== "running") return undefined;
+    return Date.now() - Date.parse(this.lastActivityAt) > this.stallAfterMs ? this.lastActivityAt : undefined;
+  }
+
+  /** What an orchestrator needs to tell a slow agent from a stuck or failing one. */
+  health(opts: { stderr?: boolean } = {}): {
+    stalledSince?: string;
+    quietForS?: number;
+    lastError?: LastError;
+    adapterStderr?: string;
+  } {
+    const stalledSince = this.stalledSince;
+    // Redacted: adapters echo request headers and environment into stderr.
+    const stderr = opts.stderr ? redactedTail(this.stderrTail, 600) : "";
+    return {
+      ...(stalledSince
+        ? { stalledSince, quietForS: Math.round((Date.now() - Date.parse(stalledSince)) / 1000) }
+        : {}),
+      ...(this.lastError ? { lastError: this.lastError } : {}),
+      // Only when something is wrong; otherwise a chatty adapter would bloat every status.
+      ...(stderr && (stalledSince || this.lastError) ? { adapterStderr: stderr } : {}),
+    };
   }
 
   /** Whether wait() would return at once, because no turn is in flight. */
@@ -709,11 +988,124 @@ export class AgentRun {
 
   private emitTurnEnd(turn: Turn) {
     // Before waking anyone, so a caller's next turn finds the session already free.
-    this.gate?.settle(this.sessionId, this.totalTurns, turn.error);
+    const failure = this.failedTurns.get(turn);
+    this.gate?.settle(this.sessionId, this.totalTurns, turn.error, failure && { release: failure.neverRan, kind: failure.kind });
     const payload: TurnEndPayload = { agentId: this.id, turn, state: this.state };
     this.push("turn_end", `stopReason=${turn.stopReason ?? "unknown"}`, { usage: turn.usage });
     this.flushWaiters(payload);
     this.onTurnEnd?.(payload);
+    // A task that finished while this turn was running and could not be told about it yet.
+    if (this.background.hasPending()) this.scheduleBackgroundWake();
+  }
+
+  /**
+   * A background task of the agent started or stopped (reported by the adapter, see
+   * background-wake.ts). One that stops while no turn is in flight wakes the agent with its result.
+   */
+  private onAsyncTask(sig: AsyncTaskSignal) {
+    if (isAutonomousTurn(sig.id)) {
+      if (sig.kind === "spawned") this.beginSelfStartedTurn(sig.description ?? sig.name);
+      else if (isTerminalState(sig.state)) this.endSelfStartedTurn(sig.state);
+      return;
+    }
+    const idle = this.state === "idle" && !this.activeTurn;
+    const finished = this.background.apply(sig, idle);
+    if (sig.kind === "spawned") this.push("background_task_started", sig.description ?? sig.name ?? sig.id, sig);
+    else if (finished) {
+      this.push("background_task_finished", `${finished.label}: ${finished.state}`, finished);
+      if (idle) this.scheduleBackgroundWake();
+    }
+  }
+
+  /**
+   * The adapter started a turn on its own (it reports that as an `autonomous-turn-*` task): the
+   * agent is awake and was told about its finished work, so the hub records the turn, and its
+   * end wakes the orchestrator like any other turn end. A turn the hub is already running
+   * absorbs it.
+   */
+  private beginSelfStartedTurn(why: string | undefined) {
+    if (this.state !== "idle" || this.activeTurn || !this.ctx) return;
+    try {
+      const taken = this.gate?.acquire(this.id, this.sessionId, this.totalTurns);
+      if (taken !== undefined) this.priorTurns += taken - this.totalTurns;
+    } catch {
+      return; // another hub holds this session mid-turn: the turn is theirs to record
+    }
+    const turn: Turn = {
+      index: this.priorTurns + this.turns.length,
+      prompt: `(started by the agent itself${why ? `: ${why}` : ""})`,
+      startedAt: new Date().toISOString(),
+      text: "",
+      thought: "",
+      toolCalls: [],
+      selfStarted: true,
+    };
+    this.turns.push(turn);
+    this.activeTurn = turn;
+    this.selfTurn = turn;
+    this.state = "running";
+    this.wakeChain++;
+    this.background.clearPending();
+    this.push("self_started_turn", turn.prompt);
+  }
+
+  private endSelfStartedTurn(state: string) {
+    const turn = this.selfTurn;
+    if (!turn || this.activeTurn !== turn) return;
+    this.selfTurn = null;
+    turn.stopReason = state === "completed" ? "end_turn" : state;
+    turn.endedAt = new Date().toISOString();
+    if (this.state === "running") this.state = "idle";
+    this.activeTurn = null;
+    this.emitTurnEnd(turn);
+  }
+
+  private scheduleBackgroundWake() {
+    if (!this.bgWake || this.bgTimer) return;
+    // The adapter may start a turn of its own when it is able to; give it the grace period first.
+    this.bgTimer = setTimeout(() => {
+      this.bgTimer = null;
+      this.fireBackgroundWake();
+    }, this.bgWake.graceMs);
+    this.bgTimer.unref();
+  }
+
+  private fireBackgroundWake() {
+    if (!this.bgWake || this.state === "stopped" || this.state === "failed") return;
+    // Mid-turn: the turn end schedules this again.
+    if (this.state !== "idle" || this.activeTurn) return;
+    if (this.wakeChain >= this.bgWake.maxChain) {
+      const dropped = this.background.takePrompt();
+      if (dropped) this.push("background_wake_capped", `${this.wakeChain} wake turns in a row without a turn from an orchestrator; not prompting again for: ${dropped.text.split("\n").slice(1, 4).join(" ")}`);
+      return;
+    }
+    const wake = this.background.takePrompt();
+    if (!wake) return;
+    this.firingWake = true;
+    try {
+      this.startTurn(wake.text);
+      this.wakeChain++;
+      this.wakeRetries = 0;
+      this.push("background_wake", wake.text);
+    } catch (e) {
+      this.background.restore(wake.done);
+      const why = e instanceof Error ? e.message : String(e);
+      if (this.wakeRetries < 3) {
+        const delay = this.bgWake.retryMs * 3 ** this.wakeRetries++;
+        this.push("background_wake_failed", `${why}; trying again in ${delay} ms`);
+        this.bgTimer = setTimeout(() => {
+          this.bgTimer = null;
+          this.fireBackgroundWake();
+        }, delay);
+        this.bgTimer.unref();
+      } else {
+        this.background.clearPending();
+        this.wakeRetries = 0;
+        this.push("background_wake_failed", `${why}; gave up after 3 tries`);
+      }
+    } finally {
+      this.firingWake = false;
+    }
   }
 
   private flushWaiters(payload: TurnEndPayload | null) {
@@ -740,7 +1132,10 @@ export class AgentRun {
   }
 
   private handleSessionUpdate(params: SessionNotification) {
+    this.turnActivity += 1;
     const u = params.update as any;
+    const signal = this.bgWake ? signalOfUpdate(u) : null;
+    if (signal) return this.onAsyncTask(signal);
     const kind: string = u?.sessionUpdate ?? "unknown";
     const turn = this.activeTurn;
 
@@ -774,6 +1169,13 @@ export class AgentRun {
         this.push(kind, `used=${u.used}/${u.size}`, u);
         break;
       }
+      case "config_option_update": {
+        if (Array.isArray(u.configOptions)) {
+          this.configOptions = u.configOptions;
+        }
+        this.push(kind, undefined, u);
+        break;
+      }
       case "plan": {
         this.push(kind, JSON.stringify(u.entries ?? u), u);
         break;
@@ -786,6 +1188,7 @@ export class AgentRun {
   private handlePermission(
     params: RequestPermissionRequest,
   ): Promise<RequestPermissionResponse> {
+    this.turnActivity += 1;
     const options = ((params as any).options ?? []) as {
       optionId: string;
       name: string;
@@ -824,6 +1227,7 @@ export class AgentRun {
     const requestId = randomUUID();
     this.state = "awaiting_permission";
     this.push("permission_requested", `${title} [request_id=${requestId}]`, params);
+    this.onLifecycle?.({ event: "waiting_input", detail: `permission requested: ${title}` });
     return new Promise<RequestPermissionResponse>((resolve) => {
       this.pendingPermissions.set(requestId, {
         requestId,

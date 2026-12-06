@@ -1,0 +1,327 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { SessionRecord } from "../session-db.js";
+import { killTree, treeSpawnOptions } from "../process-tree.js";
+import { detach } from "./codex.js";
+import { spawnDirect } from "../cloud/exec.js";
+import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wake.js";
+import { AGY_SEND_MECHANISM, AGY_SEND_TIMEOUT_MS } from "../cloud/agy-remote-api.js";
+import type { AgySender, AgySendOptions } from "../cloud/agy-remote-send.js";
+
+/**
+ * Antigravity (`agy`) channels of the communication contract (comms-contract.md 2.3, WP4).
+ *
+ * What was measured on agy 1.5.22 without a sign-in (`agy acp` `initialize`, in a sandbox home):
+ * `loadSession: true` and `sessionCapabilities` resume, load, list, close; there is NO
+ * `_meta.steering`, so steering a running turn is unsupported. `agy --help` lists `--resume` as an
+ * alias of `--conversation` (the contract said there was none) and `--settings` for inline settings.
+ *
+ * What agy offers for each ladder step, and what is declared when it offers nothing:
+ * - wake (idle): nothing documented for a conversation open in the TUI. Declared unsupported with
+ *   fallback `deliver`, which is also unsupported, so the ladder queues the message in the inbox and
+ *   the Stop hook (hooks/antigravity/stop.mjs) delivers it at the next turn end, or `resume` runs it
+ *   once the conversation has stopped. A hub-spawned `agy acp` session is woken by ACP
+ *   `session/prompt`, which is the ACP channel's job, not this module's.
+ * - deliver (running): no steer, no queue. Same declared fallback: the inbox and the Stop hook.
+ * - resume (stopped): `agy --conversation <id> --input-format stream-json --output-format stream-json`,
+ *   the envelope as one stream-json line on stdin (never on the command line). Needs a signed-in agy; without one this module refuses before spawning anything.
+ *   The resumed process has no agent-hub tools, so the turn's final answer (the `result` event's
+ *   `response`) is relayed to the sender, and the envelope says to answer in the final reply.
+ *   Run live on a signed-in agy 1.5.23.
+ * - cloud_push (a lane whose agent is an agy Remote Agent): agy's remote-agent API send, delivered once the
+ *   conversation shows the message (cloud/agy-remote-send.ts). The CLI's stdin form is refused with --remote-agent
+ *   ("--remote-agent does not support --print yet", agy 1.5.23), and `-i <message>` puts the message on the command line.
+ *
+ * The unit tests use a fake `agy` that prints the stream-json events agy 1.5.23 prints.
+ */
+
+export interface AgyLaunch {
+  command: string;
+  args: string[];
+}
+
+/** `AGENT_HUB_AGY_BIN`, else `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows, else `agy` on PATH. */
+export function resolveAgyLaunch(env: NodeJS.ProcessEnv = process.env): AgyLaunch {
+  if (env.AGENT_HUB_AGY_BIN) return { command: env.AGENT_HUB_AGY_BIN, args: [] };
+  if (process.platform === "win32" && env.LOCALAPPDATA) {
+    const exe = path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe");
+    if (fs.existsSync(exe)) return { command: exe, args: [] };
+  }
+  return { command: "agy", args: [] };
+}
+
+export interface AntigravityChannelOptions {
+  launch?: AgyLaunch;
+  /** Extra environment for every `agy` call (tests point HOME/USERPROFILE at a sandbox). */
+  env?: NodeJS.ProcessEnv;
+  /** How long `agy -p` has to produce output before the outcome is reported ambiguous. */
+  resumeStartTimeoutMs?: number;
+  /** How long `agy usage` (the sign-in check) may take. Default 30 s. */
+  usageTimeoutMs?: number;
+  onResumeSpawn?: (pid: number, session: SessionRecord) => void;
+  /** The remote send's API, token and timing (tests point it at a fake API). */
+  cloudSend?: AgySendOptions;
+}
+
+/**
+ * The cloud_push op for agy Remote Agent lanes, and the `confirm` that settles an ambiguous push once the lane's
+ * conversation shows it. One sender serves both; it is loaded on first use (it pulls in the cloud poller's modules,
+ * which import this one) and keeps one token and backend-id cache for the daemon.
+ */
+export function agyCloud(send?: AgySendOptions): { cloud_push: Op<ChannelRequest>; confirm: (session: SessionRecord, message: { msg_id: string }) => Promise<boolean> } {
+  let sender: Promise<AgySender> | undefined;
+  const get = () => (sender ??= import("../cloud/agy-remote-send.js").then((m) => m.agyRemoteSender(send)));
+  return {
+    cloud_push: {
+      supported: true,
+      mechanism: AGY_SEND_MECHANISM,
+      verified: "confirmed",
+      timeoutMs: AGY_SEND_TIMEOUT_MS,
+      run: async (req) => (await get())({ session: req.session, envelope: req.envelope, msgId: req.message.msg_id, signal: req.signal }),
+    },
+    // Only a cloud lane has a remote conversation to read; a local agy conversation still has no readable transcript.
+    confirm: async (session, message) => ((session.channel_endpoint as Record<string, unknown> | null)?.cloud === true ? (await get()).confirm(session, message.msg_id) : false),
+  };
+}
+
+function agyEnv(opts: AntigravityChannelOptions): NodeJS.ProcessEnv {
+  return { ...process.env, ...(opts.env ?? {}) };
+}
+
+/**
+ * The one piece of sign-in advice, for resume, summon, doctor and the docs. `agy acp --help` (1.5.23) lists `--login`, "Log
+ * in with Google interactively, then exit"; it also works without a browser (over SSH), which launching `agy` does not promise.
+ */
+export const AGY_SIGN_IN_ADVICE = "a person must run `agy acp --login` (Google sign-in in the terminal, then it exits)";
+
+/** What `agy usage` prints when it wants a sign-in ("Please sign in to use Antigravity CLI."). Not "signed in". */
+const ASKS_SIGN_IN = /\bsign in\b|not signed in|\blog ?in\b|authenticat/i;
+
+/**
+ * What one `agy usage` run says about the sign-in. Only an answer that asks for a sign-in is "signed out"; quotas with
+ * exit 0 are "signed in"; anything else (no output, another non-zero exit, a runner that refused to start it) checked
+ * nothing, and must not be reported as signed out. Shared by the resume channel, the summon and `doctor`.
+ */
+export function agyUsageVerdict(output: string, exitCode: number | null): { signedIn: boolean; checked: boolean; detail: string } {
+  const text = output.trim();
+  const first = text.split(/\r?\n/).find(Boolean)?.slice(0, 160) ?? "";
+  if (ASKS_SIGN_IN.test(text)) return { signedIn: false, checked: true, detail: first };
+  if (text && exitCode === 0) return { signedIn: true, checked: true, detail: first };
+  return { signedIn: false, checked: false, detail: first || (exitCode === null ? "agy usage printed nothing" : `agy usage exited ${exitCode} and printed nothing`) };
+}
+
+/**
+ * Whether agy is signed in, from the cheapest read-only command that needs it (`agy usage`).
+ * `agy acp --login` is a person's job, never this module's. `checked: false` means the command did not answer (it
+ * timed out or could not run): that says nothing about the sign-in, so it must not be reported as signed out.
+ */
+export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ signedIn: boolean; checked: boolean; detail: string; refused?: boolean }> {
+  const launch = opts.launch ?? resolveAgyLaunch();
+  return new Promise((resolve) => {
+    const started = spawnDirect(launch.command, [...launch.args, "usage"], { env: agyEnv(opts), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    // `refused`: the binary is refused for good (a .cmd that is not an npm shim). No retry can change that.
+    if ("refused" in started) return resolve({ signedIn: false, checked: false, detail: started.refused, refused: started.final });
+    const { child } = started;
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    const ms = opts.usageTimeoutMs ?? 30_000;
+    const timer = setTimeout(() => {
+      void killTree(child, 500);
+      resolve({ signedIn: false, checked: false, detail: `agy usage did not answer within ${Math.round(ms / 1000)} s` });
+    }, ms);
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      resolve({ signedIn: false, checked: false, detail: `agy not runnable: ${e.message}` });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve(agyUsageVerdict(out, code));
+    });
+  });
+}
+
+/**
+ * The one stdin line of `agy --input-format stream-json` that carries a user turn. agy 1.5.23 documents no schema; this is
+ * the shape it accepts (`{"event":"user","message":{"content":"..."}}`), found from its own errors: without `event` it says
+ * "stream input message is missing the \"event\" field", with `event: "user"` and no message "is missing the \"message\"
+ * field", with an empty message "has no content". Run live on 3 Dec 2026: a 37,118-character resume answered as asked.
+ */
+export function agyStdinPrompt(prompt: string): string {
+  return JSON.stringify({ event: "user", message: { content: prompt } }) + "\n";
+}
+
+/**
+ * `agy [--conversation <id>] --input-format stream-json --output-format stream-json`, the prompt on stdin, left running
+ * after its first output. Refuses, spawning nothing, when agy is not signed in.
+ */
+/** Run `fn` if `signal` aborts (the engine's cancellation, when the interface carries one); returns the function that stops listening. */
+function onAbortSignal(signal: AbortSignal, fn: () => void): () => void {
+  if (signal.aborted) {
+    fn();
+    return () => undefined;
+  }
+  signal.addEventListener("abort", fn, { once: true });
+  return () => signal.removeEventListener("abort", fn);
+}
+
+async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, prompt: string, conversation?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
+  const auth = await agySignedIn(opts);
+  // A check that did not answer is retried like any failed resume; only an answer that asks for a sign-in says so.
+  // A binary that cannot be started at all fails the message once: retrying the same refusal for a minute changes nothing.
+  if (!auth.checked) return { ok: false, ...(auth.refused ? { permanent: true } : {}), detail: `could not check the agy sign-in (${auth.detail}); nothing was started` };
+  if (!auth.signedIn) {
+    // Final, like Claude's "not signed in": no retry inside the unresumable bound signs agy in, so the sender is told at once.
+    return { ok: false, permanent: true, detail: `agy is not signed in (${auth.detail}); ${AGY_SIGN_IN_ADVICE}, then send again` };
+  }
+  const launch = opts.launch ?? resolveAgyLaunch();
+  const waitMs = opts.resumeStartTimeoutMs ?? 60_000;
+  // The prompt goes on stdin, never the command line: Windows caps a command line at 32,767 characters, so a long message
+  // as `-p <prompt>` could never start (audit round 10 F2). `agy --help` (1.5.23): "--input-format  Input format for print
+  // mode (text, stream-json). stream-json reads one NDJSON message per line from stdin and runs a turn for each; it requires
+  // --output-format stream-json". One line, then stdin is closed, so agy runs exactly one turn and exits.
+  const args = [...launch.args, ...(conversation ? ["--conversation", conversation] : []), "--input-format", "stream-json", "--output-format", "stream-json"];
+  const what = conversation ? `agy --conversation ${conversation}` : "agy";
+  return new Promise((resolve) => {
+    const started = spawnDirect(launch.command, args, {
+      env: agyEnv(opts),
+      cwd: session.cwd && fs.existsSync(session.cwd) ? session.cwd : undefined,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      ...treeSpawnOptions,
+    });
+    if ("refused" in started) return resolve({ ok: false, ...(started.final ? { permanent: true } : {}), detail: `${what} could not be started (${started.refused}); nothing was started` });
+    const { child } = started;
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(agyStdinPrompt(prompt));
+    let settled = false;
+    let stderr = "";
+    // A resumed conversation runs in a process with no agent-hub tools, so its final answer is handed back
+    // as the reply: stream-json ends the turn with a `result` event carrying `response`. Without one (a
+    // crash, an older agy) the streamed text of the last agent step is used.
+    let buf = "";
+    let stepText = "";
+    let lastText: string | null = null;
+    let endReply: (t: string | null) => void = () => undefined;
+    const reply = new Promise<string | null>((r) => (endReply = r));
+    const done = (o: ChannelOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      offAbort();
+      if (o.ok) detach(child);
+      // A failed or unknown outcome must not leave the process running unowned.
+      else void killTree(child, 500);
+      resolve(o);
+    };
+    const offAbort = signal ? onAbortSignal(signal, () => done({ ok: false, ambiguous: true, detail: `${what} was cancelled; killed pid ${child.pid}` })) : () => undefined;
+    const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} produced no output within ${waitMs} ms; killed pid ${child.pid}` }), waitMs);
+    child.stdout.on("data", (d) => {
+      buf += d;
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("{")) continue;
+        try {
+          const ev = JSON.parse(line) as {
+            event?: string;
+            step_update?: { step_type?: string; text_delta?: string; step_index?: number; state?: string };
+            result?: { response?: string; status?: string };
+          };
+          const step = ev.step_update;
+          if (ev.event === "step_update" && step?.step_type === "agent_response") {
+            stepText += step.text_delta ?? "";
+            if (step.state === "DONE") {
+              if (stepText.trim()) lastText = stepText;
+              stepText = "";
+            }
+          }
+          if (ev.event === "result") endReply(typeof ev.result?.response === "string" && ev.result.response.trim() ? ev.result.response : lastText);
+        } catch {
+          // not JSON: ignore
+        }
+      }
+      done({
+        ok: true,
+        mode: "queue",
+        detail: `${what} (pid ${child.pid})`,
+        ...(conversation ? { reply } : {}),
+        // The pid is what keeps the next message from resuming this conversation a second time.
+        // The conversation id of a fresh start is only known to the SessionStart hook.
+        session: {
+          pid: child.pid,
+          ...(conversation ? { provider_session_id: conversation } : {}),
+          channel_type: "hook_inbox",
+          channel_endpoint: { pid: child.pid, ...(conversation ? { reply_relay: true } : {}) },
+        },
+      });
+    });
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", (e) => (endReply(null), done({ ok: false, detail: `could not start agy: ${e.message}` })));
+    child.on("close", (code) => (endReply(lastText ?? (stepText.trim() ? stepText : null)), done({ ok: false, detail: `agy exited ${code} before output: ${stderr.trim().slice(0, 200)}` })));
+    if (child.pid) opts.onResumeSpawn?.(child.pid, session);
+  });
+}
+
+export const agyResume = (opts: AntigravityChannelOptions, session: SessionRecord, envelope: string, signal?: AbortSignal) =>
+  agyRun(opts, session, envelope, session.provider_session_id ?? session.session_id, signal);
+export const agyStart = (opts: AntigravityChannelOptions, session: SessionRecord, prompt: string, signal?: AbortSignal) =>
+  agyRun(opts, session, prompt, undefined, signal);
+
+const signalOf = (req: object): AbortSignal | undefined => (req as { signal?: AbortSignal }).signal;
+
+/** Where agy reads user hooks. */
+function agyHooksFile(opts: AntigravityChannelOptions): string {
+  const home = opts.env?.USERPROFILE ?? opts.env?.HOME ?? os.homedir();
+  return path.join(home, ".gemini", "config", "hooks.json");
+}
+
+/** Whether agy's user hooks.json runs the hub's Stop hook. Reports; never writes a user's config. */
+export function checkAgyNotify(opts: AntigravityChannelOptions): ChannelOutcome {
+  const file = agyHooksFile(opts);
+  let text = "";
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    // absent: reported below
+  }
+  return /stop\.mjs\\?["']?\s+Stop/.test(text)
+    ? { ok: true, detail: `the Stop hook reports to the hub (${file})` }
+    : { ok: false, detail: `${file} does not run the hub's Stop hook; run scripts/sync-cli-configs.mjs --apply` };
+}
+
+/**
+ * `confirm` (the ambiguous-delivery check, comms-wp2b) answers only for Remote Agent lanes, whose conversation is read
+ * from agy's remote-agent API (agyCloud). A local agy conversation has no readable transcript, so an ambiguous message
+ * to one still settles at the deadline as unconfirmed.
+ */
+export function createAntigravityChannels(opts: AntigravityChannelOptions = {}): ProviderChannels {
+  const cloud = agyCloud(opts.cloudSend);
+  const inboxOnly = (what: string): Op<ChannelRequest> => ({
+    supported: false,
+    fallback: "deliver",
+    reason: `agy has no documented way to ${what} in a conversation open in its TUI; the message waits in the inbox for the Stop hook`,
+  });
+  return {
+    key: "antigravity",
+    ops: {
+      start: { supported: true, mechanism: "agy --input-format stream-json (prompt on stdin)", verified: "unverified", run: (req) => agyStart(opts, req.session, req.envelope, signalOf(req)) },
+      wake: inboxOnly("start a turn"),
+      steer: inboxOnly("splice into a running turn (the ACP server advertises no steering)"),
+      deliver: {
+        supported: false,
+        fallback: "none",
+        reason: "agy has no queue; the message waits in the inbox for the Stop hook (decision continue)",
+      },
+      resume: { supported: true, mechanism: "agy --conversation <id> --input-format stream-json (prompt on stdin)", relaysReply: true, verified: "confirmed", run: (req) => agyResume(opts, req.session, req.envelope, signalOf(req)) },
+      cloud_push: cloud.cloud_push,
+      stop: { supported: false, fallback: "none", reason: "agy documents no stop; a hub-spawned ACP session is closed with session/close by the ACP channel" },
+      notify: { supported: true, mechanism: "Stop hook in ~/.gemini/config/hooks.json", verified: "unverified", run: async () => checkAgyNotify(opts) },
+    },
+    // `agy conversations list` shows saved conversations, not whether one is loaded: liveness comes from the hook-reported pid.
+    status: async () => null,
+    confirm: cloud.confirm,
+  };
+}

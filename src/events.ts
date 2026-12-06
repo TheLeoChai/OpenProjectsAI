@@ -3,6 +3,8 @@ import http from "node:http";
 import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { deliverWakeWithRetry, reattachTarget, type RetryOptions, type WakeTarget } from "./wake.js";
+import { replaceFileSync } from "./fs-retry.js";
+import type { PersistFailure } from "./store.js";
 
 export interface AgentEvent {
   type: string;
@@ -78,8 +80,16 @@ export class EventBus {
   private recent: AgentEvent[] = [];
   private seq = 0;
   private wakeEntries = new Map<string, WakeEntry>();
+  /** The last wake-target write that did not reach disk; reported by agent_wake(action: "list"). */
+  private wakePersistFailure: PersistFailure | null = null;
   private queueTimer: NodeJS.Timeout | null = null;
   private flushing: Promise<void> | null = null;
+  /** Extra consumers of every published event (the daemon's own websocket subscribers when the bus is embedded). */
+  private sinks = new Set<(line: string) => void>();
+  /** Set by startEmbedded: failed wakes are retried by a one-shot backoff timer, not by the standalone bus's 60 s interval. */
+  private embedded = false;
+  private flushTimer: NodeJS.Timeout | null = null;
+  private flushDelayMs = 0;
 
   constructor(
     private readonly port: number,
@@ -146,16 +156,59 @@ export class EventBus {
     try {
       fs.mkdirSync(path.dirname(this.wakeFile), { recursive: true });
       const body: WakeFile = { version: 2, targets: Object.fromEntries(entries) };
-      const tmp = `${this.wakeFile}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(body, null, 2));
-      fs.renameSync(tmp, this.wakeFile);
+      // Atomic replacement, retried past a transient Windows lock (example-216). The read above
+      // is what keeps a concurrent hub's registrations, so losing this write would silently
+      // drop a wake target: a permanent failure is reported by agent_wake(action: "list").
+      replaceFileSync(this.wakeFile, JSON.stringify(body, null, 2));
+      this.wakePersistFailure = null;
     } catch (e) {
+      this.wakePersistFailure = {
+        file: this.wakeFile,
+        at: new Date().toISOString(),
+        code: (e as NodeJS.ErrnoException)?.code ?? null,
+        message: e instanceof Error ? e.message : String(e),
+      };
       console.error(`[agent-hub] could not persist wake targets ${this.wakeFile}:`, e);
     }
   }
 
   get address(): string {
     return `http://${this.host}:${this.port}`;
+  }
+
+  /** Receive every published event as a JSON line. Returns the remover. */
+  addSink(fn: (line: string) => void): () => void {
+    this.sinks.add(fn);
+    return () => this.sinks.delete(fn);
+  }
+
+  /**
+   * Run inside the session daemon instead of on its own port (comms-contract.md, WP2): no listener
+   * is opened; the daemon routes `/v1/wait`, `/v1/events` and `/v1/recent` to `serve()` and feeds
+   * websocket subscribers through `addSink`. Persisted wake targets are repaired and drained once at
+   * start. After that nothing runs on an interval: a turn-end that could not be delivered arms one
+   * backoff timer (2 s, doubling, capped at 5 min), which re-arms only while something is still
+   * queued and is not running at all when nothing is.
+   */
+  startEmbedded(): void {
+    this.embedded = true;
+    void this.recoverWake().catch((e) => console.error("[agent-hub] wake recovery failed:", e));
+  }
+
+  /** Arm the single retry timer if a queued wake needs one. */
+  private armFlush(): void {
+    if (!this.embedded || this.flushTimer) return;
+    const queued = [...this.wakeEntries.values()].some((e) => e.pending.length > 0);
+    if (!queued) {
+      this.flushDelayMs = 0;
+      return;
+    }
+    this.flushDelayMs = Math.min(300_000, this.flushDelayMs ? this.flushDelayMs * 2 : (this.wakeOptions.queueIntervalMs ?? 2000));
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      void this.flushQueued().catch(() => undefined);
+    }, this.flushDelayMs);
+    this.flushTimer.unref();
   }
 
   async start(): Promise<void> {
@@ -207,6 +260,8 @@ export class EventBus {
   async stop(): Promise<void> {
     if (this.queueTimer) clearInterval(this.queueTimer);
     this.queueTimer = null;
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
     for (const w of this.waiters) {
       clearTimeout(w.timer);
       w.resolve(null);
@@ -232,6 +287,11 @@ export class EventBus {
       removed = entries.delete(id);
     });
     return removed;
+  }
+
+  /** A wake-target write that never reached disk, so the registration is this hub's only copy. */
+  wakeFailure(): PersistFailure | null {
+    return this.wakePersistFailure;
   }
 
   listWake(): { id: string; target: WakeTarget; last?: string; queued: number }[] {
@@ -292,6 +352,7 @@ export class EventBus {
       }
     })().finally(() => {
       this.flushing = null;
+      this.armFlush();
     });
     return this.flushing;
   }
@@ -315,6 +376,13 @@ export class EventBus {
         res.write(`data: ${line}\n\n`);
       } catch {
         this.sseClients.delete(res);
+      }
+    }
+    for (const sink of this.sinks) {
+      try {
+        sink(line);
+      } catch {
+        this.sinks.delete(sink);
       }
     }
     for (const w of [...this.waiters]) {
@@ -403,7 +471,10 @@ export class EventBus {
         : `FAILED${tries}: ${r.detail ?? r.status}${moved}${queueSize(live.pending.length)}`;
     });
 
-    if (!r.ok) console.error(`[agent-hub] wake target ${id} failed${tries}:`, r.detail ?? r.status);
+    if (!r.ok) {
+      console.error(`[agent-hub] wake target ${id} failed${tries}:`, r.detail ?? r.status);
+      this.armFlush();
+    }
     return r.ok;
   }
 
@@ -438,39 +509,7 @@ export class EventBus {
 
     if (!this.authorized(req, url)) return send(401, { error: "unauthorized" });
 
-    // Long-poll: hangs until the next matching turn ends. A background
-    // `curl` on this URL exits exactly when the agent replies.
-    if (url.pathname === "/wait" && req.method === "GET") {
-      const agentId = url.searchParams.get("agent_id") ?? undefined;
-      const timeoutS = Number(url.searchParams.get("timeout_s") ?? 600);
-      const after = url.searchParams.get("after_seq");
-      if (after !== null) {
-        // Replay first so a caller that reconnects cannot miss an event.
-        const missed = this.recent.find(
-          (e) => Number(e.seq) > Number(after) && (!agentId || e.agent_id === agentId),
-        );
-        if (missed) return send(200, missed);
-      }
-      const event = await this.waitFor(agentId, Math.min(Math.max(timeoutS, 1), 3600) * 1000);
-      return send(event ? 200 : 408, event ?? { error: "timeout", agent_id: agentId });
-    }
-
-    if (url.pathname === "/events" && req.method === "GET") {
-      // Server-sent events, for clients that prefer SSE to a WebSocket.
-      res.writeHead(200, {
-        "content-type": "text/event-stream",
-        "cache-control": "no-cache",
-        connection: "keep-alive",
-      });
-      res.write(`data: ${JSON.stringify({ type: "connected" })}\n\n`);
-      this.sseClients.add(res);
-      req.on("close", () => this.sseClients.delete(res));
-      return;
-    }
-
-    if (url.pathname === "/recent" && req.method === "GET") {
-      return send(200, { events: this.recent });
-    }
+    if (await this.serve(url.pathname, req, res, url)) return;
 
     // Inbound webhook: anything POSTed here is republished to every listener,
     // so external systems can wake the orchestrator through the same path.
@@ -489,5 +528,58 @@ export class EventBus {
     }
 
     send(404, { error: "not found" });
+  }
+
+  /**
+   * The read side of the bus: `/wait` (long-poll), `/events` (server-sent events) and `/recent`.
+   * Shared by the standalone bus and the daemon, which calls it with the path stripped of `/v1`.
+   * The caller has already authorised the request. Returns false when the path is not one of these.
+   */
+  async serve(pathname: string, req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<boolean> {
+    const send = (code: number, payload: unknown) => {
+      res.writeHead(code, { "content-type": "application/json" });
+      res.end(JSON.stringify(payload));
+    };
+
+    // Long-poll: hangs until the next matching turn ends. A background
+    // `curl` on this URL exits exactly when the agent replies.
+    if (pathname === "/wait" && req.method === "GET") {
+      const agentId = url.searchParams.get("agent_id") ?? undefined;
+      const timeoutS = Number(url.searchParams.get("timeout_s") ?? 600);
+      const after = url.searchParams.get("after_seq");
+      if (after !== null) {
+        // Replay first so a caller that reconnects cannot miss an event.
+        const missed = this.recent.find(
+          (e) => Number(e.seq) > Number(after) && (!agentId || e.agent_id === agentId),
+        );
+        if (missed) {
+          send(200, missed);
+          return true;
+        }
+      }
+      const event = await this.waitFor(agentId, Math.min(Math.max(timeoutS, 1), 3600) * 1000);
+      send(event ? 200 : 408, event ?? { error: "timeout", agent_id: agentId });
+      return true;
+    }
+
+    if (pathname === "/events" && req.method === "GET") {
+      // Server-sent events, for clients that prefer SSE to a WebSocket.
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      });
+      res.write(`data: ${JSON.stringify({ type: "connected" })}\n\n`);
+      this.sseClients.add(res);
+      req.on("close", () => this.sseClients.delete(res));
+      return true;
+    }
+
+    if (pathname === "/recent" && req.method === "GET") {
+      send(200, { events: this.recent });
+      return true;
+    }
+
+    return false;
   }
 }

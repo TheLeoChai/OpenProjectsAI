@@ -4,6 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { DEFAULT_MAX_NESTING_DEPTH, parseDepth } from "./nesting.js";
 import { DEFAULT_MESSAGE_FILE_MAX_BYTES } from "./message-file.js";
+import { DEFAULT_DAEMON_PORT } from "./session-daemon.js";
 import type { HubConfig, ProviderConfig } from "./types.js";
 
 const require_ = createRequire(import.meta.url);
@@ -17,9 +18,17 @@ const require_ = createRequire(import.meta.url);
  * agent advertises comes from the adapter's own vendor SDK, so a stale adapter shows
  * a stale set of models. Bump these when a new model doesn't appear in agent_models.
  */
-function bundledAdapter(specifier: string, label: string): ProviderConfig | null {
+function bundledAdapter(pkg: string, label: string): ProviderConfig | null {
   try {
-    return { command: process.execPath, args: [require_.resolve(specifier)], label };
+    // Through the manifest's `bin`, not a deep import of dist/index.js: claude-agent-acp
+    // 0.103 added an `exports` map that hides dist/, so the deep path now throws.
+    const manifest = require_.resolve(`${pkg}/package.json`);
+    const { bin } = JSON.parse(fs.readFileSync(manifest, "utf8")) as {
+      bin?: string | Record<string, string>;
+    };
+    const rel = typeof bin === "string" ? bin : Object.values(bin ?? {})[0];
+    if (!rel) return null;
+    return { command: process.execPath, args: [path.resolve(path.dirname(manifest), rel)], label };
   } catch {
     return null;
   }
@@ -28,13 +37,30 @@ function bundledAdapter(specifier: string, label: string): ProviderConfig | null
 const NPX = process.platform === "win32" ? "npx.cmd" : "npx";
 
 /**
+ * Extensions to try per PATH directory, in the order Windows itself would run them.
+ *
+ * The bare name must come last there (example-214). `npm install` lays an extensionless POSIX
+ * shell shim down beside the `.cmd` one, and trying the bare name first picked that shim and
+ * then failed with ENOENT, because Windows cannot start a shell script. It stays in the list
+ * as a last resort, for an extensionless native binary that CreateProcess can in fact run.
+ */
+function pathExtensions(): string[] {
+  if (process.platform !== "win32") return [""];
+  const pathext = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .filter(Boolean)
+    .map((e) => (e.startsWith(".") ? e : `.${e}`).toLowerCase());
+  return [...pathext, ""];
+}
+
+/**
  * Cursor renamed its CLI binary from `cursor-agent` to `agent`, and both are in the
  * wild. Probe PATH for the specific name first so we never grab an unrelated `agent`
  * off someone's PATH when the real thing is installed under its old name.
  */
-function resolveCursorCommand(): string {
-  const exts = process.platform === "win32" ? ["", ".cmd", ".exe", ".bat"] : [""];
-  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+export function resolveCursorCommand(pathValue = process.env.PATH ?? ""): string {
+  const exts = pathExtensions();
+  const dirs = pathValue.split(path.delimiter).filter(Boolean);
   for (const name of ["cursor-agent", "agent"]) {
     for (const dir of dirs) {
       for (const ext of exts) {
@@ -45,6 +71,28 @@ function resolveCursorCommand(): string {
   }
   // Not installed yet: name it so the failure says something useful.
   return process.platform === "win32" ? "cursor-agent.cmd" : "cursor-agent";
+}
+
+/**
+ * Probe PATH for the Antigravity CLI binary (`agy`) in PATHEXT order so Windows resolves
+ * `agy.exe` or `agy.cmd` directly rather than an extensionless POSIX shim. On Windows, when PATH has none, the
+ * installer's own folder (agy/bin/agy.exe under %LOCALAPPDATA%) is used if it is there.
+ */
+export function resolveAntigravityCommand(pathValue = process.env.PATH ?? "", localAppData = process.env.LOCALAPPDATA): string {
+  const exts = pathExtensions();
+  const dirs = pathValue.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, "agy" + ext);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  // Where the Windows installer puts it, which a shell started before the install (or by a service) does not list.
+  if (process.platform === "win32" && localAppData) {
+    const installed = path.join(localAppData, "agy", "bin", "agy.exe");
+    if (fs.existsSync(installed)) return installed;
+  }
+  return process.platform === "win32" ? "agy.exe" : "agy";
 }
 
 /**
@@ -67,6 +115,14 @@ function builtinProviders(): Record<string, ProviderConfig> {
       args: ["-y", "@google/gemini-cli", "--experimental-acp"],
       label: "Google Gemini CLI",
     },
+    // Google Antigravity CLI speaks ACP natively (`agy acp`), exposing Gemini 4 Argon,
+    // Gemini 3.8 Flash, and partner models. Requires `agy` on PATH; authenticate with
+    // an interactive `agy` session, `agy acp --login`, or agent_auth(provider="antigravity").
+    antigravity: {
+      command: resolveAntigravityCommand(),
+      args: ["acp"],
+      label: "Google Antigravity CLI (Gemini 4 Argon, Gemini 3.8 Flash)",
+    },
     // Cursor CLI speaks ACP natively (`cursor-agent acp`), so a Cursor
     // subscription reaches Grok/Composer/etc through the same tools. Requires
     // the cursor-agent binary on PATH; authenticate with `cursor-agent login`
@@ -79,14 +135,14 @@ function builtinProviders(): Record<string, ProviderConfig> {
   };
 
   providers.codex =
-    bundledAdapter("@agentclientprotocol/codex-acp/dist/index.js", "OpenAI Codex (ChatGPT sub or API key)") ??
+    bundledAdapter("@agentclientprotocol/codex-acp", "OpenAI Codex (ChatGPT sub or API key)") ??
     { command: NPX, args: ["-y", "@agentclientprotocol/codex-acp"], label: "OpenAI Codex" };
 
   // Note the package name: `@zed-industries/claude-code-acp` still exists but has not
   // moved since March and pins an old Agent SDK, so it advertises a stale model list.
   const claudeLabel = "Anthropic Claude (via Claude Agent SDK)";
   providers.claude = bundledAdapter(
-    "@agentclientprotocol/claude-agent-acp/dist/index.js",
+    "@agentclientprotocol/claude-agent-acp",
     claudeLabel,
   ) ?? { command: NPX, args: ["-y", "@agentclientprotocol/claude-agent-acp"], label: claudeLabel };
   providers.claude.unsetEnv = CLAUDE_SESSION_MARKERS;
@@ -115,6 +171,7 @@ export function loadConfig(): HubConfig {
     eventsToken: process.env.AGENT_HUB_EVENTS_TOKEN,
     updateCheck: process.env.AGENT_HUB_UPDATE_CHECK !== "0",
     autoUpdate: process.env.AGENT_HUB_AUTO_UPDATE === "1",
+    comms: process.env.AGENT_HUB_COMMS === "1",
     hubDepth,
     maxNestingDepth: parseDepth(
       process.env.AGENT_HUB_MAX_NESTING_DEPTH,
@@ -122,7 +179,24 @@ export function loadConfig(): HubConfig {
     ),
     structuredRetries: parseDepth(process.env.AGENT_HUB_STRUCTURED_RETRIES, 1),
     stopTimeoutMs: parseDepth(process.env.AGENT_HUB_STOP_TIMEOUT_MS, 500),
+    stallAfterMs: parseDepth(process.env.AGENT_HUB_STALL_AFTER_MS, 120_000),
     messageFileMaxBytes: parseDepth(process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES, DEFAULT_MESSAGE_FILE_MAX_BYTES),
+    archiveDir: process.env.AGENT_HUB_ARCHIVE_DIR,
+    archiveOnStop:
+      process.env.AGENT_HUB_ARCHIVE_ON_STOP !== undefined
+        ? process.env.AGENT_HUB_ARCHIVE_ON_STOP === "1"
+        : undefined,
+    daemonPort:
+      process.env.AGENT_HUB_DAEMON_PORT !== undefined
+        ? Number(process.env.AGENT_HUB_DAEMON_PORT)
+        : undefined,
+    daemonUrl: process.env.AGENT_HUB_DAEMON_URL,
+    daemonToken: process.env.AGENT_HUB_DAEMON_TOKEN,
+    sessionsDbPath: process.env.AGENT_HUB_SESSIONS_DB,
+    daemonTokenFile: process.env.AGENT_HUB_DAEMON_TOKEN_FILE,
+    clientCli: process.env.AGENT_HUB_CLIENT_CLI,
+    parentSessionId: process.env.AGENT_HUB_PARENT_SESSION_ID,
+    selfSessionId: process.env.AGENT_HUB_SELF_SESSION_ID,
   };
 
   if (fs.existsSync(CONFIG_PATH)) {
@@ -139,6 +213,9 @@ export function loadConfig(): HubConfig {
     if (raw.eventsToken !== undefined) base.eventsToken = raw.eventsToken;
     if (raw.updateCheck !== undefined) base.updateCheck = raw.updateCheck;
     if (raw.autoUpdate !== undefined) base.autoUpdate = raw.autoUpdate;
+    if (raw.comms !== undefined && process.env.AGENT_HUB_COMMS === undefined) {
+      base.comms = raw.comms;
+    }
     if (raw.maxNestingDepth !== undefined) base.maxNestingDepth = raw.maxNestingDepth;
     if (raw.structuredRetries !== undefined && process.env.AGENT_HUB_STRUCTURED_RETRIES === undefined) {
       base.structuredRetries = raw.structuredRetries;
@@ -146,9 +223,39 @@ export function loadConfig(): HubConfig {
     if (raw.stopTimeoutMs !== undefined && process.env.AGENT_HUB_STOP_TIMEOUT_MS === undefined) {
       base.stopTimeoutMs = raw.stopTimeoutMs;
     }
+    if (raw.stallAfterMs !== undefined && process.env.AGENT_HUB_STALL_AFTER_MS === undefined) {
+      base.stallAfterMs = raw.stallAfterMs;
+    }
     if (raw.messageFileMaxBytes !== undefined && process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES === undefined) {
       base.messageFileMaxBytes = raw.messageFileMaxBytes;
     }
+    if (raw.archiveDir !== undefined && process.env.AGENT_HUB_ARCHIVE_DIR === undefined) {
+      base.archiveDir = raw.archiveDir;
+    }
+    if (raw.archiveOnStop !== undefined && process.env.AGENT_HUB_ARCHIVE_ON_STOP === undefined) {
+      base.archiveOnStop = raw.archiveOnStop;
+    }
+    if (raw.daemonPort !== undefined && process.env.AGENT_HUB_DAEMON_PORT === undefined) {
+      base.daemonPort = raw.daemonPort;
+    }
+    if (raw.sessionsDbPath !== undefined && process.env.AGENT_HUB_SESSIONS_DB === undefined) {
+      base.sessionsDbPath = raw.sessionsDbPath;
+    }
+    if (raw.daemonTokenFile !== undefined && process.env.AGENT_HUB_DAEMON_TOKEN_FILE === undefined) {
+      base.daemonTokenFile = raw.daemonTokenFile;
+    }
+    if (raw.clientCli !== undefined && process.env.AGENT_HUB_CLIENT_CLI === undefined) {
+      base.clientCli = raw.clientCli;
+    }
+  }
+
+  // Resolve defaults after config file merge.
+  const hubRoot = path.join(os.homedir(), ".agent-hub");
+  if (!base.sessionsDbPath) base.sessionsDbPath = path.join(hubRoot, "sessions.db");
+  if (!base.daemonTokenFile) base.daemonTokenFile = path.join(hubRoot, "daemon.token");
+  if (base.archiveOnStop === undefined) base.archiveOnStop = Boolean(base.archiveDir);
+  if (base.daemonPort === undefined) {
+    base.daemonPort = base.eventsPort > 0 && hubDepth === 0 ? DEFAULT_DAEMON_PORT : 0;
   }
 
   // A nested hub is configured by its parent through the environment, and the user's
@@ -157,6 +264,7 @@ export function loadConfig(): HubConfig {
   if (hubDepth > 0) {
     if (process.env.AGENT_HUB_STATE_DIR) base.stateDir = process.env.AGENT_HUB_STATE_DIR;
     base.eventsPort = 0;
+    base.daemonPort = 0;
     base.updateCheck = false;
     base.autoUpdate = false;
   }
