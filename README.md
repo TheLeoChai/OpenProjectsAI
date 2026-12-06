@@ -25,7 +25,7 @@ A full implementation means the code exists and an independent audit ran it agai
 
 - Local agents on Claude, Codex and Antigravity (agy): start, follow up, wait, stop (`agent_dispatch`, `agent_ask`, `agent_send`, `agent_wait`, `agent_stop`).
 - Agents the hub started, on all three: waking an idle agent, messages by name between agents, notices of turn end, done, failed and waiting for input, delivery to a stopped agent (A2, A4).
-- Cloud sessions for Claude and agy: start, reply without a tunnel, follow-up messages (A3). The agy reply poller runs on Windows only.
+- Cloud sessions for Claude and agy: start, reply without a tunnel, follow-up messages (A3). The agy reply poller runs on Windows only. Its User-Agent refresh after a 403 (PR #53) has not been audited yet.
 - New features behind `AGENT_HUB_COMMS` and `AGENT_HUB_REMOTE`, both off by default (A6).
 - Install through an AI session that shows every change and sets auto compaction to 70% for Claude and Codex (B1, B2). Audited in a sandbox home.
 
@@ -38,7 +38,7 @@ Each item says what is missing and where the code would go. Items marked "needs 
 | Codex Cloud start and reply (A3) | Built, not tested live. example has decided to skip the live Codex test for now. | Code: `src/cloud/codex-cloud.ts`, `src/cloud/poller.ts`. Missing: one run against a real Codex Cloud environment. If you have one, follow [guide 3](docs/learn/03-cloud-session.md) with `--provider codex` and report what happened in an issue. |
 | Codex Cloud follow-up messages (A3) | Not supported by the Codex CLI. `codex cloud` has no command that sends a message to an existing task, so the hub declines with one notice. | Nothing to build in the hub until Codex adds such a command. Then it goes beside the decline in `src/cloud/codex-cloud.ts`. |
 | agy cloud reply on Linux and macOS (A3) | Windows only. agy's token is read from the Windows Credential Manager. | Code: `readAgyToken` in `src/cloud/agy-remote-api.ts`. Missing: where agy keeps its token on other systems. |
-| Waking a CLI's own terminal session (A4) | Partly. Claude on the main account is tested with fakes only; agy's Stop hook is checked against a stub only. | Code: `src/channels/claude-socket.ts`, `hooks/antigravity/stop.mjs`, `src/channels/antigravity.ts`. Missing: a live run with the hooks installed (`node scripts/sync-cli-configs.mjs --claude-hooks --hooks`), reported in an issue. |
+| Waking a CLI's own terminal session (A4) | Partly. Claude on the main account is tested with fakes only; agy's Stop hook is checked against a stub only. | Code: `src/channels/claude-socket.ts`, `hooks/antigravity/stop.mjs`, `src/channels/antigravity.ts`. Missing: a live run with the hooks installed (`node scripts/sync-cli-configs.mjs --claude-hooks --hooks --apply`), reported in an issue. |
 | Cursor, Gemini and OpenCode in agent messaging (A1) | Work as hub-started agents only. They have no channel, so a session the hub did not start cannot be woken or resumed. | Add a file in `src/channels/` modelled on `codex.ts` and register it in `src/channels/index.ts`. The contract is [docs/design/comms-contract.md](docs/design/comms-contract.md). |
 | agy auto compaction (B2) | No setting exists in agy, so the install changes nothing. | Depends on the memory work below. |
 | Installer on real profiles (B1) | Audited in a sandbox only. | Run the dry run in [docs/install/INSTALL-PROMPT.md](docs/install/INSTALL-PROMPT.md) on your machine and report anything wrong. Code: `scripts/sync-cli-configs.mjs`. |
