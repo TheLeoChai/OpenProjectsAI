@@ -11,6 +11,8 @@ import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./s
 import { loadChannels } from "./delivery/channels.js";
 import { processIdentity } from "./process-table.js";
 import { sweepAgyResumeHomes } from "./profile-mcp.js";
+import { defaultHubHome, describeCleanup, runCleanup } from "./housekeeping.js";
+import { DEFAULT_CLEANUP_INTERVAL_MS, DEFAULT_FILE_RETENTION_DAYS, loadConfig } from "./config.js";
 
 const baseDir = path.join(os.homedir(), ".agent-hub");
 const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
@@ -102,9 +104,42 @@ process.on("SIGINT", () => stop("SIGINT"));
 process.on("SIGTERM", () => stop("SIGTERM"));
 if (process.platform === "win32") process.on("SIGBREAK", () => stop("SIGBREAK"));
 
+/**
+ * File cleanup (src/housekeeping.ts): once at start, then every cleanupIntervalMs. The daemon is the one process every
+ * hub on this machine shares, so the pass runs once here rather than once per hub. One pass at a time; a failure is
+ * logged and the next pass tries again.
+ */
+let cleanupRunning = false;
+const housekeeping = (() => {
+  try {
+    const c = loadConfig();
+    return { interval: c.cleanupIntervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS, retention: c.fileRetentionDays ?? DEFAULT_FILE_RETENTION_DAYS };
+  } catch (e) {
+    note(`config unreadable, cleanup uses its defaults: ${e instanceof Error ? e.message : String(e)}`);
+    return { interval: DEFAULT_CLEANUP_INTERVAL_MS, retention: DEFAULT_FILE_RETENTION_DAYS };
+  }
+})();
+async function cleanupPass(): Promise<void> {
+  if (cleanupRunning) return;
+  cleanupRunning = true;
+  try {
+    const report = await runCleanup({ stateDir, retentionDays: housekeeping.retention, hubHome: defaultHubHome(), spillDir: process.env.AGENT_HUB_SPILL_DIR });
+    const lines = describeCleanup(report);
+    // The summary always; each removal and failure too. What was kept is for the dry run, not the log.
+    note(`cleanup: ${lines[0]}`);
+    for (const line of lines.slice(1)) if (!line.startsWith("kept ")) note(`cleanup: ${line}`);
+  } catch (e) {
+    note(`cleanup failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+  } finally {
+    cleanupRunning = false;
+  }
+}
+
 daemon
   .start()
   .then(() => {
+    void cleanupPass();
+    if (housekeeping.interval > 0) setInterval(() => void cleanupPass(), housekeeping.interval).unref();
     // The no-tunnel reply path for Claude cloud lanes (src/cloud/poller.ts). It also runs with a tunnel: lanes a webhook
     // already ended are not polled, and a turn is delivered once (channel_endpoint.last_turn_ended_at).
     if (cloudPollEnabled(remote, comms)) {

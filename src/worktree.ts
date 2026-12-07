@@ -172,7 +172,7 @@ const HELD = /Permission denied|Device or resource busy|being used by another pr
  * Why that long: stopping an agent waits only 500 ms for taskkill (killTree), and under CPU load the killed adapter was
  * seen holding its cwd for more than 5 s.
  */
-async function removeWorktreeDir(info: WorktreeInfo): Promise<void> {
+export async function removeWorktreeDir(info: WorktreeInfo): Promise<void> {
   try {
     await git(info.repo, "worktree", "remove", "--force", info.path);
     return;

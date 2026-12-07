@@ -1936,6 +1936,7 @@ export function sweepAgyResumeHomes(profileDir = defaultProfileDir()): string[] 
 function buildAgyMirror(realDir: string, alt: string, parsed: Record<string, unknown>, kept: Record<string, unknown>, lockWait?: number): string {
   return withMirrorLock(alt, () => {
     fs.mkdirSync(path.join(alt, "config"), { recursive: true });
+    stampMirrorUse(alt);
     // Only the filtered mcp_config.json must be right for the launch to use the mirror. An entry that cannot be linked
     // (a file another agy holds open, say) is skipped rather than sending the worker back to the unfiltered profile.
     const leave = () => undefined;
@@ -2038,10 +2039,10 @@ function releaseLease(lease: string): void {
 }
 
 /**
- * Remove a mirror's auth.json when the hub linked it there. One that is its own file and newer than the real one holds
- * a refreshed sign-in (the same guard as the launch), and one the hub did not link was written by Codex: both stay.
+ * Whether the mirror's auth.json is the hub's own link to the real sign-in (so removing it loses nothing). Only file
+ * metadata and the hub's manifest are read, never the sign-in itself.
  */
-function dropMirrorAuth(alt: string, realHome: string | undefined): boolean {
+function hubLinkedAuth(alt: string, realHome: string | undefined): boolean {
   const altAuth = path.join(alt, "auth.json");
   try {
     if (!fs.lstatSync(altAuth).isFile()) return false;
@@ -2058,6 +2059,16 @@ function dropMirrorAuth(alt: string, realHome: string | undefined): boolean {
     const realAuth = path.join(realHome, "auth.json");
     if (fs.existsSync(realAuth) && !sameFile(realAuth, altAuth) && fs.statSync(altAuth).mtimeMs > fs.statSync(realAuth).mtimeMs) return false;
   }
+  return true;
+}
+
+/**
+ * Remove a mirror's auth.json when the hub linked it there. One that is its own file and newer than the real one holds
+ * a refreshed sign-in (the same guard as the launch), and one the hub did not link was written by Codex: both stay.
+ */
+function dropMirrorAuth(alt: string, realHome: string | undefined): boolean {
+  if (!hubLinkedAuth(alt, realHome)) return false;
+  const altAuth = path.join(alt, "auth.json");
   try {
     fs.unlinkSync(altAuth);
     return true;
@@ -2133,6 +2144,7 @@ export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir
   const alt = path.join(profileDir, "codex", id);
   fs.mkdirSync(alt, { recursive: true });
   fs.writeFileSync(path.join(alt, HOME_FILE), path.resolve(realHome));
+  stampMirrorUse(alt);
   // Taken before linking, so a hub whose last worker exits at this moment sees it and leaves the link.
   const lease = takeLease(alt, realHome);
   try {
@@ -2282,5 +2294,154 @@ export async function workerLaunchConfigAsync(
       }
       await new Promise((r) => setTimeout(r, 15 + Math.floor(Math.random() * 35)));
     }
+  }
+}
+
+/**
+ * When a mirror was last launched from, for the cleanup (src/housekeeping.ts): every launch writes this stamp. The real
+ * entries in a mirror are links, so their own times say nothing about the mirror's use.
+ */
+const USED_FILE = ".agent-hub-used";
+
+function stampMirrorUse(alt: string): void {
+  try {
+    fs.writeFileSync(path.join(alt, USED_FILE), new Date().toISOString());
+  } catch {
+    // A missing stamp only makes the cleanup fall back to the mirror's own times.
+  }
+}
+
+/** The last launch from a mirror: its stamp, else the newest of the hub's own files in it (a mirror older than the stamp). */
+function mirrorLastUsed(alt: string): number {
+  for (const f of [USED_FILE]) {
+    try {
+      return fs.lstatSync(path.join(alt, f)).mtimeMs;
+    } catch {
+      // Older mirror.
+    }
+  }
+  let newest = 0;
+  for (const f of [HOME_FILE, MANIFEST, path.join("config", "mcp_config.json"), "config.toml", "."]) {
+    try {
+      newest = Math.max(newest, fs.lstatSync(path.join(alt, f)).mtimeMs);
+    } catch {
+      // Not in this kind of mirror.
+    }
+  }
+  return newest;
+}
+
+/** The Codex and agy mirrors under `profileDir` (`codex/<id>`, `agy/<id>`), real folders only, never a lock or its leftovers. */
+export function listProfileMirrors(profileDir: string): { kind: "codex" | "agy"; dir: string }[] {
+  const out: { kind: "codex" | "agy"; dir: string }[] = [];
+  for (const kind of ["codex", "agy"] as const) {
+    const root = path.join(profileDir, kind);
+    let names: string[];
+    try {
+      if (!fs.lstatSync(root).isDirectory()) continue;
+      names = fs.readdirSync(root);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!/^[0-9a-f]{12}$/.test(name)) continue; // a lock, a rename in flight, or not the hub's
+      const dir = path.join(root, name);
+      try {
+        const st = fs.lstatSync(dir);
+        if (st.isDirectory() && !st.isSymbolicLink()) out.push({ kind, dir });
+      } catch {
+        // Gone.
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Why a mirror holds something of its own that removing it would lose, or null. Only names and file metadata are read,
+ * never a file's contents. A sign-in file is safe to drop only when it is a hard link to the real home's (the same
+ * file), so the real one keeps it: an own copy may hold a sign-in refreshed in the mirror alone. A `.mirror-only-*`
+ * entry is something the CLI wrote in the mirror that the hub already set aside rather than delete.
+ */
+function mirrorOwnData(alt: string, realHome: string | undefined): string | null {
+  let names: string[];
+  try {
+    names = fs.readdirSync(alt);
+  } catch {
+    return "it could not be listed";
+  }
+  const aside = names.find((n) => n.includes(".mirror-only-"));
+  if (aside) return `it holds ${aside}, written by the CLI inside the mirror`;
+  for (const name of names) {
+    if (!/auth|cred|token|oauth|session.*\.json$/i.test(name)) continue;
+    const file = path.join(alt, name);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(file);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) continue;
+    const real = realHome ? path.join(realHome, name) : undefined;
+    const linked = real !== undefined && fs.existsSync(real) && sameFile(real, file);
+    if (!linked && !(name === "auth.json" && realHome === undefined && hubLinkedAuth(alt, realHome))) {
+      return `its ${name} is not a link to the real home's, so it may hold a sign-in of its own`;
+    }
+  }
+  return null;
+}
+
+export interface MirrorCleanup {
+  removed: boolean;
+  /** Why it was kept, or what was (or would be) done. */
+  reason: string;
+  /** Set when the mirror was moved aside and its removal is the caller's (a folder of links, removed without following them). */
+  trash?: string;
+}
+
+/**
+ * Take an unused Codex or agy mirror out of the way, for the cleanup. Kept when it was launched from within
+ * `olderThanMs`, when a live hub holds a Codex lease on it (the auth.json lease, R16-6), when `inUse` says a running
+ * adapter was started with it, when its auth.json is not the hub's own link (a sign-in Codex refreshed or wrote there),
+ * or when another hub holds its lock (a build in progress). Under the lock the mirror is renamed aside, so a hub that
+ * launches at that moment builds a fresh one, and the leases are checked once more on the moved folder: a lease taken in
+ * between puts it back. The caller removes the moved folder without following its links.
+ */
+export function takeUnusedMirror(
+  alt: string,
+  opts: { olderThanMs: number; now?: number; dryRun?: boolean; inUse?: (alt: string) => boolean },
+): MirrorCleanup {
+  const now = opts.now ?? Date.now();
+  const age = now - mirrorLastUsed(alt);
+  if (age < opts.olderThanMs) return { removed: false, reason: `launched from ${Math.floor(age / 86_400_000)} day(s) ago, within the retention` };
+  if (liveLeases(alt).length > 0) return { removed: false, reason: "a live hub holds a lease on it (a Codex worker runs on it)" };
+  if (opts.inUse?.(alt)) return { removed: false, reason: "a running adapter was started with it" };
+  let realHome: string | undefined;
+  try {
+    realHome = fs.readFileSync(path.join(alt, HOME_FILE), "utf8").trim() || undefined;
+  } catch {
+    // An agy mirror, or a Codex mirror from before .agent-hub-home.
+  }
+  const own = mirrorOwnData(alt, realHome);
+  if (own) return { removed: false, reason: own };
+  if (opts.dryRun) return { removed: false, reason: `would remove: unused for ${Math.floor(age / 86_400_000)} day(s)` };
+  const trash = `${alt}.lock.trash-${process.pid}-${Date.now().toString(36)}`;
+  try {
+    return withMirrorLock(alt, () => {
+      if (liveLeases(alt).length > 0) return { removed: false, reason: "a live hub took a lease on it just now" };
+      fs.renameSync(alt, trash);
+      if (liveLeases(trash).length > 0) {
+        try {
+          fs.renameSync(trash, alt);
+          return { removed: false, reason: "a live hub took a lease on it just now" };
+        } catch {
+          return { removed: false, reason: `a lease was taken while it was moved aside; left at ${trash}` };
+        }
+      }
+      return { removed: true, reason: `unused for ${Math.floor(age / 86_400_000)} day(s)`, trash };
+    }, 0);
+  } catch (e) {
+    if (e instanceof MirrorBusyError) return { removed: false, reason: "another hub holds its lock (a build in progress)" };
+    return { removed: false, reason: `could not be moved aside: ${e instanceof Error ? e.message : String(e)}` };
   }
 }

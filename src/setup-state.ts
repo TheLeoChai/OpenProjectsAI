@@ -48,6 +48,7 @@ export const ADVANCED_TOOLS = [
   "hub_version",
   "agent_events",
   "agent_wake",
+  "hub_housekeeping",
 ] as const;
 
 export interface StepState {

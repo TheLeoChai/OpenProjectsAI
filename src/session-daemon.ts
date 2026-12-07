@@ -56,6 +56,9 @@ const HOOK_EVENTS: Record<string, SessionStatus> = {
   waiting_input: "waiting_input",
   completed: "idle",
   failed: "idle",
+  // The hub stopped an idle agent's adapter to free memory (src/registry.ts, reapIdle). It is resumable, and the hub
+  // that reaped it still serves its inbox and resumes it for a message, so it stays idle for the ladder.
+  reaped: "idle",
 };
 
 interface ReplyWaiter {
@@ -901,6 +904,30 @@ export class SessionDaemon {
     });
 
     const who = `${updated.name ?? updated.session_id} (${providerKey(updated)}/${updated.account ?? "main"})`;
+    if (event === "reaped") {
+      // One notice, to the session that owns the agent (its parent), whatever it subscribed to.
+      const owner = updated.parent_session_id;
+      let notified = 0;
+      const noticeId = `reaped:${updated.session_id}:${str("event_id") ?? Date.now()}`;
+      // A repeated report (a retried request) is the same notice, whatever its text.
+      if (owner && this.db.getSession(owner) && !this.db.getMessage(noticeId)) {
+        const { created } = this.db.enqueueIdempotent({
+          msg_id: noticeId,
+          from_session_id: DAEMON_SENDER,
+          to_session_id: owner,
+          kind: "progress",
+          body:
+            `Agent ${who} was idle, so the hub stopped its process to free memory${str("error") ? ` (${str("error")})` : ""}. ` +
+            "It keeps its history: agent_send or agent_resume brings it back.",
+          metadata: { system: true, notice: "reaped", session_id: updated.session_id, source_session_id: updated.session_id },
+        });
+        if (created) {
+          notified = 1;
+          engine.onLivenessChange(owner, false);
+        }
+      }
+      return this.sendJson(res, 200, { ok: true, session_id: updated.session_id, status: updated.status, notified });
+    }
     const text: Record<string, string> = {
       turn_end: `Agent ${who} finished a turn.`,
       completed: `Agent ${who} completed.`,
@@ -1324,6 +1351,20 @@ export class SessionDaemon {
         const msg = this.engine ? this.engine.onAck(ackId) : this.db.markMessageStatus(ackId, "acked");
         if (!msg) return this.sendJson(res, 404, { error: "message not found" });
         return this.sendJson(res, 200, msg);
+      }
+
+      const waitsMatch = /^\/v1\/sessions\/([^/]+)\/reply-waits$/.exec(pathname);
+      if (method === "GET" && waitsMatch) {
+        const id = decodeURIComponent(waitsMatch[1]);
+        if (!caller.admin && caller.session_id !== id) return this.sendJson(res, 403, { error: "a session credential can only ask about its own session" });
+        // A waiter is keyed by the message it waits on; the message names both ends.
+        let waits = 0;
+        for (const [msgId, set] of this.replyWaiters) {
+          if (set.size === 0) continue;
+          const msg = this.db.getMessage(msgId);
+          if (msg && (msg.to_session_id === id || msg.from_session_id === id)) waits += set.size;
+        }
+        return this.sendJson(res, 200, { session_id: id, waits });
       }
 
       const replyMatch = /^\/v1\/messages\/([^/]+)\/reply$/.exec(pathname);

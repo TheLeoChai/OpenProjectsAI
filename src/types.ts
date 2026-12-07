@@ -128,6 +128,23 @@ export interface HubConfig {
    * agent_wait report it as stalled. Default 120000. A hint only: nothing is cancelled.
    */
   stallAfterMs?: number;
+  /**
+   * How long a live agent may sit idle (no turn, no adapter output) before the hub stops its adapter to free memory.
+   * The agent stays resumable: a message or agent_resume brings it back with its history. Default 30 minutes; 0 turns
+   * the reaper off. AGENT_HUB_IDLE_REAP_MS or `idleReapMs` in the config file.
+   */
+  idleReapMs?: number;
+  /**
+   * How often the daemon runs file cleanup (worktrees, mirrors, temp files, old turn logs). Default 6 hours; 0 runs it
+   * only at daemon start. AGENT_HUB_CLEANUP_INTERVAL_MS or `cleanupIntervalMs`.
+   */
+  cleanupIntervalMs?: number;
+  /**
+   * Days a file the hub made is kept after it was last used before cleanup may remove it: turn logs of stopped agents,
+   * unused profile mirrors, resume configs, spilled messages. Default 14. AGENT_HUB_FILE_RETENTION_DAYS or
+   * `fileRetentionDays`.
+   */
+  fileRetentionDays?: number;
   /** Largest file message_file / prompt_file will send. Default 256 KiB. */
   messageFileMaxBytes?: number;
   /** Archive root (e.g. example\example) for offloaded runs and worktrees. */

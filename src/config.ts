@@ -10,6 +10,11 @@ import { trustedFileTiers } from "./setup-stamp.js";
 
 const require_ = createRequire(import.meta.url);
 
+/** example's example of 7 Dec: idle agents are stopped so they do not hold memory. Half an hour keeps a working session warm. */
+export const DEFAULT_IDLE_REAP_MS = 30 * 60_000;
+export const DEFAULT_CLEANUP_INTERVAL_MS = 6 * 60 * 60_000;
+export const DEFAULT_FILE_RETENTION_DAYS = 14;
+
 /**
  * Resolve an ACP adapter from our own dependency tree so the common case needs no
  * global install, no `npx` round-trip, and no shell (Windows cannot spawn a .cmd
@@ -183,6 +188,9 @@ export function loadConfig(): HubConfig {
     stopTimeoutMs: parseDepth(process.env.AGENT_HUB_STOP_TIMEOUT_MS, 500),
     stallAfterMs: parseDepth(process.env.AGENT_HUB_STALL_AFTER_MS, 120_000),
     messageFileMaxBytes: parseDepth(process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES, DEFAULT_MESSAGE_FILE_MAX_BYTES),
+    idleReapMs: parseDepth(process.env.AGENT_HUB_IDLE_REAP_MS, DEFAULT_IDLE_REAP_MS),
+    cleanupIntervalMs: parseDepth(process.env.AGENT_HUB_CLEANUP_INTERVAL_MS, DEFAULT_CLEANUP_INTERVAL_MS),
+    fileRetentionDays: parseDepth(process.env.AGENT_HUB_FILE_RETENTION_DAYS, DEFAULT_FILE_RETENTION_DAYS),
     archiveDir: process.env.AGENT_HUB_ARCHIVE_DIR,
     archiveOnStop:
       process.env.AGENT_HUB_ARCHIVE_ON_STOP !== undefined
@@ -234,6 +242,15 @@ export function loadConfig(): HubConfig {
     }
     if (raw.messageFileMaxBytes !== undefined && process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES === undefined) {
       base.messageFileMaxBytes = raw.messageFileMaxBytes;
+    }
+    if (typeof raw.idleReapMs === "number" && raw.idleReapMs >= 0 && process.env.AGENT_HUB_IDLE_REAP_MS === undefined) {
+      base.idleReapMs = raw.idleReapMs;
+    }
+    if (typeof raw.cleanupIntervalMs === "number" && raw.cleanupIntervalMs >= 0 && process.env.AGENT_HUB_CLEANUP_INTERVAL_MS === undefined) {
+      base.cleanupIntervalMs = raw.cleanupIntervalMs;
+    }
+    if (typeof raw.fileRetentionDays === "number" && raw.fileRetentionDays >= 0 && process.env.AGENT_HUB_FILE_RETENTION_DAYS === undefined) {
+      base.fileRetentionDays = raw.fileRetentionDays;
     }
     if (raw.archiveDir !== undefined && process.env.AGENT_HUB_ARCHIVE_DIR === undefined) {
       base.archiveDir = raw.archiveDir;

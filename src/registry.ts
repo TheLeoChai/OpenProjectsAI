@@ -46,6 +46,27 @@ export interface DispatchOptions {
   priorTurns?: number;
   /** Throwaway sessions (model listing, auth) that nothing will ever want to resume. */
   ephemeral?: boolean;
+  /** Never stopped by the idle reaper. Unset keeps what the agent's record says. */
+  keepAlive?: boolean;
+}
+
+/** One agent the idle reaper looked at. */
+export interface ReapEntry {
+  agent_id: string;
+  name?: string;
+  provider: string;
+  idle_minutes: number;
+  /** Why it was kept, when it was. */
+  reason?: string;
+}
+
+export interface ReapReport {
+  idle_limit_minutes: number;
+  dry_run: boolean;
+  /** Stopped (or, in a dry run, would be): idle past the limit with nothing in flight. */
+  reaped: ReapEntry[];
+  /** Idle past the limit but kept, each with the reason. */
+  kept: ReapEntry[];
 }
 
 /**
@@ -99,6 +120,15 @@ export class AgentRegistry {
   private sessionClient: SessionClient | null = null;
   private parentSessionId: string | null = null;
   private inbox: HubInbox | null = null;
+  /** Agents the idle reaper stopped in this process. A message the daemon hands this hub's inbox brings one back. */
+  private readonly reaped = new Set<string>();
+  /** A reap in progress, so a resume of the same agent waits for its adapter to be gone first. */
+  private readonly reapingNow = new Map<string, Promise<void>>();
+  private reapTimer: NodeJS.Timeout | null = null;
+  private sweepTimer: NodeJS.Timeout | null = null;
+  private reapPass: Promise<ReapReport> | null = null;
+  /** What the last stale adapter sweep did, for agent_status. */
+  lastAdapterSweep: { at: string; outcome: RecoveryOutcome } | null = null;
 
   constructor(
     private config: HubConfig,
@@ -253,6 +283,7 @@ export class AgentRegistry {
     if (pending) return pending;
 
     const attempt = (async () => {
+      await this.reapingNow.get(record.agent_id);
       if (live) await this.remove(live.id).catch(() => undefined);
       return this.spawn({
         provider: record.provider,
@@ -265,6 +296,7 @@ export class AgentRegistry {
         orchestration: record.orchestration,
         worktree: record.worktree,
         tools: record.tools,
+        keepAlive: record.keep_alive,
         ...overrides,
         id: record.agent_id,
         resumeSessionId: record.session_id,
@@ -362,7 +394,9 @@ export class AgentRegistry {
 
     const run = new AgentRun(start);
     if (!opts.ephemeral) run.gate = new TurnGate(this.claims, (sessionId) => this.store.turnsForSession(sessionId));
-    const createdAt = this.store.find(run.id, { includeStopped: true })?.created_at ?? run.createdAt;
+    const prior = this.store.find(run.id, { includeStopped: true });
+    const createdAt = prior?.created_at ?? run.createdAt;
+    const keepAlive = opts.keepAlive ?? prior?.keep_alive;
     const persist = () => {
       if (opts.ephemeral) return;
       this.store.upsert({
@@ -381,6 +415,7 @@ export class AgentRegistry {
         updated_at: new Date().toISOString(),
         turns: run.totalTurns,
         run_id: opts.runId,
+        ...(keepAlive ? { keep_alive: true } : {}),
         ...(this.parentSessionId ? { parent_session_id: this.parentSessionId } : {}),
       });
     };
@@ -448,6 +483,7 @@ export class AgentRegistry {
     }
 
     this.agents.set(run.id, run);
+    this.reaped.delete(run.id);
     persist();
     // A Claude worker runs in its provider's CLAUDE_CONFIG_DIR, else the one this hub's own process has (a hub started by
     // a second-account Claude Code passes its dir on). Recorded as it is, so the account label is the real one and a
@@ -537,6 +573,7 @@ export class AgentRegistry {
    * before an MCP client's 2 s grace runs out and it force-kills the hub.
    */
   async shutdown(): Promise<void> {
+    this.stopHousekeeping();
     // With the contract on, the daemon is told these agents are gone, so a message to one is
     // reported unreachable instead of being retried at an inbox that no longer exists.
     this.shuttingDown = true;
@@ -549,5 +586,178 @@ export class AgentRegistry {
   /** The live agent this hub holds under exactly this id, if any. */
   held(id: string): AgentRun | undefined {
     return this.agents.get(id);
+  }
+
+  /**
+   * `held`, but an agent the idle reaper stopped in this process is resumed first: the daemon delivers a message for it
+   * to this hub's inbox, and the message must reach the agent with its history, not be refused as "no such agent".
+   */
+  async heldOrRevive(id: string): Promise<AgentRun | undefined> {
+    const live = this.agents.get(id);
+    if (live) return live;
+    if (!this.reaped.has(id)) return undefined;
+    const record = this.store.find(id);
+    if (!record || record.agent_id !== id) return undefined;
+    try {
+      return await this.resume(record);
+    } catch (e) {
+      console.error(`[agent-hub] could not resume reaped agent ${id}:`, e instanceof Error ? e.message : String(e));
+      return undefined;
+    }
+  }
+
+  /** The adapter pid this hub runs for an agent now, if any, counting agents still starting. */
+  private heldPid(agentId: string): number | undefined {
+    const live = this.agents.get(agentId);
+    if (live?.adapterPid !== undefined) return live.adapterPid;
+    for (const r of this.starting) if (r.id === agentId && r.adapterPid !== undefined) return r.adapterPid;
+    return undefined;
+  }
+
+  /** End adapters this hub started whose agent it no longer holds, and those of hubs that have exited. */
+  async sweepStaleAdapters(): Promise<RecoveryOutcome> {
+    const outcome = await this.owners.sweepStale((id) => this.heldPid(id));
+    this.lastAdapterSweep = { at: new Date().toISOString(), outcome };
+    for (const a of outcome.stopped) {
+      console.error(`[agent-hub] ended stale adapter pid ${a.pid} (agent ${a.agent_id}), whose agent no hub holds, with ${a.descendants} descendant process(es)`);
+    }
+    return outcome;
+  }
+
+  /**
+   * Whether anyone is blocked on a reply to or from this agent (wait_for_reply), as the daemon knows it. Null when the
+   * daemon could not be asked: then the agent is kept, since a stop could cut off a reply someone waits for.
+   */
+  private async replyWaits(agentId: string): Promise<number | null> {
+    if (!this.sessionClient) return 0;
+    try {
+      return await this.sessionClient.replyWaits(agentId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Stop the adapters of agents idle past `idleReapMs` (example's example of 7 Dec), so they do not hold memory. The agent
+   * is not stopped in the agent_stop sense: its record stays, marked with why, so any tool or message that names it
+   * resumes it with its history. Never reaped: an agent with a turn running, a parked permission, a caller in
+   * agent_wait, a background task to wake it for, a pending wait_for_reply, or keep_alive set. One pass at a time.
+   */
+  reapIdle(opts: { dryRun?: boolean; now?: number; limitMs?: number } = {}): Promise<ReapReport> {
+    if (this.reapPass && !opts.dryRun) return this.reapPass;
+    const pass = this.reapIdleOnce(opts);
+    if (opts.dryRun) return pass;
+    this.reapPass = pass.finally(() => (this.reapPass = null));
+    return this.reapPass;
+  }
+
+  private async reapIdleOnce(opts: { dryRun?: boolean; now?: number; limitMs?: number }): Promise<ReapReport> {
+    const limitMs = opts.limitMs ?? this.config.idleReapMs ?? 0;
+    const report: ReapReport = { idle_limit_minutes: Math.round(limitMs / 6000) / 10, dry_run: Boolean(opts.dryRun), reaped: [], kept: [] };
+    if (limitMs <= 0) return report;
+    // keep_alive may have been set by another process (the CLI, a sibling hub).
+    this.store.reload();
+    for (const run of this.list()) {
+      if (run.state === "stopped") continue;
+      const now = opts.now ?? Date.now();
+      const idleMs = now - Date.parse(run.lastActivityAt);
+      if (!(idleMs >= limitMs)) continue;
+      const entry: ReapEntry = { agent_id: run.id, ...(run.name ? { name: run.name } : {}), provider: run.provider, idle_minutes: Math.floor(idleMs / 60_000) };
+      const kept = (reason: string) => report.kept.push({ ...entry, reason });
+      const record = this.store.find(run.id, { includeStopped: true });
+      if (!record || record.stopped_at) {
+        kept("it has no resumable record (a throwaway session), so stopping it would lose it");
+        continue;
+      }
+      if (record.keep_alive) {
+        kept("keep_alive is set");
+        continue;
+      }
+      if (this.resuming.has(run.id)) {
+        kept("it is being resumed");
+        continue;
+      }
+      const blocker = run.idleBlocker();
+      if (blocker) {
+        kept(blocker);
+        continue;
+      }
+      const waits = await this.replyWaits(run.id);
+      if (waits === null) {
+        kept("the daemon could not be asked whether a reply is awaited (wait_for_reply)");
+        continue;
+      }
+      if (waits > 0) {
+        kept(`${waits} wait_for_reply call(s) are waiting on a reply to or from it`);
+        continue;
+      }
+      if (opts.dryRun) {
+        report.reaped.push(entry);
+        continue;
+      }
+      // The daemon was asked over the network: anything that started in the meantime keeps the agent.
+      const late =
+        run.idleBlocker() ??
+        ((opts.now ?? Date.now()) - Date.parse(run.lastActivityAt) < limitMs ? "it became active" : null) ??
+        (this.store.reload(), this.store.find(run.id)?.keep_alive ? "keep_alive is set" : null);
+      if (late || this.agents.get(run.id) !== run) {
+        kept(late ?? "it was replaced");
+        continue;
+      }
+      await this.reap(run, idleMs, limitMs);
+      report.reaped.push(entry);
+    }
+    return report;
+  }
+
+  private async reap(run: AgentRun, idleMs: number, limitMs: number): Promise<void> {
+    const minutes = Math.floor(idleMs / 60_000);
+    const reason = `idle for ${minutes} minute(s), past the ${Math.round(limitMs / 60_000)} minute limit; its adapter was stopped to free memory`;
+    // Out of the live table first, so no tool picks the dying run; a resume meanwhile waits on reapingNow.
+    this.agents.delete(run.id);
+    this.reaped.add(run.id);
+    const done = (async () => {
+      this.store.markReaped(run.id, reason);
+      await run.stop().catch(() => undefined);
+    })();
+    this.reapingNow.set(run.id, done);
+    try {
+      await done;
+    } finally {
+      this.reapingNow.delete(run.id);
+    }
+    console.error(`[agent-hub] reaped ${run.name ?? run.id}: ${reason}. A message or agent_resume brings it back with its history.`);
+    this.bus?.publish({ type: "agent_reaped", agent_id: run.id, name: run.name, idle_minutes: minutes, reason });
+    // One notice to the agent's owner: with comms on, the daemon queues it to the session that dispatched the agent.
+    if (this.comms) {
+      void this.sessionClient
+        ?.notify({ event: "reaped", session_id: run.id, agent_id: run.id, error: reason, event_id: `${run.id}:reaped:${Date.now()}` })
+        .catch(() => undefined);
+    }
+  }
+
+  /** The reaper's timer, and the stale adapter sweep's (every ten minutes). Both unref'd: neither keeps the hub up. */
+  startHousekeeping(): void {
+    const limit = this.config.idleReapMs ?? 0;
+    if (limit > 0 && !this.reapTimer) {
+      const every = Math.max(5_000, Math.min(60_000, Math.floor(limit / 4)));
+      this.reapTimer = setInterval(() => void this.reapIdle().catch((e) => console.error("[agent-hub] idle reaper failed:", e)), every);
+      this.reapTimer.unref();
+    }
+    if (!this.sweepTimer) {
+      this.sweepTimer = setInterval(() => void this.sweepStaleAdapters().catch((e) => console.error("[agent-hub] adapter sweep failed:", e)), 10 * 60_000);
+      this.sweepTimer.unref();
+    }
+  }
+
+  stopHousekeeping(): void {
+    if (this.reapTimer) clearInterval(this.reapTimer);
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    this.reapTimer = this.sweepTimer = null;
+  }
+
+  /** keep_alive on a recorded agent (live or not). False when there is no such record. */
+  setKeepAlive(agentId: string, on: boolean): boolean {
+    return this.store.setKeepAlive(agentId, on);
   }
 }

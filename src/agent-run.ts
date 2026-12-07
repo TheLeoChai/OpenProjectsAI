@@ -982,6 +982,27 @@ export class AgentRun {
     };
   }
 
+  /**
+   * Why the idle reaper must leave this agent's adapter running, or null when it may stop it. Anything that a stop
+   * would cut short counts: a turn (the orchestrator's or one the adapter started itself), a permission request parked
+   * for a person, a caller blocked in agent_wait, a background task the hub will wake the agent for, a steer between
+   * its cancel and its new turn.
+   */
+  idleBlocker(): string | null {
+    if (this.state !== "idle") return `it is ${this.state}`;
+    if (this.activeTurn || this.selfTurn) return "a turn is running";
+    if (this.pendingPermissions.size > 0) return "a permission request is parked";
+    if (this.waiters.length > 0) return "a caller is waiting on it";
+    if (this.cancelReserved > 0) return "a steer is in progress";
+    if (this.firingWake || this.bgTimer || this.background.hasPending()) return "a background task will wake it";
+    return null;
+  }
+
+  /** The adapter's pid while it runs; undefined before the spawn and after the stop. */
+  get adapterPid(): number | undefined {
+    return this.proc && this.proc.exitCode === null && this.proc.signalCode === null ? this.proc.pid : undefined;
+  }
+
   /** Whether wait() would return at once, because no turn is in flight. */
   get settled(): boolean {
     return this.state !== "running" && this.state !== "awaiting_permission" && this.state !== "starting";

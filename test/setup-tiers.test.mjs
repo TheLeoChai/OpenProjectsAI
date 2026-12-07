@@ -49,7 +49,7 @@ test("tool surface: nothing set up is the simple tools only; comms adds the mess
 
   const all = await dumpTools(repoRoot, { comms: true, remoteMcp: { enabled: true }, advancedTools: true });
   assert.deepEqual(names(all), sorted(SIMPLE_TOOLS, COMMS_TOOLS, ADVANCED_TOOLS));
-  assert.equal(names(all).length, 23, "everything main had, plus agent_notify");
+  assert.equal(names(all).length, 24, "everything main had, plus agent_notify and hub_housekeeping");
   assert.doesNotMatch(all.hub.instructions, /Not set up yet/);
 
   // The env vars still work, as overrides of the file.

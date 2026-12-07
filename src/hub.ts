@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { loadConfig } from "./config.js";
+import type { AgentRecord } from "./store.js";
 import { AgentRegistry, CHAT_CONFIG_OPTIONS } from "./registry.js";
 import { EventBus } from "./events.js";
 import { SessionClient } from "./session-client.js";
@@ -40,6 +41,7 @@ import {
 import { modelWindow, windowVerdict } from "./model-window.js";
 import { ADVANCED_TOOLS, COMMS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarning } from "./setup-state.js";
 import { sweepAgyResumeHomes, sweepCodexMirrorAuth } from "./profile-mcp.js";
+import { defaultHubHome, describeCleanup, runCleanup } from "./housekeeping.js";
 
 const config = loadConfig();
 // Audit round 16, R16-6: no Codex mirror keeps a link to the sign-in while no worker runs on it.
@@ -135,6 +137,21 @@ const windowWarnings = new Map<string, string>();
 
 type SpawnOptions = Parameters<typeof registry.spawn>[0];
 
+/** A recorded agent the idle reaper stopped, described without resuming it. */
+function describeReaped(r: AgentRecord) {
+  return {
+    agent_id: r.agent_id,
+    name: r.name,
+    provider: r.provider,
+    state: "reaped",
+    reaped_at: r.reaped_at,
+    reap_reason: r.reap_reason,
+    turns: r.turns ?? 0,
+    ...(r.worktree ? { worktree: { path: r.worktree.path, branch: r.worktree.branch } } : {}),
+    note: "Its process was stopped to free memory. agent_send or agent_resume brings it back with its history.",
+  };
+}
+
 /**
  * registry.spawn with the checks that belong to the hub's setup: permission_mode "ask" needs agent_permission (the
  * advanced step), and a model under a 1M window is refused with hub memory on and warned about once otherwise. The
@@ -193,6 +210,7 @@ function summary(run: AgentRun) {
     ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
     ...(run.tools ? { tools: run.tools, tools_enforcement: run.toolsEnforcement } : {}),
     turns: run.totalTurns,
+    ...(registry.store.find(run.id, { includeStopped: true })?.keep_alive ? { keep_alive: true } : {}),
     ...(claim ? { pending_claim: claim } : {}),
     created_at: run.createdAt,
     last_activity_at: run.lastActivityAt,
@@ -1260,10 +1278,18 @@ server.registerTool(
           turns: r.turns,
           updated_at: r.updated_at,
           stopped: Boolean(r.stopped_at),
+          ...(r.reaped_at && !r.stopped_at ? { reaped_at: r.reaped_at, reap_reason: r.reap_reason } : {}),
+          ...(r.keep_alive ? { keep_alive: true } : {}),
         })),
+        ...(registry.lastAdapterSweep && Object.values(registry.lastAdapterSweep.outcome).some((v) => v.length)
+          ? { stale_adapter_sweep: registry.lastAdapterSweep }
+          : {}),
       });
     }
     try {
+      // A reaped agent is described from its record: a status check is no reason to start its process again.
+      const reaped = registry.find(args.agent_id) ? undefined : registry.store.find(args.agent_id);
+      if (reaped?.reaped_at) return json(describeReaped(reaped));
       return json(summary(await registry.resolve(args.agent_id)));
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
@@ -1731,6 +1757,60 @@ server.registerTool(
         );
       }
       return json({ ...summary(run), note: "Resumed. Continue with agent_ask/agent_send as before." });
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// housekeeping — idle reaper, stale adapters, file cleanup, keep_alive
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "hub_housekeeping",
+  {
+    title: "Reap idle agents, clean up old worktrees and files",
+    description:
+      "The hub stops an idle agent's process after idleReapMs (default 30 minutes) to free memory; the agent keeps " +
+      "its history and agent_send or agent_resume brings it back. The daemon removes old worktrees, profile mirrors, " +
+      "temp files and turn logs at start and every few hours. This tool runs either by hand. action='cleanup' runs " +
+      "the file cleanup (dry_run lists what would go and what is kept, and why); action='reap' runs the idle reaper " +
+      "now (dry_run lists who would be stopped), and also ends adapters whose agent this hub no longer holds; " +
+      "action='keep_alive' sets or clears keep_alive on an agent so the reaper never stops it. A worktree is removed " +
+      "only when its agent is stopped and it has no uncommitted changes and no commits missing from a remote.",
+    inputSchema: {
+      action: z.enum(["cleanup", "reap", "keep_alive"]).describe("cleanup = files; reap = idle agents; keep_alive = set the flag."),
+      dry_run: z.boolean().default(true).describe("List only, change nothing. Default true: pass false to act."),
+      agent: z.string().optional().describe("For keep_alive: the agent's name or id."),
+      on: z.boolean().default(true).describe("For keep_alive: true sets it, false clears it."),
+      idle_minutes: z.number().min(0).optional().describe("For reap: the idle limit for this run, instead of the configured one."),
+    },
+  },
+  async (args) => {
+    try {
+      if (args.action === "keep_alive") {
+        if (!args.agent) return fail("keep_alive needs `agent`");
+        const live = registry.find(args.agent);
+        const record = live ? registry.store.find(live.id, { includeStopped: true }) : registry.store.find(args.agent, { includeStopped: true });
+        if (!record) return fail(`no recorded agent "${args.agent}"`);
+        registry.setKeepAlive(record.agent_id, args.on);
+        return json({ agent_id: record.agent_id, name: record.name, keep_alive: args.on });
+      }
+      if (args.action === "reap") {
+        const limitMs = args.idle_minutes !== undefined ? args.idle_minutes * 60_000 : undefined;
+        if ((limitMs ?? config.idleReapMs ?? 0) <= 0) return json({ note: "the idle reaper is off (idleReapMs is 0); pass idle_minutes to run it once", reaped: [], kept: [] });
+        const report = await registry.reapIdle({ dryRun: args.dry_run, limitMs });
+        const adapters = args.dry_run ? undefined : await registry.sweepStaleAdapters();
+        return json({ ...report, ...(adapters ? { stale_adapters: adapters } : {}) });
+      }
+      const report = await runCleanup({
+        stateDir: config.stateDir,
+        dryRun: args.dry_run,
+        retentionDays: config.fileRetentionDays,
+        hubHome: defaultHubHome(),
+        spillDir: process.env.AGENT_HUB_SPILL_DIR,
+      });
+      return json({ ...report, summary: describeCleanup(report)[0] });
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -2274,11 +2354,19 @@ async function main() {
   registry.setBus(bus);
 
   sessionClient = await startSessionClient();
+  // The idle reaper and the stale adapter sweep run in every hub: each holds its own adapters.
+  registry.startHousekeeping();
+  // File cleanup normally runs in the shared daemon; a top-level hub without one runs it once itself.
+  if (!sessionClient && config.hubDepth === 0) {
+    void runCleanup({ stateDir: config.stateDir, retentionDays: config.fileRetentionDays, hubHome: defaultHubHome(), spillDir: process.env.AGENT_HUB_SPILL_DIR })
+      .then((r) => console.error(`[agent-hub] cleanup: ${describeCleanup(r)[0]}`))
+      .catch((e) => console.error("[agent-hub] cleanup failed:", e));
+  }
   if (sessionClient && commsOn) {
     // Agents this hub holds can only be reached through the hub, so it serves their delivery channel.
     try {
       if ((await sessionClient.health()).comms) {
-        hubInbox = new HubInbox((id) => registry.held(id), (m) => console.error(`[agent-hub] ${m}`));
+        hubInbox = new HubInbox((id) => registry.heldOrRevive(id), (m) => console.error(`[agent-hub] ${m}`));
         await hubInbox.start();
         registry.setInbox(hubInbox);
       } else {
