@@ -166,6 +166,8 @@ export interface TurnEnd {
   ended?: boolean;
   /** The vendor's own explanation (its stderr, an error event), quoted to the sender with the notice. */
   note?: string;
+  /** How the turn ran that the sender must hear even when it answered (the resume could not get the agent's posture). */
+  notice?: string;
 }
 
 export type Op<R> =

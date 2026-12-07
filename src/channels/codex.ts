@@ -9,7 +9,7 @@ import { CODEX_CLOUD_NO_FOLLOWUP } from "../cloud/codex-cloud.js";
 import { hubSessionEnv } from "./provider-env.js";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels, TurnEnd } from "../wake.js";
-import { askModeRefusal, hubPermissionMode } from "./resume-posture.js";
+import { askModeRefusal, resumePosture } from "./resume-posture.js";
 
 /**
  * Codex channels of the communication contract (comms-contract.md 2.2, WP4).
@@ -494,10 +494,14 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
  * The flags that give a resumed Codex thread the permission posture its hub gave it. Under `auto` the hub approves every
  * request the ACP worker makes, sandbox escalations included; `codex exec resume --help` (0.165.0) offers one flag for
  * that and no `--sandbox` or approval switch: "--dangerously-bypass-approvals-and-sandbox  Skip all confirmation prompts
- * and execute commands without sandboxing". `deny` and a session with no recorded mode keep Codex's own config.
+ * and execute commands without sandboxing". `auto` with a tool allowlist ran in Codex's `read-only` mode live (the hub
+ * switches an allowlisted worker into it, src/agent-run.ts gateTools), so its resume is pinned to the read-only sandbox with
+ * `-c sandbox_mode="read-only"` (the one override `exec resume` takes), whatever the user's config.toml says. `deny` and a
+ * session with no recorded mode keep Codex's own config, as the live `deny` worker did.
  */
 export function codexResumePostureArgs(session: SessionRecord): string[] {
-  return hubPermissionMode(session) === "auto" ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+  const posture = resumePosture(session);
+  return posture === "full" ? ["--dangerously-bypass-approvals-and-sandbox"] : posture === "restricted" ? ["-c", 'sandbox_mode="read-only"'] : [];
 }
 
 /** A completed item that Codex declined or cancelled because nobody could approve it, in Codex's own words. */
@@ -519,7 +523,7 @@ function codexDenial(item: { type?: string; status?: string; error?: { message?:
  */
 function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: string, resumeId?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
   // An `ask` agent's requests go to agent_permission; `codex exec` never prompts, so a resume could only deny them.
-  if (resumeId && hubPermissionMode(session) === "ask") return Promise.resolve(askModeRefusal(session, "codex exec"));
+  if (resumeId && resumePosture(session) === "ask") return Promise.resolve(askModeRefusal(session, "codex exec"));
   const launch = opts.launch ?? resolveCodexLaunch();
   const args = resumeId
     ? ["exec", "resume", "--json", "--skip-git-repo-check", ...codexResumePostureArgs(session), resumeId, "-"]
@@ -548,7 +552,11 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
     let failure: string | undefined;
     let endReply: (t: TurnEnd | null) => void = () => undefined;
     const reply = new Promise<TurnEnd | null>((r) => (endReply = r));
-    const finishReply = () => endReply({ text: lastText, ...(denied.length ? { denied } : {}), ...(failure ? { note: failure } : {}) });
+    // `closed`: the process ended before `turn.completed` or `turn.failed`, so the turn's end was never reported.
+    const finishReply = (closed?: { code: number | null }) => {
+      const note = closed ? `codex exited${closed.code === null ? "" : ` ${closed.code}`} without reporting the turn's end${stderr.trim() ? `; stderr: ${stderr.trim().slice(-300)}` : ""}` : failure;
+      endReply({ text: lastText, ...(closed ? { ended: false } : {}), ...(denied.length ? { denied } : {}), ...(note ? { note } : {}) });
+    };
     const done = (o: ChannelOutcome) => {
       if (settled) return;
       settled = true;
@@ -613,7 +621,7 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
     });
     child.stderr.on("data", (d) => (stderr += d));
     child.on("error", (e) => done({ ok: false, detail: `could not start codex: ${e.message}` }));
-    child.on("close", (code) => (finishReply(), done({ ok: false, detail: `${what} exited ${code} before a turn started: ${stderr.trim().slice(-300)}` })));
+    child.on("close", (code) => (finishReply({ code }), done({ ok: false, detail: `${what} exited ${code} before a turn started: ${stderr.trim().slice(-300)}` })));
     child.stdin.on("error", () => undefined);
     child.stdin.end(prompt);
     if (child.pid) opts.onResumeSpawn?.(child.pid, session);

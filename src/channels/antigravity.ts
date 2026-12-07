@@ -8,7 +8,7 @@ import { spawnDirect } from "../cloud/exec.js";
 import { hubSessionEnv } from "./provider-env.js";
 import { agyHome } from "../profile-mcp.js";
 import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels, TurnEnd } from "../wake.js";
-import { askModeRefusal, hubPermissionMode } from "./resume-posture.js";
+import { askModeRefusal, resumePosture } from "./resume-posture.js";
 import { AGY_SEND_MECHANISM, AGY_SEND_TIMEOUT_MS } from "../cloud/agy-remote-api.js";
 import type { AgySender, AgySendOptions } from "../cloud/agy-remote-send.js";
 
@@ -173,16 +173,20 @@ function onAbortSignal(signal: AbortSignal, fn: () => void): () => void {
  * The flags that give a resumed agy the permission posture its hub gave it. `agy --help` (1.5.25):
  * "--dangerously-skip-permissions  Auto-approve all tool permission requests without prompting", which is what the hub's
  * `auto` does for an ACP worker (allow_always). Without it a resumed (headless) agy runs in `request-review`, cannot prompt,
- * and auto-denies (audit agy-resume-hang). `deny` and a session with no recorded mode keep agy's default: denials expected.
- * `--mode auto` is no substitute: agy refused it for a personal account ("not available for this account").
+ * and auto-denies MCP calls (audit agy-resume-hang), but it writes files in the workspace without asking (seen live on
+ * 1.5.25: a resume with no flag wrote the file, the same resume with `--mode plan` was denied `write_file`). So `deny` and
+ * `auto` with a tool allowlist, whose live ACP worker had edits refused by the hub, get `--mode plan` ("--mode  Set the
+ * agent execution mode for this session (accept-edits, auto, plan)"). A session with no recorded mode keeps agy's default.
+ * `--mode auto` is no substitute for the flag: agy refused it for a personal account ("not available for this account").
  */
 export function agyResumePostureArgs(session: SessionRecord): string[] {
-  return hubPermissionMode(session) === "auto" ? ["--dangerously-skip-permissions"] : [];
+  const posture = resumePosture(session);
+  return posture === "full" ? ["--dangerously-skip-permissions"] : posture === "restricted" || posture === "deny" ? ["--mode", "plan"] : [];
 }
 
 async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecord, prompt: string, conversation?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
   // An `ask` agent's requests go to agent_permission; a headless resume has nowhere to park them. Refused before anything runs.
-  if (conversation && hubPermissionMode(session) === "ask") return askModeRefusal(session, "agy");
+  if (conversation && resumePosture(session) === "ask") return askModeRefusal(session, "agy");
   // The provider's own env (`providers.agy-b.env.USERPROFILE`, a second account's home): the conversation and the
   // sign-in are under that home's .gemini. An env the caller sets (a test sandbox) still wins.
   const opts: AntigravityChannelOptions = { ...baseOpts, env: { ...hubSessionEnv(session), ...(baseOpts.env ?? {}) } };
@@ -230,12 +234,16 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
     let deniedActions: string[] = [];
     let resultText: string | null | undefined;
     let replyTimer: NodeJS.Timeout | undefined;
-    const finishReply = () => {
+    const finishReply = (code?: number | null) => {
       clearTimeout(replyTimer);
       const text = resultText !== undefined ? resultText : (lastText ?? (stepText.trim() ? stepText : null));
       const denied = deniedSteps.length ? deniedSteps : deniedActions;
-      const note = stderr.split(/\r?\n/).find((l) => /denied|permission/i.test(l))?.trim();
-      endReply({ text, ...(denied.length ? { denied } : {}), ...(note ? { note } : {}) });
+      // No `result` event: agy ended (or crashed) before reporting the turn's end, so an empty answer is not known to be one.
+      const ended = resultText !== undefined;
+      const said = stderr.split(/\r?\n/).find((l) => /denied|permission/i.test(l))?.trim();
+      const tail = said ? `; it said: ${said}` : stderr.trim() ? `; stderr: ${stderr.trim().slice(-300)}` : "";
+      const note = ended ? said : `agy exited${code === undefined || code === null ? "" : ` ${code}`} without reporting the turn's result${tail}`;
+      endReply({ text, ...(ended ? {} : { ended: false }), ...(denied.length ? { denied } : {}), ...(note ? { note } : {}) });
     };
     const done = (o: ChannelOutcome) => {
       if (settled) return;
@@ -276,7 +284,7 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
             resultText = typeof ev.result?.response === "string" && ev.result.response.trim() ? ev.result.response : lastText;
             deniedActions = (ev.result?.denied_actions ?? []).map((a) => `${a.display_name ?? a.action ?? "an action"} (${a.action ?? "?"} permission)`);
             // agy prints its denial summary on stderr as it exits; wait for the exit, briefly, so it can be quoted.
-            replyTimer = setTimeout(finishReply, 3000);
+            replyTimer = setTimeout(() => finishReply(), 3000);
             replyTimer.unref?.();
           }
         } catch {
@@ -300,7 +308,7 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
     });
     child.stderr.on("data", (d) => (stderr += d));
     child.on("error", (e) => (clearTimeout(replyTimer), endReply(null), done({ ok: false, detail: `could not start agy: ${e.message}` })));
-    child.on("close", (code) => (finishReply(), done({ ok: false, detail: `agy exited ${code} before output: ${stderr.trim().slice(0, 200)}` })));
+    child.on("close", (code) => (finishReply(code), done({ ok: false, detail: `agy exited ${code} before output: ${stderr.trim().slice(0, 200)}` })));
     if (child.pid) opts.onResumeSpawn?.(child.pid, session);
   });
 }

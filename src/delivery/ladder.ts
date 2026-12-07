@@ -24,6 +24,7 @@ import type {
   TurnEnd,
 } from "../wake.js";
 import { escapeEnvelopeMarkers, fenceUntrustedBody, isUntrusted } from "./envelope-text.js";
+import { redactSecrets } from "../redact.js";
 import { probeLiveness, type Evidence, type LiveState, type LivenessDeps } from "./liveness.js";
 
 /** The delivery ops a channel table can hold; start, stop and notify are control ops, not rungs. */
@@ -1113,22 +1114,27 @@ export class DeliveryEngine {
    */
   private tellTurnEnd(m: SessionMessage, recipientId: string, end: TurnEnd, answered: boolean): void {
     const denied = (end.denied ?? []).map((d) => d.trim()).filter(Boolean);
-    if (answered && denied.length === 0) return;
+    const notice = end.notice?.trim();
+    if (answered && denied.length === 0 && !notice) return;
     const who = this.nameOf(recipientId);
     const what = answered
-      ? `${who} answered your message ${m.msg_id} (relayed separately), but in that resumed turn it was refused:`
+      ? denied.length
+        ? `${who} answered your message ${m.msg_id} (relayed separately), but in that resumed turn it was refused:`
+        : `${who} answered your message ${m.msg_id} (relayed separately).`
       : end.ended === false
-        ? `${who} was resumed for your message ${m.msg_id}, but no final answer was seen before the hub stopped waiting (the turn may still be running).`
+        ? `${who} was resumed for your message ${m.msg_id}, but the hub did not see that turn end, so it has no answer to relay (the turn may still be running, or it ended where the hub could not read it).`
         : `${who} was resumed for your message ${m.msg_id} and its turn ended with an empty answer, so there is no reply to relay.`;
     const parts = [what];
+    if (notice) parts.push(`Note: ${notice}`);
     if (denied.length) parts.push(`${answered ? "" : "Denied in that turn: "}${denied.join("; ")}`);
-    if (end.note?.trim()) parts.push(`The vendor said: ${end.note.trim().slice(0, 600)}`);
+    if (end.note?.trim()) parts.push(`${end.ended === false ? "What the hub saw" : "The vendor said"}: ${end.note.trim().slice(0, 600)}`);
     this.opts.db.enqueueIdempotent({
       msg_id: `notice:${m.msg_id}:resumed_turn`,
       from_session_id: DAEMON_SENDER,
       to_session_id: m.from_session_id,
       kind: denied.length || !answered ? "blocker" : "progress",
-      body: parts.join("\n"),
+      // Denials quote the vendor: a denied command line, a tool's arguments, stderr. Any of them can carry a credential.
+      body: redactSecrets(parts.join("\n")),
       metadata: { system: true, notice: "resumed_turn", about_msg_id: m.msg_id, source_session_id: recipientId },
     });
     this.log(`resumed turn for ${m.msg_id}: ${answered ? "answered" : "no answer"}${denied.length ? `, ${denied.length} denied` : ""}`);
@@ -1855,7 +1861,9 @@ export class DeliveryEngine {
       return this.result("resume", { ...base, detail: `resume outcome unknown (${s.detail}); not sent again, waiting to see whether the session comes up`, pending: true });
     }
     this.opts.claims.remove(key, claimed.claim_id);
-    if (s.kind === "failed" && s.hubCanResume && !s.permanent && (await this.hubHolds(session))) {
+    // Held even when the vendor's answer is final (an `ask` agent no headless resume can serve): agent_resume in the live
+    // hub does not have that refusal. Without such a hub a final answer fails the message once.
+    if (s.kind === "failed" && s.hubCanResume && (await this.hubHolds(session))) {
       return this.holdForHub(m, base, `resume failed (${s.detail})`);
     }
     return this.result("resume", {
@@ -1867,6 +1875,8 @@ export class DeliveryEngine {
       // that cannot be attempted, and failed at once when the provider's answer is final.
       bounded: s.kind === "failed",
       permanent: s.kind === "failed" && s.permanent === true,
+      // A final refusal that agent_resume would not have (an `ask` agent) gets the advice that fits this sender.
+      ...(s.kind === "failed" && s.permanent && s.hubCanResume ? { advice: this.resendAdvice(m.from_session_id) } : {}),
     });
   }
 

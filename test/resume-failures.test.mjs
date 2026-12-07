@@ -143,11 +143,11 @@ test("codex exec resume passes the hub's posture (auto bypasses approvals, deny 
   const log = path.join(dir, "argv.log");
   fs.writeFileSync(fake, `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nawait import(${JSON.stringify(pathToFileURL(real).href)});\n`);
   const ch = createCodexChannels({ launch: { command: process.execPath, args: [fake] } });
-  const run = (mode) =>
+  const run = (mode, extra = {}, envelope = "[agent-hub] message\nNEEDS_MCP\nANSWER:DONE") =>
     ch.ops.resume.run({
-      session: { session_id: `w-${mode}`, name: `w-${mode}`, provider_session_id: `thread-${mode}`, cwd: null, channel_endpoint: { hub_permission_mode: mode } },
+      session: { session_id: `w-${mode}`, name: `w-${mode}`, provider_session_id: `thread-${mode}`, cwd: null, channel_endpoint: { hub_permission_mode: mode, ...extra } },
       message: { msg_id: `m-${mode}`, kind: "question", body: "x", from_session_id: "A" },
-      envelope: "[agent-hub] message\nNEEDS_MCP\nANSWER:DONE",
+      envelope,
       mode: "queue",
       signal: new AbortController().signal,
     });
@@ -157,13 +157,26 @@ test("codex exec resume passes the hub's posture (auto bypasses approvals, deny 
   const deny = await run("deny");
   assert.equal(deny.ok, true, deny.detail);
   assert.deepEqual(await deny.reply, { text: "DONE", denied: ["probe/probe_ping: MCP tool call requires approval, but approval policy is never"] });
+  // auto narrowed to read-only by the dispatch's tool allowlist: the read-only sandbox, no bypass, so the MCP call is refused.
+  const reader = await run("auto", { hub_tools: ["read", "search", "think", "fetch"], hub_tools_enforcement: "partial" });
+  assert.equal(reader.ok, true, reader.detail);
+  assert.deepEqual((await reader.reply).denied, ["probe/probe_ping: MCP tool call requires approval, but approval policy is never"]);
+  // A process that ends before reporting the turn's end: not called an empty answer.
+  const crashed = await run("deny", {}, "[agent-hub] message\nNO_TURN_END");
+  assert.equal(crashed.ok, true, crashed.detail);
+  const lost = await crashed.reply;
+  assert.equal(lost.ended, false);
+  assert.match(lost.note, /codex exited 3 without reporting the turn's end; stderr: thread panicked/);
   const ask = await run("ask");
   assert.equal(ask.ok, false);
   assert.equal(ask.permanent, true);
+  assert.equal(ask.hubCanResume, true);
   assert.match(ask.detail, /permission_mode "ask".*codex exec/);
   const argv = fs.readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual(argv, [
     ["exec", "resume", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "thread-auto", "-"],
     ["exec", "resume", "--json", "--skip-git-repo-check", "thread-deny", "-"],
-  ], "ask spawned nothing");
+    ["exec", "resume", "--json", "--skip-git-repo-check", "-c", 'sandbox_mode="read-only"', "thread-auto", "-"],
+    ["exec", "resume", "--json", "--skip-git-repo-check", "thread-deny", "-"],
+  ], "the allowlisted agent got the read-only sandbox, not the bypass; ask spawned nothing");
 });

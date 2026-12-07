@@ -84,6 +84,15 @@ export function transcriptShows(file: string, msgId: string): boolean {
 }
 
 /**
+ * Claude Code's own words for a tool call it refused, at the start of the tool result (inside `<tool_use_error>` or not).
+ * Anchored, so a tool's own output that mentions a permission (Bash's "Permission denied" from the OS) is not a refusal.
+ * Seen live on 2.1.337: "Permission to use mcp__x__y has been denied because Claude Code is running in don't ask mode",
+ * and "Permission for this action was denied by the Claude Code auto mode classifier". "The user doesn't want to proceed
+ * with this tool use" is Claude Code's text for a declined prompt (not reproduced here: the hub never declines one).
+ */
+const CLAUDE_REFUSAL = /^\s*(?:<tool_use_error>\s*)?(?:Permission to use \S+ (?:has been|was) denied\b|Permission for this (?:action|tool use) (?:has been|was) denied\b|The user doesn't want to proceed with this tool use)/i;
+
+/**
  * The final reply of the turn message `msgId` started: the text of the `end_turn` assistant entries after the entry that
  * carries the message, read once Claude Code writes the turn's `system`/`turn_duration` entry (measured on 2.1.335: it
  * closes every turn). Reads only what was written after `fromOffset`, a second at a time, for at most `timeoutMs`; at the
@@ -126,7 +135,7 @@ export async function finalReply(file: string, fromOffset: number, msgId: string
               for (const b of e.message.content as { type?: string; is_error?: boolean; content?: unknown }[]) {
                 if (b?.type !== "tool_result" || b.is_error !== true) continue;
                 const t = typeof b.content === "string" ? b.content : Array.isArray(b.content) ? (b.content as { text?: string }[]).map((c) => c?.text ?? "").join(" ") : "";
-                if (/permission|denied|don't ask/i.test(t)) denied.push(t.replace(/\s+/g, " ").trim().slice(0, 300));
+                if (CLAUDE_REFUSAL.test(t)) denied.push(t.replace(/\s+/g, " ").trim().slice(0, 300));
               }
             }
             if (e.type === "assistant" && e.message?.stop_reason === "end_turn" && Array.isArray(e.message.content)) {

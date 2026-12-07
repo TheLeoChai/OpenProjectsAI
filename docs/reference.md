@@ -1093,7 +1093,7 @@ then what is missing. Be blunt and brief.
 | `name` | Defaults to the file name |
 | `description` | Shown by `agent_types` |
 | `provider`, `model`, `effort` | As on `agent_dispatch` |
-| `permission_mode` | `auto`, `deny` or `ask` |
+| `permission_mode` | `auto`, `deny` or `ask`. Also decides what a resume after the hub is gone may do: see [Resume permissions](#resume-permissions) |
 | `chat_mode`, `allow_tools`, `orchestration` | `true` / `false` |
 | `isolation` | `worktree` — see [Isolation](#isolation) |
 | `tools` | Tool kinds, as a list (`[read, search]` or `- read` lines), a comma-separated string, or `read-only` / `all` — see [Tool allowlists](#tool-allowlists) |
@@ -1315,6 +1315,24 @@ A send returns once the message is stored. `POST /v1/messages` takes `wait_ms`: 
 The sender of a message is the session making the call: the hub's own session for `agent_send`, or `AGENT_HUB_SELF_SESSION_ID` for the uplink. The hub's own session has no live channel of its own, so replies and notices addressed to it wait in its inbox (`session_inbox`) and are pushed on the websocket that `agent_events` returns as `session_inbox`. A session whose CLI registers a real channel through its hook is woken directly: Claude's inbox socket, a Codex TUI started with `--remote` (a plain one waits for its next turn), and Antigravity's Stop hook. See [Codex and Antigravity channels and hooks](#codex-and-antigravity-channels-and-hooks) and [Claude channel and hooks](#claude-channel-and-hooks-both-accounts).
 
 Not built yet: `wait` and `output_schema` on a send by name; steering a running agent by name (a message to a running agent is queued behind its turn, and `mode_used` says so); `agent_status` reporting which delivery operations a provider supports (steering, resume, reply relay); the adapter's own ACP capabilities are reported by `agent_models`.
+
+#### Resume permissions
+
+A resumed process runs headless: no ACP client is there to answer its permission requests, so the vendor answers them itself, and by default it denies them (agy, Codex `exec`) or waits for a person who never comes (a `claude --bg` session). So the hub records on each agent's session row how it answered that agent's requests (`channel_endpoint.hub_permission_mode`, and the dispatch's `tools` allowlist as `hub_tools` with `hub_tools_enforcement`), and the resume passes the vendor's own flags for the same answers. Only the daemon's admin token (the hub's) can write these fields; a write with a session's own credential keeps what the hub recorded.
+
+| Dispatched with | agy `--conversation` | `codex exec resume` | `claude --bg --resume` |
+|---|---|---|---|
+| `auto`, no allowlist | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--permission-mode auto` |
+| `auto` with a `tools` allowlist | `--mode plan` | `-c sandbox_mode="read-only"` | `--permission-mode dontAsk` |
+| `deny` | `--mode plan` | no flag (Codex's own config, as the live `deny` worker had) | `--permission-mode dontAsk` |
+| `ask` | not resumed | not resumed | not resumed |
+| nothing recorded (a session started by hand, or an agent registered before this) | no flag | no flag | no flag |
+
+Why: the vendors' approve-everything flags cannot filter by the hub's tool kinds, so an allowlisted agent never gets one. agy's default headless mode refuses MCP calls but writes workspace files without asking (seen live on 1.5.25), while the live hub refused those edits, so a `deny` or allowlisted agy is resumed in plan mode, which refused the same write. An allowlisted Codex worker ran in Codex's `read-only` mode live, so its resume is pinned to the read-only sandbox whatever `config.toml` says. Claude's `bypassPermissions` would match `auto` more closely, but `claude --bg` refuses it until a person accepts its disclaimer interactively, and the hub never accepts one; Claude's `auto` mode approves without asking, while its own classifier can still refuse a risky action. If Claude refuses or ignores the mode it was given for an account, the session is resumed again with Claude's default and the sender is told. agy's `--mode auto` is not used: agy refused it for a personal account.
+
+An `ask` agent's requests are parked for `agent_permission`, and no headless resume can park them. While the hub that dispatched it is still running, the message is held for `agent_resume` there (one notice to the sender, nothing started); otherwise it fails once with a notice.
+
+What reaches the sender: a non-empty final answer is relayed as a `reply` (`relay:<msg_id>`). When the turn ended with an empty answer, the hub did not see it end (no transcript, or the process exited without a result), or the vendor denied something in it, the sender also gets one notice (`notice:<msg_id>:resumed_turn`) that says which, quotes the vendor's denial text, and is passed through secret redaction first. For Claude only Claude Code's own refusal wording counts as a denial ("Permission to use … has been denied", "Permission for this action was denied …"), not a tool's output such as an OS "Permission denied".
 
 ### Cloud sessions (summon)
 
