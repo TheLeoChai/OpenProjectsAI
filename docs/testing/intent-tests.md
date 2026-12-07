@@ -756,7 +756,7 @@ Note: `example\example` already exists on this machine as a git worktree of the 
 Source: a separate clone, not a worktree of the live repo, so it shares no git metadata, no `node_modules` and no `dist/` with the live one (the live hub's self-update can never swap its build):
 
 ```
-git clone https://github.com/exampleGW/mcp-agent-hub example\example
+git clone https://github.com/examplemcp-agent-hub example\example
 cd example\example
 git checkout feature/long-memory
 npm ci

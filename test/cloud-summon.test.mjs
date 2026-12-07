@@ -20,6 +20,7 @@ import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-clo
 import { AGY_NO_REPLY_PATH, agySignInCheck, antigravityStartArgs, parseAntigravityLog, parseAntigravityOutput, removeLogDir } from "../dist/cloud/antigravity-remote.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
 import * as exec from "../dist/cloud/exec.js";
+import { stampSetup } from "../dist/setup-stamp.js";
 const { renderScreen, runCli, runInPty, stripTerminal } = exec;
 
 const DAEMON_TOKEN = "daemon-token-for-cloud-tests-123456";
@@ -677,7 +678,7 @@ test("withCloudPush joins the cloud rung to a provider module already loaded for
 test("POST /v1/cloud/start summons through the daemon, needs the daemon token, and is refused when it is not given", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-cloud-http-"));
   const configPath = path.join(dir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true } }));
+  fs.writeFileSync(configPath, JSON.stringify(stampSetup({ remoteMcp: { enabled: true } })));
   const good = recorder({ claude: { stdout: '{"session_id":"session_01HTTP","url":"https://claude.ai/code/session_01HTTP"}' } });
   const daemon = new SessionDaemon({
     port: 0,
@@ -724,7 +725,7 @@ test("codexCloudStatus is one bounded call", async () => {
 test("doctor reports the switch, callers, relay secret and what it cannot check from here", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-doctor-"));
   const configPath = path.join(dir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true }, remote_callers: [] }));
+  fs.writeFileSync(configPath, JSON.stringify(stampSetup({ remoteMcp: { enabled: true }, remote_callers: [] })));
   let asked = 0;
   const agySignIn = async () => (asked++, { ok: false, notFound: false, detail: "agy is not signed in (agy usage: Please sign in)" });
   const lines = await cloudDoctor({ AGENT_HUB_CONFIG: configPath, AGENT_HUB_REMOTE_OFF_FILE: path.join(dir, "off"), PATH: process.env.PATH }, { agySignIn });
@@ -744,7 +745,7 @@ test("doctor reports the switch, callers, relay secret and what it cannot check 
   if (by("agy").status === "ok" && process.platform === "win32") {
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-doctor-"));
     const cfg2 = path.join(dir2, "config.json");
-    fs.writeFileSync(cfg2, JSON.stringify({ remoteMcp: { enabled: true }, remote_callers: [] }));
+    fs.writeFileSync(cfg2, JSON.stringify(stampSetup({ remoteMcp: { enabled: true }, remote_callers: [] })));
     const polled = await cloudDoctor({ AGENT_HUB_CONFIG: cfg2, AGENT_HUB_REMOTE_OFF_FILE: path.join(dir2, "off"), AGENT_HUB_COMMS: "1", PATH: process.env.PATH }, { agySignIn });
     fs.rmSync(dir2, { recursive: true, force: true });
     const reply = polled.find((l) => l.name === "agy reply path");

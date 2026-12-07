@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HubConfig, PermissionMode } from "./types.js";
+import { pinnedSetupEnv } from "./setup-state.js";
 
 /**
  * Nested orchestration policy.
@@ -125,6 +126,9 @@ export function hubMcpServer(
     AGENT_HUB_AUTO_UPDATE: "0",
   };
   if (process.env.AGENT_HUB_CONFIG) env.AGENT_HUB_CONFIG = process.env.AGENT_HUB_CONFIG;
+  // Audit round 15, F2: the nested hub gets this hub's setup steps, pinned. It does not read them from the config
+  // file, which the worker it serves can write.
+  Object.assign(env, pinnedSetupEnv());
   if (sessionLink) {
     env.AGENT_HUB_DAEMON_URL = sessionLink.daemonUrl;
     env.AGENT_HUB_DAEMON_TOKEN = sessionLink.daemonToken;

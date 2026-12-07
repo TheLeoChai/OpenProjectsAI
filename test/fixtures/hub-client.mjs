@@ -6,6 +6,27 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { stampSetup } from "../../dist/setup-stamp.js";
+
+/** The config as setup.js writes it; with `stamp`, only those steps are stamped and the rest of `setup` reads as a hand edit. */
+/**
+ * process.env without the steps a parent hub pinned (AGENT_HUB_TIERS_PINNED and the three step vars it sets), so a
+ * suite run inside a hub-started worker sees only its own config. A test that sets AGENT_HUB_COMMS itself, with no pin,
+ * keeps it.
+ */
+function unpinnedEnv() {
+  const env = { ...process.env };
+  if (env.AGENT_HUB_TIERS_PINNED === "1") {
+    for (const k of ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_TIERS_PINNED"]) delete env[k];
+  }
+  return env;
+}
+
+export function withStamp(stamp, raw) {
+  if (!stamp) return stampSetup(raw);
+  const { setupStamp } = stampSetup({ ...stamp, remoteMcp: { enabled: stamp.cloud === true }, advancedTools: stamp.advanced === true });
+  return { ...raw, setupStamp };
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeAgent = path.join(here, "fake-acp-agent.mjs");
@@ -61,14 +82,14 @@ export function removeDir(dir) {
  * or `{ error }` for a tool error. Passing the `dir` of an earlier hub (after its `close()`)
  * starts a restarted hub on the same state and provider sessions.
  */
-export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd, dir: reuse, setup = { advancedTools: true } } = {}) {
+export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd, dir: reuse, setup = { advancedTools: true }, stamp } = {}) {
   // Real path: on macOS the temp dir is under the /var -> /private/var symlink, and the hub's
   // process.cwd() would not compare equal to a HOME given the unresolved form.
   const dir = reuse ?? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-client-")));
   const config = path.join(dir, "config.json");
   fs.writeFileSync(
     config,
-    JSON.stringify({
+    JSON.stringify(withStamp(stamp, {
       defaultProvider: Object.keys(providers)[0],
       eventsPort: 0,
       updateCheck: false,
@@ -91,14 +112,14 @@ export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd
           },
         ]),
       ),
-    }),
+    })),
   );
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [entry],
     cwd: cwd ?? dir,
     // The default allowlist would starve the spawned adapters of their environment.
-    env: { ...process.env, AGENT_HUB_CONFIG: config, AGENT_HUB_STATE_DIR: path.join(dir, "runs"), ...isolatedHome(dir) },
+    env: { ...unpinnedEnv(), AGENT_HUB_CONFIG: config, AGENT_HUB_STATE_DIR: path.join(dir, "runs"), ...isolatedHome(dir) },
     stderr: "ignore",
   });
   const client = new Client({ name: "test", version: "0" });

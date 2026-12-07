@@ -8,25 +8,29 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { withStamp } from "./hub-client.mjs";
 
-export async function dumpTools(root, setup = {}, extraEnv = {}) {
+export async function dumpTools(root, setup = {}, extraEnv = {}, { stamp } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-dump-")));
   const config = path.join(dir, "config.json");
   fs.writeFileSync(
     config,
-    JSON.stringify({
-      defaultProvider: "fake",
-      eventsPort: 0,
-      updateCheck: false,
-      selfUpdate: false,
-      providers: { fake: { command: process.execPath, args: ["-e", ""] } },
-      ...setup,
-    }),
+    JSON.stringify(
+      withStamp(stamp, {
+        defaultProvider: "fake",
+        eventsPort: 0,
+        updateCheck: false,
+        selfUpdate: false,
+        providers: { fake: { command: process.execPath, args: ["-e", ""] } },
+        ...setup,
+      }),
+    ),
   );
   const base = { ...process.env, USERPROFILE: dir, HOME: dir, AGENT_HUB_SELF_UPDATE: "0" };
   delete base.AGENT_HUB_COMMS;
   delete base.AGENT_HUB_REMOTE;
   delete base.AGENT_HUB_ADVANCED;
+  delete base.AGENT_HUB_TIERS_PINNED;
   Object.assign(base, extraEnv);
   const list = async (env) => {
     const transport = new StdioClientTransport({

@@ -40,7 +40,7 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 : The provider could not start. Usually it is not signed in. Run `claude /login` (or `codex login`, or sign in to `agy`). For `cursor`, the Cursor CLI is not installed or not on PATH.
 
 `unknown agent "helper". Live agents: ...`
-: No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable` and `agent_resume` brings it back.
+: No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable`. `agent_resume` brings it back once the advanced step is set up (`node dist/setup.js advanced`, then restart your CLI); in simple mode, dispatch a new agent instead.
 
 `agent <id> is mid-turn (running); use mode "steer" or "interrupt"`
 : You sent `agent_send` with `mode: "turn"` to a busy agent. Wait for it with `agent_wait`, or use `mode: "steer"`.
@@ -52,7 +52,7 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 : Your CLI gave up on a long blocking call, even though the hub was still waiting. Dispatch without `wait`, then call `agent_wait` again until it returns. See [Troubleshooting](../reference.md#troubleshooting) in the reference.
 
 An agent seems stuck
-: `agent_status()` shows its state. `awaiting_permission` means it waits for you: answer with `agent_permission`. `agent_stop` ends it.
+: `agent_status()` shows its state. `awaiting_permission` means it waits for you: answer with `agent_permission`, a tool of the advanced step (`node dist/setup.js advanced`; only an agent dispatched with `permission_mode: "ask"` can be in this state, and that dispatch needs the same step). `agent_stop` ends it.
 
 `session registry daemon is disabled or unavailable`
 : The `session_*`, `child_reply` and `parent_message` tools need the daemon. Remove `AGENT_HUB_DAEMON_PORT=0` from the hub's environment, or check that nothing else holds port 8786.
@@ -76,6 +76,9 @@ An agent seems stuck
 
 `this chain of messages reached its limit of 8 hops and was stopped`
 : Agents kept answering each other. The session that started the chain was told. A person should decide what happens next. The numbers come from `AGENT_HUB_MAX_CHAIN_HOPS` and `AGENT_HUB_MAX_CHAIN_MESSAGES`.
+
+`ignored: the config file turns on ..., but that was not recorded by setup.js`
+: In the hub's log, `agent_status` (`setup.warning`) or the doctor. A step is on in the config file but `setup.js` did not record it, so the hub leaves it off. A config from before this check, or one edited by hand, does this. Run `node dist/setup.js accept` to accept the file as it is, or `node dist/setup.js <step>` for each step you want, then restart your CLI. If you did not change the file, find out what did (a worker can write it). See [Setup steps](../reference.md#setup-steps).
 
 `agent_notify` or `peer_send` is not a known tool
 : Comms is not set up for this hub. Run `node dist/setup.js comms` and restart the CLI. A tool of the advanced step (`agent_resume`, `agent_permission`, `hub_version` and the others in [Setup steps](../reference.md#setup-steps)) needs `node dist/setup.js advanced` the same way.

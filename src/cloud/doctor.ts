@@ -1,4 +1,4 @@
-import { describeSetup, setupState } from "../setup-state.js";
+import { describeSetup, setupState, setupWarning } from "../setup-state.js";
 import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActive, loadRemoteConfig } from "../remote/callers.js";
 import { AGY_NO_REPLY_PATH, agyCommand, agySignInCheck } from "./antigravity-remote.js";
 import { CODEX_ENV_KEY, CODEX_ENV_VAR, loadCloudSettings } from "./config.js";
@@ -36,6 +36,8 @@ export async function cloudDoctor(
   for (const [step, line] of Object.entries(describeSetup(setupState(defaultConfigPath(env), env)))) {
     out.push({ status: line.startsWith("set up") ? "ok" : step === "cloud" ? "WARN" : "info", name: `setup ${step}`, detail: line });
   }
+  const ignored = setupWarning(defaultConfigPath(env), env);
+  if (ignored) out.push({ status: "WARN", name: "setup", detail: ignored });
   out.push({ status: "info", name: "remote access", detail: cfg.enabled ? "ON (cloud set up: remoteMcp.enabled, or AGENT_HUB_REMOTE=1)" : "off (cloud not set up): the daemon serves no remote route" });
   const killFile = defaultKillSwitchPath(env);
   const killed = killSwitchActive(killFile);

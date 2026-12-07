@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { normalizeRepoId } from "./repo.js";
+import { trustedFileTiers } from "../setup-stamp.js";
 
 /**
  * Remote callers (comms-contract.md 4.1): the cloud lanes that reach the hub MCP through the
@@ -75,8 +76,8 @@ export function remoteEnabled(configPath = defaultConfigPath(), env: NodeJS.Proc
   if (env.AGENT_HUB_REMOTE === "0") return false;
   if (env.AGENT_HUB_REMOTE === "1") return true;
   try {
-    const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as { remoteMcp?: { enabled?: unknown } };
-    return raw?.remoteMcp?.enabled === true;
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as unknown;
+    return !!raw && typeof raw === "object" && trustedFileTiers(raw as Record<string, unknown>, env).cloud;
   } catch {
     return false;
   }
@@ -184,8 +185,8 @@ export function validateCaller(raw: unknown): RemoteCaller {
 export function loadRemoteConfig(configPath = defaultConfigPath(), env: NodeJS.ProcessEnv = process.env): RemoteConfig {
   let raw: Record<string, unknown> = {};
   if (fs.existsSync(configPath)) raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
-  const section = (raw.remoteMcp ?? {}) as { enabled?: unknown };
-  let enabled = section.enabled === true;
+  // Audit round 15, F2: only when setup.js recorded it (src/setup-stamp.ts); a nested hub takes it from its parent.
+  let enabled = trustedFileTiers(raw, env).cloud;
   if (env.AGENT_HUB_REMOTE === "1") enabled = true;
   if (env.AGENT_HUB_REMOTE === "0") enabled = false;
   const list = Array.isArray(raw.remote_callers) ? raw.remote_callers : [];

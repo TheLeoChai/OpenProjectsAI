@@ -12,7 +12,7 @@ Copy everything between the lines.
 
 You are installing agent-hub, an MCP server, on this machine. Follow these steps in order. Do not change any file except through the script named below, and do not skip the agreement step.
 
-1. **Get the code.** If the folder `mcp-agent-hub` does not already exist where I am working, run `git clone https://github.com/exampleGW/mcp-agent-hub.git`. If it does exist, do not pull or reuse it yet: show me its remote (`git remote get-url origin`), its branch (`git branch --show-current`), its last commit (`git log -1 --oneline`) and whether it has local changes (`git status --short`), and ask me whether to pull the latest `main`, use it as it is, or stop. In that folder run `npm install` and then `npm run build`. Stop and show me the error if either fails.
+1. **Get the code.** If the folder `mcp-agent-hub` does not already exist where I am working, run `git clone https://github.com/examplemcp-agent-hub.git`. If it does exist, do not pull or reuse it yet: show me its remote (`git remote get-url origin`), its branch (`git branch --show-current`), its last commit (`git log -1 --oneline`) and whether it has local changes (`git status --short`), and ask me whether to pull the latest `main`, use it as it is, or stop. In that folder run `npm install` and then `npm run build`. Stop and show me the error if either fails.
 
 2. **Show me the settings.** Read `docs/install/cli-settings.md` in that folder. Then run `node scripts/sync-cli-configs.mjs --claude-hooks --hooks --compact` (a dry run; it writes nothing). Show me, in plain words:
    - each file it would change, grouped by CLI (Claude Code for each account, Codex, Antigravity), and for each change the key, the value and the one line reason from the settings page;
