@@ -339,6 +339,7 @@ export class AgentRegistry {
       stopTimeoutMs: this.config.stopTimeoutMs,
       stallAfterMs: this.config.stallAfterMs,
       owners: this.owners,
+      profileDir: path.join(this.config.stateDir, "profiles"),
     };
 
     const run = new AgentRun(start);

@@ -137,6 +137,8 @@ export interface StartOptions {
   stopTimeoutMs?: number;
   /** Records this adapter's pid so a hard-killed hub's orphans can be found (example-210). */
   owners?: AdapterOwners;
+  /** Where the filtered profile mirrors of this hub live (`<stateDir>/profiles`, src/profile-mcp.ts). */
+  profileDir?: string;
   /** See HubConfig.stallAfterMs. */
   stallAfterMs?: number;
   /**
@@ -279,7 +281,7 @@ export class AgentRun {
     // cmd.exe would otherwise expand `%VAR%` in a provider's args and eat a trailing
     // backslash. See src/win-cmd.ts.
     // The profile's MCP servers reach the worker, but never a second agent-hub (example's example 2, src/profile-mcp.ts).
-    const launch = workerLaunchConfig(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? []);
+    const launch = workerLaunchConfig(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? [], opts.profileDir);
     const viaCmd = needsCmd(launch.command);
     const invocation = viaCmd
       ? cmdInvocation(cmdLine(launch.command, launch.args))
