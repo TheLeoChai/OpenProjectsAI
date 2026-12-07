@@ -1812,12 +1812,19 @@ answers 404 and no hook is installed.
 ```bash
 node dist/setup.js policy               # writes policy.json if absent, installs the hook in every CLI profile, records the step
 node dist/setup.js policy --dry-run     # shows what would change, writes nothing
-node dist/setup.js off policy           # removes the hook again; policy.json is kept
+node dist/setup.js off policy           # puts every profile file back as it was; policy.json is kept
 ```
 
-Options for a sandbox or a daemon elsewhere: `--home <dir>` (the home whose CLI profiles get the hook), `--claude-profile
-<dir>` (repeatable; default every profile found), `--daemon-url <url>` and `--token-file <file>` (baked into the hook
-command). After setting it up, stop a running session daemon once so the next one serves the route, and restart the CLI
+Options for a sandbox or a daemon elsewhere: `--home <dir>` (the home whose CLI profiles get the hook; it also moves the
+hub config, `policy.json` and the token file the hooks read to `<dir>/.agent-hub`, so a sandbox never touches your real
+`~/.agent-hub`), `--claude-profile <dir>` (repeatable; default every profile found), `--daemon-url <url>` and
+`--token-file <file>` (baked into the hook command).
+
+Before it first changes a profile file, the step keeps the file as it is, byte for byte, in
+`~/.agent-hub/policy-pristine/` (a second install keeps the first copy). `off policy` puts that copy back, or deletes the
+file (and a folder it created) when the install created it, such as agy's `~/.gemini/config/hooks.json`. If you changed
+the file yourself in between, `off` keeps your change and takes out only the hook (status
+`updated_changed_since_install`). No `.bak-*` files are taken for the policy hook. After setting it up, stop a running session daemon once so the next one serves the route, and restart the CLI
 you use the hub from. Codex asks you to trust a new hook once (`/hooks` in its TUI).
 
 **The policy file** is `policy.json` next to the hub config (`~/.agent-hub/policy.json`, or `AGENT_HUB_POLICY_FILE`):
@@ -1832,18 +1839,39 @@ Each rule has an `id`, a `decision` (`allow`, `needs_supervisor`, `needs_human` 
 kind: `shell`, `edit`, `read`, `mcp`, `other`; or `mcp:<server>/<tool>`; or `tool:<name as the CLI sends it>`; `*` is a
 wildcard), `command` (a case-insensitive regular expression one shell command of the call must match), `path` (the same
 for a path the call touches, or its command line), `fail_closed` and `reason`. The first rule that matches decides; no
-match takes `default`. A shell line is split on `&&`, `||`, `;`, `|` and newlines outside quotes, and `bash -c`,
-`sh -c`, `pwsh -c`/`-Command`, `powershell -Command` and `cmd /c` are unwrapped, so `bash -c "git push --force origin
-main"` matches like the bare command. The file is re-read when it changes; a file that does not validate is refused by
-setup and answered with 500 by the daemon.
+match takes `default`. The file is re-read when it changes; a file that does not validate is refused by setup and
+answered with 500 by the daemon.
+
+How a shell line is read (`src/policy/shell-parse.ts`), so a rule written as `^git\s+push\b` matches the spellings agents
+produce:
+
+- It is split on `&&`, `||`, `;`, `|`, a single `&`, newlines, `( )`, `{ }`, `$( )` and backticks outside quotes.
+  `2>&1` and `&>` are redirections and do not split.
+- Each command gets a canonical form, and rules see both the raw text and the canonical one. Leading `VAR=value`
+  assignments, `env`, `sudo`, `nohup`, `time`, `command`, `exec`, `nice` and PowerShell's `&` and `.` are dropped. The
+  program becomes its lower-case base name without a path or `.exe`, `.cmd`, `.bat`, `.ps1` or `.com`. git's global
+  options (`-C <dir>`, `-c <k=v>`, `--git-dir`, `--work-tree`, `--no-pager` and the rest) and gh's `-R <repo>` are
+  skipped. So `GIT_TRACE=0 "C:\Program Files\Git\cmd\git.exe" -C /repo push` reads as `git push`.
+- Wrappers are unwrapped, recursively:
+  - sh, bash, zsh, dash and ksh with any short-option cluster holding `c` (`-c`, `-lc`, `-ic`).
+  - pwsh and powershell with `-Command` (or a prefix of it) after any other options, `-EncodedCommand` (decoded), or
+    a bare command.
+  - cmd with `/c` or `/k` after `/d`, `/s`, `/q` and the like.
+  - `Invoke-Expression` and `iex`, and `wsl`.
+- `cd`, `pushd` and `Set-Location` are followed, so later relative paths are read where they point:
+  `cd ~/.codex && cat auth.json` reads `~/.codex/auth.json`. The session's folder (the hook's `cwd`, Codex's
+  `workdir`, agy's `Cwd`, a hub-started agent's folder) is where relative paths start.
+
+Regular expressions still cannot follow everything a shell can do (variables built at run time, scripts written to a
+file and run), so the rules catch the ordinary spellings, not a determined agent; see V3 in the design.
 
 The default rules (R8's table, without the Azure write rule, which comes with the Azure gate):
 
 | Rule | Decision | Matches |
 |---|---|---|
-| `secrets` | `refuse` | `az account get-access-token`; any path or command touching `~/.azure`, a Claude profile's `.credentials.json`, `~/.codex/auth.json` or `~/.gemini/oauth_creds.json` |
+| `secrets` | `refuse` | `az account get-access-token`; any path or command touching the Azure CLI's folder in the home folder (`~/.azure`, `$HOME`, `%USERPROFILE%`, `C:\Users\<name>`; a project's own `.azure/` folder, which azd keeps in the repo, is not matched), a Claude profile's `.credentials.json`, `.codex/auth.json` (or `$CODEX_HOME/auth.json`), `.gemini/oauth_creds.json`, or the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a search or listing there reads the login file with everything else) |
 | `admin-merge` | `needs_human` | `gh pr merge ... --admin` |
-| `force-push-default` | `needs_human` | `git push` with `--force`, `--force-with-lease`, `-f` or a `+` refspec, to `main` or `master` |
+| `force-push-default` | `needs_human` | `git push` with `--force`, `--force-with-lease`, a short-flag cluster holding `f` (`-f`, `-fu`) or a `+` refspec, to `main` or `master` (also as `HEAD:main` or `refs/heads/main`) |
 | `repo-delete` | `needs_human` | `gh repo delete` |
 | `linear-delete` | `needs_human` | a Linear MCP tool named `delete_*` |
 | `pr-merge` | `needs_supervisor` | `gh pr merge` |
@@ -1855,10 +1883,13 @@ The default rules (R8's table, without the Azure write rule, which comes with th
 null>, "reason": "...", "fail_closed": bool }` from the policy alone (no waiting); 400 for a body that is not a JSON
 object, a `cli` other than the three or a missing `tool_name`; 401 without a valid credential; 404 while the policy step
 is not set up; 405 for a method other than POST; 500 when `policy.json` cannot be read or is invalid. Until the approvals
-store (R8) exists, `refuse` is `deny`, both approval classes are `ask`, and `allow` is `allow`.
+store (R8) exists, `refuse` is `deny` and `allow` is `allow`. The two approval classes are `ask` for Claude and agy, and
+`deny` for Codex, whose PreToolUse hook cannot ask (Codex ignores an `ask` and runs the call). The Codex reason says so and
+what to do instead: run the command yourself outside the agent, or have a hub-started agent do it, whose call the hub
+parks for approval (`agent_permission`).
 
 **The hook** (`hooks/claude/pre-tool-use.mjs`, `hooks/codex/pre-tool-use.mjs`, `hooks/antigravity/pre-tool-use.mjs`,
-sharing `hooks/policy/pre-tool-use.mjs`) is installed on PreToolUse for every tool, with a 30 s timeout: in each Claude
+sharing `hooks/policy/pre-tool-use.mjs`) is installed on PreToolUse for every tool, with a 10 s timeout: in each Claude
 profile's `settings.json` (exec form, marked `--agent-hub-hook`), in Codex's `hooks.json` and in agy's
 `~/.gemini/config/hooks.json` (matcher `*`). It runs in hub-owned sessions too (the registration hooks still skip them).
 What it prints:
@@ -1867,15 +1898,24 @@ What it prints:
 |---|---|---|---|
 | `allow` | nothing: Claude's own permission rules decide | nothing | `{"decision":"allow"}`: agy's own rules decide |
 | `deny` | `hookSpecificOutput.permissionDecision: "deny"` with the reason | the same | `{"decision":"deny","reason":...}` |
-| `ask` | `permissionDecision: "ask"` | nothing: Codex has no ask in PreToolUse, so its own approval policy decides | `{"decision":"ask","reason":...}` |
+| `ask` | `permissionDecision: "ask"` | never sent for Codex (see above); one that arrives anyway is printed as a `deny` | `{"decision":"force_ask","reason":...}`: agy always prompts, its "Always Allow" list cannot skip it |
 
 `allow` never grants anything: a hook `allow` in Claude would skip its permission prompt, so the hook stays silent and
-the policy can only make a CLI stricter. **Hub down:** when the daemon cannot be reached or answers anything but 200 or
-404, the hook prints nothing and the CLI decides as it would without the hub, except for a call that a rule marked
-`fail_closed` matches: that is denied ("the hub cannot be reached and rule X fails closed"). The hook evaluates those
-rules itself with the hub's evaluator (`dist/policy/evaluate.js`); if that cannot be loaded and the file has
-`fail_closed` rules, every call is denied. No default rule is `fail_closed`. With the policy not set up in the daemon
-(404) the hook prints nothing.
+the policy can only make a CLI stricter.
+
+**When the daemon cannot decide**, the hook prints nothing and the CLI decides as it would without the hub, except for a
+call that a rule marked `fail_closed` matches: that is denied. "Cannot decide" covers four cases:
+
+- The daemon cannot be reached.
+- It does not answer within 3 s (`AGENT_HUB_DECIDE_TIMEOUT_MS`), so a wedged daemon costs each call 3 s, not more.
+- It answers an error.
+- It answers 404 because it does not serve the policy: a daemon started before `setup.js policy`, an older build, or
+  `AGENT_HUB_POLICY=0` in its environment.
+
+The deny reason names the case: "the hub cannot be reached and rule X fails closed", or "the hub does not serve the
+policy (restart its session daemon) and rule X fails closed". The hook evaluates those rules itself with the hub's
+evaluator (`dist/policy/evaluate.js`); if that cannot be loaded and the file has `fail_closed` rules, every call is
+denied. No default rule is `fail_closed`.
 
 **Hub-started agents.** With the step set up, an agent in `permission_mode: "auto"` is put in its adapter's asking mode,
 as `ask` does, so its tool calls reach the hub, and each permission request is checked before the mode applies: `allow`
