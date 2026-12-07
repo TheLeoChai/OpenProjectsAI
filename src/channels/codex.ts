@@ -6,7 +6,7 @@ import { WebSocket } from "ws";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { fitsCommandLine, spawnDirect } from "../cloud/exec.js";
 import { CODEX_CLOUD_NO_FOLLOWUP } from "../cloud/codex-cloud.js";
-import { providerEnv } from "./provider-env.js";
+import { hubSessionEnv } from "./provider-env.js";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels } from "../wake.js";
 
@@ -84,7 +84,7 @@ export interface CodexChannelOptions {
  * home: the mirror links its sessions folder there.
  */
 function providerCodexHome(session: SessionRecord | undefined): string | undefined {
-  return providerEnv(session?.provider).CODEX_HOME;
+  return hubSessionEnv(session).CODEX_HOME;
 }
 
 function codexEnv(opts: CodexChannelOptions, session?: SessionRecord): NodeJS.ProcessEnv {

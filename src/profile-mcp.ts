@@ -285,6 +285,8 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   // read as that program's command line. Only the first such word is the launch: what follows it is that program's
   // arguments, so `--allow node npm start` is node running `npm`, not npm running a start script. A server whose words
   // name no such program keeps its data as data.
+  // A container runs its command inside the image, where neither this machine's paths nor the entry's cwd apply.
+  if (CONTAINERS.has(prog)) return false;
   for (let i = 0; i < rest.length; i++) {
     const w = rest[i];
     if (w.startsWith("-")) continue;
@@ -292,11 +294,20 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
     if (LAUNCHERS.has(program(w)) && (!/[\\/]/.test(w) || isFileAt(w, cwd))) return launchesHub(rest.slice(i), cwd, depth);
     if (/\s/.test(w.trim())) {
       const line = tokens(w);
-      if (line.length > 1 && LAUNCHERS.has(program(line[0]))) return commandLine([w], cwd, depth);
+      // A command line in one argument: positional (`launcher "node <hub>"`) or the value of an option that takes a
+      // command (`--stdio "node <hub>"`). The value of any other option is text (`--desc "node dist/index.js"`).
+      const prev = rest[i - 1];
+      const valueOfOther = prev !== undefined && prev.startsWith("-") && !prev.includes("=") && !COMMAND_OPTIONS.test(prev);
+      if (!valueOfOther && line.length > 1 && LAUNCHERS.has(program(line[0]))) return commandLine([w], cwd, depth);
     }
   }
   return false;
 }
+
+/** Programs that run their command inside a container or another machine. */
+const CONTAINERS = new Set(["docker", "podman", "nerdctl", "finch", "kubectl", "ssh"]);
+/** Options of launchers and gateways whose value is a command line (`supergateway --stdio "node …"`). */
+const COMMAND_OPTIONS = /^--?(stdio|cmd|command|exec|run|server|spawn|c)$/i;
 
 /**
  * The hub's bin (`mcp-agent-hub`, `.cmd`, `.ps1`, `.exe`, by name or path, or an extensionless shim file) or a file
@@ -1309,15 +1320,10 @@ function tryMirrorLock(alt: string): HeldLock | null {
       continue; // Released in between: try again at once.
     }
     let pid = 0;
-    let owned = false;
-    try {
-      const [p] = fs.readFileSync(path.join(lock, "owner"), "utf8").trim().split(/\s+/);
-      pid = Number(p);
-      owned = true;
-    } catch {
-      // No owner file: a lock from a writer that died between its two steps, or one made by hand.
-    }
-    const stale = age > LOCK_MAX_AGE_MS || (!owned && age > LOCK_NO_OWNER_GRACE_MS) || (pid > 0 && pid !== process.pid && !pidAlive(pid));
+    const judged = readOwner(lock);
+    if (judged !== null) pid = Number(judged.trim().split(/\s+/)[0]);
+    // No owner file: a lock from a writer that died between its two steps, or one made by hand.
+    const stale = age > LOCK_MAX_AGE_MS || (judged === null && age > LOCK_NO_OWNER_GRACE_MS) || (pid > 0 && pid !== process.pid && !pidAlive(pid));
     if (!stale) return null;
     const aside = `${lock}.stale-${nonce}`;
     try {
@@ -1325,9 +1331,28 @@ function tryMirrorLock(alt: string): HeldLock | null {
     } catch {
       return null; // Another hub took it over first: it builds now.
     }
+    // Between the look and the rename another hub may have taken the stale lock over and made a fresh one: the folder
+    // moved aside must be the one judged stale. If it is not, it goes back, and this hub waits like any other.
+    if (readOwner(aside) !== judged) {
+      try {
+        fs.renameSync(aside, lock);
+      } catch {
+        // A third hub made a lock in the meantime; that one stands, and the moved one's owner finds it is not its own.
+      }
+      return null;
+    }
     fs.rmSync(aside, { recursive: true, force: true });
   }
   return null;
+}
+
+/** A lock's owner text (`<pid> <nonce> <time>`), or null when it has none. */
+function readOwner(lock: string): string | null {
+  try {
+    return fs.readFileSync(path.join(lock, "owner"), "utf8");
+  } catch {
+    return null;
+  }
 }
 
 function releaseMirrorLock(lock: string, nonce: string): void {

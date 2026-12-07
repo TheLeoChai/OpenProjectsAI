@@ -289,6 +289,12 @@ export class AgentRun {
       leftMirror = undefined;
       r?.();
     };
+    // The launch may have waited for another hub's mirror build; a stop (hub shutdown) in that time means no adapter is
+    // started at all, so none is left running with nothing to end it.
+    if (this.state === "stopped") {
+      leaveMirror();
+      throw new Error("stopped before its adapter started");
+    }
     const viaCmd = needsCmd(launch.command);
     const invocation = viaCmd
       ? cmdInvocation(cmdLine(launch.command, launch.args))

@@ -2,6 +2,7 @@
 // daemon with a stand-in `claude` command (test/fixtures/fake-claude.mjs) and a stand-in inbox socket.
 // Nothing here starts a Claude session or touches the live hub, its state, its ports, or any real settings.
 // The tests that run real Claude Code processes are in claude-channel.live.test.mjs.
+import "./fixtures/temp-hub-config.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import net from "node:net";
@@ -1604,13 +1605,27 @@ test("PR #8 round 5: a Claude provider of any name resumes in its own CLAUDE_CON
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const writerDir = path.join(dir, ".claude-writer");
   const cfg = path.join(dir, "config.json");
-  fs.writeFileSync(cfg, JSON.stringify({ providers: { writer: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: writerDir } } } }));
+  const example = path.join(dir, ".claude-example");
+  fs.writeFileSync(
+    cfg,
+    JSON.stringify({
+      providers: {
+        writer: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: writerDir } },
+        // The case the review raised: the hub's own `claude` provider set to the second account.
+        claude: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: example } },
+      },
+    }),
+  );
   const saved = process.env.AGENT_HUB_CONFIG;
   process.env.AGENT_HUB_CONFIG = cfg;
   t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = saved)));
-  const profiles = [{ account: "main", configDir: null }];
-  assert.equal(configDirOf({ session_id: "s", provider: "writer", account: null, channel_endpoint: null }, profiles), writerDir);
-  // A provider with no CLAUDE_CONFIG_DIR of its own stays on its account's profile; a recorded resume wins.
-  assert.equal(configDirOf({ session_id: "s", provider: "claude", account: null, channel_endpoint: null }, profiles), null);
-  assert.equal(configDirOf({ session_id: "s", provider: "writer", account: null, channel_endpoint: { config_dir: "C:/recorded" } }, profiles), "C:/recorded");
+  const profiles = [{ account: "main", configDir: null }, { account: "example", configDir: example }];
+  // A session the hub started (acp-claude) runs in its provider's own dir, whatever the provider is called.
+  assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: null }, profiles), writerDir);
+  // The person's own main-account session, registered by the Claude hook as provider `claude`, stays in the main home.
+  assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "main", channel_endpoint: null }, profiles), null);
+  // A hook session of the second account takes the provider's dir, which names the same account.
+  assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "example", channel_endpoint: null }, profiles), example);
+  // A recorded dir (a resume, or the hook) wins over everything.
+  assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: { config_dir: "C:/recorded" } }, profiles), "C:/recorded");
 });

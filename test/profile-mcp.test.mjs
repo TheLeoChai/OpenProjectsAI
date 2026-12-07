@@ -1332,3 +1332,83 @@ test("PR #8 round 5, 5 and 6: a runtime word read as another option's value, a s
     assert.ok(isAgentHubServer("server", { command: "node", args: [probe], env: [{ name: "Node_Options", value: `-r "${entry}"` }] }), "Node_Options, ACP list");
   }
 });
+
+test("PR #8 round 6, 2: a hub shut down while a worker waits for the mirror lock starts no adapter for it", { timeout: 60_000 }, async (t) => {
+  const dir = tmp(t, "profile-mcp-r6-shut-");
+  const real = codexHome(t, HUB_TOML);
+  const profiles = path.join(dir, "runs", "profiles");
+  const first = codexHomeMirror(real, profiles);
+  first.release();
+  const lock = first.dir + ".lock";
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "owner"), `${process.ppid} other-hub ${Date.now()}`);
+  const saved = process.env.AGENT_HUB_MIRROR_LOCK_MS;
+  process.env.AGENT_HUB_MIRROR_LOCK_MS = "10000";
+  t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_MIRROR_LOCK_MS : (process.env.AGENT_HUB_MIRROR_LOCK_MS = saved)));
+  const envOut = path.join(dir, "env.json");
+  const reg = new AgentRegistry({
+    providers: { codex: { command: process.execPath, args: [fixture], env: { FAKE_ACP_STATE: path.join(dir, "cx.json"), FAKE_ACP_ENV_OUT: envOut, CODEX_HOME: real } } },
+    defaultProvider: "codex",
+    permissionMode: "auto",
+    stateDir: path.join(dir, "runs"),
+    maxEvents: 1000,
+    eventsPort: 0,
+    updateCheck: false,
+    autoUpdate: false,
+    hubDepth: 0,
+    maxNestingDepth: 2,
+  });
+  const spawning = reg.spawn({ name: "cx", cwd: dir });
+  const outcome = spawning.then(() => "started", (e) => String(e?.message ?? e));
+  await new Promise((r) => setTimeout(r, 300));
+  await reg.shutdown();
+  // The other hub finishes; the waiting launch now gets the lock, sees the stop, and spawns nothing.
+  fs.rmSync(lock, { recursive: true, force: true });
+  assert.match(await outcome, /stopped before its adapter started|shutting down/);
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.ok(!fs.existsSync(envOut), "no adapter was started");
+  assert.equal(reg.list().length, 0);
+  assert.equal(fs.statSync(path.join(real, "auth.json")).nlink, 1, "its mirror lease was given back");
+});
+
+test("PR #8 round 6, 4: a stale lock replaced by a fresh one between the look and the rename is put back, not removed", (t) => {
+  const root = tmp(t, "profile-mcp-r6-swap-");
+  const alt = path.join(root, "codex", "m1");
+  const lock = alt + ".lock";
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, "owner"), "999999999 dead-hub 0");
+  // Another hub takes the stale lock over and makes a fresh one just as this hub renames it aside.
+  const renameSync = fs.renameSync;
+  let swapped = false;
+  fs.renameSync = function (from, to, ...rest) {
+    if (!swapped && String(from) === lock && String(to).includes(".stale-")) {
+      swapped = true;
+      fs.writeFileSync(path.join(lock, "owner"), `${process.ppid} fresh-hub ${Date.now()}`);
+    }
+    return renameSync.call(this, from, to, ...rest);
+  };
+  t.after(() => (fs.renameSync = renameSync));
+  assert.throws(() => withMirrorLock(alt, () => "built", 0), MirrorBusyError);
+  assert.ok(swapped);
+  assert.equal(fs.readFileSync(path.join(lock, "owner"), "utf8").split(" ")[1], "fresh-hub", "the fresh lock is back in place");
+  assert.deepEqual(fs.readdirSync(path.dirname(alt)).filter((f) => f.includes(".stale-")), [], "nothing left aside");
+  fs.renameSync = renameSync;
+  fs.rmSync(lock, { recursive: true });
+});
+
+test("PR #8 round 6, 5: a runtime word inside a container's command or in another option's text is not a launch", (t) => {
+  const { hub } = hubCheckout(t);
+  const kept = {
+    "docker run img node dist/index.js, cwd in a checkout": { command: "docker", args: ["run", "--rm", "-i", "img", "node", "dist/index.js"], cwd: hub },
+    "podman run img node dist/index.js": { command: "podman", args: ["run", "img", "node", "dist/index.js"], cwd: hub },
+    "python srv.py --desc \"node dist/index.js\"": { command: "python", args: ["srv.py", "--desc", "node dist/index.js"], cwd: hub },
+    "uvx tool --help-text \"npm start\"": { command: "uvx", args: ["tool", "--help-text", "npm start"], cwd: hub },
+  };
+  for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
+  const dropped = {
+    "supergateway --stdio \"node dist/index.js\"": { command: "npx", args: ["-y", "supergateway", "--stdio", "node dist/index.js"], cwd: hub },
+    "launcher \"node dist/index.js\" (positional)": { command: "launcher", args: ["node dist/index.js"], cwd: hub },
+    "mcp-proxy --command \"node dist/index.js\"": { command: "mcp-proxy", args: ["--command", "node dist/index.js"], cwd: hub },
+  };
+  for (const [what, spec] of Object.entries(dropped)) assert.ok(isAgentHubServer("server", spec), what);
+});

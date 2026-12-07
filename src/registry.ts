@@ -83,6 +83,9 @@ export function vendorOfProvider(key: string, env?: Record<string, string>, laun
 
 export class AgentRegistry {
   private agents = new Map<string, AgentRun>();
+  /** Runs whose start has not finished: not in `agents` yet, but shutdown must stop them too. */
+  private starting = new Set<AgentRun>();
+  private shuttingDown = false;
   private resuming = new Map<string, Promise<AgentRun>>();
   readonly store: AgentStore;
   readonly claims: ClaimStore;
@@ -423,14 +426,19 @@ export class AgentRegistry {
       run.onLifecycle = (e) => this.reportLifecycle(run, e.event, e.detail);
     }
 
+    // A run still starting (waiting for another hub's mirror, or for its adapter) is stopped by shutdown too.
+    this.starting.add(run);
     try {
       await run.start(start);
+      if (this.shuttingDown) throw new Error("the hub is shutting down");
     } catch (e) {
       await run.stop().catch(() => undefined);
       // A tree made for an agent that never started holds nothing worth keeping.
       if (worktree && !opts.worktree) await releaseWorktree(worktree).catch(() => undefined);
       const detail = run.error ?? (e instanceof Error ? e.message : String(e));
       throw new Error(`failed to start provider "${key}": ${detail}`);
+    } finally {
+      this.starting.delete(run);
     }
 
     this.agents.set(run.id, run);
@@ -513,8 +521,10 @@ export class AgentRegistry {
   async shutdown(): Promise<void> {
     // With the contract on, the daemon is told these agents are gone, so a message to one is
     // reported unreachable instead of being retried at an inbox that no longer exists.
+    this.shuttingDown = true;
     const told = this.comms && this.sessionClient ? this.list().map((a) => this.sessionClient!.updateSession(a.id, { status: "stopped" })) : [];
-    await Promise.allSettled([...this.list().map((a) => a.stop()), ...told]);
+    // A run still starting is stopped too: its start sees the stop and spawns no adapter (src/agent-run.ts).
+    await Promise.allSettled([...this.list().map((a) => a.stop()), ...[...this.starting].map((r) => r.stop()), ...told]);
     this.agents.clear();
   }
 

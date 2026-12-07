@@ -4,7 +4,7 @@ import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
 import { claudeProfileMcpServers } from "../profile-mcp.js";
-import { providerEnv } from "./provider-env.js";
+import { hubSessionEnv, providerEnv } from "./provider-env.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
 import { appearsInTranscript, finalReply, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
@@ -139,14 +139,17 @@ function claudeSessionId(s: SessionRecord): string | undefined {
 }
 
 /**
- * The profile a session runs in: the one its resume recorded, else its provider's own CLAUDE_CONFIG_DIR in the hub's
- * config (a provider of any name whose command is claude-agent-acp, `writer` or `example`), else the account's.
+ * The profile a session runs in: the one it recorded (its resume, or the CLI hook), else, for a session the hub started,
+ * its provider's own CLAUDE_CONFIG_DIR in the hub's config (a provider of any name whose command is claude-agent-acp),
+ * else the account's. A hook-registered session takes the hub provider's dir only when it names the same account.
  */
 export function configDirOf(s: SessionRecord, profiles: ClaudeProfile[]): string | null {
   const dir = endpointString(s, "config_dir");
   if (dir) return dir;
-  const own = providerEnv(s.provider).CLAUDE_CONFIG_DIR;
+  const own = hubSessionEnv(s).CLAUDE_CONFIG_DIR;
   if (own) return own;
+  const sameAccount = providerEnv(s.provider).CLAUDE_CONFIG_DIR;
+  if (sameAccount && accountOfConfigDir(sameAccount) === (s.account ?? "main")) return sameAccount;
   const byAccount = profiles.find((p) => p.account === (s.account ?? "main"));
   return byAccount?.configDir ?? null;
 }

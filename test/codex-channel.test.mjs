@@ -8,6 +8,7 @@
 //     ChatGPT. They prove the delivery mechanics. They do not prove anything about the real model;
 //     that test is BLOCKED while the ChatGPT account is at its usage limit (last test in this file).
 // Nothing here touches the user's ~/.codex, the live hub, or ports 8786-8788.
+import "./fixtures/temp-hub-config.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -1057,12 +1058,17 @@ test("audit 16 O3: the resume rung and the rollout lookup use the CODEX_HOME the
     else process.env[k] = v;
   });
   const ch = createCodexChannels({ launch: { command: process.execPath, args: [fake] }, resumeStartTimeoutMs: 15_000 });
-  const session = (provider) => ({ session_id: THREAD, provider_session_id: THREAD, provider, cwd: os.tmpdir(), channel_endpoint: null });
-  for (const provider of ["codex-b", "codex"]) {
-    const r = await ch.ops.resume.run(request(session(provider)));
+  // A session the hub started registers as `acp-codex`; one the person's own Codex hook registered, as `codex`.
+  const session = (provider, cli_type = "acp-codex") => ({ session_id: THREAD, cli_type, provider_session_id: THREAD, provider, cwd: os.tmpdir(), channel_endpoint: null });
+  for (const s of [session("codex-b"), session("codex"), session("codex-b", "codex")]) {
+    const r = await ch.ops.resume.run(request(s));
     assert.equal(r.ok, true, r.detail);
   }
-  assert.deepEqual(fs.readFileSync(seen, "utf8").trim().split("\n"), [homeB, daemonHome], "codex-b in its own home; a provider without one in the daemon's");
+  assert.deepEqual(
+    fs.readFileSync(seen, "utf8").trim().split("\n"),
+    [homeB, daemonHome, daemonHome],
+    "a hub-started codex-b in its own home; a provider without one, and a hook-registered session, in the daemon's",
+  );
   // Confirmation reads the thread's rollout in the same home.
   const day = path.join(homeB, "sessions", "2026", "12", "06");
   fs.mkdirSync(day, { recursive: true });
