@@ -18,7 +18,7 @@ import {
 } from "./worktree.js";
 import type { HubInbox } from "./comms.js";
 import { accountOfConfigDir } from "./channels/claude-cli.js";
-import { isAgyProvider, isClaudeProvider, isCodexProvider } from "./profile-mcp.js";
+import { claudeConfigDir, isAgyProvider, isClaudeProvider, isCodexProvider } from "./profile-mcp.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 import type { ToolKind } from "./tool-kinds.js";
 
@@ -69,9 +69,15 @@ export const CHAT_CONFIG_OPTIONS: Record<string, string | boolean> = {
  * Antigravity), and the Claude account its config dir names. The daemon finds a vendor's channels (wake, resume) by
  * this, so a second account of any vendor resumes like the first (audit round 17, R17-3).
  */
-export function vendorOfProvider(key: string, env?: Record<string, string>, launch?: { command?: string; args?: string[] }): { vendor: string; account?: string } {
+export function vendorOfProvider(
+  key: string,
+  env?: Record<string, string>,
+  launch?: { command?: string; args?: string[] },
+  /** The CLAUDE_CONFIG_DIR the worker really runs with (its provider's, else the one it inherits from the hub). */
+  effectiveClaudeDir?: string,
+): { vendor: string; account?: string } {
   const cfg = { command: launch?.command ?? "", args: launch?.args ?? [], env };
-  const dir = env?.CLAUDE_CONFIG_DIR;
+  const dir = effectiveClaudeDir ?? env?.CLAUDE_CONFIG_DIR;
   if (isClaudeProvider(key, cfg)) {
     const account = dir ? accountOfConfigDir(dir) : undefined;
     return { vendor: "claude", ...(account && account !== "main" ? { account } : {}) };
@@ -443,7 +449,11 @@ export class AgentRegistry {
 
     this.agents.set(run.id, run);
     persist();
-    const vendor = vendorOfProvider(key, cfg.env, cfg);
+    // A Claude worker runs in its provider's CLAUDE_CONFIG_DIR, else the one this hub's own process has (a hub started by
+    // a second-account Claude Code passes its dir on). Recorded as it is, so the account label is the real one and a
+    // resume after the hub is gone runs in the same profile (R18-2).
+    const claudeDir = isClaudeProvider(key, cfg) ? claudeConfigDir(cfg) : undefined;
+    const vendor = vendorOfProvider(key, cfg.env, cfg, claudeDir);
     if (sessionLink && this.sessionClient) {
       const registered = this.sessionClient
         .registerSession({
@@ -473,6 +483,7 @@ export class AgentRegistry {
           // What this agent can call to answer, so the envelope names a tool it really has.
           channel_endpoint: {
             ...(this.inbox ? this.inbox.endpoint : {}),
+            ...(vendor.vendor === "claude" ? { config_dir: claudeDir ? path.resolve(claudeDir) : null } : {}),
             // Every tool it really has: with the contract on the uplink also carries peer_send, which reaches any
             // agent by name. Without it here the envelope told a worker it had no tool to answer its sender, and
             // it answered its parent instead.

@@ -67,11 +67,19 @@ export function isAgentHubServer(name: string, spec: unknown): boolean {
   const s = (spec ?? {}) as ServerSpec;
   if (envNames(s.env).some((k) => /^AGENT_HUB_/i.test(k))) return true;
   const cwd = typeof s.cwd === "string" && s.cwd ? s.cwd : undefined;
-  // NODE_OPTIONS loads its --import/--require into every node the server starts (the one env value read).
-  if (nodeOptionsLoadHub(envValue(s.env, "NODE_OPTIONS"), cwd)) return true;
+  // NODE_OPTIONS loads its --import/--require into every node the server starts, and NODE_REPL_EXTERNAL_MODULE is what
+  // a bare `node` runs instead of its REPL: the env values read. Every spelling, as Windows has one variable for them.
+  if (envValues(s.env, "NODE_OPTIONS").some((v) => nodeOptionsLoadHub(v, cwd))) return true;
+  if (envValues(s.env, "NODE_REPL_EXTERNAL_MODULE").some((v) => preloadsHub(v, cwd))) return true;
   if (typeof s.command !== "string" || !s.command) return false;
   const args = (Array.isArray(s.args) ? s.args : []).filter((x): x is string => typeof x === "string");
-  return launchesHub([s.command, ...args], cwd, 1);
+  // Claude Code expands `${NAME}` and `${NAME:-default}` in an entry's command and args.
+  return launchesHub([s.command, ...args].map(expandDefaults), cwd, 1);
+}
+
+/** `${NAME:-default}` as the CLI that reads the profile expands it: the variable when set here, else the default. */
+function expandDefaults(word: string): string {
+  return word.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}/g, (m, name: string, def: string | undefined) => process.env[name] ?? def ?? m);
 }
 
 /** `agenthub`, `my-agent-hub`, `Agent Hub`: "agent" then "hub" as whole words, or the word "agenthub". Not `agent-hubspot`. */
@@ -85,15 +93,18 @@ function envNames(env: unknown): string[] {
   return env && typeof env === "object" ? Object.keys(env) : [];
 }
 
-/** An env value by name; on Windows, where `node_options` and `NODE_OPTIONS` are one variable, by any case. */
-function envValue(env: unknown, name: string): string | undefined {
+/**
+ * An env variable's values by name; on Windows, where `node_options` and `NODE_OPTIONS` are one variable, every
+ * spelling (which one a CLI passes last is its own business, so each is read).
+ */
+function envValues(env: unknown, name: string): string[] {
   const same = (k: unknown) => typeof k === "string" && (process.platform === "win32" ? k.toLowerCase() === name.toLowerCase() : k === name);
-  if (Array.isArray(env)) {
-    const hit = env.find((e) => e && typeof e === "object" && same((e as { name?: unknown }).name)) as { value?: unknown } | undefined;
-    return typeof hit?.value === "string" ? hit.value : undefined;
-  }
-  const v = env && typeof env === "object" ? Object.entries(env as Record<string, unknown>).find(([k]) => same(k))?.[1] : undefined;
-  return typeof v === "string" ? v : undefined;
+  const pairs: [unknown, unknown][] = Array.isArray(env)
+    ? env.filter((e) => e && typeof e === "object").map((e) => [(e as { name?: unknown }).name, (e as { value?: unknown }).value])
+    : env && typeof env === "object"
+      ? Object.entries(env as Record<string, unknown>)
+      : [];
+  return pairs.filter(([k, v]) => same(k) && typeof v === "string").map(([, v]) => v as string);
 }
 
 /** Whether a NODE_OPTIONS value preloads a hub script (`--import=file:///<checkout>/dist/index.js`, `-r <hub>`). */
@@ -104,9 +115,37 @@ function nodeOptionsLoadHub(value: string | undefined, cwd: string | undefined):
     const m = /^(--import|--require|-r|--loader|--experimental-loader)(?:=(.*))?$/.exec(words[i]);
     if (!m) continue;
     const target = m[2] ?? words[++i];
-    if (target && isHubScript(target, cwd, false)) return true;
+    if (target && preloadsHub(target, cwd)) return true;
   }
   return false;
+}
+
+/**
+ * What `--import`, `--require` or `--loader` loads is the hub: a hub script, the package by its bare name (node finds it
+ * in node_modules and runs its `main`), or a `data:` URL whose code imports either.
+ */
+function preloadsHub(target: string, cwd: string | undefined): boolean {
+  if (isHubScript(target, cwd, false)) return true;
+  if (/^(@[^/]+\/)?mcp-agent-hub(\/.*)?$/i.test(target)) return true;
+  const data = /^data:[^,]*?(;base64)?,(.*)$/is.exec(target);
+  if (data) {
+    let code = data[2];
+    try {
+      code = data[1] ? Buffer.from(code, "base64").toString("utf8") : decodeURIComponent(code);
+    } catch {
+      // Not URI-encoded: read as it is.
+    }
+    return loadedBy(code).some((w) => isHubScript(w, cwd, false) || isHubSpec(w, cwd));
+  }
+  return false;
+}
+
+/** A `NAME=value` word of `env`, `cross-env` or sh's prefix that sets NODE_OPTIONS to preload the hub. */
+function assignmentLoadsHub(word: string, cwd: string | undefined): boolean {
+  const eq = word.indexOf("=");
+  const name = word.slice(0, eq);
+  const isOpts = process.platform === "win32" ? name.toLowerCase() === "node_options" : name === "NODE_OPTIONS";
+  return isOpts && nodeOptionsLoadHub(word.slice(eq + 1), cwd);
 }
 
 /** The words of a command line, quotes ("..." or '...') kept together and removed. Backslashes are path separators. */
@@ -122,13 +161,24 @@ function tokens(line: string): string[] {
   return out.filter((w) => w.length > 0);
 }
 
-/** The commands of one line of a script or a `-c` string: split at `&&`, `||`, `;`, `|` and cmd's ` & `, outside quotes. */
+/**
+ * The commands of one line of a script or a `-c` string: split at `&&`, `||`, `;`, `|`, a newline, and `&` (cmd runs
+ * `cd /d X&node …` as two commands without spaces; sh runs `a & b` and `a&b` both), outside quotes. A redirection
+ * (`2>&1`, `&>`) is not a split, and a leading `&` (pwsh's call operator) is dropped.
+ */
 function commands(line: string): string[] {
   const out: string[] = [];
   let cur = "";
   let quote: string | null = null;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
+    // A newline ends a command even inside an unclosed quote, so a stray quote cannot hide the lines after it.
+    if (c === "\n" || c === "\r") {
+      quote = null;
+      out.push(cur);
+      cur = "";
+      continue;
+    }
     if (quote) {
       if (c === quote) quote = null;
       cur += c;
@@ -144,7 +194,9 @@ function commands(line: string): string[] {
       out.push(cur);
       cur = "";
       i++;
-    } else if (c === ";" || c === "|" || (c === "&" && /\s/.test(line[i - 1] ?? " ") && /\s/.test(line[i + 1] ?? " ") && cur.trim())) {
+    } else if (c === "&" && !cur.trim()) {
+      // pwsh's call operator (`& node x`, `&"node" x`, `& { … }`).
+    } else if (c === ";" || c === "|" || (c === "&" && !/[<>]/.test(line[i - 1] ?? "") && line[i + 1] !== ">")) {
       out.push(cur);
       cur = "";
     } else cur += c;
@@ -158,10 +210,18 @@ function program(cmd: string): string {
   return path.basename(cmd.replace(/\\/g, "/")).toLowerCase().replace(/\.(exe|cmd|bat|ps1|sh)$/, "");
 }
 
-const NODE_LIKE = new Set(["node", "nodejs", "tsx", "ts-node", "ts-node-esm", "deno"]);
+/** Runtimes and dev runners whose first argument that is not an option is the script they run. */
+const NODE_LIKE = new Set([
+  "node", "nodejs", "tsx", "ts-node", "ts-node-esm", "deno", "nodemon", "ts-node-dev", "tsnd", "node-dev", "babel-node",
+  "vite-node", "jiti", "esno", "esmo", "swc-node",
+]);
+/** Python and other package runners: their first word that is not an option is the program they run. */
+const PY_RUNNERS = new Set(["uvx", "uv", "pipx"]);
+/** Search and lint tools: their `--` ends their options, so the word after it is a pattern or a file. */
+const SEARCHERS = /(^|[-_])(grep|rg|ripgrep|ag|ack|fd|find|search|lint|eslint)([-_]|$)/i;
 const SHELL_SH = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
 /** Programs whose arguments this reader follows: what comes after a launcher's `--` counts only when it starts with one. */
-const LAUNCHERS = new Set([...NODE_LIKE, ...SHELL_SH, "bun", "cmd", "pwsh", "powershell", "env", "cross-env", "cross-env-shell", "npx", "bunx", "pnpx", "npm", "pnpm", "yarn"]);
+const LAUNCHERS = new Set([...NODE_LIKE, ...SHELL_SH, "bun", "cmd", "pwsh", "powershell", "env", "cross-env", "cross-env-shell", "npx", "bunx", "pnpx", "npm", "pnpm", "yarn", "pm2-runtime"]);
 /** Node, tsx, ts-node, bun and deno flags that take the next word as their value. */
 const RUNTIME_VALUE_FLAGS = new Set([
   // node (`node --help`, v24): the options that take their value as the next word.
@@ -178,6 +238,8 @@ const RUNTIME_VALUE_FLAGS = new Set([
   "--tls-cipher-list", "--tls-keylog", "--es-module-specifier-resolution",
   // tsx, ts-node, bun, deno.
   "-c", "--tsconfig", "-P", "--project", "--cwd", "--config", "--compiler", "--preload", "--env", "--import-map", "--lock",
+  // node --run <script> (Node 22+); nodemon's --ext and --delay (its --watch is not listed: node's own is a switch).
+  "--run", "--ext", "--delay",
 ]);
 /** npx, pnpm dlx, npm exec and the like: flags that take the next word as their value. */
 const RUNNER_VALUE_FLAGS = new Set(["-p", "--package", "-c", "--call", "--cache", "--registry", "-w", "--workspace", "--prefix", "-C", "--dir", "--cwd", "--userconfig", "--shell-mode"]);
@@ -208,10 +270,14 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
     return i >= 0 && commandLine(rest.slice(i + 1), cwd, depth, { caret: true });
   }
   if (SHELL_SH.has(prog)) {
-    const i = rest.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
-    if (i >= 0) return rest[i + 1] !== undefined && commandLine([rest[i + 1]], cwd, depth, { sh: true });
-    const script = rest.find((a) => !a.startsWith("-"));
-    return script !== undefined && wrapperLaunchesHub(script, cwd, depth);
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (/^-[a-z]*c[a-z]*$/i.test(a)) return rest[i + 1] !== undefined && commandLine([rest[i + 1]], cwd, depth, { sh: true });
+      // `-o errexit`, `+O extglob`, `--rcfile x`: options with a value of their own, not the script.
+      if (/^[-+][oO]$|^--(rcfile|init-file)$/.test(a)) i++;
+      else if (!/^[-+]/.test(a)) return wrapperLaunchesHub(a, cwd, depth);
+    }
+    return false;
   }
   if (prog === "pwsh" || prog === "powershell") {
     let here = cwd;
@@ -222,7 +288,10 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
       const inline = colon ? colon[2] : undefined;
       const next = () => (inline !== undefined ? inline : rest[++i]);
       const kind = pwshParam(a);
-      if (kind === "command") return commandLine(inline !== undefined ? [inline, ...rest.slice(i + 1)] : rest.slice(i + 1), here, depth);
+      // A parameter pwsh does not have (`--root`, `-allowed-dir`): pwsh refuses to start, so this is no pwsh command
+      // line but another program's data (`mcp-shell-server --shell pwsh --root <checkout>`, R18-5).
+      if (kind === "unknown") return false;
+      if (kind === "command") return commandLine(inline !== undefined ? [inline, ...rest.slice(i + 1)] : rest.slice(i + 1), here, depth, { pwsh: true });
       if (kind === "file") {
         const f = next();
         return f !== undefined && wrapperLaunchesHub(f, here, depth);
@@ -230,13 +299,13 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
       // -EncodedCommand: base64 of the command line in UTF-16LE.
       if (kind === "encoded") {
         const b64 = next();
-        return b64 !== undefined && commandLine([Buffer.from(b64, "base64").toString("utf16le")], here, depth);
+        return b64 !== undefined && commandLine([Buffer.from(b64, "base64").toString("utf16le")], here, depth, { pwsh: true });
       }
       if (kind === "workdir") {
         const to = next();
         if (to) here = path.isAbsolute(to) ? to : here ? path.resolve(here, to) : undefined;
       } else if (kind === "value") next();
-      else if (kind === "none" && !/^[-/]/.test(a)) return /\.ps1$/i.test(a) ? wrapperLaunchesHub(a, here, depth) : commandLine(rest.slice(i), here, depth);
+      else if (kind === "none" && !/^[-/]/.test(a)) return /\.ps1$/i.test(a) ? wrapperLaunchesHub(a, here, depth) : commandLine(rest.slice(i), here, depth, { pwsh: true });
     }
     return false;
   }
@@ -260,35 +329,68 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
         if (a[1] === "C") here = path.isAbsolute(a.slice(2)) ? a.slice(2) : here ? path.resolve(here, a.slice(2)) : undefined;
       } else if (a === "--") {
         return launchesHub(rest.slice(i + 1), here, depth);
-      } else if (!a.startsWith("-") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+      } else if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+        // `env NODE_OPTIONS=--import=<hub> node x`: the assignment is the env of the command after it.
+        if (assignmentLoadsHub(a, here)) return true;
+      } else if (!a.startsWith("-")) {
         return launchesHub(rest.slice(i), here, depth);
       }
     }
     return false;
   }
+  if (prog === "wsl") return wslLaunchesHub(rest, cwd, depth);
   if (prog === "npx" || prog === "bunx" || prog === "pnpx") return runsHubPackage(rest, cwd, depth);
   if (prog === "npm" || prog === "pnpm" || prog === "yarn") return packageManagerLaunchesHub(prog, rest, cwd, depth);
   // `bun <file>`, `bun run <file>`, `bun run <script>`, `bun x <package>`.
   if (prog === "bun") return runtimeLaunchesHub(rest, cwd, depth) || packageManagerLaunchesHub(prog, rest, cwd, depth);
+  // `deno task <name>`: a task of deno.json, or a script of package.json.
+  if (prog === "deno" && rest.find((a) => !a.startsWith("-")) === "task") {
+    const name = rest.filter((a) => !a.startsWith("-"))[1];
+    return name !== undefined && cwd !== undefined && packageScriptLaunchesHub(cwd, name, depth, "deno");
+  }
   if (NODE_LIKE.has(prog)) return runtimeLaunchesHub(rest, cwd, depth);
+  // pm2-runtime and pm2 take a subcommand before the script.
+  if (prog === "pm2-runtime" || prog === "pm2") return runtimeLaunchesHub(rest[0] === "start" ? rest.slice(1) : rest, cwd, depth);
   // The command is itself a script of the hub, or a wrapper around one. Only a command that reads as a path is a
   // file: a bare program name (`uvx`, `python`) is found on PATH, never in the cwd (round 16 review, finding 1).
   if ((looksLikePath(cmd) || /^file:/i.test(cmd)) && isHubScript(cmd, cwd)) return true;
   if (WRAPPER.test(cmd)) return wrapperLaunchesHub(cmd, cwd, depth);
+  // An extensionless path runs its `.cmd`, `.bat` or `.ps1` sibling when no such file is there (Windows' PATHEXT).
+  if (looksLikePath(cmd) && !path.extname(cmd) && !isFileAt(cmd, cwd)) {
+    const sibling = [".cmd", ".bat", ".ps1"].map((e) => cmd + e).find((f) => isFileAt(f, cwd));
+    if (sibling) return wrapperLaunchesHub(sibling, cwd, depth);
+  }
+  // A container or remote runner runs its command inside the image or on the other machine, where neither this
+  // machine's paths nor the entry's cwd apply: none of its words are read, `--` included (R18-5).
+  if (CONTAINERS.has(prog)) return false;
+  // A Python or other package runner (`uvx tool …`, `pipx run tool …`) runs its first word as the program: what follows
+  // is that program's arguments, read below as such.
+  if (PY_RUNNERS.has(prog)) {
+    const sub = prog === "uv" || prog === "pipx" ? rest.findIndex((a) => !a.startsWith("-")) : -1;
+    const from = sub >= 0 && /^(run|tool)$/.test(rest[sub]) ? (rest[sub + 1] === "run" ? sub + 2 : sub + 1) : 0;
+    const at = rest.findIndex((a, i) => i >= from && !a.startsWith("-"));
+    if (at >= 0 && !LAUNCHERS.has(program(rest[at]))) return launchesHub(rest.slice(at), cwd, depth);
+  }
   // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like): the hub's bin by its exact name, or a
   // file that is a checkout's dist/ entry. A folder after `--` is data (a proxy cannot run a folder), and so are other
-  // words (`grep -- agent-hub`, a linter given `-- <hub>/src/index.ts`).
+  // words (`grep -- agent-hub`, a linter given `-- <hub>/src/index.ts`). A search or lint tool's `--` ends its options,
+  // so what follows is its pattern or file, never a program (`mcp-ripgrep -- mcp-agent-hub`).
   const dash = rest.indexOf("--");
-  if (dash >= 0 && rest[dash + 1] !== undefined && !LAUNCHERS.has(program(rest[dash + 1])) && isHubBinOrEntry(rest[dash + 1], cwd)) return true;
+  if (dash >= 0 && rest[dash + 1] !== undefined && !SEARCHERS.test(prog) && !LAUNCHERS.has(program(rest[dash + 1])) && isHubBinOrEntry(rest[dash + 1], cwd)) return true;
   // A launcher that runs its remaining words, with or without `--` (`dotenv node <hub>`, `uvx mcp-proxy node <hub>`,
   // `supergateway --stdio "node <hub>"`): from a word that is a runtime, a package runner, a shell or env, the rest is
   // read as that program's command line. Only the first such word is the launch: what follows it is that program's
   // arguments, so `--allow node npm start` is node running `npm`, not npm running a start script. A server whose words
   // name no such program keeps its data as data.
-  // A container runs its command inside the image, where neither this machine's paths nor the entry's cwd apply.
-  if (CONTAINERS.has(prog)) return false;
   for (let i = 0; i < rest.length; i++) {
     const w = rest[i];
+    // `--stdio=node <hub>`: an option that takes a command, given with `=`.
+    const eqCmd = /^(--?[A-Za-z-]+)=(.*\s.*)$/s.exec(w);
+    if (eqCmd && COMMAND_OPTIONS.test(eqCmd[1])) {
+      const line = tokens(eqCmd[2]);
+      if (line.length > 1 && LAUNCHERS.has(program(line[0])) && commandLine([eqCmd[2]], cwd, depth)) return true;
+      continue;
+    }
     if (w.startsWith("-")) continue;
     // A bare program name, or a path to one that exists (`--repository C:\repos\node` is a folder, not node).
     if (LAUNCHERS.has(program(w)) && (!/[\\/]/.test(w) || isFileAt(w, cwd))) return launchesHub(rest.slice(i), cwd, depth);
@@ -335,8 +437,24 @@ function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
   } catch {
     // Not on this machine: read by its name, or by node's extensions when the folder is here.
   }
-  if (packageRootOf(path.dirname(file)) === null) return named;
+  if (!ownedByPackage(file)) return named;
   return [file, ...nodeCandidates(file)].some((c) => inHubPackage(c, /^dist\//));
+}
+
+/**
+ * Whether a package.json on this machine holds the path, as given or through a junction or symlink (a junction to a
+ * checkout's `dist` in a folder with no package.json above it is still that checkout's file).
+ */
+function ownedByPackage(file: string): boolean {
+  const folder = (p: string) => (fs.existsSync(p) && fs.statSync(p).isDirectory() ? p : path.dirname(p));
+  if (packageRootOf(folder(file)) !== null) return true;
+  let real: string;
+  try {
+    real = fs.realpathSync(fs.existsSync(file) ? file : path.dirname(file));
+  } catch {
+    return false;
+  }
+  return real !== file && packageRootOf(folder(real)) !== null;
 }
 
 /**
@@ -344,9 +462,10 @@ function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
  * `-w`, `-o`/`-of`, `-inp`/`-if`, `-wd`, `-settings`), and any prefix of a parameter's name that names only it
  * (`-exec bypass`, `-Comm`, `-Fi`).
  */
-function pwshParam(arg: string): "command" | "file" | "workdir" | "encoded" | "value" | "flag" | "none" {
+function pwshParam(arg: string): "command" | "file" | "workdir" | "encoded" | "value" | "flag" | "none" | "unknown" {
+  if (/^--[A-Za-z]/.test(arg)) return "unknown";
   const m = /^[-/]([A-Za-z]+)$/.exec(arg);
-  if (!m) return "none";
+  if (!m) return /^-[A-Za-z]/.test(arg) ? "unknown" : "none";
   const n = m[1].toLowerCase();
   const alias: Record<string, "command" | "file" | "workdir" | "encoded" | "value"> = {
     c: "command", command: "command", e: "encoded", ec: "encoded", f: "file", file: "file", wd: "workdir", ex: "value", ep: "value", w: "value",
@@ -359,11 +478,12 @@ function pwshParam(arg: string): "command" | "file" | "workdir" | "encoded" | "v
     ["configurationfile", "value"], ["configurationname", "value"], ["custompipename", "value"], ["version", "value"],
     ["encodedcommand", "encoded"], ["encodedarguments", "value"], ["noprofile", "flag"], ["nologo", "flag"],
     ["noninteractive", "flag"], ["noexit", "flag"], ["noprofileloadtime", "flag"], ["mta", "flag"], ["sta", "flag"],
-    ["login", "flag"], ["interactive", "flag"], ["help", "flag"],
+    ["login", "flag"], ["interactive", "flag"], ["help", "flag"], ["psconsolefile", "value"],
   ];
   const hits = named.filter(([name]) => name.startsWith(n));
-  // An ambiguous prefix (`-co`, `-no`) is refused by pwsh itself; treat it as a flag.
-  return hits.length === 1 ? hits[0][1] : hits.length > 1 ? "flag" : "flag";
+  // An ambiguous prefix (`-co`, `-no`) is refused by pwsh itself; treat it as a flag. A `/word` that names no parameter
+  // is a path (`/tmp/x.ps1` on Linux), read as before; a `-word` that names none stops pwsh.
+  return hits.length === 1 ? hits[0][1] : hits.length > 1 ? "flag" : arg.startsWith("-") ? "unknown" : "flag";
 }
 
 /** Where a run of command lines stands: a wrapper's `cd` on one line moves the lines after it. */
@@ -378,10 +498,12 @@ interface LineState {
  * of the commands after it (and, with `at`, of the lines after it). `caret`: cmd's `^` escapes are undone first
  * (`n^ode` is `node`). `sh`: a `( ... )` is a subshell, so a `cd` inside it ends at its `)` (cmd's blocks keep theirs).
  */
-function commandLine(parts: string[], cwd: string | undefined, depth: number, opts: { caret?: boolean; sh?: boolean; at?: LineState } = {}): boolean {
+function commandLine(parts: string[], cwd: string | undefined, depth: number, opts: { caret?: boolean; sh?: boolean; pwsh?: boolean; at?: LineState } = {}): boolean {
   if (parts.length === 0) return false;
   let line = parts.length === 1 ? parts[0] : parts.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(" ");
   if (opts.caret) line = uncaret(line);
+  if (opts.pwsh) line = joinPaths(line);
+  if (opts.sh) line = shWords(line);
   const at = opts.at ?? { cwd };
   for (const c of commands(line)) {
     const opens = opts.sh && /^\s*\(/.test(c);
@@ -397,10 +519,19 @@ function commandLine(parts: string[], cwd: string | undefined, depth: number, op
 /** One command of a command line: a launch of the hub, or a `cd` that moves `at`. */
 function readCommand(c: string, at: LineState, depth: number): boolean {
   {
+    // NODE_OPTIONS set on the command line loads its --import/--require into the node after it: cmd's
+    // `set NODE_OPTIONS=…`, pwsh's `$env:NODE_OPTIONS = '…'`.
+    const setOpts = /^\s*(?:set\s+"?|\$env:)node_options\s*=\s*(.*?)"?\s*$/i.exec(c);
+    if (setOpts) return nodeOptionsLoadHub(setOpts[1].replace(/^['"]|['"]$/g, ""), at.cwd);
     let argv = tokens(c);
-    // cmd's parenthesised block around a command: `if exist x (node <hub>)`.
-    argv = argv.map((w) => (w.includes("(") ? w : w.replace(/\)+$/, ""))).filter((w) => w !== "(" && w !== "");
+    // cmd's parenthesised block around a command: `if exist x (node <hub>)`; pwsh's script block `& { … }`.
+    argv = argv.map((w) => (w.includes("(") ? w : w.replace(/\)+$/, ""))).filter((w) => w !== "(" && w !== "" && w !== "{" && w !== "}");
     while (argv.length && /^(@|&|call|exec|\.)$/i.test(argv[0])) argv = argv.slice(1);
+    // sh's `NAME=value cmd`: the assignments are the command's env, and NODE_OPTIONS among them is read.
+    while (argv.length > 1 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[0])) {
+      if (assignmentLoadsHub(argv[0], at.cwd)) return true;
+      argv = argv.slice(1);
+    }
     if (argv.length && argv[0].startsWith("@")) argv[0] = argv[0].slice(1);
     argv = withoutCondition(argv);
     if (argv.length && argv[0].startsWith("(")) argv[0] = argv[0].replace(/^\(+/, "");
@@ -428,6 +559,27 @@ function readCommand(c: string, at: LineState, depth: number): boolean {
 function moved(from: string | undefined, to: string): string | undefined {
   const t = msysPath(to);
   return path.isAbsolute(t) ? t : from ? path.resolve(from, t) : undefined;
+}
+
+const PS_ARG = `("[^"]*"|'[^']*'|[^\\s()'"]+)`;
+const JOIN_PATH = new RegExp(`\\$?\\(\\s*Join-Path\\s+(?:-Path\\s+)?${PS_ARG}\\s+(?:-ChildPath\\s+)?${PS_ARG}((?:\\s+${PS_ARG})*)\\s*\\)`, "gi");
+
+/** pwsh's `(Join-Path A B)` and `$(Join-Path -Path A -ChildPath B)`, the common way a .ps1 names its script: the joined path. */
+function joinPaths(line: string): string {
+  const unq = (s: string) => s.replace(/^(["'])(.*)\1$/, "$2");
+  return line.replace(JOIN_PATH, (_m, a: string, b: string, more: string) => {
+    const extra = (more.match(new RegExp(PS_ARG, "g")) ?? []).map(unq);
+    return `"${path.join(unq(a), unq(b), ...extra)}"`;
+  });
+}
+
+/** What sh expands before running a word that matters here: `~` and `$HOME` to the home folder, `\ ` to a space. */
+function shWords(line: string): string {
+  const home = os.homedir().replace(/\\/g, "/");
+  return line
+    .replace(/(^|[\s=])~(?=\/|\s|$)/g, (_m, p: string) => p + home)
+    .replace(/\$\{HOME\}|\$HOME\b/g, home)
+    .replace(/(?:[^\s"'\\]|\\.)+/g, (w) => (w.includes("\\ ") ? `"${w.replace(/\\(.)/g, "$1")}"` : w));
 }
 
 /** cmd's caret escapes outside double quotes: `^x` is `x`. */
@@ -490,7 +642,8 @@ function wrapperLaunchesHub(script: string, cwd: string | undefined, depth: numb
     const at: LineState = { cwd: dir };
     const caret = /\.(cmd|bat)$/i.test(file);
     const sh = /\.sh$/i.test(file);
-    return text.split(/\r?\n/).some((line) => !/^\s*(#|rem\b|::)/i.test(line) && commandLine([line], at.cwd, depth - 1, { caret, sh, at }));
+    const pwsh = /\.ps1$/i.test(file);
+    return text.split(/\r?\n/).some((line) => !/^\s*(#|rem\b|::)/i.test(line) && commandLine([line], at.cwd, depth - 1, { caret, sh, pwsh, at }));
   } catch {
     return false;
   }
@@ -513,7 +666,9 @@ function runtimeLaunchesHub(args: string[], cwd: string | undefined, depth: numb
         // Code: what it imports or requires (`import('file:///…/dist/index.js')`, `require("…")`), not every path it
         // names (`fs.statSync('<checkout>/dist/index.js')` only looks). The script, if any, is not run.
         if (loadedBy(value).some((w) => isHubScript(w, cwd, false) || isHubSpec(w, cwd))) return true;
-      } else if (/^(-r|--require|--import|--loader|--experimental-loader)$/.test(flag) && isHubScript(value, cwd, false)) return true;
+      } else if (/^(-r|--require|--import|--loader|--experimental-loader)$/.test(flag) && preloadsHub(value, cwd)) return true;
+      // `node --run dev`: a script of the package.json in the cwd or above it, as `npm run dev` reads it.
+      else if (flag === "--run") return cwd !== undefined && packageScriptLaunchesHub(cwd, value, depth, "node");
       continue;
     }
     // bun and deno name a subcommand first; tsx can watch.
@@ -580,6 +735,9 @@ function packageManagerLaunchesHub(prog: string, args: string[], cwd: string | u
   let dir = cwd;
   const packages: string[] = [];
   const words: number[] = [];
+  // Workspaces: npm's `-w`/`--workspace`, `--workspaces`/`-ws`; pnpm's `--filter`/`-F`, `-r`/`--recursive`.
+  const selectors: string[] = [];
+  let everyWorkspace = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") continue;
@@ -592,27 +750,147 @@ function packageManagerLaunchesHub(prog: string, args: string[], cwd: string | u
       // A config option before the subcommand: `npm --package mcp-agent-hub exec mcp-agent-hub`.
       const v = eq > 0 ? a.slice(eq + 1) : args[++i];
       if (v) packages.push(v);
+    } else if (/^(-w|--workspace|--filter|-F)$/.test(flag) && !((prog === "yarn" || prog === "pnpm") && flag === "-w")) {
+      const v = eq > 0 ? a.slice(eq + 1) : args[++i];
+      if (v) selectors.push(v);
+    } else if (/^(--workspaces|-ws|-r|--recursive)$/.test(flag)) everyWorkspace = true;
+    else if (
+      (prog === "npm" || prog === "pnpm") &&
+      words.length === 0 &&
+      /^--[a-z]/i.test(a) &&
+      eq < 0 &&
+      !PM_SWITCHES.test(a) &&
+      args[i + 1] !== undefined &&
+      !args[i + 1].startsWith("-")
+    ) {
+      // npm and pnpm read options with nopt: an option they do not know takes the next word as its value, so
+      // `pnpm --repo mcp-agent-hub` sets `repo` and runs nothing (`github-mcp --allow pnpm --repo mcp-agent-hub` is data).
+      i++;
     } else if (!a.startsWith("-")) words.push(i);
   }
   if (words.length === 0) return false;
-  const sub = args[words[0]];
+  let sub = args[words[0]];
+  // `yarn workspace <name> <script>`: the script of that workspace.
+  if (prog === "yarn" && sub === "workspace" && words.length >= 3) {
+    selectors.push(args[words[1]]);
+    words.splice(0, 2);
+    sub = args[words[0]];
+  }
   if (/^(exec|x|dlx)$/.test(sub)) return runsHubPackage([...packages.map((p) => `--package=${p}`), ...args.slice(words[0] + 1)], dir, depth);
+  // `yarn node <script>`: node with the project's loader.
+  if (prog === "yarn" && sub === "node") return runtimeLaunchesHub(args.slice(words[0] + 1), dir, depth);
   // The script it runs: `npm start`/`test`, `npm run <x>`; pnpm, yarn and bun also take `<x>` alone.
   let name: string | undefined;
   if (/^(run|run-script|rum|urn)$/.test(sub)) name = words[1] !== undefined ? args[words[1]] : undefined;
   else if (/^(start|restart|stop|test|t)$/.test(sub)) name = sub === "t" ? "test" : sub;
   else if (prog !== "npm" && !/^(add|install|i|remove|rm|uninstall|update|up|upgrade|link|unlink|init|create|publish|pack|login|logout|config|cache|info|view|list|ls|outdated|why|audit|import|patch|store|env|setup|help)$/.test(sub)) name = sub;
-  if (!name || dir === undefined) return false;
-  // pnpm, yarn and bun run a bin of the project by name when no script has it: the hub's own bin.
+  if (!name) return false;
+  // pnpm, yarn and bun run a bin of the project by name when no script has it: the hub's own bin. That holds with or
+  // without a cwd (the bin is found from wherever the CLI starts the server).
   if (prog !== "npm" && name === HUB_PACKAGE) return true;
-  // What that script runs, from the package that holds the folder (one level, like a wrapper): a hub only by what it
-  // launches, so another script of a hub checkout (`build`, `test`) and anything run with a cwd in one stay data.
+  if (dir === undefined) return false;
+  if (selectors.length > 0 || everyWorkspace) {
+    return workspaceDirs(dir, selectors, everyWorkspace).some((w) => packageScriptLaunchesHub(w, name!, depth, prog));
+  }
+  return packageScriptLaunchesHub(dir, name, depth, prog);
+}
+
+/**
+ * What a script of the package that holds `dir` runs (`npm run <name>`, `node --run <name>`, `deno task <name>`), read
+ * as a command line from that package's folder: a hub only by what it launches, so another script of a hub checkout
+ * (`build`, `test`) and anything run with a cwd in one stay data. One level, like a wrapper; a wrapper's own `npm run`
+ * line is read too (depth 0), but not a script that runs another script.
+ */
+function packageScriptLaunchesHub(dir: string, name: string, depth: number, prog: string): boolean {
+  if (depth < 0) return false;
   const root = packageRootOf(dir);
   if (!root) return false;
   const pkg = readJson(path.join(root, "package.json"));
-  const script = pkg?.scripts?.[name] ?? (prog === "npm" && name === "start" ? "node server.js" : undefined);
-  return typeof script === "string" && depth > 0 && commandLine([script], root, depth - 1);
+  let script: unknown = pkg?.scripts?.[name] ?? (prog === "npm" && name === "start" ? "node server.js" : undefined);
+  if (prog === "deno") {
+    const deno = readJson(path.join(root, "deno.json")) ?? readJson(path.join(root, "deno.jsonc"));
+    const task = deno?.tasks?.[name];
+    script = (typeof task === "object" && task ? (task as { command?: unknown }).command : task) ?? script;
+  }
+  return typeof script === "string" && commandLine([script], root, depth - 1);
 }
+
+/**
+ * The workspace folders a selector names, under the root of `dir`'s package: a path (`packages/hub`, `./packages/hub`),
+ * a package name (`mcp-agent-hub`, `@scope/x`), a glob (`@scope/*`, `./packages/*`), pnpm's `name...` forms; every
+ * workspace for `--workspaces` or `-r`. Folders are found by walking the root three levels down (never node_modules),
+ * so a workspace list in package.json or pnpm-workspace.yaml need not be parsed.
+ */
+function workspaceDirs(dir: string, selectors: string[], every: boolean): string[] {
+  const root = packageRootOf(dir) ?? dir;
+  const found: { dir: string; name: string; rel: string }[] = [];
+  const walk = (d: string, level: number) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name === "node_modules" || e.name.startsWith(".")) continue;
+      const sub = path.join(d, e.name);
+      const pkg = readJson(path.join(sub, "package.json"));
+      if (pkg) found.push({ dir: sub, name: typeof pkg.name === "string" ? pkg.name : "", rel: path.relative(root, sub).replace(/\\/g, "/") });
+      if (level < 3) walk(sub, level + 1);
+    }
+  };
+  walk(root, 1);
+  if (every) return found.map((f) => f.dir);
+  const glob = (pat: string) => new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*?/g, ".*")}$`, "i");
+  const out = new Set<string>();
+  for (const raw of selectors) {
+    // pnpm: `name...` (with dependencies), `...name` (with dependents), `{path}`, `!name` (excluded: nothing to add).
+    if (raw.startsWith("!")) continue;
+    const sel = raw.replace(/^\.\.\.\^?|\^?\.\.\.$/g, "").replace(/^\{(.*)\}$/, "$1").replace(/\\/g, "/");
+    const asPath = sel.replace(/^\.\//, "").replace(/\/+$/, "");
+    for (const f of found) {
+      if (f.name === sel || f.rel === asPath || (/\*/.test(sel) && (glob(sel).test(f.name) || glob(asPath).test(f.rel)))) out.add(f.dir);
+    }
+    // A path to a folder outside the walk.
+    const p = moved(dir, sel);
+    if (p && fs.existsSync(path.join(p, "package.json"))) out.add(p);
+  }
+  return [...out];
+}
+
+/**
+ * `wsl [options] [--] <command>`: the command runs in the WSL distribution. A path under `/mnt/<drive>/` is this
+ * machine's file (`/mnt/c/tools/hub2/dist/index.js` is `C:\tools\hub2\…`) and is read; any other Linux path is inside the
+ * distribution, like a container's, and is not read (`/home/u/agent-hub-bridge/dist/index.js`).
+ */
+function wslLaunchesHub(args: string[], entryCwd: string | undefined, depth: number): boolean {
+  let i = 0;
+  // wsl starts in the Windows folder it is started from, unless `--cd` moves it.
+  let cwd: string | undefined = entryCwd;
+  for (; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--" || a === "-e" || a === "--exec") {
+      i++;
+      break;
+    }
+    if (/^(-d|--distribution|-u|--user|--shell-type|--distribution-id)$/.test(a)) i++;
+    else if (a === "--cd") cwd = wslPath(args[++i] ?? "");
+    else if (!a.startsWith("-")) break;
+  }
+  const argv = args.slice(i).map(wslPath);
+  return argv.length > 0 && launchesHub(argv, cwd && !cwd.startsWith("\u0000") ? cwd : undefined, depth);
+}
+
+/** A WSL path as this machine sees it: `/mnt/c/x` is `C:\x`; another absolute Linux path is not here at all. */
+function wslPath(p: string): string {
+  const m = /^\/mnt\/([a-zA-Z])(\/.*)?$/.exec(p);
+  if (m) return `${m[1].toUpperCase()}:${(m[2] ?? "/").replace(/\//g, path.sep)}`;
+  // A word that names nothing here, with no `/` left for the folder-name rule to read.
+  return p.startsWith("/") ? "\u0000wsl" : p;
+}
+
+/** npm's and pnpm's switches that take no value, so the word after one is the subcommand (`npm --silent run dev`). */
+const PM_SWITCHES = /^--(no-.*|silent|quiet|verbose|loglevel-silent|recursive|workspace-root|workspaces|include-workspace-root|if-present|ignore-scripts|frozen-lockfile|prefer-offline|offline|global|yes|no|json|parseable|long|color|stream|aggregate-output|parallel|sequential|reverse|shamefully-hoist|strict-peer-dependencies|use-stderr|fail-if-no-match|bail|resume-from|dev|prod|production|save-dev|save-exact|force|legacy-peer-deps|dry-run|foreground-scripts|ignore-workspace|ignore-workspace-root-check|enable-pre-post-scripts)$/i;
 
 /** The folder of the package.json that npm would use for a folder: its own, else the nearest one above it. */
 function packageRootOf(dir: string): string | null {
@@ -676,7 +954,7 @@ function isHubScript(arg: string, cwd: string | undefined, folders = true): bool
     (folders && /(^|\/)(mcp-)?agent-hub(-[^/]*)?(\/dist)?\/?$/i.test(a) && /\//.test(a));
   const file = resolvePath(arg, cwd);
   if (!file) return named;
-  if (packageRootOf(fs.existsSync(file) && fs.statSync(file).isDirectory() ? file : path.dirname(file)) === null) return named;
+  if (!ownedByPackage(file)) return named;
   // What -e and --import load is a file, never a folder.
   if (!folders) return inHubPackage(file);
   for (const c of nodeCandidates(file)) if (inHubPackage(c)) return true;
@@ -780,7 +1058,8 @@ function inHubPackage(file: string, under: RegExp = /^(dist|src)\//): boolean {
       const pkg = readJson(path.join(dir, "package.json"));
       if (pkg) {
         const rel = path.relative(dir, start === path.dirname(file) ? file : real).replace(/\\/g, "/");
-        if (pkg.name === HUB_PACKAGE && under.test(rel)) return true;
+        // Windows finds `Dist\index.js` and `DIST/index.js` as `dist/index.js` (R18-3).
+        if (pkg.name === HUB_PACKAGE && under.test(process.platform === "win32" ? rel.toLowerCase() : rel)) return true;
         break;
       }
       const up = path.dirname(dir);
@@ -845,7 +1124,8 @@ function keyPath(text: string): string[] {
   const parts: string[] = [];
   for (const m of text.matchAll(/\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*(?:\.|$)/g)) {
     if (m[0] === "") break;
-    parts.push(m[1] ?? m[2] ?? m[3]);
+    // A quoted key is compared after unescaping, as TOML does: `"x"` and `x` are one key (R18-3).
+    parts.push(m[1] !== undefined ? tomlUnescape(m[1]) : (m[2] ?? m[3]));
   }
   return parts;
 }
@@ -1440,7 +1720,17 @@ function linkAll(realDir: string, altDir: string, skip: (entry: string) => boole
  * (then agy starts exactly as before). The mirror is rebuilt at every launch: each entry of the real folder is linked,
  * except config/mcp_config.json, which is written without the agent-hub entries.
  */
-export function agyGeminiDir(realDir = path.join(os.homedir(), ".gemini"), profileDir = defaultProfileDir(), lockWait?: number): string | null {
+/**
+ * The home whose `.gemini` an agy process uses: USERPROFILE on Windows (HOME elsewhere) from the env it is given, else
+ * the hub's own. The launch and the resume channel both use this, so one agent never runs in two homes.
+ */
+export function agyHome(env?: Record<string, string | undefined>): string {
+  const e = env ?? {};
+  const pick = process.platform === "win32" ? (e.USERPROFILE ?? e.HOME) : (e.HOME ?? e.USERPROFILE);
+  return pick || os.homedir();
+}
+
+export function agyGeminiDir(realDir = path.join(agyHome(), ".gemini"), profileDir = defaultProfileDir(), lockWait?: number): string | null {
   const configFile = path.join(realDir, "config", "mcp_config.json");
   let text: string;
   try {
@@ -1456,7 +1746,18 @@ export function agyGeminiDir(realDir = path.join(os.homedir(), ".gemini"), profi
   const kept = Object.fromEntries(Object.entries(servers).filter(([n]) => !hubs.includes(n)));
   const id = createHash("sha256").update(path.resolve(realDir)).digest("hex").slice(0, 12);
   const alt = path.join(profileDir, "agy", id);
-  // One hub at a time per mirror (audit round 17, R17-1).
+  // One hub at a time per mirror (audit round 17, R17-1); a passing Windows file error is tried three times, as for Codex.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return buildAgyMirror(realDir, alt, parsed, kept, lockWait);
+    } catch (e) {
+      if (attempt >= 3 || e instanceof MirrorBusyError || !isTransientMirrorError(e)) throw e;
+      sleepSync(20 * attempt);
+    }
+  }
+}
+
+function buildAgyMirror(realDir: string, alt: string, parsed: Record<string, unknown>, kept: Record<string, unknown>, lockWait?: number): string {
   return withMirrorLock(alt, () => {
     fs.mkdirSync(path.join(alt, "config"), { recursive: true });
     // Only the filtered mcp_config.json must be right for the launch to use the mirror. An entry that cannot be linked
@@ -1766,7 +2067,8 @@ export function workerLaunchConfig(
       return { ...cfg, env };
     }
     if (isAgyProvider(provider, cfg) && (cfg.args ?? [])[0] === "acp" && !(cfg.args ?? []).some((a) => /^--gemini[-_]dir/.test(a))) {
-      const alt = agyGeminiDir(undefined, profileDir, opts.lockWaitMs);
+      // The provider's own home (`providers.agy-b.env.USERPROFILE`), the one its resume runs in, never the hub's (R18-1).
+      const alt = agyGeminiDir(path.join(agyHome(cfg.env), ".gemini"), profileDir, opts.lockWaitMs);
       return alt ? { ...cfg, args: [...(cfg.args ?? []), "--gemini-dir", alt] } : cfg;
     }
   } catch (e) {

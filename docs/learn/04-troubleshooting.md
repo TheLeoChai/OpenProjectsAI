@@ -42,6 +42,12 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 `unknown agent "helper". Live agents: ...`
 : No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable`. `agent_resume` brings it back once the advanced step is set up (`node dist/setup.js advanced`, then restart your CLI); in simple mode, dispatch a new agent instead.
 
+`Codex worker not started: its profile copy without the agent-hub (in ...) could not be built: ...` (also `agy-b worker not started: ...`)
+: Your CLI profile names an agent-hub, so the hub starts the worker on a copy of the profile without it, and that copy could not be made. The rest of the line says why. `another hub on this state dir is building the same profile copy`: dispatch again in a moment (two CLIs started workers at once; set `AGENT_HUB_MIRROR_LOCK_MS` higher to wait longer than 15 s). `permission denied on <path>`: fix that folder's permissions, or point `AGENT_HUB_STATE_DIR` at a folder you own. `held open by another process`: close the program that holds it, or wait and dispatch again. The hub refuses rather than start the worker on your plain profile, which would start a second agent-hub under it.
+
+`<provider> (<account>) has no session <id> in <folder> ... the message was not delivered`
+: A stopped Claude agent was messaged, and its conversation is not in the profile it is resumed in. Dispatch a new agent. If the agent ran on another account, check that its provider's `CLAUDE_CONFIG_DIR` (or the one your CLI started the hub with) still points at that account.
+
 `agent <id> is mid-turn (running); use mode "steer" or "interrupt"`
 : You sent `agent_send` with `mode: "turn"` to a busy agent. Wait for it with `agent_wait`, or use `mode: "steer"`.
 

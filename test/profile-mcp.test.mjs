@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { AgentRegistry, vendorOfProvider } from "../dist/registry.js";
 import {
   agyGeminiDir,
+  claudeConfigDir,
   claudeProfileMcpServers,
   codexAgentHubNames,
   codexConfigOverride,
@@ -1411,4 +1412,221 @@ test("PR #8 round 6, 5: a runtime word inside a container's command or in anothe
     "mcp-proxy --command \"node dist/index.js\"": { command: "mcp-proxy", args: ["--command", "node dist/index.js"], cwd: hub },
   };
   for (const [what, spec] of Object.entries(dropped)) assert.ok(isAgentHubServer("server", spec), what);
+});
+
+// ---------------------------------------------------------------------------------------------- audit round 18
+
+/** A scratch with a renamed hub checkout, a monorepo holding the hub, wrappers and a project with the hub installed. */
+function r18Scratch(t) {
+  const S = fs.realpathSync(tmp(t, "profile-mcp-r18-"));
+  const put = (f, text = "") => {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, text);
+  };
+  const hub = path.join(S, "tools", "hub2");
+  put(path.join(hub, "package.json"), JSON.stringify({ name: "mcp-agent-hub", main: "dist/index.js", scripts: { dev: "tsx src/index.ts", build: "tsc -p tsconfig.json" } }));
+  for (const f of ["dist/index.js", "src/index.ts"]) put(path.join(hub, f));
+  const entry = path.join(hub, "dist", "index.js");
+  const url = pathToFileURL(entry).href;
+  const msys = (p) => p.replace(/^([A-Za-z]):/, (_, d) => "/" + d.toLowerCase()).replace(/\\/g, "/");
+  const mono = path.join(S, "mono");
+  put(path.join(mono, "package.json"), JSON.stringify({ name: "mono", private: true, workspaces: ["packages/*"] }));
+  put(path.join(mono, "packages", "hub", "package.json"), JSON.stringify({ name: "mcp-agent-hub", scripts: { dev: "tsx src/index.ts", build: "tsc" } }));
+  put(path.join(mono, "packages", "hub", "src", "index.ts"));
+  put(path.join(S, "devhub.cmd"), `@echo off\r\ncd /d ${hub}\r\nnpm run dev\r\n`);
+  put(path.join(S, "devhub.ps1"), `Set-Location ${hub}\r\nnpm run dev\r\n`);
+  put(path.join(S, "join.ps1"), `& node (Join-Path $PSScriptRoot 'tools\\hub2\\dist\\index.js')\r\n`);
+  put(path.join(S, "starthub.cmd"), `@echo off\r\nnode ${entry}\r\n`);
+  put(path.join(S, "runhub.sh"), `#!/bin/sh\nnode '${msys(hub)}/dist/index.js'\n`);
+  const proj = path.join(S, "proj");
+  put(path.join(proj, "package.json"), JSON.stringify({ name: "proj" }));
+  put(path.join(proj, "probe.js"));
+  put(path.join(proj, "node_modules", "mcp-agent-hub", "package.json"), JSON.stringify({ name: "mcp-agent-hub", main: "dist/index.js" }));
+  put(path.join(proj, "node_modules", "mcp-agent-hub", "dist", "index.js"));
+  const spaced = path.join(S, "my tools", "hub3");
+  put(path.join(spaced, "package.json"), JSON.stringify({ name: "mcp-agent-hub" }));
+  put(path.join(spaced, "dist", "index.js"));
+  // A junction to the checkout's dist in a folder that has no package.json above it.
+  const lnkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "profile-mcp-r18lnk-")));
+  fs.symlinkSync(path.join(hub, "dist"), path.join(lnkDir, "lnk"), "junction");
+  t.after(() => {
+    fs.unlinkSync(path.join(lnkDir, "lnk"));
+    fs.rmSync(lnkDir, { recursive: true, force: true });
+  });
+  return { S, hub, entry, url, msys, mono, proj, spaced, lnkDir };
+}
+
+test("audit 18 R18-3: newlines, unspaced &, a wrapper's npm script, Join-Path, node --run and workspaces are launches", (t) => {
+  const { S, hub, entry, url, msys, mono } = r18Scratch(t);
+  const win = process.platform === "win32";
+  const drop = [
+    ["pwsh -EncodedCommand with a newline", { command: "pwsh", args: ["-NoProfile", "-EncodedCommand", Buffer.from(`Set-Location '${hub}'\nnode dist\\index.js`, "utf16le").toString("base64")] }],
+    ["pwsh -Command with a newline", { command: "pwsh", args: ["-NoProfile", "-Command", `Set-Location '${hub}'\r\nnode dist\\index.js`] }],
+    ["sh -c with a newline", { command: "bash", args: ["-c", `cd '${msys(hub)}'\nnode dist/index.js`] }],
+    [".cmd: cd /d, then npm run dev", { command: path.join(S, "devhub.cmd") }],
+    [".ps1: Set-Location, then npm run dev", { command: "pwsh", args: ["-NoProfile", "-File", path.join(S, "devhub.ps1")] }],
+    [".ps1: & node (Join-Path $PSScriptRoot …)", { command: "pwsh", args: ["-NoProfile", "-File", path.join(S, "join.ps1")] }],
+    ["cmd /c cd /d X&node", { command: "cmd", args: ["/c", `cd /d ${hub}&node dist\\index.js`] }],
+    ["node --run dev", { command: "node", args: ["--run", "dev"], cwd: hub }],
+    ["pnpm mcp-agent-hub, no cwd", { command: "pnpm", args: ["mcp-agent-hub"] }],
+    ["yarn mcp-agent-hub, no cwd", { command: "yarn", args: ["mcp-agent-hub"] }],
+    ["bun mcp-agent-hub, no cwd", { command: "bun", args: ["mcp-agent-hub"] }],
+    ["yarn node <hub>", { command: "yarn", args: ["node", entry] }],
+    ["npm run dev -w packages/hub", { command: "npm", args: ["run", "dev", "-w", "packages/hub"], cwd: mono }],
+    ["npm run dev --workspace=mcp-agent-hub", { command: "npm", args: ["run", "dev", "--workspace=mcp-agent-hub"], cwd: mono }],
+    ["pnpm --filter=mcp-agent-hub dev", { command: "pnpm", args: ["--filter=mcp-agent-hub", "dev"], cwd: mono }],
+    ["pnpm --filter mcp-agent-hub dev", { command: "pnpm", args: ["--filter", "mcp-agent-hub", "dev"], cwd: mono }],
+    ["pnpm --filter ./packages/hub dev", { command: "pnpm", args: ["--filter", "./packages/hub", "dev"], cwd: mono }],
+    ["pnpm -r dev", { command: "pnpm", args: ["-r", "dev"], cwd: mono }],
+    ["yarn workspace mcp-agent-hub dev", { command: "yarn", args: ["workspace", "mcp-agent-hub", "dev"], cwd: mono }],
+    ["deno task dev", { command: "deno", args: ["task", "dev"], cwd: hub }],
+    ...["nodemon", "ts-node-dev", "node-dev", "babel-node", "vite-node", "jiti", "esno"].map((r) => [`npx -y ${r} <hub>`, { command: "npx", args: ["-y", r, entry] }]),
+    ["npx -y pm2-runtime start <hub>", { command: "npx", args: ["-y", "pm2-runtime", "start", entry] }],
+    ["pwsh & { cd; node }", { command: "pwsh", args: ["-NoProfile", "-Command", `& { cd ${hub}; node dist\\index.js }`] }],
+    ["bash -o errexit <wrapper>", { command: "bash", args: ["-o", "errexit", path.join(S, "runhub.sh")] }],
+    ["extensionless path with a .cmd beside it", { command: path.join(S, "starthub") }],
+    ["supergateway --stdio=<command>", { command: "npx", args: ["-y", "supergateway", `--stdio=node ${entry}`] }],
+    ["Claude's ${VAR:-default}", { command: "node", args: [`\${R18_SURELY_UNSET:-${entry}}`] }],
+  ];
+  if (win) {
+    drop.push(
+      ["node <hub>\\Dist\\index.js", { command: "node", args: [path.join(hub, "Dist", "index.js")] }],
+      ["node DIST/index.js, cwd <hub>", { command: "node", args: ["DIST/index.js"], cwd: hub }],
+      ["npx tsx <hub>\\SRC\\index.ts", { command: "npx", args: ["tsx", path.join(hub, "SRC", "index.ts")] }],
+      ["wsl node /mnt/c/…", { command: "wsl", args: ["node", "/mnt/" + entry[0].toLowerCase() + entry.slice(2).replace(/\\/g, "/")] }],
+    );
+  }
+  for (const [n, spec] of drop) assert.equal(isAgentHubServer("srv", spec), true, n);
+  const keep = [
+    ["npm run build -w packages/hub", { command: "npm", args: ["run", "build", "-w", "packages/hub"], cwd: mono }],
+    ["cmd /c node x 2>&1", { command: "cmd", args: ["/c", `node ${path.join(S, "proj", "probe.js")} 2>&1`] }],
+    ["sh -c with a newline, no hub", { command: "bash", args: ["-c", `cd '${msys(hub)}'\nnode other.js`] }],
+    ["pnpm --repo mcp-agent-hub (a value, nothing run)", { command: "npx", args: ["-y", "github-mcp", "--allow", "pnpm", "--repo", "mcp-agent-hub"] }],
+  ];
+  for (const [n, spec] of keep) assert.equal(isAgentHubServer("srv", spec), false, n);
+  void url;
+});
+
+test("audit 18 R18-3: NODE_OPTIONS on the command line, a bare package or data: URL import, NODE_REPL_EXTERNAL_MODULE, junctions, ~ and escaped spaces", (t) => {
+  const { hub, entry, url, msys, proj, spaced, lnkDir } = r18Scratch(t);
+  const probe = path.join(proj, "probe.js");
+  const drop = [
+    ["env NODE_OPTIONS=…", { command: "env", args: [`NODE_OPTIONS=--import=${url}`, "node", probe] }],
+    ["npx cross-env NODE_OPTIONS=…", { command: "npx", args: ["cross-env", `NODE_OPTIONS=--import=${url}`, "node", probe] }],
+    ["sh -c NODE_OPTIONS=… node", { command: "bash", args: ["-c", `NODE_OPTIONS=--import=${url} node probe.js`] }],
+    ["cmd set NODE_OPTIONS=…&& node", { command: "cmd", args: ["/c", `set NODE_OPTIONS=--import=${url}&& node ${probe}`] }],
+    ["pwsh $env:NODE_OPTIONS=…; node", { command: "pwsh", args: ["-NoProfile", "-Command", `$env:NODE_OPTIONS='--import=${url}'; node ${probe}`] }],
+    ["node --import mcp-agent-hub", { command: "node", args: ["--import", "mcp-agent-hub", "probe.js"], cwd: proj }],
+    ["NODE_OPTIONS=--import=mcp-agent-hub", { command: "node", args: ["probe.js"], cwd: proj, env: { NODE_OPTIONS: "--import=mcp-agent-hub" } }],
+    ["--import data: URL", { command: "node", args: ["--import", `data:text/javascript,import '${url}'`, probe] }],
+    ["NODE_REPL_EXTERNAL_MODULE", { command: "node", args: ["-i"], env: { NODE_REPL_EXTERNAL_MODULE: entry } }],
+    ["junction to dist, no package.json above", { command: "node", args: [path.join(lnkDir, "lnk", "index.js")] }],
+    ["sh escaped space", { command: "bash", args: ["-c", `node ${msys(spaced).replace(/ /g, "\\ ")}/dist/index.js`] }],
+  ];
+  if (process.platform === "win32") drop.push(["node_options and NODE_OPTIONS both set", { command: "node", args: [probe], env: { node_options: "", NODE_OPTIONS: `--import=${url}` } }]);
+  const rel = path.relative(os.homedir(), hub);
+  if (!rel.startsWith("..") && !path.isAbsolute(rel)) drop.push(["sh ~", { command: "bash", args: ["-c", `node ~/${rel.replace(/\\/g, "/")}/dist/index.js`] }]);
+  for (const [n, spec] of drop) assert.equal(isAgentHubServer("srv", spec), true, n);
+  assert.equal(isAgentHubServer("srv", { command: "env", args: ["NODE_OPTIONS=--max-old-space-size=4096", "node", probe] }), false, "another NODE_OPTIONS");
+});
+
+test("audit 18 R18-5: a pwsh shell server rooted in a checkout, words after a search tool's -- and a container's or remote's words are kept", (t) => {
+  const { hub, entry } = r18Scratch(t);
+  const keep = [
+    ["mcp-shell-server --shell pwsh --root <checkout>", { command: "npx", args: ["-y", "mcp-shell-server", "--shell", "pwsh", "--root", hub] }],
+    ["--shell powershell --allowed-dir <checkout>", { command: "npx", args: ["-y", "some-shell-mcp", "--shell", "powershell", "--allowed-dir", hub] }],
+    ["uvx mcp-ripgrep -- mcp-agent-hub", { command: "uvx", args: ["mcp-ripgrep", "--", "mcp-agent-hub"] }],
+    ["grep -- mcp-agent-hub", { command: "grep", args: ["--", "mcp-agent-hub"] }],
+    ["kubectl exec -i pod -- mcp-agent-hub", { command: "kubectl", args: ["exec", "-i", "pod", "--", "mcp-agent-hub"] }],
+    ["ssh host -- /opt/mcp-agent-hub/dist/index.js", { command: "ssh", args: ["host", "--", "/opt/mcp-agent-hub/dist/index.js"] }],
+    ["wsl node /home/u/agent-hub-bridge/dist/index.js", { command: "wsl", args: ["node", "/home/u/agent-hub-bridge/dist/index.js"] }],
+  ];
+  for (const [n, spec] of keep) assert.equal(isAgentHubServer("srv", spec), false, n);
+  // The controls still drop.
+  assert.equal(isAgentHubServer("srv", { command: "mcp-proxy", args: ["--", "mcp-agent-hub"] }), true);
+  assert.equal(isAgentHubServer("srv", { command: "uvx", args: ["mcp-proxy", "--", "node", entry] }), true);
+  assert.equal(isAgentHubServer("srv", { command: "pwsh", args: ["-NoProfile", "-File", entry.replace(/\.js$/, ".ps1")] }), false, "a .ps1 that is not there");
+});
+
+test("audit 18 R18-3: a TOML key written two ways is one key, as TOML compares keys after unescaping", (t) => {
+  const { entry } = r18Scratch(t);
+  const toml = `[mcp_servers]\nx.command = "node"\n"\\u0078".args = ['${entry}']\n`;
+  assert.deepEqual(codexAgentHubNames(toml), ["x"]);
+});
+
+test("audit 18 R18-1: agy's mirror is built from the provider's own home, never the hub's", (t) => {
+  const decoy = tmp(t, "profile-mcp-agydecoy-");
+  const own = tmp(t, "profile-mcp-agyb-");
+  const state = tmp(t, "profile-mcp-agystate-");
+  const write = (home, probe, withHub = true) => {
+    fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
+    const servers = { [probe]: { command: "node", args: ["probe.js"] }, ...(withHub ? { "agent-hub": { command: "node", args: ["a/dist/index.js"] } } : {}) };
+    fs.writeFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: servers }));
+    fs.writeFileSync(path.join(home, ".gemini", `${probe}.txt`), probe);
+  };
+  write(decoy, "decoy-probe");
+  write(own, "own-probe");
+  // The hub runs with the decoy as its home (a child, so os.homedir() is the decoy); agy-b names its own home.
+  const run = (env) => {
+    const r = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const m = await import(${JSON.stringify(distProfile)});
+         console.log(JSON.stringify(m.workerLaunchConfig("agy-b", { command: "agy", args: ["acp"], env: ${JSON.stringify(env)} }, undefined, [], ${JSON.stringify(path.join(state, "profiles"))}).args));`,
+      ],
+      { env: { ...process.env, HOME: decoy, USERPROFILE: decoy }, encoding: "utf8" },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const args = run({ USERPROFILE: own, HOME: own });
+  assert.equal(args[1], "--gemini-dir");
+  const cfg = JSON.parse(fs.readFileSync(path.join(args[2], "config", "mcp_config.json"), "utf8"));
+  assert.deepEqual(Object.keys(cfg.mcpServers), ["own-probe"], "the provider's own servers, without its agent-hub");
+  assert.equal(fs.readFileSync(path.join(args[2], "own-probe.txt"), "utf8"), "own-probe", "linked to the provider's own .gemini");
+  assert.equal(fs.existsSync(path.join(args[2], "decoy-probe.txt")), false, "nothing of the hub's home");
+  // A provider home whose profile names no agent-hub starts as it is, even when the hub's own does.
+  write(own, "own-probe", false);
+  assert.deepEqual(run({ USERPROFILE: own, HOME: own }), ["acp"]);
+  // No env: the hub's own home, as before.
+  const plain = run(undefined);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(plain[2], "config", "mcp_config.json"), "utf8")).mcpServers), ["decoy-probe"]);
+});
+
+test("audit 18 R18-6: agy's mirror build retries a passing Windows file error three times, like Codex's", (t) => {
+  const real = tmp(t, "profile-mcp-agyretry-");
+  const state = tmp(t, "profile-mcp-agyretry-state-");
+  fs.mkdirSync(path.join(real, "config"), { recursive: true });
+  fs.writeFileSync(path.join(real, "config", "mcp_config.json"), JSON.stringify({ mcpServers: { "agent-hub": { command: "node", args: ["a/dist/index.js"] }, p: { command: "x" } } }));
+  const rename = fs.renameSync;
+  // Every rename of the mcp_config.json fails with EPERM for 400 ms: longer than one try's own rename retry.
+  const until = Date.now() + 400;
+  let refused = 0;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith("mcp_config.json") && Date.now() < until) {
+      refused++;
+      throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+    }
+    return rename(from, to);
+  };
+  t.after(() => (fs.renameSync = rename));
+  const alt = agyGeminiDir(real, state);
+  fs.renameSync = rename;
+  assert.ok(refused > 0, "the error was met");
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(alt, "config", "mcp_config.json"), "utf8")).mcpServers), ["p"]);
+});
+
+test("audit 18 R18-2: a Claude worker is recorded with the config dir it inherits from the hub", (t) => {
+  const example = path.join(os.homedir(), ".claude-example");
+  const saved = process.env.CLAUDE_CONFIG_DIR;
+  t.after(() => (saved === undefined ? delete process.env.CLAUDE_CONFIG_DIR : (process.env.CLAUDE_CONFIG_DIR = saved)));
+  process.env.CLAUDE_CONFIG_DIR = example;
+  const plain = { command: "node", args: ["x/claude-agent-acp/dist/index.js"] };
+  assert.equal(claudeConfigDir(plain), example, "the plain claude provider inherits the hub's dir");
+  assert.deepEqual(vendorOfProvider("claude", undefined, plain, claudeConfigDir(plain)), { vendor: "claude", account: "example" });
+  assert.equal(claudeConfigDir({ ...plain, unsetEnv: ["CLAUDE_CONFIG_DIR"] }), undefined, "unless the provider unsets it");
+  delete process.env.CLAUDE_CONFIG_DIR;
+  assert.deepEqual(vendorOfProvider("claude", undefined, plain, claudeConfigDir(plain)), { vendor: "claude" });
 });

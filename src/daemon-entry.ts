@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { cloudChannels, withCloudPush } from "./cloud/index.js";
@@ -56,13 +57,44 @@ const daemon = new SessionDaemon({
   webhookAllow,
 });
 
+/**
+ * Why the daemon ends, written at once to stderr (a log file when it is started detached), so an exit is never silent
+ * (audit rounds 17 and 18, O1: a daemon looked dead to a client after one failed request, with an empty log).
+ */
+let exitReason = "the event loop ran empty";
+const note = (line: string) => {
+  try {
+    fs.writeSync(2, `[session-daemon] ${new Date().toISOString()} pid ${process.pid}: ${line}\n`);
+  } catch {
+    // stderr closed: nothing more can be said.
+  }
+};
+process.on("exit", (code) => note(`exit code ${code} (${exitReason})`));
+process.on("uncaughtException", (e) => {
+  exitReason = "uncaught exception";
+  note(`uncaught exception: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+  process.exit(1);
+});
+process.on("unhandledRejection", (e) => {
+  note(`unhandled rejection (kept running): ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+});
+// A request a client gives up on while the loop is blocked looks like a dead daemon from outside: say so when it happens.
+let tick = Date.now();
+setInterval(() => {
+  const late = Date.now() - tick - 500;
+  if (late > 1000) note(`event loop blocked for about ${late} ms`);
+  tick = Date.now();
+}, 500).unref();
+
 let poller: CloudPoller | null = null;
-const stop = () => {
+const stop = (signal: string) => {
+  exitReason = `stopped by ${signal}`;
+  note(`${signal} received, stopping`);
   void (poller?.stop() ?? Promise.resolve()).finally(() => void daemon.stop().finally(() => process.exit(0)));
 };
-process.on("SIGINT", stop);
-process.on("SIGTERM", stop);
-if (process.platform === "win32") process.on("SIGBREAK", stop);
+process.on("SIGINT", () => stop("SIGINT"));
+process.on("SIGTERM", () => stop("SIGTERM"));
+if (process.platform === "win32") process.on("SIGBREAK", () => stop("SIGBREAK"));
 
 daemon
   .start()
@@ -78,8 +110,10 @@ daemon
   .catch((e) => {
     if ((e as NodeJS.ErrnoException)?.code === "EADDRINUSE") {
       // Another hub won the race to start the singleton daemon.
+      exitReason = "another daemon already listens on this port";
       process.exit(0);
     }
+    exitReason = "fatal error at start";
     console.error("[session-daemon] fatal:", e);
     process.exit(1);
   });

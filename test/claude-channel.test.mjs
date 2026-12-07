@@ -86,10 +86,13 @@ function fakeCli(dir, state = {}) {
 async function start(t, { cli, channelOptions = {}, options = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-chan-"));
   const fake = cli ?? fakeCli(dir);
+  // A sandbox home: a resume needs the session's transcript in its profile (R18-2), and `reg` writes one there.
+  currentHome = channelOptions.home ?? path.join(dir, "home");
   const channel = createClaudeChannels({
     command: fake.command,
     profiles: () => [{ account: "main", configDir: null }],
     pidWaitMs: 300,
+    home: currentHome,
     ...channelOptions,
   });
   const daemon = new SessionDaemon({
@@ -113,8 +116,19 @@ async function start(t, { cli, channelOptions = {}, options = {} } = {}) {
   return { dir, daemon, client, fake, channel };
 }
 
-const reg = (client, id, extra = {}) =>
-  client.registerSession({ session_id: id, cli_type: "claude-code", provider: "claude", name: id, status: "active", ...extra });
+let currentHome = null;
+/** The transcript Claude Code keeps for a session in a profile: what a resume looks for before it runs. */
+function writeTranscript(configDir, sid) {
+  const f = path.join(configDir, "projects", "t", `${sid}.jsonl`);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  if (!fs.existsSync(f)) fs.writeFileSync(f, "");
+  return f;
+}
+const reg = (client, id, extra = {}) => {
+  if (currentHome && extra.provider_session_id && !extra.noTranscript) writeTranscript(path.join(currentHome, ".claude"), extra.provider_session_id);
+  const { noTranscript, ...rest } = extra;
+  return client.registerSession({ session_id: id, cli_type: "claude-code", provider: "claude", name: id, status: "active", ...rest });
+};
 const send = (client, from, to, body, extra = {}) => client.sendMessage({ from_session_id: from, to_session_id: to, kind: "progress", body, ...extra });
 const entry = (sessionId, status, extra = {}) => ({ pid: process.pid, sessionId, id: sessionId.slice(0, 8), kind: "interactive", status, name: sessionId, cwd: os.tmpdir(), ...extra });
 
@@ -372,6 +386,35 @@ test("resume in an untrusted workspace is refused with claude's own words; with 
   assert.match(finals[0].body, /does not trust/);
 });
 
+test("audit 18 R18-2: a resume that finds no session in the profile is not delivered: it fails at once with one notice naming the profile, and claude is not run", async (t) => {
+  const { client, fake, daemon } = await start(t);
+  await reg(client, "sender");
+  // A hub-started worker that ran on another account: no transcript of it in the profile it is resumed in.
+  await reg(client, "rev", { cli_type: "acp-claude", provider: "claude", account: "example", provider_session_id: "sess-elsewhere-01", noTranscript: true, status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: null } });
+  fake.set({ listing: [], short: "c727626b" });
+  const r = await send(client, "sender", "rev", "hello", { notify: ["failed"] });
+  assert.equal(r.delivered, false);
+  assert.match(r.detail, /has no session sess-elsewhere-01 in .*\.claude.*the message was not delivered/);
+  assert.equal(fake.callsOf("--bg").length, 0, "nothing was started");
+  await until(() => daemon.db.getMessage(r.message.msg_id).delivery_status === "failed", 5000);
+  const finals = daemon.db.db.prepare("SELECT * FROM messages WHERE msg_id = ?").all(`notice:${r.message.msg_id}:undeliverable`);
+  assert.equal(finals.length, 1, "one final notice");
+  assert.match(finals[0].body, /has no session/);
+});
+
+test("audit 18 R18-2: a hub worker recorded on its real profile resumes there, with the account it ran on", async (t) => {
+  const { client, fake, dir } = await start(t);
+  const example = path.join(dir, ".claude-example");
+  writeTranscript(example, "sess-example-0001");
+  await reg(client, "sender");
+  await reg(client, "rev2", { cli_type: "acp-claude", provider: "claude", account: "example", provider_session_id: "sess-example-0001", noTranscript: true, status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: example } });
+  fake.set({ listing: [], short: "ac200001" });
+  const r = await send(client, "sender", "rev2", "hello");
+  assert.equal(r.delivered, true, r.detail);
+  const call = fake.callsOf("--bg")[0];
+  assert.equal(call.configDir, example, "resumed in the profile it ran on");
+});
+
 test("audit 12 F2: a stopped hub-dispatched agent in a folder claude does not trust has its message held while its hub runs, and agent_resume delivers it once", async (t) => {
   const { client, fake, daemon } = await start(t, { options: { unresumableMs: 300, heldRecheckMs: 50 } });
   // The hub that dispatched the agent: a live process of its own (agent_stop leaves the hub running).
@@ -517,9 +560,8 @@ test("F1: a notice never stops and resumes an idle background session that has n
 test("re-audit 2b F3: the reply of a turn `claude --bg --resume` started is read from the transcript and sent back to the sender", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-home-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const { client, fake, daemon, dir } = await start(t, { channelOptions: { home, resumeConfirmMs: 2000 } });
-  const transcript = path.join(dir, "sess-reply.jsonl");
-  fs.writeFileSync(transcript, "");
+  const { client, fake, daemon } = await start(t, { channelOptions: { home, resumeConfirmMs: 2000 } });
+  const transcript = writeTranscript(path.join(home, ".claude"), "sess-reply-00001");
   await reg(client, "sender");
   await reg(client, "w1", { provider_session_id: "sess-reply-00001", status: "stopped", cwd: os.tmpdir(), channel_endpoint: { transcript_path: transcript, tools: ["peer_send"] } });
   fake.set({ listing: [], short: "rp000001", transcript, reply: "PINEAPPLE" });
@@ -990,7 +1032,7 @@ test("a session whose transcript is unknown cannot confirm anything: ambiguous, 
   const inbox = await inboxServer(t);
   fake.set({ listing: [entry("sess-notrans-001", "idle")] });
   await reg(client, "sender");
-  await reg(client, "blind", { provider_session_id: "sess-notrans-001", channel_type: "claude_socket", channel_endpoint: { socket: inbox.socket, token: "tok" } });
+  await reg(client, "blind", { provider_session_id: "sess-notrans-001", noTranscript: true, channel_type: "claude_socket", channel_endpoint: { socket: inbox.socket, token: "tok" } });
   const r = await send(client, "sender", "blind", "hello");
   assert.equal(r.delivered, false);
   assert.match(r.detail, /transcript is unknown/);
@@ -1086,7 +1128,8 @@ test("a released session that does show up in the listing later is live again, a
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-release-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const cli = fakeCli(dir, { listing: [], short: "rel00001" });
-  const channel = createClaudeChannels({ command: cli.command, profiles: () => [{ account: "main", configDir: null }], liveHintMs: 600, pidWaitMs: 50 });
+  for (const sid of ["sess-release-001", "sess-release-002"]) writeTranscript(path.join(dir, ".claude"), sid);
+  const channel = createClaudeChannels({ command: cli.command, profiles: () => [{ account: "main", configDir: null }], liveHintMs: 600, pidWaitMs: 50, home: dir });
   const session = { session_id: "s", provider_session_id: "sess-release-001", cwd: os.tmpdir(), channel_endpoint: {} };
   const req = { session, message: { msg_id: "m1", kind: "progress", body: "x", from_session_id: "f" }, envelope: "env", mode: "queue" };
   const r = await channel.ops.resume.run(req);
@@ -1389,7 +1432,8 @@ test("audit round 8 F1/F2: a .cmd AGENT_HUB_CLAUDE_BIN says nothing was started,
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cmd = path.join(dir, "claude.bat");
   fs.writeFileSync(cmd, "@echo off\r\necho hi\r\n");
-  const channel = createClaudeChannels({ command: { command: cmd, args: [] }, profiles: () => [{ account: "main", configDir: null }] });
+  writeTranscript(path.join(dir, ".claude"), "s-cmd");
+  const channel = createClaudeChannels({ command: { command: cmd, args: [] }, profiles: () => [{ account: "main", configDir: null }], home: dir });
   const message = { msg_id: "m-cmd", body: "hi" };
   const resumed = await channel.ops.resume.run({ session: { session_id: "claude:s-cmd", provider_session_id: "s-cmd", cwd: dir }, message, envelope: "hi", mode: "queue" });
   const started = await channel.ops.start.run({ session: { session_id: "claude:new", cwd: dir }, message, envelope: "hi", mode: "queue" });
@@ -1413,7 +1457,8 @@ test("PR #44 review: a claude .cmd that is missing or half installed is not a fi
     const r = await runClaude({ command: cmd, args: [] }, ["agents", "--json"]);
     assert.ok(r.spawnError);
     assert.notEqual(r.refused, true, cmd);
-    const channel = createClaudeChannels({ command: { command: cmd, args: [] }, profiles: () => [{ account: "main", configDir: null }] });
+    writeTranscript(path.join(dir, ".claude"), "s-cmd");
+    const channel = createClaudeChannels({ command: { command: cmd, args: [] }, profiles: () => [{ account: "main", configDir: null }], home: dir });
     const message = { msg_id: "m-cmd", body: "hi" };
     const resumed = await channel.ops.resume.run({ session: { session_id: "claude:s-cmd", provider_session_id: "s-cmd", cwd: dir }, message, envelope: "hi", mode: "queue" });
     const started = await channel.ops.start.run({ session: { session_id: "claude:new", cwd: dir }, message, envelope: "hi", mode: "queue" });
@@ -1600,6 +1645,29 @@ test("a poller turn end and endpoint PATCH do not push a cloud message that is w
   assert.equal(cli.callsOf("-p").length, 1, "not pushed before its time");
 });
 
+test("R18-4: a hook session keeps its recorded profile even when the hub's claude provider points at a folder named .claude or another .claude-example", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-claude-r184-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const example = path.join(dir, ".claude-example");
+  fs.mkdirSync(example);
+  const profiles = [{ account: "main", configDir: null }, { account: "example", configDir: example }];
+  const saved = process.env.AGENT_HUB_CONFIG;
+  t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = saved)));
+  for (const providerDir of [path.join(dir, "work", ".claude"), path.join(dir, "other", ".claude-example"), path.join(dir, "claude-other")]) {
+    const cfg = path.join(dir, "config.json");
+    fs.writeFileSync(cfg, JSON.stringify({ providers: { claude: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: providerDir } } } }));
+    process.env.AGENT_HUB_CONFIG = cfg;
+    // The main hook session (with and without a socket) records no dir: the default ~/.claude.
+    for (const ep of [null, { socket: "\\\\.\\pipe\\x", token: "t", config_dir: null }]) {
+      assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "main", channel_endpoint: ep }, profiles, dir), null, providerDir);
+    }
+    // An example hook row without a socket stays in the person's own ~/.claude-example.
+    assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "example", channel_endpoint: null }, profiles, dir), example, providerDir);
+    // The hub's own worker of that provider does run there.
+    assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "claude", account: null, channel_endpoint: null }, profiles, dir), providerDir);
+  }
+});
+
 test("PR #8 round 5: a Claude provider of any name resumes in its own CLAUDE_CONFIG_DIR from the hub's config", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-claude-w-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -1619,13 +1687,16 @@ test("PR #8 round 5: a Claude provider of any name resumes in its own CLAUDE_CON
   const saved = process.env.AGENT_HUB_CONFIG;
   process.env.AGENT_HUB_CONFIG = cfg;
   t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = saved)));
+  fs.mkdirSync(example);
   const profiles = [{ account: "main", configDir: null }, { account: "example", configDir: example }];
   // A session the hub started (acp-claude) runs in its provider's own dir, whatever the provider is called.
-  assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: null }, profiles), writerDir);
+  assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: null }, profiles, dir), writerDir);
   // The person's own main-account session, registered by the Claude hook as provider `claude`, stays in the main home.
-  assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "main", channel_endpoint: null }, profiles), null);
-  // A hook session of the second account takes the provider's dir, which names the same account.
-  assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "example", channel_endpoint: null }, profiles), example);
+  assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "main", channel_endpoint: null }, profiles, dir), null);
+  // A hook session of the second account without a recorded dir keeps the person's own `~/.claude-example`.
+  assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "example", channel_endpoint: null }, profiles, dir), example);
   // A recorded dir (a resume, or the hook) wins over everything.
-  assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: { config_dir: "C:/recorded" } }, profiles), "C:/recorded");
+  assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: { config_dir: "C:/recorded" } }, profiles, dir), "C:/recorded");
+  // R18-2: a hub session that recorded the default profile (null) stays there, whatever its provider's env says now.
+  assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: { config_dir: null } }, profiles, dir), null);
 });

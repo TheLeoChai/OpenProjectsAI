@@ -6,6 +6,7 @@ import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { detach } from "./codex.js";
 import { spawnDirect } from "../cloud/exec.js";
 import { hubSessionEnv } from "./provider-env.js";
+import { agyHome } from "../profile-mcp.js";
 import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wake.js";
 import { AGY_SEND_MECHANISM, AGY_SEND_TIMEOUT_MS } from "../cloud/agy-remote-api.js";
 import type { AgySender, AgySendOptions } from "../cloud/agy-remote-send.js";
@@ -278,7 +279,7 @@ const signalOf = (req: object): AbortSignal | undefined => (req as { signal?: Ab
 
 /** Where agy reads user hooks. */
 function agyHooksFile(opts: AntigravityChannelOptions): string {
-  const home = opts.env?.USERPROFILE ?? opts.env?.HOME ?? os.homedir();
+  const home = agyHome(opts.env);
   return path.join(home, ".gemini", "config", "hooks.json");
 }
 

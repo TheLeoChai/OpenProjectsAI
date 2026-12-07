@@ -31,6 +31,21 @@ export function transcriptPathOf(session: SessionRecord, home = os.homedir()): s
   return given;
 }
 
+/** The transcript of session `sid` in one profile (`<configDir>/projects/<folder>/<sid>.jsonl`), or undefined. */
+export function sessionTranscriptIn(configDir: string, sid: string): string | undefined {
+  if (!/^[\w-]+$/.test(sid)) return undefined;
+  try {
+    const root = path.join(configDir, "projects");
+    for (const d of fs.readdirSync(root)) {
+      const f = path.join(root, d, `${sid}.jsonl`);
+      if (fs.existsSync(f)) return f;
+    }
+  } catch {
+    // No projects folder: no session of this profile.
+  }
+  return undefined;
+}
+
 export function sizeOf(file: string): number {
   try {
     return fs.statSync(file).size;

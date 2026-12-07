@@ -216,7 +216,7 @@ The hub stores no credentials. Each provider signs in the way its own CLI does.
 | Google Gemini | `gemini` | Fetched on demand. Sign in with `gemini` or set `GEMINI_API_KEY`. |
 | Any ACP agent | your key | Add it under `providers` in `~/.agent-hub/config.json`. |
 
-A second account for the same vendor is one more provider entry. For a second Claude account, add a provider whose `env` sets `CLAUDE_CONFIG_DIR` to the second profile, name it something like `example`, and pass `provider: "example"`. `agent_auth` runs a provider's login flow from inside your CLI (advanced step).
+A second account for the same vendor is one more provider entry, whose `env` names that account's home: `CLAUDE_CONFIG_DIR` for Claude (`example`), `CODEX_HOME` for Codex (`codex-b`), and `USERPROFILE` (Windows) or `HOME` for agy (`agy-b`, whose `.gemini` holds the account). Pass `provider: "example"` and so on. The worker starts, filters its MCP servers and resumes in that home. A `claude` provider with no `CLAUDE_CONFIG_DIR` runs on the profile of the CLI that started the hub (a second-account Claude Code passes its own on), and the agent is labelled and resumed with that account. `agent_auth` runs a provider's login flow from inside your CLI (advanced step).
 
 ### More features
 
