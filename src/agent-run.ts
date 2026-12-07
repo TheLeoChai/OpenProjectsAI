@@ -281,7 +281,14 @@ export class AgentRun {
     // cmd.exe would otherwise expand `%VAR%` in a provider's args and eat a trailing
     // backslash. See src/win-cmd.ts.
     // The profile's MCP servers reach the worker, but never a second agent-hub (example's example 2, src/profile-mcp.ts).
-    const launch = workerLaunchConfig(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? [], opts.profileDir);
+    let leftMirror: (() => void) | undefined;
+    const launch = workerLaunchConfig(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? [], opts.profileDir, (r) => (leftMirror = r));
+    // The last Codex worker out of a mirror takes its auth.json link with it (audit round 16, R16-6).
+    const leaveMirror = () => {
+      const r = leftMirror;
+      leftMirror = undefined;
+      r?.();
+    };
     const viaCmd = needsCmd(launch.command);
     const invocation = viaCmd
       ? cmdInvocation(cmdLine(launch.command, launch.args))
@@ -304,8 +311,12 @@ export class AgentRun {
     proc.stderr?.on("data", (d: Buffer) => {
       this.stderrTail = (this.stderrTail + d.toString()).slice(-4000);
     });
-    proc.on("error", (e) => this.fail(`adapter process error: ${e.message}`));
+    proc.on("error", (e) => {
+      if (proc.pid === undefined) leaveMirror(); // It never started, so no exit follows.
+      this.fail(`adapter process error: ${e.message}`);
+    });
     proc.on("exit", (code, signal) => {
+      leaveMirror();
       const exitedAt = new Date();
       if (this.state !== "stopped") {
         this.fail(

@@ -1022,3 +1022,51 @@ test("deliver declines a message too long for `codex queue --message`, says why,
   assert.match(r.detail, /too long for the command line `codex queue --message` needs/);
   assert.equal(spy.calls().length, 0, "codex queue was not run");
 });
+
+test("audit 16 O3: the resume rung and the rollout lookup use the CODEX_HOME the session's provider is configured with", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-o3-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const homeB = path.join(dir, "home-b");
+  const daemonHome = path.join(dir, "home-daemon");
+  fs.mkdirSync(homeB);
+  fs.mkdirSync(daemonHome);
+  const cfg = path.join(dir, "config.json");
+  fs.writeFileSync(cfg, JSON.stringify({ providers: { "codex-b": { command: "codex-acp", env: { CODEX_HOME: homeB } } } }));
+  // A `codex exec resume` stand-in that records the CODEX_HOME it was started with and shows a turn starting.
+  const seen = path.join(dir, "homes.log");
+  const fake = path.join(dir, "fake-codex.mjs");
+  fs.writeFileSync(
+    fake,
+    [
+      'import fs from "node:fs";',
+      `fs.appendFileSync(${JSON.stringify(seen)}, (process.env.CODEX_HOME ?? "") + "\\n");`,
+      "const thread = process.argv.at(-2);",
+      "process.stdin.resume();",
+      'process.stdin.on("end", () => {',
+      '  console.log(JSON.stringify({ type: "thread.started", thread_id: thread }));',
+      '  console.log(JSON.stringify({ type: "turn.started" }));',
+      "  setTimeout(() => process.exit(0), 50);",
+      "});",
+    ].join("\n"),
+  );
+  const saved = { AGENT_HUB_CONFIG: process.env.AGENT_HUB_CONFIG, CODEX_HOME: process.env.CODEX_HOME };
+  process.env.AGENT_HUB_CONFIG = cfg;
+  process.env.CODEX_HOME = daemonHome;
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  });
+  const ch = createCodexChannels({ launch: { command: process.execPath, args: [fake] }, resumeStartTimeoutMs: 15_000 });
+  const session = (provider) => ({ session_id: THREAD, provider_session_id: THREAD, provider, cwd: os.tmpdir(), channel_endpoint: null });
+  for (const provider of ["codex-b", "codex"]) {
+    const r = await ch.ops.resume.run(request(session(provider)));
+    assert.equal(r.ok, true, r.detail);
+  }
+  assert.deepEqual(fs.readFileSync(seen, "utf8").trim().split("\n"), [homeB, daemonHome], "codex-b in its own home; a provider without one in the daemon's");
+  // Confirmation reads the thread's rollout in the same home.
+  const day = path.join(homeB, "sessions", "2026", "12", "06");
+  fs.mkdirSync(day, { recursive: true });
+  fs.writeFileSync(path.join(day, `rollout-2026-12-06T00-00-00-${THREAD}.jsonl`), '{"text":"msg_id=m-o3"}\n');
+  assert.equal(await ch.confirm(session("codex-b"), { msg_id: "m-o3", body: "" }), true);
+  assert.equal(await ch.confirm(session("codex"), { msg_id: "m-o3", body: "" }), false);
+});

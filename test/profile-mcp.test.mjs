@@ -17,6 +17,7 @@ import {
   codexConfigWithout,
   codexHomeMirror,
   isAgentHubServer,
+  sweepCodexMirrorAuth,
   workerLaunchConfig,
 } from "../dist/profile-mcp.js";
 
@@ -552,4 +553,212 @@ test("review: the Codex mirror drops what the real home dropped, keeps what Code
   const launch = workerLaunchConfig("codex", { command: "node", args: ["codex-acp"], env: { CODEX_HOME: own } }, undefined, [], hubHome);
   assert.ok(launch.env.CODEX_HOME.startsWith(path.join(hubHome, "codex")));
   assert.equal(launch.env.CODEX_SQLITE_HOME, undefined);
+});
+
+/** A checkout of the hub in a folder whose name says nothing, as package.json `main` and `bin` point at dist/index.js. */
+function hubCheckout(t, prefix = "profile-mcp-r16-") {
+  const root = tmp(t, prefix);
+  const hub = path.join(root, "tools", "hub2");
+  for (const d of ["dist", "src", "scripts"]) fs.mkdirSync(path.join(hub, d), { recursive: true });
+  fs.writeFileSync(
+    path.join(hub, "package.json"),
+    JSON.stringify({ name: "mcp-agent-hub", main: "dist/index.js", bin: { "mcp-agent-hub": "dist/index.js" }, scripts: { start: "node dist/index.js", dev: "tsx src/index.ts" } }),
+  );
+  for (const f of ["dist/index.js", "dist/hub.js", "src/index.ts", "scripts/tool.js"]) fs.writeFileSync(path.join(hub, f), "");
+  const other = path.join(root, "eslint-mcp");
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, "package.json"), JSON.stringify({ name: "eslint-mcp", scripts: { start: "node index.js" } }));
+  fs.writeFileSync(path.join(other, "index.js"), "");
+  return { root, hub, other };
+}
+
+test("audit 16 R16-1: what other servers are handed (a hub checkout, --exclude agent-hub, a file of a checkout) is their data, and they are kept", (t) => {
+  const { root, hub, other } = hubCheckout(t);
+  const named = path.join(root, "mcp-agent-hub");
+  fs.mkdirSync(path.join(named, "dist"), { recursive: true });
+  fs.writeFileSync(path.join(named, "package.json"), JSON.stringify({ name: "mcp-agent-hub" }));
+  fs.writeFileSync(path.join(root, "start-fs.cmd"), `@npx -y @modelcontextprotocol/server-filesystem "%~dp0mcp-agent-hub"\r\n`);
+  const probe = path.join(root, "probe.mjs");
+  fs.writeFileSync(probe, "");
+  const fsServer = (dir, extra = {}) => ({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", dir], ...extra });
+  const kept = {
+    "a filesystem server on a folder named mcp-agent-hub": fsServer(named),
+    "the same with back slashes": fsServer("example\\mcp-agent-hub"),
+    "the same with forward slashes": fsServer("example/mcp-agent-hub"),
+    "a filesystem server on a renamed checkout": fsServer(hub),
+    "a filesystem server on the checkout's dist/index.js": fsServer(path.join(named, "dist", "index.js")),
+    "a filesystem server on `.` with its cwd in the checkout": fsServer(".", { cwd: hub }),
+    "a git server on a hub checkout": { command: "uvx", args: ["mcp-server-git", "--repository", "example/mcp-agent-hub"] },
+    "a linter given a file of the checkout's src": { command: "node", args: [path.join(other, "index.js"), path.join(hub, "src", "index.ts")] },
+    "a linter given the checkout's dist/index.js": { command: "node", args: [path.join(other, "index.js"), path.join(hub, "dist", "index.js")] },
+    "--exclude agent-hub as two arguments": { command: "node", args: [probe, "--exclude", "agent-hub"] },
+    "--exclude agent-hub as one": { command: "proxy", args: ["--exclude agent-hub"] },
+    "an npx server whose argument names the package": { command: "npx", args: ["-y", "some-proxy", "--exclude", "mcp-agent-hub"] },
+    "the round 16 fs-on-hub probe": { command: "node", args: [probe, "example/mcp-agent-hub"] },
+    "a server whose cwd is in the checkout": { command: "node", args: [probe], cwd: hub },
+    "a script of the checkout outside dist and src": { command: "node", args: [path.join(hub, "scripts", "tool.js")] },
+    "a wrapper that hands the checkout to a filesystem server": { command: path.join(root, "start-fs.cmd") },
+    "npm start of another package": { command: "npm", args: ["start"], cwd: other },
+    "node -e code that reads the checkout": { command: "node", args: ["-e", "require('fs').readdirSync('example/mcp-agent-hub')"] },
+  };
+  for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
+  // Claude and Codex read the same entries through their own profiles.
+  const profile = tmp(t, "profile-mcp-r16-claude-");
+  fs.writeFileSync(
+    path.join(profile, ".claude.json"),
+    JSON.stringify({ mcpServers: { "fs-on-hub": { type: "stdio", ...kept["the round 16 fs-on-hub probe"] }, excl: { type: "stdio", ...kept["--exclude agent-hub as two arguments"] } } }),
+  );
+  assert.deepEqual(claudeProfileMcpServers(profile, undefined).dropped, []);
+  const toml = [
+    "[mcp_servers.fs-on-hub]",
+    'command = "node"',
+    `args = [${JSON.stringify(probe)}, "example/mcp-agent-hub"]`,
+    "[mcp_servers.excl]",
+    'command = "node"',
+    `args = [${JSON.stringify(probe)}, "--exclude", "agent-hub"]`,
+  ].join("\n");
+  assert.deepEqual(codexAgentHubNames(toml), []);
+});
+
+test("audit 16 R16-2: a hub started from its folder, without an extension, by npm start, from a git ref or a tarball is dropped", (t) => {
+  const { root, hub } = hubCheckout(t);
+  const bs = (p) => p.replace(/\//g, "\\");
+  const npx = (spec) => ({ command: "npx", args: ["-y", spec] });
+  const caught = {
+    "node <checkout>: package.json main": { command: "node", args: [hub] },
+    "node <checkout>\\dist": { command: "node", args: [bs(path.join(hub, "dist"))] },
+    "node <checkout>\\dist\\index without .js": { command: "node", args: [bs(path.join(hub, "dist", "index"))] },
+    "node dist/index with cwd": { command: "node", args: ["dist/index"], cwd: hub },
+    "node dist with cwd": { command: "node", args: ["dist"], cwd: hub },
+    "node . with cwd": { command: "node", args: ["."], cwd: hub },
+    "node ..\\hub2 from a sibling cwd": { command: "node", args: ["..\\hub2"], cwd: path.join(root, "tools", "x") },
+    "npm start --prefix <checkout>": { command: "npm", args: ["start", "--prefix", hub] },
+    "npm --prefix=<checkout> run dev": { command: "npm", args: [`--prefix=${hub}`, "run", "dev"] },
+    "npm start with cwd": { command: "npm", args: ["start"], cwd: hub },
+    "npm run start with cwd under the checkout": { command: "npm", args: ["run", "start"], cwd: path.join(hub, "scripts") },
+    "pnpm start with cwd": { command: "pnpm", args: ["start"], cwd: hub },
+    "npm.cmd start through cmd /c": { command: "cmd", args: ["/c", "npm.cmd start"], cwd: hub },
+    "cd into the checkout then node": { command: "cmd", args: ["/c", `cd /d "${hub}" && node dist\\index.js`] },
+    "npx github:owner/mcp-agent-hub#branch": npx("github:examplemcp-agent-hub#feat/x"),
+    "npx github:owner/mcp-agent-hub#main": npx("github:examplemcp-agent-hub#main"),
+    "npx owner/mcp-agent-hub#main": npx("examplemcp-agent-hub#main"),
+    "npx git+https URL": npx("git+https://github.com/examplemcp-agent-hub.git"),
+    "npx git+ssh URL with a ref": npx("git+ssh://git@github.com:examplemcp-agent-hub.git#main"),
+    "npx codeload tarball": npx("https://codeload.github.com/examplemcp-agent-hub/tar.gz/main"),
+    "npx registry tarball": npx("https://registry.npmjs.org/mcp-agent-hub/-/mcp-agent-hub-0.2.0.tgz"),
+    "npx a local checkout": npx(hub),
+    "npm exec --package <git url>": { command: "npm", args: ["exec", "--package=github:examplemcp-agent-hub#main", "--", "mcp-agent-hub"] },
+    "cross-env then node": { command: "cross-env", args: ["FOO=1", "node", path.join(hub, "dist", "index.js")] },
+    "node npx-cli.js -y mcp-agent-hub": { command: "node", args: ["C:/Program Files/nodejs/node_modules/npm/bin/npx-cli.js", "-y", "mcp-agent-hub"] },
+    "node --import <checkout file>": { command: "node", args: ["--import", pathToFileURL(path.join(hub, "dist", "index.js")).href, "-e", "0"] },
+    "bun run <checkout file>": { command: "bun", args: ["run", path.join(hub, "dist", "index.js")] },
+    "bunx mcp-agent-hub": { command: "bunx", args: ["mcp-agent-hub"] },
+  };
+  for (const [what, spec] of Object.entries(caught)) assert.ok(isAgentHubServer("server", spec), what);
+  // A relative path without a cwd is still not guessed, and a package that is not the hub is not one.
+  assert.ok(!isAgentHubServer("server", { command: "node", args: ["."] }));
+  assert.ok(!isAgentHubServer("server", npx("github:someone/other-hub#main")));
+  assert.ok(!isAgentHubServer("server", npx("https://codeload.github.com/someone/mcp-agent-hubspot/tar.gz/main")));
+});
+
+test("audit 16: Codex config.toml is read for what each entry launches, whatever the order of its keys and the form of its strings", (t) => {
+  const { hub } = hubCheckout(t);
+  const forms = {
+    "args before command": `[mcp_servers.orch]\nargs = ["-y", "mcp-agent-hub"]\ncommand = "npx"\n`,
+    "a multi-line literal string": `[mcp_servers.orch]\ncommand = "node"\nargs = ['''\n${hub}\\dist\\hub.js''']\n`,
+    "a unicode escape": `[mcp_servers.orch]\ncommand = "npx"\nargs = ["-y", "mcp-agent-\\u0068ub"]\n`,
+    "a folder run with cwd": `[mcp_servers.orch]\ncommand = "node"\nargs = ["."]\ncwd = ${JSON.stringify(hub)}\n`,
+  };
+  for (const [what, toml] of Object.entries(forms)) assert.deepEqual(codexAgentHubNames(toml), ["orch"], what);
+});
+
+test("audit 16 R16-5: Codex's skills and plugins folders are made in the real home and linked, so what a worker installs reaches the person", (t) => {
+  const hubHome = tmp(t, "profile-mcp-hubhome-");
+  const real = codexHome(t, HUB_TOML);
+  const mirror = codexHomeMirror(real, hubHome);
+  t.after(() => mirror.release());
+  for (const d of ["skills", "plugins"]) {
+    assert.ok(fs.statSync(path.join(real, d)).isDirectory(), d);
+    assert.equal(fs.readlinkSync(path.join(mirror.dir, d)).replace(/[\\/]+$/, "").toLowerCase(), path.join(real, d).toLowerCase(), d);
+  }
+  fs.mkdirSync(path.join(mirror.dir, "skills", "my-skill"));
+  assert.ok(fs.existsSync(path.join(real, "skills", "my-skill")));
+  // Per-install state is not made in the real home.
+  for (const f of [".sandbox", "installation_id"]) assert.ok(!fs.existsSync(path.join(real, f)), f);
+});
+
+test("audit 16 R16-6: a mirror keeps its auth.json link only while a Codex worker runs on it", (t) => {
+  const hubHome = tmp(t, "profile-mcp-hubhome-");
+  const real = codexHome(t, HUB_TOML);
+  const realAuth = path.join(real, "auth.json");
+  const nlink = () => fs.statSync(realAuth).nlink;
+  assert.equal(nlink(), 1);
+  const a = codexHomeMirror(real, hubHome);
+  const b = codexHomeMirror(real, hubHome);
+  const altAuth = path.join(a.dir, "auth.json");
+  assert.equal(nlink(), 2);
+  a.release();
+  assert.ok(fs.existsSync(altAuth), "another worker still runs on this mirror");
+  a.release(); // twice is once
+  b.release();
+  assert.ok(!fs.existsSync(altAuth), "the last worker out takes the link with it");
+  assert.equal(nlink(), 1);
+  assert.equal(fs.readFileSync(realAuth, "utf8"), '{"tokens":"sandbox"}', "the real sign-in is untouched");
+
+  // Through workerLaunchConfig, as the hub starts a worker.
+  let release;
+  const launch = workerLaunchConfig("codex", { command: "node", args: ["codex-acp"], env: { CODEX_HOME: real } }, undefined, [], hubHome, (r) => (release = r));
+  assert.equal(launch.env.CODEX_HOME, a.dir);
+  assert.equal(nlink(), 2);
+  release();
+  assert.equal(nlink(), 1);
+
+  // A hub killed outright leaves its lease and link; the next hub's start sweeps them. A lease of a live hub is respected.
+  const c = codexHomeMirror(real, hubHome);
+  const leases = path.join(c.dir, ".agent-hub-leases");
+  const own = fs.readdirSync(leases);
+  for (const f of own) fs.renameSync(path.join(leases, f), path.join(leases, `${process.ppid}-1`));
+  assert.deepEqual(sweepCodexMirrorAuth(hubHome), [], "the parent process is alive: its worker keeps the link");
+  assert.equal(nlink(), 2);
+  fs.renameSync(path.join(leases, `${process.ppid}-1`), path.join(leases, "999999999-1"));
+  assert.deepEqual(sweepCodexMirrorAuth(hubHome), [c.dir]);
+  assert.equal(nlink(), 1);
+  assert.deepEqual(fs.readdirSync(leases), [], "the stale lease goes too");
+  c.release();
+  assert.equal(nlink(), 1);
+
+  // A sign-in refreshed only in the mirror (its own, newer file) is never removed; one Codex wrote itself is not ours.
+  const d = codexHomeMirror(real, hubHome);
+  fs.rmSync(altAuth);
+  fs.writeFileSync(altAuth, "newer");
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(altAuth, later, later);
+  d.release();
+  assert.equal(fs.readFileSync(altAuth, "utf8"), "newer");
+  assert.deepEqual(sweepCodexMirrorAuth(hubHome), []);
+  assert.equal(fs.readFileSync(altAuth, "utf8"), "newer");
+});
+
+test("audit 16 R16-6: a registry's Codex worker leaves no auth.json link once it is stopped", async (t) => {
+  const dir = tmp(t, "profile-mcp-r16-reg-");
+  const real = codexHome(t, HUB_TOML);
+  const reg = new AgentRegistry({
+    providers: { codex: { command: process.execPath, args: [fixture], env: { FAKE_ACP_STATE: path.join(dir, "cx.json"), CODEX_HOME: real } } },
+    defaultProvider: "codex",
+    permissionMode: "auto",
+    stateDir: path.join(dir, "runs"),
+    maxEvents: 1000,
+    eventsPort: 0,
+    updateCheck: false,
+    autoUpdate: false,
+    hubDepth: 0,
+    maxNestingDepth: 2,
+  });
+  const realAuth = path.join(real, "auth.json");
+  await reg.spawn({ name: "cx", cwd: dir });
+  assert.equal(fs.statSync(realAuth).nlink, 2, "linked while the worker runs");
+  await reg.shutdown();
+  const end = Date.now() + 10_000;
+  while (fs.statSync(realAuth).nlink !== 1 && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(fs.statSync(realAuth).nlink, 1, "the link went with the worker");
 });

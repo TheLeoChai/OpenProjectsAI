@@ -41,14 +41,21 @@ interface ServerSpec {
 }
 
 /**
- * True for an MCP server entry that starts an agent-hub. Any one of these says so:
+ * True for an MCP server entry that starts an agent-hub. A server is a hub by what it launches, never by the data it is
+ * handed (a folder given to a filesystem or git server, `--exclude agent-hub`, a file of a checkout given to a linter):
  * - its name: `agent-hub`, `mcp-agent-hub`, `agent_hub-x`, or any name that reads `agenthub` without its separators
  *   (`my-agent-hub`, `Agent Hub`);
  * - an `AGENT_HUB_*` variable in its env (the installer writes one into the hub's entry, and no other server reads them);
- * - a command or argument, or any word of one (`cmd /c "npx -y mcp-agent-hub"`), that is the npm package or its bin
- *   shim, or a file inside a checkout of the package: the nearest package.json above the file, through junctions and
- *   relative to the entry's cwd, is `mcp-agent-hub` (dist/index.js, dist/hub.js, `tsx src/index.ts`);
- * - a wrapper script (.cmd, .bat, .ps1, .sh) whose text names any of those.
+ * - the command itself: the package's bin shim, a script of a checkout of the package, or a wrapper script (.cmd, .bat,
+ *   .ps1, .sh) one of whose lines launches the hub;
+ * - the script node, tsx, bun or deno runs (its first argument that is not a flag, and the targets of -e and --import),
+ *   resolved the way node does: relative to the entry's cwd, a folder through its package.json `main` or index.js, a
+ *   missing extension as .js, .mjs or .cjs. It is the hub when the nearest package.json above it, through junctions, is
+ *   `mcp-agent-hub` and it sits under that package's dist/ or src/, or when node runs that package's folder;
+ * - the package npx, bunx, `pnpm dlx`, `npm exec` or `yarn dlx` runs: `mcp-agent-hub` by name, scope, version, git
+ *   ref, git or tarball URL, or a local checkout;
+ * - `npm start` / `npm run <x>` (and pnpm, yarn, bun) in the hub's own package, by `--prefix` or the cwd;
+ * - a command line handed to `cmd /c`, `sh -c` or `pwsh -Command`, read the same way.
  * What it cannot see is in docs/reference.md (a binary wrapper, a command found on PATH, a path built at run time).
  */
 export function isAgentHubServer(name: string, spec: unknown): boolean {
@@ -56,8 +63,9 @@ export function isAgentHubServer(name: string, spec: unknown): boolean {
   const s = (spec ?? {}) as ServerSpec;
   if (envNames(s.env).some((k) => /^AGENT_HUB_/i.test(k))) return true;
   const cwd = typeof s.cwd === "string" && s.cwd ? s.cwd : undefined;
-  const parts = [s.command, ...(Array.isArray(s.args) ? s.args : [])].filter((x): x is string => typeof x === "string");
-  return parts.some((p) => pointsAtHub(p, cwd, 1, true) || words(p).some((w) => pointsAtHub(w, cwd, 1, false)));
+  if (typeof s.command !== "string" || !s.command) return false;
+  const args = (Array.isArray(s.args) ? s.args : []).filter((x): x is string => typeof x === "string");
+  return launchesHub([s.command, ...args], cwd, 1);
 }
 
 /** `agenthub`, `my-agent-hub`, `Agent Hub`: "agent" then "hub" as whole words, or the word "agenthub". Not `agent-hubspot`. */
@@ -71,45 +79,328 @@ function envNames(env: unknown): string[] {
   return env && typeof env === "object" ? Object.keys(env) : [];
 }
 
-/** The quoted parts and words of a command line given as one string. */
-function words(s: string): string[] {
-  const quoted = [...s.matchAll(/"([^"]*)"|'([^']*)'/g)].map((m) => m[1] ?? m[2]);
-  return [...quoted, ...s.split(/[\s"']+/)].filter((w) => w.length > 0 && w !== s);
+/** The words of a command line, quotes ("..." or '...') kept together and removed. Backslashes are path separators. */
+function tokens(line: string): string[] {
+  const out: string[] = [];
+  for (const m of line.matchAll(/"([^"]*)"?|'([^']*)'?|[^\s"']+/g)) {
+    const w = m[1] ?? m[2] ?? m[0];
+    // `a"b c"d` reads as one word in every shell; joining what touches is enough for the paths here.
+    const glued = m.index! > 0 && !/\s/.test(line[m.index! - 1]) && out.length > 0;
+    if (glued) out[out.length - 1] += w;
+    else out.push(w);
+  }
+  return out.filter((w) => w.length > 0);
 }
 
-/**
- * `whole` is a command or argument as the entry gives it; otherwise a word split out of a longer one, which counts only
- * as the full package name (`mcp-agent-hub`), never as a bare `agent-hub` (`--exclude agent-hub` is not a hub).
- */
-function pointsAtHub(arg: string, cwd: string | undefined, depth: number, whole: boolean): boolean {
-  const a = arg.replace(/\\/g, "/");
-  // The npm package run through npx (`mcp-agent-hub`, `mcp-agent-hub@latest`, `github:x/mcp-agent-hub`), or its global
-  // bin shim (`.../npm/mcp-agent-hub.cmd`), or a folder that says so.
-  if (/^((@|github:)[^/]+\/)?mcp-agent-hub(@[^/]*)?$/i.test(a)) return true;
-  if (whole && /^(@[^/]+\/)?agent-hub(@[^/]*)?$/i.test(a)) return true;
-  if (/(^|\/)mcp-agent-hub(\.cmd|\.ps1|\.exe)?$/i.test(a)) return true;
-  if (/(^|\/)(mcp-)?agent-hub[^/]*\/(dist\/(index|hub)\.js|src\/(index|hub)\.ts)$/i.test(a)) return true;
-  const file = resolvePath(arg, cwd);
-  if (!file) return false;
-  if (inHubPackage(file)) return true;
-  if (depth > 0 && WRAPPER.test(file)) {
-    try {
-      if (fs.statSync(file).size > WRAPPER_MAX_BYTES) return false;
-      const dir = path.dirname(file);
-      const text = fs
-        .readFileSync(file, "utf8")
-        .replace(/%~dp0/gi, dir + path.sep)
-        .replace(/\$PSScriptRoot/g, dir)
-        .replace(/\$\(\s*dirname\s+"?\$0"?\s*\)|\$\{0%\/\*\}/g, dir);
-      return words(text).some((w) => pointsAtHub(w.replace(/[;,()]+$/, ""), dir, depth - 1, false));
-    } catch {
-      return false;
+/** The commands of one line of a script or a `-c` string: split at `&&`, `||`, `;`, `|` and cmd's ` & `, outside quotes. */
+function commands(line: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      cur += c;
+      continue;
     }
+    if (c === '"' || c === "'") {
+      quote = c;
+      cur += c;
+      continue;
+    }
+    const two = line.slice(i, i + 2);
+    if (two === "&&" || two === "||") {
+      out.push(cur);
+      cur = "";
+      i++;
+    } else if (c === ";" || c === "|" || (c === "&" && /\s/.test(line[i - 1] ?? " ") && /\s/.test(line[i + 1] ?? " ") && cur.trim())) {
+      out.push(cur);
+      cur = "";
+    } else cur += c;
+  }
+  out.push(cur);
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+
+/** The program's name as a shell would look it up: `C:\nodejs\node.exe` → `node`. */
+function program(cmd: string): string {
+  return path.basename(cmd.replace(/\\/g, "/")).toLowerCase().replace(/\.(exe|cmd|bat|ps1|sh)$/, "");
+}
+
+const NODE_LIKE = new Set(["node", "nodejs", "tsx", "ts-node", "ts-node-esm", "deno"]);
+const SHELL_SH = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+/** Node, tsx, ts-node, bun and deno flags that take the next word as their value. */
+const RUNTIME_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-e", "--eval", "-p", "--print", "-c", "-C", "--conditions", "--env-file", "--input-type", "--title", "--tsconfig", "-P", "--project", "--cwd", "--config", "--inspect-port"]);
+/** npx, pnpm dlx, npm exec and the like: flags that take the next word as their value. */
+const RUNNER_VALUE_FLAGS = new Set(["-p", "--package", "-c", "--call", "--cache", "--registry", "-w", "--workspace", "--prefix", "-C", "--dir", "--cwd", "--userconfig", "--shell-mode"]);
+
+/**
+ * Does this command line (`argv[0]` the command) start an agent-hub? `depth` is how many wrapper scripts may still be
+ * read. Everything after the command is read only as far as the command makes it a launch: a script for a runtime, a
+ * package for a package runner, a command line for a shell. Other servers' arguments are their data.
+ */
+function launchesHub(argv: string[], cwd: string | undefined, depth: number): boolean {
+  if (argv.length === 0) return false;
+  let [cmd, ...rest] = argv;
+  // A whole command line given as one string (`cmd /c "npx -y mcp-agent-hub"` as the command, or one quoted argument).
+  if (/\s/.test(cmd.trim()) && !fs.existsSync(cmd)) {
+    const split = tokens(cmd);
+    if (split.length > 1 || split[0] !== cmd) return launchesHub([...split, ...rest], cwd, depth);
+  }
+  cmd = cmd.trim();
+  const prog = program(cmd);
+
+  if (/^(mcp-)?agent-hub$/.test(prog)) return true; // The package's bin shim, by path or on PATH.
+  if (prog === "cmd") {
+    const i = rest.findIndex((a) => /^\/[ck]$/i.test(a));
+    return i >= 0 && commandLine(rest.slice(i + 1), cwd, depth);
+  }
+  if (SHELL_SH.has(prog)) {
+    const i = rest.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
+    if (i >= 0) return rest[i + 1] !== undefined && commandLine([rest[i + 1]], cwd, depth);
+    const script = rest.find((a) => !a.startsWith("-"));
+    return script !== undefined && wrapperLaunchesHub(script, cwd, depth);
+  }
+  if (prog === "pwsh" || prog === "powershell") {
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (/^-(c|command)$/i.test(a)) return commandLine(rest.slice(i + 1), cwd, depth);
+      if (/^-(f|file)$/i.test(a)) return rest[i + 1] !== undefined && wrapperLaunchesHub(rest[i + 1], cwd, depth);
+      if (/^-(ExecutionPolicy|ep|WorkingDirectory|wd|ConfigurationName|OutputFormat|InputFormat|WindowStyle)$/i.test(a)) i++;
+      else if (!a.startsWith("-")) return /\.ps1$/i.test(a) ? wrapperLaunchesHub(a, cwd, depth) : commandLine(rest.slice(i), cwd, depth);
+    }
+    return false;
+  }
+  if (prog === "env" || prog === "cross-env" || prog === "cross-env-shell") {
+    const i = rest.findIndex((a) => !a.startsWith("-") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(a));
+    return i >= 0 && launchesHub(rest.slice(i), cwd, depth);
+  }
+  if (prog === "npx" || prog === "bunx" || prog === "pnpx") return runsHubPackage(rest, cwd, depth);
+  if (prog === "npm" || prog === "pnpm" || prog === "yarn") return packageManagerLaunchesHub(prog, rest, cwd, depth);
+  // `bun <file>`, `bun run <file>`, `bun run <script>`, `bun x <package>`.
+  if (prog === "bun") return runtimeLaunchesHub(rest, cwd, depth) || packageManagerLaunchesHub(prog, rest, cwd, depth);
+  if (NODE_LIKE.has(prog)) return runtimeLaunchesHub(rest, cwd, depth);
+  // The command is itself a script of the hub, or a wrapper around one.
+  if (isHubScript(cmd, cwd)) return true;
+  if (WRAPPER.test(cmd)) return wrapperLaunchesHub(cmd, cwd, depth);
+  // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like).
+  const dash = rest.indexOf("--");
+  return dash >= 0 && launchesHub(rest.slice(dash + 1), cwd, depth);
+}
+
+/** A command line given as words or one string, read command by command; `cd` moves the cwd of the ones after it. */
+function commandLine(parts: string[], cwd: string | undefined, depth: number): boolean {
+  if (parts.length === 0) return false;
+  const line = parts.length === 1 ? parts[0] : parts.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(" ");
+  let here = cwd;
+  for (const c of commands(line)) {
+    let argv = tokens(c);
+    while (argv.length && /^(@|&|call|exec|start|\.)$/i.test(argv[0])) argv = argv.slice(1);
+    if (argv.length && argv[0].startsWith("@")) argv[0] = argv[0].slice(1);
+    if (argv.length === 0) continue;
+    if (/^(cd|chdir|pushd|set-location|sl)$/i.test(argv[0])) {
+      const to = argv.slice(1).find((a) => !/^(\/d|-path|-literalpath)$/i.test(a));
+      if (to) here = path.isAbsolute(to) ? to : here ? path.resolve(here, to) : undefined;
+      continue;
+    }
+    if (launchesHub(argv, here, depth)) return true;
   }
   return false;
 }
 
-/** The file an argument names: absolute, a file: URL, or relative to the entry's cwd. It need not exist. */
+/** A wrapper script's lines, each read as a command line, with the script's own folder filled in. One level deep. */
+function wrapperLaunchesHub(script: string, cwd: string | undefined, depth: number): boolean {
+  if (depth <= 0) return false;
+  const file = resolvePath(script, cwd);
+  if (!file) return false;
+  try {
+    if (fs.statSync(file).size > WRAPPER_MAX_BYTES) return false;
+    const dir = path.dirname(file);
+    const text = fs
+      .readFileSync(file, "utf8")
+      .replace(/%~dp0/gi, dir + path.sep)
+      .replace(/\$PSScriptRoot/g, dir)
+      .replace(/\$\(\s*dirname\s+"?\$0"?\s*\)|\$\{0%\/\*\}/g, dir);
+    return text.split(/\r?\n/).some((line) => !/^\s*(#|rem\b|::)/i.test(line) && commandLine([line], dir, depth - 1));
+  } catch {
+    return false;
+  }
+}
+
+/** The arguments of node, tsx, ts-node, bun or deno: the script it runs, and what -e and --import load. */
+function runtimeLaunchesHub(args: string[], cwd: string | undefined, depth: number): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") continue;
+    if (a.startsWith("-")) {
+      const eq = a.indexOf("=");
+      const flag = eq > 0 ? a.slice(0, eq) : a;
+      const value = eq > 0 ? a.slice(eq + 1) : args[i + 1];
+      if (eq < 0 && RUNTIME_VALUE_FLAGS.has(flag)) i++;
+      if (value === undefined) continue;
+      if (/^(-e|--eval|-p|--print)$/.test(flag)) {
+        // Code: a path to the hub anywhere in it (`import('file:///…/dist/index.js')`). The script, if any, is not run.
+        if (value.split(/[\s"'`()]+/).some((w) => w && isHubScript(w, cwd, false))) return true;
+      } else if (/^(-r|--require|--import|--loader|--experimental-loader)$/.test(flag) && isHubScript(value, cwd, false)) return true;
+      continue;
+    }
+    // bun and deno name a subcommand first; tsx can watch.
+    if (/^(run|watch|x)$/.test(a) && i === args.findIndex((x) => !x.startsWith("-"))) continue;
+    if (isHubScript(a, cwd)) return true;
+    // A runner's own CLI script: `node …/tsx/dist/cli.mjs <file>`, `node …/npm/bin/npx-cli.js -y <package>`.
+    const p = a.replace(/\\/g, "/");
+    if (/\/node_modules\/(tsx|ts-node)\//i.test(p)) return runtimeLaunchesHub(args.slice(i + 1), cwd, depth);
+    const npmCli = /\/bin\/(npx|npm)-cli\.js$/i.exec(p);
+    if (npmCli) return launchesHub([npmCli[1], ...args.slice(i + 1)], cwd, depth);
+    return false;
+  }
+  return false;
+}
+
+/** npx / bunx / `pnpm dlx` / `npm exec` arguments: the package it fetches, then the command it runs from it. */
+function runsHubPackage(args: string[], cwd: string | undefined, depth: number): boolean {
+  let named = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") continue;
+    if (a.startsWith("-")) {
+      const eq = a.indexOf("=");
+      const flag = eq > 0 ? a.slice(0, eq) : a;
+      const value = eq > 0 ? a.slice(eq + 1) : args[i + 1];
+      if (eq < 0 && RUNNER_VALUE_FLAGS.has(flag)) i++;
+      if (value === undefined) continue;
+      if (flag === "-p" || flag === "--package") {
+        named = true;
+        if (isHubSpec(value, cwd)) return true;
+      } else if ((flag === "-c" || flag === "--call") && commandLine([value], cwd, depth)) return true;
+      continue;
+    }
+    // With --package, the first word is a command from it; without, it is the package, run by its bin of the same name.
+    if (named) return launchesHub(args.slice(i), cwd, depth);
+    if (isHubSpec(a, cwd)) return true;
+    return launchesHub([binOf(a), ...args.slice(i + 1)], cwd, depth);
+  }
+  return false;
+}
+
+/** npm, pnpm, yarn, bun: a package runner (`exec`, `dlx`, `x`) or a script of the package in `--prefix` or the cwd. */
+function packageManagerLaunchesHub(prog: string, args: string[], cwd: string | undefined, depth: number): boolean {
+  let dir = cwd;
+  let sub: string | undefined;
+  let at = -1;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const eq = a.indexOf("=");
+    const flag = eq > 0 ? a.slice(0, eq) : a;
+    if (/^(--prefix|-C|--dir|--cwd)$/.test(flag)) {
+      const v = eq > 0 ? a.slice(eq + 1) : args[++i];
+      if (v) dir = path.isAbsolute(v) ? v : cwd ? path.resolve(cwd, v) : undefined;
+    } else if (!a.startsWith("-") && sub === undefined) {
+      sub = a;
+      at = i;
+    }
+  }
+  if (sub === undefined) return false;
+  if (/^(exec|x|dlx)$/.test(sub)) return runsHubPackage(args.slice(at + 1), dir, depth);
+  const scripts = prog === "npm" ? /^(start|restart|stop|test|t|run|run-script|rum|urn)$/ : /^(?!(add|install|i|remove|rm|uninstall|update|up|upgrade|link|unlink|init|create|publish|pack|login|logout|config|cache|info|view|list|ls|outdated|why|audit|import|patch|store|env|setup|help)$)/;
+  if (!scripts.test(sub)) return false;
+  return dir !== undefined && packageAt(dir)?.name === HUB_PACKAGE;
+}
+
+/** The package.json that npm would use for a folder: its own, else the nearest one above it. */
+function packageAt(dir: string): Record<string, any> | null {
+  let d = path.resolve(dir);
+  for (;;) {
+    const pkg = readJson(path.join(d, "package.json"));
+    if (pkg) return pkg;
+    const up = path.dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+}
+
+/** The bin a package spec runs by default: `@scope/name@1` → `name`. */
+function binOf(spec: string): string {
+  return spec.replace(/^npm:/i, "").replace(/(.)@[^/]*$/, "$1").split(/[\\/]/).pop() ?? spec;
+}
+
+function looksLikePath(a: string): boolean {
+  return /[\\/]/.test(a) || /\.(c|m)?[jt]sx?$/i.test(a) || a === "." || a === "..";
+}
+
+/**
+ * A package spec npx or its kin would install: `mcp-agent-hub` (with a scope or a version), a git ref
+ * (`github:owner/mcp-agent-hub#branch`, `owner/mcp-agent-hub`), a git or tarball URL with an `mcp-agent-hub` path part
+ * (`git+https://…/mcp-agent-hub.git`, `https://codeload.github.com/o/mcp-agent-hub/tar.gz/main`, `…/mcp-agent-hub-1.0.0.tgz`),
+ * or a local checkout of the package.
+ */
+function isHubSpec(spec: string, cwd: string | undefined): boolean {
+  const s = spec.replace(/^npm:/i, "").replace(/\\/g, "/");
+  if (/^(@[^/]+\/)?(mcp-)?agent-hub(@.*)?$/i.test(s)) return true;
+  if (/^((github|gitlab|bitbucket|gist):)?[\w.-]+\/mcp-agent-hub(\.git)?([#@].*)?$/i.test(s)) return true;
+  if (/^[a-z+]+:\/\//i.test(s) || /^git@/i.test(s)) {
+    const parts = s.replace(/#.*$/, "").replace(/\?.*$/, "").split(/[/:]/).map((p) => decodeURIComponent(p).toLowerCase());
+    return parts.some((p) => /^mcp-agent-hub(\.git)?$/.test(p) || /^mcp-agent-hub-[\w.+-]*\.(tgz|tar\.gz)$/.test(p));
+  }
+  if (/^file:/i.test(s) || looksLikePath(s)) {
+    const file = resolvePath(s.replace(/^file:(?!\/\/)/i, ""), cwd);
+    if (!file) return false;
+    if (/(^|[\\/])mcp-agent-hub-[\w.+-]*\.(tgz|tar\.gz)$/i.test(file)) return true;
+    return readJson(path.join(file, "package.json"))?.name === HUB_PACKAGE;
+  }
+  return false;
+}
+
+/**
+ * A script node would run for this argument, and whether it is the hub: a file of a checkout of the package (see
+ * inHubPackage), or that package's own folder. Resolved as node does: relative to the cwd (no cwd, no guess), a folder
+ * through its package.json `main` or index.js, a missing extension tried as .js, .mjs and .cjs.
+ */
+function isHubScript(arg: string, cwd: string | undefined, folders = true): boolean {
+  const a = arg.replace(/\\/g, "/");
+  // A path that says so, whether or not it is on this machine: `…/agent-hub-dev/dist/hub.js`, `…/mcp-agent-hub/dist`.
+  if (/(^|\/)(mcp-)?agent-hub(-[^/]*)?\/(dist|src)\/(index|hub)(\.(c|m)?[jt]s)?$/i.test(a)) return true;
+  if (folders && /(^|\/)(mcp-)?agent-hub(-[^/]*)?(\/dist)?\/?$/i.test(a) && /\//.test(a)) return true;
+  const file = resolvePath(arg, cwd);
+  if (!file) return false;
+  // What -e and --import load is a file, never a folder.
+  if (!folders) return inHubPackage(file);
+  for (const c of nodeCandidates(file)) if (inHubPackage(c)) return true;
+  try {
+    if (fs.statSync(file).isDirectory() && readJson(path.join(file, "package.json"))?.name === HUB_PACKAGE) return true;
+  } catch {
+    // Not there.
+  }
+  return false;
+}
+
+/** The files node could run for a path: itself, a folder's `main` or index, or the path with an extension added. */
+function nodeCandidates(file: string): string[] {
+  const exts = [".js", ".mjs", ".cjs"];
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    // Not there: node would try the extensions.
+  }
+  if (stat?.isFile()) return [file];
+  if (stat?.isDirectory()) {
+    const main = readJson(path.join(file, "package.json"))?.main;
+    const out: string[] = [];
+    if (typeof main === "string" && main) {
+      const m = path.resolve(file, main);
+      out.push(m, ...exts.map((e) => m + e), ...exts.map((e) => path.join(m, "index" + e)));
+    }
+    out.push(...exts.map((e) => path.join(file, "index" + e)));
+    return out;
+  }
+  if (/\.(c|m)?[jt]s$/i.test(file)) return [file];
+  const existing = exts.map((e) => file + e).filter((f) => fs.existsSync(f));
+  return existing.length ? existing : [file + ".js"];
+}
+
+/** The path an argument names: absolute, a file: URL, or relative to the entry's cwd (none without one). It need not exist. */
 function resolvePath(arg: string, cwd: string | undefined): string | null {
   let p = arg;
   if (/^file:\/\//i.test(p)) {
@@ -119,7 +410,7 @@ function resolvePath(arg: string, cwd: string | undefined): string | null {
       return null;
     }
   }
-  if (!/[\\/]/.test(p) && !/\.[a-z0-9]+$/i.test(p)) return null;
+  if (!p) return null;
   if (!path.isAbsolute(p)) {
     if (!cwd) return null;
     p = path.resolve(cwd, p);
@@ -218,7 +509,27 @@ function keyPath(text: string): string[] {
 
 /** Every string literal in a TOML value (a string, an array, an inline table), unescaped. */
 function tomlStrings(value: string): string[] {
-  return [...value.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((m) => (m[1] !== undefined ? m[1].replace(/\\\\/g, "\\").replace(/\\"/g, '"') : m[2]));
+  // Multi-line strings first (`'''…'''`, `"""…"""`), whose newline right after the opening quotes is not part of them.
+  return [...value.matchAll(/'''([\s\S]*?)'''|"""([\s\S]*?)"""|"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((m) => {
+    if (m[1] !== undefined) return m[1].replace(/^\r?\n/, "");
+    if (m[2] !== undefined) return tomlUnescape(m[2].replace(/^\r?\n/, "").replace(/\\\r?\n\s*/g, ""));
+    return m[3] !== undefined ? tomlUnescape(m[3]) : m[4];
+  });
+}
+
+/** A TOML basic string's escapes: `\\`, `\"`, `\n` and the like, `\uXXXX` and `\UXXXXXXXX`. */
+function tomlUnescape(s: string): string {
+  const simple: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", e: "\x1b", '"': '"', "\\": "\\" };
+  return s.replace(/\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)/g, (all, e: string) => {
+    if (e.length > 1) {
+      try {
+        return String.fromCodePoint(parseInt(e.slice(1), 16));
+      } catch {
+        return all;
+      }
+    }
+    return simple[e] ?? all;
+  });
 }
 
 /** One statement of a TOML file (a table header or a key/value, comments dropped) and the raw lines it spans. */
@@ -351,6 +662,7 @@ function inlineMembers(value: string): { key: string[]; value: string }[] {
 }
 
 interface CodexEntry {
+  command?: string;
   args: string[];
   env: Record<string, string>;
   cwd?: string;
@@ -360,7 +672,8 @@ interface CodexEntry {
 function addCodexKey(e: CodexEntry, key: string[], value: string): void {
   const [k, sub] = key;
   if (k === undefined) for (const m of inlineMembers(value)) addCodexKey(e, m.key, m.value);
-  else if (k === "command" || k === "args") e.args.push(...tomlStrings(value));
+  else if (k === "command") e.command = tomlStrings(value)[0];
+  else if (k === "args") e.args.push(...tomlStrings(value));
   else if (k === "cwd") e.cwd = tomlStrings(value)[0];
   else if (k === "env" && sub !== undefined) e.env[sub] = "";
   else if (k === "env") for (const m of inlineMembers(value)) if (m.key[0]) e.env[m.key[0]] = "";
@@ -653,9 +966,138 @@ export function agyGeminiDir(realDir = path.join(os.homedir(), ".gemini"), profi
   return alt;
 }
 
-/** Where Codex keeps the person's history: made in the real home first, so the mirror links them instead of starting its own. */
-const CODEX_HISTORY_DIRS = ["sessions", "archived_sessions"];
+/**
+ * Made in the real home first, so the mirror links them instead of starting its own: where Codex keeps the person's
+ * history, and the folders it makes on its first run whose contents the person would want in every session (skills and
+ * plugins a worker installs). Per-install state Codex makes on its first run (`.sandbox`, `installation_id`, `cache`,
+ * `tmp`, `thread-writer-locks`) is not made here: on a home that lacks it, it stays inside the mirror (docs/reference.md).
+ */
+const CODEX_HISTORY_DIRS = ["sessions", "archived_sessions", "skills", "plugins"];
 const CODEX_HISTORY_FILES = ["history.jsonl", "session_index.jsonl"];
+
+/**
+ * Audit round 16, R16-6: a mirror's auth.json is a hard link to the person's sign-in, so it is there only while a Codex
+ * worker runs on that mirror. Each worker holds a lease (a file named `<hub pid>-<n>` in the mirror's lease folder,
+ * shared by every hub on the same state dir); when the last lease goes, so does the link. A lease of a hub that is gone
+ * is stale, and the sweep at hub start removes it with the link it kept.
+ */
+const LEASES = ".agent-hub-leases";
+/** The real home a mirror was made from, for the sweep at hub start (the mirror's name is only a hash of it). */
+const HOME_FILE = ".agent-hub-home";
+const held = new Map<string, { alt: string; realHome: string }>();
+let leaseSeq = 0;
+let exitHook = false;
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** The leases of live hubs on this mirror; stale ones are removed on the way. */
+function liveLeases(alt: string): string[] {
+  const dir = path.join(alt, LEASES);
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names.filter((n) => {
+    const pid = Number(/^(\d+)-/.exec(n)?.[1]);
+    if (pid === process.pid ? held.has(path.join(dir, n)) : pid > 0 && pidAlive(pid)) return true;
+    fs.rmSync(path.join(dir, n), { force: true });
+    return false;
+  });
+}
+
+function takeLease(alt: string, realHome: string): string {
+  const dir = path.join(alt, LEASES);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${process.pid}-${++leaseSeq}`);
+  fs.writeFileSync(file, "");
+  held.set(file, { alt, realHome });
+  if (!exitHook) {
+    exitHook = true;
+    // A hub that exits takes its workers' links with it; one killed outright leaves them to the next hub's sweep.
+    process.on("exit", () => {
+      for (const lease of [...held.keys()]) releaseLease(lease);
+    });
+  }
+  return file;
+}
+
+function releaseLease(lease: string): void {
+  const info = held.get(lease);
+  if (!info) return;
+  held.delete(lease);
+  try {
+    fs.rmSync(lease, { force: true });
+    if (liveLeases(info.alt).length === 0 && dropMirrorAuth(info.alt, info.realHome) && liveLeases(info.alt).length > 0) {
+      // Another hub started a worker here in the meantime: give its link back.
+      fs.linkSync(path.join(info.realHome, "auth.json"), path.join(info.alt, "auth.json"));
+    }
+  } catch {
+    // Left for the sweep at the next hub start.
+  }
+}
+
+/**
+ * Remove a mirror's auth.json when the hub linked it there. One that is its own file and newer than the real one holds
+ * a refreshed sign-in (the same guard as the launch), and one the hub did not link was written by Codex: both stay.
+ */
+function dropMirrorAuth(alt: string, realHome: string | undefined): boolean {
+  const altAuth = path.join(alt, "auth.json");
+  try {
+    if (!fs.lstatSync(altAuth).isFile()) return false;
+  } catch {
+    return false;
+  }
+  const linked = (readJson(path.join(alt, MANIFEST)) as { linked?: unknown } | null)?.linked;
+  if (!Array.isArray(linked) || !linked.includes("auth.json")) return false;
+  const realAuth = realHome ? path.join(realHome, "auth.json") : undefined;
+  if (realAuth && fs.existsSync(realAuth) && !sameFile(realAuth, altAuth) && fs.statSync(altAuth).mtimeMs > fs.statSync(realAuth).mtimeMs) return false;
+  try {
+    fs.unlinkSync(altAuth);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * At hub start: every Codex mirror under `profileDir` that no live hub has a worker on loses its auth.json link (left
+ * behind by a hub that was killed, or by one from before this change). Returns the mirrors it took a link from.
+ */
+export function sweepCodexMirrorAuth(profileDir = defaultProfileDir()): string[] {
+  const root = path.join(profileDir, "codex");
+  let ids: string[];
+  try {
+    ids = fs.readdirSync(root);
+  } catch {
+    return [];
+  }
+  const swept: string[] = [];
+  for (const id of ids) {
+    const alt = path.join(root, id);
+    try {
+      if (liveLeases(alt).length > 0) continue;
+      let realHome: string | undefined;
+      try {
+        realHome = fs.readFileSync(path.join(alt, HOME_FILE), "utf8").trim() || undefined;
+      } catch {
+        // A mirror from before this change: the newer-sign-in guard has nothing to compare with, and nlink says enough.
+      }
+      if (dropMirrorAuth(alt, realHome)) swept.push(alt);
+    } catch {
+      // Not a mirror folder.
+    }
+  }
+  return swept;
+}
 
 /**
  * The CODEX_HOME for a hub-started Codex, or null when the real home's config.toml names no agent-hub (then Codex starts
@@ -672,6 +1114,8 @@ export interface CodexMirror {
   dropped: string[];
   /** config.toml names its own `sqlite_home`, which Codex uses in the mirror as it does at home. */
   ownSqliteHome: boolean;
+  /** Call when the worker started on this mirror has exited: the last one out removes the mirror's auth.json link. */
+  release: () => void;
 }
 
 export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir()): CodexMirror | null {
@@ -689,6 +1133,18 @@ export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir
   const id = createHash("sha256").update(path.resolve(realHome)).digest("hex").slice(0, 12);
   const alt = path.join(profileDir, "codex", id);
   fs.mkdirSync(alt, { recursive: true });
+  fs.writeFileSync(path.join(alt, HOME_FILE), path.resolve(realHome));
+  // Taken before linking, so a hub whose last worker exits at this moment sees it and leaves the link.
+  const lease = takeLease(alt, realHome);
+  try {
+    return { ...buildCodexMirror(realHome, alt, toml, names), release: () => releaseLease(lease) };
+  } catch (e) {
+    releaseLease(lease);
+    throw e;
+  }
+}
+
+function buildCodexMirror(realHome: string, alt: string, toml: string, names: string[]): Omit<CodexMirror, "release"> {
   for (const dir of CODEX_HISTORY_DIRS) fs.mkdirSync(path.join(realHome, dir), { recursive: true });
   for (const file of CODEX_HISTORY_FILES) fs.closeSync(fs.openSync(path.join(realHome, file), "a", 0o600));
   // Codex rewrites auth.json in place (login/src/auth/storage.rs, `save`: truncate and write), so the hard link stays
@@ -751,6 +1207,7 @@ export function workerLaunchConfig(
   log: (m: string) => void = () => undefined,
   mcpServers: readonly unknown[] = [],
   profileDir = defaultProfileDir(),
+  onRelease: (release: () => void) => void = () => undefined,
 ): ProviderConfig {
   try {
     if (isCodexProvider(provider, cfg)) {
@@ -765,6 +1222,7 @@ export function workerLaunchConfig(
         return override ? { ...cfg, env: { ...(cfg.env ?? {}), CODEX_CONFIG: override } } : cfg;
       }
       if (!alt) return cfg;
+      onRelease(alt.release);
       log(`Codex worker starts on ${alt.dir}: left out of ${codexHome}/config.toml as agent-hub: ${alt.dropped.join(", ")}`);
       // With no agent-hub left in the profile, codex-acp adds an orchestrator's own `agent-hub` server as it is.
       const env: Record<string, string> = { ...(cfg.env ?? {}), CODEX_HOME: alt.dir };
