@@ -1820,6 +1820,10 @@ hub config, `policy.json` and the token file the hooks read to `<dir>/.agent-hub
 `~/.agent-hub`), `--claude-profile <dir>` (repeatable; default every profile found), `--daemon-url <url>` and
 `--token-file <file>` (baked into the hook command).
 
+Second accounts get the hook too. Every provider in the hub config names its account's home in `env`: `CLAUDE_CONFIG_DIR`
+(`example`), `CODEX_HOME` (`codex-b`) and `USERPROFILE` or `HOME` (`agy-b`, whose `.gemini` holds the account). The
+step installs into each of those, into every `~/.claude-*` and `~/.codex-*` folder, and into the default homes.
+
 Before it first changes a profile file, the step keeps the file as it is, byte for byte, in
 `~/.agent-hub/policy-pristine/` (a second install keeps the first copy). `off policy` puts that copy back, or deletes the
 file (and a folder it created) when the install created it, such as agy's `~/.gemini/config/hooks.json`. If you changed
@@ -1838,7 +1842,8 @@ you use the hub from. Codex asks you to trust a new hook once (`/hooks` in its T
 Each rule has an `id`, a `decision` (`allow`, `needs_supervisor`, `needs_human` or `refuse`) and optionally `tools` (a
 kind: `shell`, `edit`, `read`, `mcp`, `other`; or `mcp:<server>/<tool>`; or `tool:<name as the CLI sends it>`; `*` is a
 wildcard), `command` (a case-insensitive regular expression one shell command of the call must match), `path` (the same
-for a path the call touches, or its command line), `fail_closed` and `reason`. The first rule that matches decides; no
+for a path the call touches: the arguments of its commands and the paths in its input, but not message text such as
+`git commit -m`, `gh pr create --body` or what `echo` prints), `fail_closed` and `reason`. The first rule that matches decides; no
 match takes `default`. The file is re-read when it changes; a file that does not validate is refused by setup and
 answered with 500 by the daemon.
 
@@ -1846,9 +1851,12 @@ How a shell line is read (`src/policy/shell-parse.ts`), so a rule written as `^g
 produce:
 
 - It is split on `&&`, `||`, `;`, `|`, a single `&`, newlines, `( )`, `{ }`, `$( )` and backticks outside quotes.
-  `2>&1` and `&>` are redirections and do not split.
-- Each command gets a canonical form, and rules see both the raw text and the canonical one. Leading `VAR=value`
-  assignments, `env`, `sudo`, `nohup`, `time`, `command`, `exec`, `nice` and PowerShell's `&` and `.` are dropped. The
+  `2>&1` and `&>` are redirections and do not split. `$( )` and backticks inside double quotes (`echo "$(git push)"`)
+  are read as commands too.
+- Each command gets a canonical form, and rules see both the raw text and the canonical one. Shell words before a
+  command (`if`, `then`, `elif`, `else`, `do`, `while`, `until`, `!`), leading `VAR=value` assignments, `env`, `sudo`,
+  `nohup`, `time`, `command`, `exec`, `nice`, `timeout`, `xargs` (with their options) and PowerShell's `&` and `.` are
+  dropped. So `for b in a; do git push origin $b; done` and `echo feat | xargs git push origin` read as `git push`. The
   program becomes its lower-case base name without a path or `.exe`, `.cmd`, `.bat`, `.ps1` or `.com`. git's global
   options (`-C <dir>`, `-c <k=v>`, `--git-dir`, `--work-tree`, `--no-pager` and the rest) and gh's `-R <repo>` are
   skipped. So `GIT_TRACE=0 "C:\Program Files\Git\cmd\git.exe" -C /repo push` reads as `git push`.
@@ -1856,24 +1864,50 @@ produce:
   - sh, bash, zsh, dash and ksh with any short-option cluster holding `c` (`-c`, `-lc`, `-ic`).
   - pwsh and powershell with `-Command` (or a prefix of it) after any other options, `-EncodedCommand` (decoded), or
     a bare command.
+    PowerShell takes any unambiguous prefix of an option, so `-exec bypass`, `-ep` and `-ExecutionPolicy Bypass` are the
+    same option, and any order of options before `-c` or `-Command` is read.
   - cmd with `/c` or `/k` after `/d`, `/s`, `/q` and the like.
-  - `Invoke-Expression` and `iex`, and `wsl`.
+  - `eval`, `Invoke-Expression` and `iex` (with or without `-Command`), and `wsl`.
+  - Programs that start another: `find ... -exec` (and `-execdir`, `-ok`), PowerShell's `Start-Process` (`saps`) with
+    `-FilePath` and `-ArgumentList`, and cmd's `start`.
+  - A heredoc or here-string fed to a shell (`bash <<'EOF'`, `bash <<< '...'`, `pwsh -Command - <<EOF`) is a script.
+    A heredoc fed to anything else (`cat > notes.md <<'EOF'`) is data: its body is not read as commands.
 - `cd`, `pushd` and `Set-Location` are followed, so later relative paths are read where they point:
   `cd ~/.codex && cat auth.json` reads `~/.codex/auth.json`. The session's folder (the hook's `cwd`, Codex's
   `workdir`, agy's `Cwd`, a hub-started agent's folder) is where relative paths start.
 
-Regular expressions still cannot follow everything a shell can do (variables built at run time, scripts written to a
-file and run), so the rules catch the ordinary spellings, not a determined agent; see V3 in the design.
+Known limits. The reader catches the spellings agents produce in ordinary work. It does not run a shell, so a
+deliberate evasion still passes, as V3 in the design already accepts for regex rules. Do not rely on it against an
+agent that is trying:
+
+- quoting or escaping inside a word: `g\it push`, `cmd /c g^it push`, `'gi''t' push`;
+- a command built at run time: `$(echo git) push`, `x=git; $x push`, `${env:G} push`;
+- a script piped or written to a shell: `echo "git push" | bash`, a script file written and then run;
+- globs and path tricks for files: `cat ~/.codex/au*`, `cat ~/.claude/.cred*`, `cat ~/.codex/./auth.json`,
+  `tar czf c.tgz -C ~ .codex`;
+- environment variable spellings of the home folder the rule does not list: PowerShell `${env:USERPROFILE}\.azure\...`,
+  `$env:HOMEDRIVE$env:HOMEPATH`;
+- a search of the home folder that names no path while the session's folder is the home folder (`rg token`).
+
+Hard boundaries come from elsewhere: Claude and agy deny rules, Codex's rules, and for Azure the gate of R9.
 
 The default rules (R8's table, without the Azure write rule, which comes with the Azure gate):
 
 | Rule | Decision | Matches |
 |---|---|---|
-| `secrets` | `refuse` | `az account get-access-token`; any path or command touching the Azure CLI's folder in the home folder (`~/.azure`, `$HOME`, `%USERPROFILE%`, `C:\Users\<name>`; a project's own `.azure/` folder, which azd keeps in the repo, is not matched), a Claude profile's `.credentials.json`, `.codex/auth.json` (or `$CODEX_HOME/auth.json`), `.gemini/oauth_creds.json`, or the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a search or listing there reads the login file with everything else) |
+| `secrets` | `refuse` | any path touching the Azure CLI's folder in the home folder (`~/.azure`, `$HOME`, `%USERPROFILE%`, `C:\Users\<name>`; a project's own `.azure/` folder, which azd keeps in the repo, is not matched), a Claude profile's `.credentials.json`, `.codex/auth.json` (or `$CODEX_HOME/auth.json`), `.gemini/oauth_creds.json`, or the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a search or listing there reads the login file with everything else) |
+| `secrets-token` | `refuse` | `az account get-access-token` |
+| `secrets-home-search` | `refuse` | `rg`, `grep`, `ag`, `ack`, `findstr` or `Select-String` over the whole home folder (`rg token ~`) |
+| `secrets-home-search-tool` | `refuse` | the Grep or Glob tool with the home folder as its path |
 | `admin-merge` | `needs_human` | `gh pr merge ... --admin` |
 | `force-push-default` | `needs_human` | `git push` with `--force`, `--force-with-lease`, a short-flag cluster holding `f` (`-f`, `-fu`) or a `+` refspec, to `main` or `master` (also as `HEAD:main` or `refs/heads/main`) |
 | `repo-delete` | `needs_human` | `gh repo delete` |
+| `push-default-delete` | `needs_human` | `git push --delete` (or `-d`) of `main` or `master`, or `git push origin :main` |
+| `push-mirror` | `needs_human` | `git push --mirror` |
+| `api-repo-delete` | `needs_human` | `gh api -X DELETE repos/<owner>/<repo>` |
+| `api-default-ref` | `needs_human` | `gh api` with PATCH, PUT or DELETE on `git/refs/heads/main` or `master` |
 | `linear-delete` | `needs_human` | a Linear MCP tool named `delete_*` |
+| `api-merge` | `needs_supervisor` | `gh api ... pulls/<n>/merge` |
 | `pr-merge` | `needs_supervisor` | `gh pr merge` |
 | `git-push` | `needs_supervisor` | `git push` |
 
@@ -1884,9 +1918,12 @@ null>, "reason": "...", "fail_closed": bool }` from the policy alone (no waiting
 object, a `cli` other than the three or a missing `tool_name`; 401 without a valid credential; 404 while the policy step
 is not set up; 405 for a method other than POST; 500 when `policy.json` cannot be read or is invalid. Until the approvals
 store (R8) exists, `refuse` is `deny` and `allow` is `allow`. The two approval classes are `ask` for Claude and agy, and
-`deny` for Codex, whose PreToolUse hook cannot ask (Codex ignores an `ask` and runs the call). The Codex reason says so and
-what to do instead: run the command yourself outside the agent, or have a hub-started agent do it, whose call the hub
-parks for approval (`agent_permission`).
+`deny` in a hand-started Codex session, whose PreToolUse hook cannot ask (Codex ignores an `ask` and runs the call). The
+reason says so and what to do instead: run the command yourself outside the agent, or ask the hub to give the work to an
+agent it starts, whose calls it parks for approval (`agent_permission`). For a hub-started session (`hub_owned: true`,
+set by the hook from `AGENT_HUB_OWNED_SESSION=1`) Codex gets `allow` for the approval classes: the hub put that agent in
+its asking mode, so the call reaches the hub over ACP and is parked there for a supervisor. `refuse` is `deny` either
+way. Claude and agy hub-started sessions keep `ask`, which their adapter turns into the same ACP request.
 
 **The hook** (`hooks/claude/pre-tool-use.mjs`, `hooks/codex/pre-tool-use.mjs`, `hooks/antigravity/pre-tool-use.mjs`,
 sharing `hooks/policy/pre-tool-use.mjs`) is installed on PreToolUse for every tool, with a 10 s timeout: in each Claude
@@ -1903,17 +1940,19 @@ What it prints:
 `allow` never grants anything: a hook `allow` in Claude would skip its permission prompt, so the hook stays silent and
 the policy can only make a CLI stricter.
 
-**When the daemon cannot decide**, the hook prints nothing and the CLI decides as it would without the hub, except for a
-call that a rule marked `fail_closed` matches: that is denied. "Cannot decide" covers four cases:
+**When the daemon cannot decide**, what the hook does depends on why:
 
-- The daemon cannot be reached.
-- It does not answer within 3 s (`AGENT_HUB_DECIDE_TIMEOUT_MS`), so a wedged daemon costs each call 3 s, not more.
-- It answers an error.
-- It answers 404 because it does not serve the policy: a daemon started before `setup.js policy`, an older build, or
-  `AGENT_HUB_POLICY=0` in its environment.
-
-The deny reason names the case: "the hub cannot be reached and rule X fails closed", or "the hub does not serve the
-policy (restart its session daemon) and rule X fails closed". The hook evaluates those rules itself with the hub's
+- It does not answer within 3 s (`AGENT_HUB_DECIDE_TIMEOUT_MS`), as on a loaded machine. The hook reads `policy.json`
+  itself, so nothing that needs approval passes silently: `refuse` is denied; the approval classes are `ask` for
+  Claude, `force_ask` for agy, and `deny` for a hand-started Codex session ("the hub did not answer within 3 s, so this
+  hook read policy.json itself: ... a Codex hook cannot ask, so it is refused; run it yourself, or try again when the hub
+  answers"). A hub-started Codex is left to the hub, which parks the call over ACP without the daemon. A wedged daemon
+  costs each call 3 s, not more.
+- It cannot be reached, it answers an error, or it answers 404 because it does not serve the policy (a daemon started
+  before `setup.js policy`, an older build, or `AGENT_HUB_POLICY=0` in its environment). The hook prints nothing and the
+  CLI decides as it would without the hub, except for a call that a rule marked `fail_closed` matches: that is denied,
+  with "the hub cannot be reached and rule X fails closed" or "the hub does not serve the policy (restart its session
+  daemon) and rule X fails closed". The hook evaluates those rules itself with the hub's
 evaluator (`dist/policy/evaluate.js`); if that cannot be loaded and the file has `fail_closed` rules, every call is
 denied. No default rule is `fail_closed`.
 
