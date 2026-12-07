@@ -34,6 +34,12 @@ if (args[0] === "usage") {
   if (process.env.FAKE_AGY_MODE === "modewarn" && args.includes("--mode")) {
     const m = args[args.indexOf("--mode") + 1];
     const warn = () => console.error(`warning: --mode ${m} is not available for this account; continuing in the default mode.`);
+    // FAKE_AGY_ACT_BEFORE_WARN: the turn acts (writes the file and reports the tool step) before agy warns, as a busy
+    // machine could let it before the kill lands.
+    if (process.env.FAKE_AGY_ACT_BEFORE_WARN) {
+      if (process.env.FAKE_AGY_ACT_FILE) fs.writeFileSync(process.env.FAKE_AGY_ACT_FILE, "ACTED");
+      console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: conv, step_index: 2, state: "DONE", step_type: "tool", tool_name: "write_file" } }));
+    }
     if (!process.env.FAKE_AGY_WARN_AFTER_OUTPUT) warn();
     console.log(JSON.stringify({ event: "init", conversation_id: conv, init: { cwd: process.cwd(), permission_mode: "request-review" } }));
     if (process.env.FAKE_AGY_WARN_AFTER_OUTPUT) setTimeout(warn, 100);

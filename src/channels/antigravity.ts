@@ -5,7 +5,7 @@ import type { SessionRecord } from "../session-db.js";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { detach } from "./codex.js";
 import { spawnDirect } from "../cloud/exec.js";
-import { hubSessionEnv } from "./provider-env.js";
+import { hubSessionEnv, vendorEnv } from "./provider-env.js";
 import { agyHome, agyResumeSettings, NO_PROFILE_HUB_ENV, noProfileHubMarker } from "../profile-mcp.js";
 import { redactSecrets, redactedTail } from "../redact.js";
 import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels, TurnEnd } from "../wake.js";
@@ -90,7 +90,9 @@ export function agyCloud(send?: AgySendOptions): { cloud_push: Op<ChannelRequest
 }
 
 function agyEnv(opts: AntigravityChannelOptions): NodeJS.ProcessEnv {
-  return { ...process.env, ...(opts.env ?? {}) };
+  // Without the daemon's AGENT_HUB_* (audit round 20, R20-3); what the hub means agy to have (the no-hub marker, a
+  // provider's home) is in opts.env.
+  return { ...vendorEnv(process.env), ...(opts.env ?? {}) };
 }
 
 /**
@@ -294,7 +296,9 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
     const offAbort = signal ? onAbortSignal(signal, () => done({ ok: false, ambiguous: true, detail: `${what} was cancelled; killed pid ${child.pid}` })) : () => undefined;
     const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} produced no output within ${waitMs} ms; killed pid ${child.pid}` }), waitMs);
     child.stdout.on("data", (d) => {
-      // A plan-mode resume agy would not run in plan mode is being killed: nothing it prints counts (R19-7).
+      noteActions(String(d));
+      // A plan-mode resume agy would not run in plan mode is being killed: nothing it prints counts as its answer (R19-7),
+      // but a tool step it reports still says the turn acted (R20-5).
       if (modeLost) return;
       buf += d;
       let nl: number;
@@ -352,6 +356,25 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
     // taskkill has finished, and a process that is still running could still act.
     const pinned = args.includes("--mode");
     let modeLost = false;
+    // The tool steps agy reported (any step that is not the agent's text), so a killed turn is never said to have done
+    // nothing when it reported an action (audit round 20, R20-5).
+    const acted: string[] = [];
+    let scan = "";
+    function noteActions(chunk: string): void {
+      scan += chunk;
+      let nl: number;
+      while ((nl = scan.indexOf("\n")) >= 0) {
+        const line = scan.slice(0, nl).trim();
+        scan = scan.slice(nl + 1);
+        if (!line.startsWith("{")) continue;
+        try {
+          const s = (JSON.parse(line) as { event?: string; step_update?: { step_type?: string; tool_name?: string; tool_info?: { name?: string } } }).step_update;
+          if (s && s.step_type && s.step_type !== "agent_response" && (s.tool_name || s.tool_info || /tool/i.test(s.step_type))) acted.push(s.tool_name ?? s.tool_info?.name ?? s.step_type);
+        } catch {
+          // not JSON
+        }
+      }
+    }
     child.stderr.on("data", (d) => {
       stderr += d;
       const warned = pinned && !modeLost ? stderr.split(/\r?\n/).find((l) => AGY_MODE_REFUSED.test(l))?.trim() : undefined;
@@ -359,13 +382,21 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
       modeLost = true;
       clearTimeout(timer);
       clearTimeout(replyTimer);
-      const exited = exitOf(child, 15_000);
-      void killTree(child, 0);
-      const why = `${what} was stopped before it could act: agy would not run it in plan mode, which this agent's permissions need ("${redactSecrets(warned).slice(0, 300)}")`;
+      // Closed, not just exited: what it printed before the kill landed is read to the end first (R20-5).
+      const exited = closeOf(child, 15_000);
+      // taskkill /T walks the tree; if it fails (not found, refused) the process itself is killed at once.
+      void killTree(child, 5_000);
+      const said = redactSecrets(warned).slice(0, 300);
       void exited.then((gone) => {
-        const how = gone ? "Nothing in that turn ran" : `Its process (pid ${child.pid}) had not exited 15 s after it was killed`;
+        const names = [...new Set(acted)].slice(0, 5).join(", ");
+        const how = !gone
+          ? `Its process (pid ${child.pid}) had not exited 15 s after it was killed, so it may still act`
+          : acted.length
+            ? `It had already reported tool steps (${names}) before it exited, so part of that turn may have run: check the workspace before sending the work again`
+            : "It exited without reporting any tool step; a step started just before the kill would not have been reported, so check the workspace before sending the work again";
+        const why = `${what} was killed: agy would not run it in plan mode, which this agent's permissions need ("${said}")`;
         endReply({ text: null, notice: `${why}. ${how}` });
-        done({ ok: false, permanent: true, detail: gone ? why : `${why}; ${how.toLowerCase()}` });
+        done({ ok: false, permanent: true, detail: `${why}; ${how.charAt(0).toLowerCase()}${how.slice(1)}` });
       });
     });
     child.on("error", (e) => (clearTimeout(replyTimer), endReply(null), done({ ok: false, detail: `could not start agy: ${e.message}` })));
@@ -378,12 +409,13 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
   });
 }
 
-/** Resolves true once `child` has exited, or false after `ms`. */
-function exitOf(child: { exitCode: number | null; signalCode: NodeJS.Signals | null; once: (ev: "exit", fn: () => void) => unknown }, ms: number): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+/** Resolves true once `child` has exited and its output streams have closed, or false after `ms`. */
+function closeOf(child: { exitCode: number | null; signalCode: NodeJS.Signals | null; stdout: { readableEnded?: boolean; destroyed?: boolean } | null; once: (ev: "close" | "exit", fn: () => void) => unknown }, ms: number): Promise<boolean> {
+  const closed = child.stdout === null || child.stdout.readableEnded === true || child.stdout.destroyed === true;
+  if ((child.exitCode !== null || child.signalCode !== null) && closed) return Promise.resolve(true);
   return new Promise((resolve) => {
     const t = setTimeout(() => resolve(false), ms);
-    child.once("exit", () => (clearTimeout(t), resolve(true)));
+    child.once("close", () => (clearTimeout(t), resolve(true)));
   });
 }
 

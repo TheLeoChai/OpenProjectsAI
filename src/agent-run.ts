@@ -51,7 +51,7 @@ import { wallClockTimeout } from "./wall-clock.js";
 import { redactSecrets, redactedTail } from "./redact.js";
 import { classifyProviderError, refusedBeforeRun, type ProviderErrorKind } from "./provider-errors.js";
 import { setupState } from "./setup-state.js";
-import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
+import { agyHome, agyLiveRefusal, claudeConfigDir, claudeProfileMcpServers, isAgyProvider, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -270,7 +270,15 @@ export class AgentRun {
     this.orchestration = opts.orchestration ?? false;
     this.worktree = opts.worktree;
     this.tools = opts.tools;
+    // agy over ACP applies neither the person's deny rules nor the workspace's agent-hub filtering itself (R20-1, R20-2).
+    if (opts.providerConfig && isAgyProvider(opts.provider, opts.providerConfig)) {
+      const home = agyHome(opts.providerConfig.env);
+      this.vendorRefusal = (tc) => agyLiveRefusal(home, opts.cwd, tc);
+    }
   }
+
+  /** Why the vendor's own rules refuse a permission request the adapter asks the hub about, in every permission mode. */
+  private vendorRefusal?: (toolCall: unknown) => string | null;
 
   // ---------------------------------------------------------------- lifecycle
 
@@ -1227,6 +1235,12 @@ export class AgentRun {
     const title = toolCall?.title ?? "tool call";
 
     const kind: string = toolCall?.kind ?? "other";
+    const refused = this.vendorRefusal?.(toolCall);
+    if (refused) {
+      this.push("permission_denied", `${title} (${refused})`, params);
+      const reject = options.find((o) => o.kind === "reject_once") ?? options.find((o) => o.kind === "reject_always");
+      return Promise.resolve((reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } }) as RequestPermissionResponse);
+    }
     if (this.tools && !this.tools.includes(kind as ToolKind)) {
       this.push("permission_denied", `${title} (kind=${kind} not in allowlist)`, params);
       return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);

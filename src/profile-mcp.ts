@@ -1867,6 +1867,17 @@ export function agyResumeSettings(realHome: string, cwd: string | null | undefin
     ...(cwd ? agyHubNamesIn(path.join(cwd, ".agents", "mcp_config.json")) : []),
   ])];
   if (names.length === 0) return null;
+  const { own, perms, deny: ownDeny } = agyOwnSettings(realHome);
+  const deny = [...ownDeny, ...names.map((n) => `mcp(${n}/*)`).filter((r) => !ownDeny.includes(r))];
+  return { names, settings: JSON.stringify({ ...own, permissions: { ...perms, deny } }) };
+}
+
+/**
+ * The person's own `~/.gemini/antigravity-cli/settings.json` under `realHome`, its `permissions` object, and its deny
+ * rules (a `deny` written as one string counts as a list holding it). Empty when the file is absent or empty; throws when
+ * it is there but cannot be read or parsed.
+ */
+function agyOwnSettings(realHome: string): { own: Record<string, any>; perms: Record<string, unknown>; deny: string[] } {
   const file = path.join(realHome, ".gemini", "antigravity-cli", "settings.json");
   let own: Record<string, any> = {};
   try {
@@ -1880,9 +1891,97 @@ export function agyResumeSettings(realHome: string, cwd: string | null | undefin
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e instanceof Error && /could not be parsed/.test(e.message) ? e : new Error(`${file} could not be read (${(e as NodeJS.ErrnoException).code ?? String(e)})`);
   }
   const perms = own.permissions && typeof own.permissions === "object" && !Array.isArray(own.permissions) ? (own.permissions as Record<string, unknown>) : {};
-  const ownDeny = Array.isArray(perms.deny) ? perms.deny.map(String) : typeof perms.deny === "string" ? [perms.deny] : [];
-  const deny = [...ownDeny, ...names.map((n) => `mcp(${n}/*)`).filter((r) => !ownDeny.includes(r))];
-  return { names, settings: JSON.stringify({ ...own, permissions: { ...perms, deny } }) };
+  const deny = Array.isArray(perms.deny) ? perms.deny.map(String) : typeof perms.deny === "string" ? [perms.deny] : [];
+  return { own, perms, deny };
+}
+
+/**
+ * Why the hub refuses a live hub-started agy worker's permission request, or null (audit round 20, R20-1 and R20-2).
+ * Over ACP agy asks its client about every tool call, an MCP call included (seen live on 1.5.25:
+ * `session/request_permission` with `name: "call_mcp_tool"` and `rawInput: { ServerName, ToolName }`), and it does not
+ * apply the person's `permissions.deny` itself: under `auto` the hub's approval was the only answer. `agy acp` takes no
+ * `--settings`, and the `--gemini-dir` copy only filters the home `config/mcp_config.json`, while agy also loads
+ * `<workspace>/.agents/mcp_config.json`. So the hub refuses, in every permission mode, a call to an agent-hub entry of
+ * either file, and a call one of the person's own deny rules matches, as the resumed turn's agy does (agyResumeSettings).
+ * Read on each request, so a rule or entry added while the worker runs counts. A file that cannot be read or parsed
+ * refuses the request: an unknown rule set must not be approved.
+ */
+export function agyLiveRefusal(realHome: string, cwd: string | null | undefined, toolCall: unknown): string | null {
+  const tc = (toolCall ?? {}) as { name?: unknown; kind?: unknown; rawInput?: Record<string, unknown> | null };
+  let hubs: string[];
+  let deny: string[];
+  try {
+    hubs = [
+      ...agyHubNamesIn(path.join(realHome, ".gemini", "config", "mcp_config.json")),
+      ...(cwd ? agyHubNamesIn(path.join(cwd, ".agents", "mcp_config.json")) : []),
+    ];
+    deny = agyOwnSettings(realHome).deny;
+  } catch (e) {
+    return `agy's settings or MCP configuration could not be read, so the hub cannot tell whether this is allowed (${e instanceof Error ? e.message : String(e)})`;
+  }
+  const raw = tc.rawInput && typeof tc.rawInput === "object" ? tc.rawInput : {};
+  const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+  const server = str(raw.ServerName);
+  if (server !== undefined && hubs.includes(server)) return `"${server}" is an agent-hub server in agy's MCP configuration, and a worker a hub started never calls one`;
+  // The resource agy's own rules name, `action(target)` (antigravity.google/docs/permissions, CLI tab).
+  const checks: [string, string][] = [];
+  if (server !== undefined) checks.push(["mcp", `${server}/${str(raw.ToolName) ?? ""}`]);
+  if (tc.name === "run_command" && str(raw.CommandLine) !== undefined) checks.push(["command", str(raw.CommandLine)!]);
+  if ((tc.name === "read_file" || tc.name === "write_file") && str(raw.Path) !== undefined) {
+    checks.push(["read_file", str(raw.Path)!]);
+    // "Deny read implies deny write" (same page): a write is refused by a read_file deny rule too.
+    if (tc.name === "write_file") checks.push(["write_file", str(raw.Path)!]);
+  }
+  for (const [action, target] of checks) {
+    const rule = deny.find((r) => agyRuleMatches(r, action, target, cwd));
+    if (rule) return `it matches your agy deny rule ${rule}`;
+  }
+  return null;
+}
+
+/** A path as agy compares it on Windows: no drive letter, forward slashes, no trailing slash, case folded. */
+function agyPathKey(p: string): string {
+  const s = p.replace(/\\/g, "/").replace(/^[A-Za-z]:/, "").replace(/\/+$/, "");
+  return process.platform === "win32" ? s.toLowerCase() : s;
+}
+
+/**
+ * Whether one of agy's permission rules (`action(target)`) covers `target` for `action`. Rule forms (agy docs, CLI tab):
+ * `mcp(server/tool)`, `mcp(server/*)`; `command(prefix)`, `command(regex:pattern)`; `read_file(path)`, `write_file(path)`
+ * (the path and everything under it, relative paths from the workspace); `*` as the whole target matches every target.
+ * A command prefix is matched word by word, as agy does on POSIX shells; agy's Windows rule (the whole line exactly) is
+ * narrower, so a deny rule here refuses at least what agy would. A rule that cannot be parsed is ignored, as agy does.
+ */
+export function agyRuleMatches(rule: string, action: string, target: string, cwd?: string | null): boolean {
+  const m = /^([a-z_]+)\(([\s\S]*)\)$/.exec(rule.trim());
+  if (!m || m[1] !== action) return false;
+  const want = m[2];
+  if (want === "*") return true;
+  if (action === "mcp") {
+    const [server, tool] = [want.slice(0, want.indexOf("/")), want.slice(want.indexOf("/") + 1)];
+    if (!want.includes("/")) return false;
+    return target.startsWith(`${server}/`) && (tool === "*" || target === want);
+  }
+  if (action === "command") {
+    const line = target.trim();
+    if (want.startsWith("regex:")) {
+      try {
+        return new RegExp(`^(?:${want.slice(6)})$`).test(line);
+      } catch {
+        return false;
+      }
+    }
+    const words = want.trim().split(/\s+/).filter(Boolean);
+    const got = line.split(/\s+/);
+    return words.length > 0 && words.every((w, i) => got[i] === w);
+  }
+  if (action === "read_file" || action === "write_file") {
+    const base = path.isAbsolute(want) || /^[A-Za-z]:/.test(want) || !cwd ? want : path.join(cwd, want);
+    const r = agyPathKey(base);
+    const t = agyPathKey(target);
+    return t === r || t.startsWith(`${r}/`);
+  }
+  return false;
 }
 
 /**
