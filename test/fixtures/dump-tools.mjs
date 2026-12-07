@@ -30,6 +30,7 @@ export async function dumpTools(root, setup = {}, extraEnv = {}, { stamp } = {})
   delete base.AGENT_HUB_COMMS;
   delete base.AGENT_HUB_REMOTE;
   delete base.AGENT_HUB_ADVANCED;
+  delete base.AGENT_HUB_TIERS_PINNED;
   Object.assign(base, extraEnv);
   const list = async (env) => {
     const transport = new StdioClientTransport({

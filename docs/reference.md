@@ -1485,17 +1485,25 @@ Two rules keep such an edit from widening the tools:
   is started with the parent hub's steps pinned in its environment (`AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE`,
   `AGENT_HUB_ADVANCED`, each `1` or `0`, and `AGENT_HUB_TIERS_PINNED=1`). It does not read them from the file. The
   parent pins the steps it read when it started, so a later edit reaches no nested hub until the top hub restarts.
+  A nested hub also keeps the nesting depth limit its parent passed (`maxNestingDepth` in the file is ignored there).
 - **The top hub trusts only what `setup.js` recorded.** Each `setup.js` run writes a `setupStamp` beside the steps (the
   three values and a hash of them). A step that the file turns on without a matching stamp stays off. The hub writes a
   warning to its log, `agent_status` shows it under `setup.warning`, and the doctor lists it as `WARN setup`. Turning a
   step off by hand still works. Running `setup.js` for one step turns any unstamped step back off rather than
-  stamping it. A config written by hand, or by a `setup.js` older than this change, has no stamp: run `setup.js` for
-  each step you want once more.
+  stamping it.
+
+**After upgrading.** A config written by hand, or by a `setup.js` older than this change, has no stamp, so the hub
+starts with the simple tools only and warns. Run `node dist/setup.js accept` once to accept the steps the file turns
+on now, or `setup.js <step>` for each step you want, then restart your CLI. `accept` takes the file as it is, so look
+at the steps it lists: a worker may have edited the file before the upgrade.
 
 What this does not stop: anything running as your user. The stamp is a hash, not a secret. A worker with a shell can
-run `node dist/setup.js advanced` itself, write a matching stamp, put `AGENT_HUB_ADVANCED=1` into the hub's entry in
-your CLI's MCP config, or edit the hub's code. These rules stop a careless or prompt-injected edit of the config file,
-not a determined process with your rights. Where that matters, run the worker in a sandbox that cannot write outside
+run `node dist/setup.js advanced` (or `accept`) itself, write a matching stamp, put `AGENT_HUB_ADVANCED=1` into the
+hub's entry in your CLI's MCP config, or edit the hub's code. The rules cover only the three setup steps. Every other
+key in the config file is still read from it, by the top hub and by nested hubs alike, and a worker can still change
+them: `onTurnEnd` (a command the hub runs at each turn end), `providers` (the commands that start agents),
+`permissionMode`, and `remote_callers` (who may use the remote endpoint once cloud is set up). So these rules stop a
+careless or prompt-injected edit of the setup steps. They do not stop a determined process with your rights. Where that matters, run the worker in a sandbox that cannot write outside
 its folder (in the audit, Codex's own sandbox blocked the write), or pin the top hub's steps with the env vars in its
 MCP entry.
 

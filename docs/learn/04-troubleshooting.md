@@ -77,6 +77,9 @@ An agent seems stuck
 `this chain of messages reached its limit of 8 hops and was stopped`
 : Agents kept answering each other. The session that started the chain was told. A person should decide what happens next. The numbers come from `AGENT_HUB_MAX_CHAIN_HOPS` and `AGENT_HUB_MAX_CHAIN_MESSAGES`.
 
+`ignored: the config file turns on ..., but that was not recorded by setup.js`
+: In the hub's log, `agent_status` (`setup.warning`) or the doctor. A step is on in the config file but `setup.js` did not record it, so the hub leaves it off. A config from before this check, or one edited by hand, does this. Run `node dist/setup.js accept` to accept the file as it is, or `node dist/setup.js <step>` for each step you want, then restart your CLI. If you did not change the file, find out what did (a worker can write it). See [Setup steps](../reference.md#setup-steps).
+
 `agent_notify` or `peer_send` is not a known tool
 : Comms is not set up for this hub. Run `node dist/setup.js comms` and restart the CLI. A tool of the advanced step (`agent_resume`, `agent_permission`, `hub_version` and the others in [Setup steps](../reference.md#setup-steps)) needs `node dist/setup.js advanced` the same way.
 

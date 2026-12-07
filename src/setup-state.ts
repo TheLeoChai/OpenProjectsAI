@@ -118,9 +118,30 @@ export function setupWarning(configPath = defaultConfigPath(), env: NodeJS.Proce
   if (ignored.length === 0) return null;
   return (
     `ignored: the config file turns on ${ignored.join(", ")}, but that was not recorded by setup.js (no matching setupStamp), ` +
-    `so the hub leaves it off. If you made this change, run ${ignored.map((s) => setupCommand(s)).join(" and ")} and restart the CLI. ` +
+    `so the hub leaves it off. If you made this change, run ${ignored.map((s) => setupCommand(s)).join(" and ")}, or ${setupCommand("accept" as SetupStep)} to accept the file as it is, and restart the CLI. ` +
     "If you did not, something edited the hub config by hand (for example a worker): check the file."
   );
+}
+
+/**
+ * Record the steps the file turns on now as set up by setup.js (`node dist/setup.js accept`). For a config written
+ * before the stamp existed, or by hand on purpose. Returns the steps it accepted.
+ */
+export function acceptSetup(configPath = defaultConfigPath()): SetupStep[] {
+  const raw = readConfig(configPath);
+  const accepted = unstampedSteps(configPath, {});
+  stampSetup(raw);
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  const tmp = `${configPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + "\n");
+  fs.renameSync(tmp, configPath);
+  return accepted;
+}
+
+/** The steps the config file turns on, stamped or not. */
+export function fileSteps(configPath = defaultConfigPath()): SetupStep[] {
+  const t = trustedFileTiers(readConfig(configPath), {});
+  return SETUP_STEPS.filter((step) => t[step] || t.ignored.includes(step));
 }
 
 /** The steps the config file turns on without setup.js's stamp. */

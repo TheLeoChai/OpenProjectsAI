@@ -9,6 +9,19 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { stampSetup } from "../../dist/setup-stamp.js";
 
 /** The config as setup.js writes it; with `stamp`, only those steps are stamped and the rest of `setup` reads as a hand edit. */
+/**
+ * process.env without the steps a parent hub pinned (AGENT_HUB_TIERS_PINNED and the three step vars it sets), so a
+ * suite run inside a hub-started worker sees only its own config. A test that sets AGENT_HUB_COMMS itself, with no pin,
+ * keeps it.
+ */
+function unpinnedEnv() {
+  const env = { ...process.env };
+  if (env.AGENT_HUB_TIERS_PINNED === "1") {
+    for (const k of ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_TIERS_PINNED"]) delete env[k];
+  }
+  return env;
+}
+
 export function withStamp(stamp, raw) {
   if (!stamp) return stampSetup(raw);
   const { setupStamp } = stampSetup({ ...stamp, remoteMcp: { enabled: stamp.cloud === true }, advancedTools: stamp.advanced === true });
@@ -106,7 +119,7 @@ export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd
     args: [entry],
     cwd: cwd ?? dir,
     // The default allowlist would starve the spawned adapters of their environment.
-    env: { ...process.env, AGENT_HUB_CONFIG: config, AGENT_HUB_STATE_DIR: path.join(dir, "runs"), ...isolatedHome(dir) },
+    env: { ...unpinnedEnv(), AGENT_HUB_CONFIG: config, AGENT_HUB_STATE_DIR: path.join(dir, "runs"), ...isolatedHome(dir) },
     stderr: "ignore",
   });
   const client = new Client({ name: "test", version: "0" });

@@ -220,7 +220,9 @@ export function loadConfig(): HubConfig {
       base.comms = raw.comms === true ? trustedFileTiers(raw as Record<string, unknown>).comms : raw.comms;
     }
     if (raw.memory !== undefined && process.env.AGENT_HUB_MEMORY === undefined) base.memory = raw.memory === true;
-    if (raw.maxNestingDepth !== undefined) base.maxNestingDepth = raw.maxNestingDepth;
+    // Audit round 15, F2: a nested hub keeps the limit its parent passed in AGENT_HUB_MAX_NESTING_DEPTH; the worker it
+    // serves can write this file.
+    if (raw.maxNestingDepth !== undefined && process.env.AGENT_HUB_TIERS_PINNED !== "1") base.maxNestingDepth = raw.maxNestingDepth;
     if (raw.structuredRetries !== undefined && process.env.AGENT_HUB_STRUCTURED_RETRIES === undefined) {
       base.structuredRetries = raw.structuredRetries;
     }

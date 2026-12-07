@@ -207,6 +207,22 @@ test("F2: the top hub ignores a step turned on in the config without setup.js, a
   assert.equal(after.advancedTools, false);
   assert.equal(setupState(file, {}).advanced.on, false);
 
+  // setup.js cloud turns comms on itself, so an unstamped comms is not reported as turned off.
+  fs.writeFileSync(file, JSON.stringify({ comms: true }));
+  const cloud = spawnSync(process.execPath, [setupJs, "cloud"], { env: cliEnv, encoding: "utf8" });
+  assert.equal(cloud.status, 0, cloud.stderr);
+  assert.doesNotMatch(cloud.stdout, /Note: the file turned on/);
+  assert.ok(setupState(file, {}).comms.on);
+
+  // setup.js accept: a config from before the stamp keeps its steps once the user accepts it.
+  fs.writeFileSync(file, JSON.stringify({ comms: true, advancedTools: true }));
+  const accept = spawnSync(process.execPath, [setupJs, "accept"], { env: cliEnv, encoding: "utf8" });
+  assert.equal(accept.status, 0, accept.stderr);
+  assert.match(accept.stdout, /Accepted as set up: comms, advanced\./);
+  assert.ok(setupState(file, {}).comms.on && setupState(file, {}).advanced.on);
+  assert.equal(setupWarning(file, {}), null);
+  writeSetup("advanced", false, file);
+
   // The doctor and the running hub both report it.
   handEdit(file, { advancedTools: true });
   assert.equal(setupWarning(file, { AGENT_HUB_ADVANCED: "1" }), null, "an env var that decides the step is not reported as left off");
@@ -261,4 +277,19 @@ test("F2: a nested hub takes its steps from its parent and ignores a widened con
   assert.equal(env2.AGENT_HUB_COMMS, "0");
   await top.call("agent_stop", { agent_id: "lead" });
   await top.call("agent_stop", { agent_id: "lead2" });
+
+  // A parent with steps set up pins them on, and the nested hub registers their tools from the pins alone.
+  const rich = await startHub(t, { setup: { comms: true, advancedTools: true } });
+  const lead3 = await rich.call("agent_dispatch", { prompt: "hi", name: "lead3", orchestration: true, permission_mode: "auto" });
+  assert.ok(lead3.agent_id, JSON.stringify(lead3));
+  const richCall = rich.providerCalls().find((c) => c.method === "session/new" && (c.mcpServers ?? []).some((s) => s.name === "agent-hub"));
+  const richNested = richCall.mcpServers.find((s) => s.name === "agent-hub");
+  const richEnv = Object.fromEntries(richNested.env.map((e) => [e.name, e.value]));
+  assert.deepEqual([richEnv.AGENT_HUB_COMMS, richEnv.AGENT_HUB_REMOTE, richEnv.AGENT_HUB_ADVANCED], ["1", "0", "1"]);
+  // Even with every step taken out of the file afterwards.
+  const richConfig = path.join(rich.dir, "config.json");
+  fs.writeFileSync(richConfig, "{}");
+  const richBase = { ...base, AGENT_HUB_CONFIG: richConfig, HOME: rich.dir, USERPROFILE: rich.dir };
+  assert.deepEqual(await toolsOf(richNested, richBase), sorted(SIMPLE_TOOLS, COMMS_TOOLS, ADVANCED_TOOLS));
+  await rich.call("agent_stop", { agent_id: "lead3" });
 });
