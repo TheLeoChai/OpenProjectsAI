@@ -4,6 +4,7 @@ import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
 import { claudeProfileMcpServers } from "../profile-mcp.js";
+import { providerEnv } from "./provider-env.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
 import { appearsInTranscript, finalReply, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
@@ -137,9 +138,15 @@ function claudeSessionId(s: SessionRecord): string | undefined {
   return s.provider_session_id ?? undefined;
 }
 
-function configDirOf(s: SessionRecord, profiles: ClaudeProfile[]): string | null {
+/**
+ * The profile a session runs in: the one its resume recorded, else its provider's own CLAUDE_CONFIG_DIR in the hub's
+ * config (a provider of any name whose command is claude-agent-acp, `writer` or `example`), else the account's.
+ */
+export function configDirOf(s: SessionRecord, profiles: ClaudeProfile[]): string | null {
   const dir = endpointString(s, "config_dir");
   if (dir) return dir;
+  const own = providerEnv(s.provider).CLAUDE_CONFIG_DIR;
+  if (own) return own;
   const byAccount = profiles.find((p) => p.account === (s.account ?? "main"));
   return byAccount?.configDir ?? null;
 }

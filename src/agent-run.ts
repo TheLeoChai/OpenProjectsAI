@@ -51,7 +51,7 @@ import { wallClockTimeout } from "./wall-clock.js";
 import { redactSecrets, redactedTail } from "./redact.js";
 import { classifyProviderError, refusedBeforeRun, type ProviderErrorKind } from "./provider-errors.js";
 import { setupState } from "./setup-state.js";
-import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfig } from "./profile-mcp.js";
+import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -282,7 +282,7 @@ export class AgentRun {
     // backslash. See src/win-cmd.ts.
     // The profile's MCP servers reach the worker, but never a second agent-hub (example's example 2, src/profile-mcp.ts).
     let leftMirror: (() => void) | undefined;
-    const launch = workerLaunchConfig(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? [], opts.profileDir, (r) => (leftMirror = r));
+    const launch = await workerLaunchConfigAsync(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? [], opts.profileDir, (r) => (leftMirror = r));
     // The last Codex worker out of a mirror takes its auth.json link with it (audit round 16, R16-6).
     const leaveMirror = () => {
       const r = leftMirror;

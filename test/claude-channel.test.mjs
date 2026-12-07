@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
-import { createClaudeChannels, wireRefusal, parseClaudeVersion } from "../dist/channels/claude-channel.js";
+import { configDirOf, createClaudeChannels, wireRefusal, parseClaudeVersion } from "../dist/channels/claude-channel.js";
 import { createHash } from "node:crypto";
 import { sendToInbox, inboxPayload, fitEnvelope, pruneSpill, spillFileName } from "../dist/channels/claude-socket.js";
 import { messageIdPresent } from "../dist/channels/claude-transcript.js";
@@ -1597,4 +1597,20 @@ test("a poller turn end and endpoint PATCH do not push a cloud message that is w
   }
   await new Promise((r) => setTimeout(r, 500));
   assert.equal(cli.callsOf("-p").length, 1, "not pushed before its time");
+});
+
+test("PR #8 round 5: a Claude provider of any name resumes in its own CLAUDE_CONFIG_DIR from the hub's config", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-claude-w-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const writerDir = path.join(dir, ".claude-writer");
+  const cfg = path.join(dir, "config.json");
+  fs.writeFileSync(cfg, JSON.stringify({ providers: { writer: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: writerDir } } } }));
+  const saved = process.env.AGENT_HUB_CONFIG;
+  process.env.AGENT_HUB_CONFIG = cfg;
+  t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = saved)));
+  const profiles = [{ account: "main", configDir: null }];
+  assert.equal(configDirOf({ session_id: "s", provider: "writer", account: null, channel_endpoint: null }, profiles), writerDir);
+  // A provider with no CLAUDE_CONFIG_DIR of its own stays on its account's profile; a recorded resume wins.
+  assert.equal(configDirOf({ session_id: "s", provider: "claude", account: null, channel_endpoint: null }, profiles), null);
+  assert.equal(configDirOf({ session_id: "s", provider: "writer", account: null, channel_endpoint: { config_dir: "C:/recorded" } }, profiles), "C:/recorded");
 });

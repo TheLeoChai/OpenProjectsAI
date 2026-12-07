@@ -23,7 +23,7 @@ if (args[0] === "usage") {
     }
     prompt = ev.message.content;
   } else if (args.includes("-p")) prompt = args[args.indexOf("-p") + 1];
-  if (process.env.FAKE_AGY_LOG) fs.appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ args, prompt, pid: process.pid, at: Date.now() }) + "\n");
+  if (process.env.FAKE_AGY_LOG) fs.appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ args, prompt, pid: process.pid, at: Date.now(), home: process.env.USERPROFILE ?? null }) + "\n");
   // FAKE_AGY_MODE=hang: a run that never produces output (a wedged agy).
   if (process.env.FAKE_AGY_MODE === "hang") await new Promise((r) => setTimeout(r, 60_000));
   const conv = args.includes("--conversation") ? args[args.indexOf("--conversation") + 1] : "fresh-conv";

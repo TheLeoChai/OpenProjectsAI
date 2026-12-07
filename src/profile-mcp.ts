@@ -85,12 +85,14 @@ function envNames(env: unknown): string[] {
   return env && typeof env === "object" ? Object.keys(env) : [];
 }
 
+/** An env value by name; on Windows, where `node_options` and `NODE_OPTIONS` are one variable, by any case. */
 function envValue(env: unknown, name: string): string | undefined {
+  const same = (k: unknown) => typeof k === "string" && (process.platform === "win32" ? k.toLowerCase() === name.toLowerCase() : k === name);
   if (Array.isArray(env)) {
-    const hit = env.find((e) => e && typeof e === "object" && (e as { name?: unknown }).name === name) as { value?: unknown } | undefined;
+    const hit = env.find((e) => e && typeof e === "object" && same((e as { name?: unknown }).name)) as { value?: unknown } | undefined;
     return typeof hit?.value === "string" ? hit.value : undefined;
   }
-  const v = env && typeof env === "object" ? (env as Record<string, unknown>)[name] : undefined;
+  const v = env && typeof env === "object" ? Object.entries(env as Record<string, unknown>).find(([k]) => same(k))?.[1] : undefined;
   return typeof v === "string" ? v : undefined;
 }
 
@@ -207,23 +209,33 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   }
   if (SHELL_SH.has(prog)) {
     const i = rest.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
-    if (i >= 0) return rest[i + 1] !== undefined && commandLine([rest[i + 1]], cwd, depth);
+    if (i >= 0) return rest[i + 1] !== undefined && commandLine([rest[i + 1]], cwd, depth, { sh: true });
     const script = rest.find((a) => !a.startsWith("-"));
     return script !== undefined && wrapperLaunchesHub(script, cwd, depth);
   }
   if (prog === "pwsh" || prog === "powershell") {
     let here = cwd;
     for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
+      // `-File:C:\x.ps1`: pwsh also takes a parameter's value after a colon.
+      const colon = /^([-/][A-Za-z]+):(.*)$/.exec(rest[i]);
+      const a = colon ? colon[1] : rest[i];
+      const inline = colon ? colon[2] : undefined;
+      const next = () => (inline !== undefined ? inline : rest[++i]);
       const kind = pwshParam(a);
-      if (kind === "command") return commandLine(rest.slice(i + 1), here, depth);
-      if (kind === "file") return rest[i + 1] !== undefined && wrapperLaunchesHub(rest[i + 1], here, depth);
+      if (kind === "command") return commandLine(inline !== undefined ? [inline, ...rest.slice(i + 1)] : rest.slice(i + 1), here, depth);
+      if (kind === "file") {
+        const f = next();
+        return f !== undefined && wrapperLaunchesHub(f, here, depth);
+      }
       // -EncodedCommand: base64 of the command line in UTF-16LE.
-      if (kind === "encoded") return rest[i + 1] !== undefined && commandLine([Buffer.from(rest[i + 1], "base64").toString("utf16le")], here, depth);
+      if (kind === "encoded") {
+        const b64 = next();
+        return b64 !== undefined && commandLine([Buffer.from(b64, "base64").toString("utf16le")], here, depth);
+      }
       if (kind === "workdir") {
-        const to = rest[++i];
+        const to = next();
         if (to) here = path.isAbsolute(to) ? to : here ? path.resolve(here, to) : undefined;
-      } else if (kind === "value") i++;
+      } else if (kind === "value") next();
       else if (kind === "none" && !/^[-/]/.test(a)) return /\.ps1$/i.test(a) ? wrapperLaunchesHub(a, here, depth) : commandLine(rest.slice(i), here, depth);
     }
     return false;
@@ -270,15 +282,17 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   if (dash >= 0 && rest[dash + 1] !== undefined && !LAUNCHERS.has(program(rest[dash + 1])) && isHubBinOrEntry(rest[dash + 1], cwd)) return true;
   // A launcher that runs its remaining words, with or without `--` (`dotenv node <hub>`, `uvx mcp-proxy node <hub>`,
   // `supergateway --stdio "node <hub>"`): from a word that is a runtime, a package runner, a shell or env, the rest is
-  // read as that program's command line. A server whose words name no such program keeps its data as data.
+  // read as that program's command line. Only the first such word is the launch: what follows it is that program's
+  // arguments, so `--allow node npm start` is node running `npm`, not npm running a start script. A server whose words
+  // name no such program keeps its data as data.
   for (let i = 0; i < rest.length; i++) {
     const w = rest[i];
     if (w.startsWith("-")) continue;
     // A bare program name, or a path to one that exists (`--repository C:\repos\node` is a folder, not node).
-    if (LAUNCHERS.has(program(w)) && (!/[\\/]/.test(w) || isFileAt(w, cwd)) && launchesHub(rest.slice(i), cwd, depth)) return true;
+    if (LAUNCHERS.has(program(w)) && (!/[\\/]/.test(w) || isFileAt(w, cwd))) return launchesHub(rest.slice(i), cwd, depth);
     if (/\s/.test(w.trim())) {
       const line = tokens(w);
-      if (line.length > 1 && LAUNCHERS.has(program(line[0])) && commandLine([w], cwd, depth)) return true;
+      if (line.length > 1 && LAUNCHERS.has(program(line[0]))) return commandLine([w], cwd, depth);
     }
   }
   return false;
@@ -344,19 +358,34 @@ function pwshParam(arg: string): "command" | "file" | "workdir" | "encoded" | "v
 /** Where a run of command lines stands: a wrapper's `cd` on one line moves the lines after it. */
 interface LineState {
   cwd: string | undefined;
+  /** The cwds to go back to as sh subshells `( ... )` close. */
+  outer?: (string | undefined)[];
 }
 
 /**
  * A command line given as words or one string, read command by command; `cd`, `pushd` and `Set-Location` move the cwd
  * of the commands after it (and, with `at`, of the lines after it). `caret`: cmd's `^` escapes are undone first
- * (`n^ode` is `node`).
+ * (`n^ode` is `node`). `sh`: a `( ... )` is a subshell, so a `cd` inside it ends at its `)` (cmd's blocks keep theirs).
  */
-function commandLine(parts: string[], cwd: string | undefined, depth: number, opts: { caret?: boolean; at?: LineState } = {}): boolean {
+function commandLine(parts: string[], cwd: string | undefined, depth: number, opts: { caret?: boolean; sh?: boolean; at?: LineState } = {}): boolean {
   if (parts.length === 0) return false;
   let line = parts.length === 1 ? parts[0] : parts.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(" ");
   if (opts.caret) line = uncaret(line);
   const at = opts.at ?? { cwd };
   for (const c of commands(line)) {
+    const opens = opts.sh && /^\s*\(/.test(c);
+    const closes = opts.sh && /\)\s*$/.test(c);
+    if (opens) (at.outer ??= []).push(at.cwd);
+    const hit = readCommand(c, at, depth);
+    if (closes && at.outer?.length) at.cwd = at.outer.pop();
+    if (hit) return true;
+  }
+  return false;
+}
+
+/** One command of a command line: a launch of the hub, or a `cd` that moves `at`. */
+function readCommand(c: string, at: LineState, depth: number): boolean {
+  {
     let argv = tokens(c);
     // cmd's parenthesised block around a command: `if exist x (node <hub>)`.
     argv = argv.map((w) => (w.includes("(") ? w : w.replace(/\)+$/, ""))).filter((w) => w !== "(" && w !== "");
@@ -374,15 +403,14 @@ function commandLine(parts: string[], cwd: string | undefined, depth: number, op
         } else argv = argv.slice(1);
       }
     }
-    if (argv.length === 0) continue;
+    if (argv.length === 0) return false;
     if (/^(cd|chdir|pushd|set-location|sl|push-location)$/i.test(argv[0])) {
       const to = argv.slice(1).find((a) => !/^(\/d|-path|-literalpath)$/i.test(a));
       if (to) at.cwd = moved(at.cwd, to);
-      continue;
+      return false;
     }
-    if (launchesHub(argv, at.cwd, depth)) return true;
+    return launchesHub(argv, at.cwd, depth);
   }
-  return false;
 }
 
 /** The folder `cd <to>` lands in from `from` (a Git Bash `/c/...` path is `C:\...`). */
@@ -450,7 +478,8 @@ function wrapperLaunchesHub(script: string, cwd: string | undefined, depth: numb
     // One cwd for the whole script, so `cd /d C:\tools\hub2` on one line moves `node dist\index.js` on the next.
     const at: LineState = { cwd: dir };
     const caret = /\.(cmd|bat)$/i.test(file);
-    return text.split(/\r?\n/).some((line) => !/^\s*(#|rem\b|::)/i.test(line) && commandLine([line], at.cwd, depth - 1, { caret, at }));
+    const sh = /\.sh$/i.test(file);
+    return text.split(/\r?\n/).some((line) => !/^\s*(#|rem\b|::)/i.test(line) && commandLine([line], at.cwd, depth - 1, { caret, sh, at }));
   } catch {
     return false;
   }
@@ -1198,69 +1227,137 @@ const TRANSIENT = new Set(["EPERM", "EBUSY", "EACCES", "EAGAIN", "ENOTEMPTY", "E
 /** A mirror another hub is building right now, past the wait. */
 export class MirrorBusyError extends Error {}
 
-/** A worker launch refused because its filtered profile could not be built just now (a passing cause). */
+/** A worker launch refused because its filtered profile could not be built; the message names the cause. */
 export class LaunchRefused extends Error {}
 
-/** A failure that a later launch would not meet: another hub was mid-build, or Windows held a file for a moment. */
+/**
+ * A failure that refuses the launch rather than falling back to the plain profile: another hub mid-build, or a file
+ * error (Windows holding a file, or a folder this user cannot write). The refusal message says which (mirrorFailureReason).
+ */
 export function isTransientMirrorError(e: unknown): boolean {
   return e instanceof MirrorBusyError || TRANSIENT.has((e as NodeJS.ErrnoException)?.code ?? "");
 }
 
-/** rename, retried for about a second while another process renames onto the same name (Windows: EPERM, EBUSY). */
+/** What went wrong building a profile copy, in words a person can act on (audit round 17 review, finding 3). */
+export function mirrorFailureReason(e: unknown): string {
+  if (e instanceof MirrorBusyError) return `${e.message}; try again in a moment`;
+  const err = e as NodeJS.ErrnoException;
+  const where = err?.path ?? (err as { dest?: string })?.dest ?? "the hub's state dir";
+  if (err?.code === "EACCES" || err?.code === "EPERM") {
+    return `permission denied on ${where} (${err.code}): this user cannot write there. Check that folder's permissions or ACL, or point AGENT_HUB_STATE_DIR at a folder this user owns`;
+  }
+  if (err?.code === "EBUSY") return `${where} is held open by another process (an antivirus scan, a backup or another CLI) (EBUSY); close it, or try again once it is free`;
+  if (err?.code === "EMFILE" || err?.code === "ENFILE") return `too many open files (${err.code}); try again once fewer processes run`;
+  return err instanceof Error ? err.message : String(e);
+}
+
+/** rename, retried for about 0.2 s while another process renames onto the same name (Windows: EPERM, EBUSY). */
 function renameRetry(from: string, to: string): void {
   for (let attempt = 0; ; attempt++) {
     try {
       fs.renameSync(from, to);
       return;
     } catch (e) {
-      if (!TRANSIENT.has((e as NodeJS.ErrnoException).code ?? "") || attempt >= 40) throw e;
-      sleepSync(10 + Math.floor(Math.random() * 30));
+      if (!TRANSIENT.has((e as NodeJS.ErrnoException).code ?? "") || attempt >= 10) throw e;
+      sleepSync(5 + Math.floor(Math.random() * 15));
     }
   }
 }
 
+/** How long a lock with no owner file may be new (the folder made, the owner not yet written). */
+const LOCK_NO_OWNER_GRACE_MS = 5_000;
+/** No build takes this long: a lock older than this is stale even when its pid is alive (Windows reuses pids). */
+const LOCK_MAX_AGE_MS = 20_000;
+/** How long a launch from the hub waits for another hub's build (async, AGENT_HUB_MIRROR_LOCK_MS). */
+function lockWaitMs(): number {
+  return Number(process.env.AGENT_HUB_MIRROR_LOCK_MS ?? 15_000);
+}
+/** How long a synchronous caller blocks for it: short, since it holds its thread. */
+const SYNC_LOCK_WAIT_MS = 2_000;
+
+interface HeldLock {
+  release(): void;
+}
+
+let lockSeq = 0;
+
 /**
- * Run `build` holding `<mirror>.lock`, a folder made with mkdir (atomic), so hubs sharing a state dir build one mirror
- * one at a time (audit round 17, R17-1). A lock whose owner pid is gone, or older than a minute, is taken over. Past
- * AGENT_HUB_MIRROR_LOCK_MS (15 s) of waiting this throws MirrorBusyError, which the launch treats as transient.
+ * Take `<mirror>.lock` if it is free, else null. The lock is a folder holding `owner` (`<pid> <nonce> <time>`), made
+ * under a temp name and renamed into place, so it never exists without its owner. A stale lock (its pid gone, older than
+ * LOCK_MAX_AGE_MS, or without an owner past LOCK_NO_OWNER_GRACE_MS) is renamed aside to a name of this hub's own and only
+ * then removed: of several hubs that find it stale, only the one whose rename succeeds goes on, and none removes a lock
+ * it did not take. Release removes the lock only while it still holds this hub's nonce.
  */
-function withMirrorLock<T>(alt: string, build: () => T): T {
+function tryMirrorLock(alt: string): HeldLock | null {
   const lock = `${alt}.lock`;
-  const owner = path.join(lock, "owner");
-  const deadline = Date.now() + Number(process.env.AGENT_HUB_MIRROR_LOCK_MS ?? 15_000);
+  const nonce = `${process.pid}-${Date.now()}-${++lockSeq}-${Math.random().toString(36).slice(2, 8)}`;
   fs.mkdirSync(path.dirname(alt), { recursive: true });
-  for (;;) {
+  for (let tries = 0; tries < 3; tries++) {
+    const fresh = `${lock}.new-${nonce}`;
+    fs.mkdirSync(fresh, { recursive: true });
+    fs.writeFileSync(path.join(fresh, "owner"), `${process.pid} ${nonce} ${Date.now()}`);
     try {
-      fs.mkdirSync(lock);
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    let stale = false;
-    try {
-      const age = Date.now() - fs.statSync(lock).mtimeMs;
-      let pid = 0;
-      try {
-        pid = Number(fs.readFileSync(owner, "utf8"));
-      } catch {
-        // The owner file is written just after the folder: a lock without one is new, unless it is old.
-      }
-      stale = age > 60_000 || (pid > 0 && pid !== process.pid && !pidAlive(pid));
+      fs.renameSync(fresh, lock);
+      return { release: () => releaseMirrorLock(lock, nonce) };
     } catch {
-      continue; // Released between the two calls: try again at once.
+      fs.rmSync(fresh, { recursive: true, force: true });
     }
-    if (stale) {
-      fs.rmSync(lock, { recursive: true, force: true });
-      continue;
+    let age: number;
+    try {
+      age = Date.now() - fs.statSync(lock).mtimeMs;
+    } catch {
+      continue; // Released in between: try again at once.
     }
-    if (Date.now() > deadline) throw new MirrorBusyError(`another hub is building ${alt} (lock ${lock} held past the wait)`);
-    sleepSync(15 + Math.floor(Math.random() * 35));
+    let pid = 0;
+    let owned = false;
+    try {
+      const [p] = fs.readFileSync(path.join(lock, "owner"), "utf8").trim().split(/\s+/);
+      pid = Number(p);
+      owned = true;
+    } catch {
+      // No owner file: a lock from a writer that died between its two steps, or one made by hand.
+    }
+    const stale = age > LOCK_MAX_AGE_MS || (!owned && age > LOCK_NO_OWNER_GRACE_MS) || (pid > 0 && pid !== process.pid && !pidAlive(pid));
+    if (!stale) return null;
+    const aside = `${lock}.stale-${nonce}`;
+    try {
+      fs.renameSync(lock, aside);
+    } catch {
+      return null; // Another hub took it over first: it builds now.
+    }
+    fs.rmSync(aside, { recursive: true, force: true });
+  }
+  return null;
+}
+
+function releaseMirrorLock(lock: string, nonce: string): void {
+  try {
+    if (!fs.readFileSync(path.join(lock, "owner"), "utf8").includes(nonce)) return; // Taken over: not ours to remove.
+    const gone = `${lock}.done-${nonce}`;
+    fs.renameSync(lock, gone);
+    fs.rmSync(gone, { recursive: true, force: true });
+  } catch {
+    // Already gone; or held for a moment, and then stale for the next hub after LOCK_MAX_AGE_MS.
+  }
+}
+
+/**
+ * Run `build` holding the mirror's lock (audit round 17, R17-1). A synchronous caller waits up to `waitMs` (blocking its
+ * thread, so kept short); `waitMs: 0` tries once. Past the wait this throws MirrorBusyError. The hub's own launches wait
+ * without blocking through workerLaunchConfigAsync.
+ */
+export function withMirrorLock<T>(alt: string, build: () => T, waitMs = Math.min(SYNC_LOCK_WAIT_MS, lockWaitMs())): T {
+  const deadline = Date.now() + waitMs;
+  let held = tryMirrorLock(alt);
+  while (!held) {
+    if (Date.now() >= deadline) throw new MirrorBusyError(`another hub on this state dir is building the same profile copy (${alt}.lock is held)`);
+    sleepSync(10 + Math.floor(Math.random() * 20));
+    held = tryMirrorLock(alt);
   }
   try {
-    fs.writeFileSync(owner, String(process.pid));
     return build();
   } finally {
-    fs.rmSync(lock, { recursive: true, force: true });
+    held.release();
   }
 }
 
@@ -1318,7 +1415,7 @@ function linkAll(realDir: string, altDir: string, skip: (entry: string) => boole
  * (then agy starts exactly as before). The mirror is rebuilt at every launch: each entry of the real folder is linked,
  * except config/mcp_config.json, which is written without the agent-hub entries.
  */
-export function agyGeminiDir(realDir = path.join(os.homedir(), ".gemini"), profileDir = defaultProfileDir()): string | null {
+export function agyGeminiDir(realDir = path.join(os.homedir(), ".gemini"), profileDir = defaultProfileDir(), lockWait?: number): string | null {
   const configFile = path.join(realDir, "config", "mcp_config.json");
   let text: string;
   try {
@@ -1356,7 +1453,7 @@ export function agyGeminiDir(realDir = path.join(os.homedir(), ".gemini"), profi
       renameRetry(tmp, target);
     }
     return alt;
-  });
+  }, lockWait);
 }
 
 /**
@@ -1481,7 +1578,7 @@ export function sweepCodexMirrorAuth(profileDir = defaultProfileDir()): string[]
   }
   const swept: string[] = [];
   for (const id of ids) {
-    if (id.endsWith(".lock")) continue; // A build in progress (withMirrorLock), not a mirror.
+    if (id.includes(".lock")) continue; // A build in progress or its leftovers (tryMirrorLock), not a mirror.
     const alt = path.join(root, id);
     try {
       if (liveLeases(alt).length > 0) continue;
@@ -1518,7 +1615,7 @@ export interface CodexMirror {
   release: () => void;
 }
 
-export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir()): CodexMirror | null {
+export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir(), lockWait?: number): CodexMirror | null {
   let toml: string;
   try {
     toml = fs.readFileSync(path.join(realHome, "config.toml"), "utf8");
@@ -1540,10 +1637,10 @@ export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir
     // One hub at a time per mirror; a passing Windows file error is tried again before the launch gives up.
     for (let attempt = 1; ; attempt++) {
       try {
-        return { ...withMirrorLock(alt, () => buildCodexMirror(realHome, alt, toml, names)), release: () => releaseLease(lease) };
+        return { ...withMirrorLock(alt, () => buildCodexMirror(realHome, alt, toml, names), lockWait), release: () => releaseLease(lease) };
       } catch (e) {
         if (attempt >= 3 || e instanceof MirrorBusyError || !isTransientMirrorError(e)) throw e;
-        sleepSync(50 * attempt);
+        sleepSync(20 * attempt);
       }
     }
   } catch (e) {
@@ -1616,17 +1713,19 @@ export function workerLaunchConfig(
   mcpServers: readonly unknown[] = [],
   profileDir = defaultProfileDir(),
   onRelease: (release: () => void) => void = () => undefined,
+  opts: { lockWaitMs?: number; rethrowBusy?: boolean } = {},
 ): ProviderConfig {
   try {
     if (isCodexProvider(provider, cfg)) {
       const codexHome = cfg.env?.CODEX_HOME ?? process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex");
       let alt: CodexMirror | null;
       try {
-        alt = codexHomeMirror(codexHome, profileDir);
+        alt = codexHomeMirror(codexHome, profileDir, opts.lockWaitMs);
       } catch (e) {
-        // Another hub building the same mirror, or Windows holding a file for a moment, passes: refuse this launch
-        // rather than start Codex on the plain profile, whose agent-hub its title thread would start (R17-1).
-        if (isTransientMirrorError(e)) throw new LaunchRefused(`Codex worker not started: its profile copy without the agent-hub could not be built just now (${e instanceof Error ? e.message : String(e)}). Starting it on ${codexHome} itself would start that agent-hub; try again.`);
+        if (opts.rethrowBusy && e instanceof MirrorBusyError) throw e; // workerLaunchConfigAsync waits and tries again.
+        // Another hub building the same mirror, a file held open, or a folder this user cannot write: refuse this launch,
+        // naming the cause, rather than start Codex on the plain profile, whose agent-hub its title thread would start.
+        if (isTransientMirrorError(e)) throw new LaunchRefused(`Codex worker not started: its profile copy without the agent-hub (in ${profileDir}) could not be built: ${mirrorFailureReason(e)}. Starting it on ${codexHome} itself would start that agent-hub.`);
         // Second best, for a lasting cause (a keyring sign-in, a state dir on another volume): the entry is off for the
         // session's own threads, though not for the ones codex-acp opens itself.
         log(`could not start Codex on a copy of ${codexHome} without its agent-hub, so it is only turned off per session: ${e instanceof Error ? e.message : String(e)}`);
@@ -1642,15 +1741,43 @@ export function workerLaunchConfig(
       return { ...cfg, env };
     }
     if (isAgyProvider(provider, cfg) && (cfg.args ?? [])[0] === "acp" && !(cfg.args ?? []).some((a) => /^--gemini[-_]dir/.test(a))) {
-      const alt = agyGeminiDir(undefined, profileDir);
+      const alt = agyGeminiDir(undefined, profileDir, opts.lockWaitMs);
       return alt ? { ...cfg, args: [...(cfg.args ?? []), "--gemini-dir", alt] } : cfg;
     }
   } catch (e) {
     if (e instanceof LaunchRefused) throw e;
-    // A passing failure must not start the profile's agent-hub either (R17-1).
-    if (isTransientMirrorError(e)) throw new LaunchRefused(`${provider} worker not started: its profile copy without the agent-hub could not be built just now (${e instanceof Error ? e.message : String(e)}); try again.`);
+    if (opts.rethrowBusy && e instanceof MirrorBusyError) throw e;
+    // A failure of the copy must not start the profile's agent-hub either (R17-1); the message names the cause.
+    if (isTransientMirrorError(e)) throw new LaunchRefused(`${provider} worker not started: its profile copy without the agent-hub (in ${profileDir}) could not be built: ${mirrorFailureReason(e)}.`);
     // A lasting cause: the worker starts with the profile as it is, and the reason is in the hub's log.
     log(`could not leave the profile's agent-hub out for ${provider}: ${e instanceof Error ? e.message : String(e)}`);
   }
   return cfg;
+}
+
+/**
+ * workerLaunchConfig for the hub's own launches: while another hub builds the same profile copy, it waits without
+ * blocking the hub's event loop (a single try at the lock, then a timer), for up to AGENT_HUB_MIRROR_LOCK_MS (15 s), and
+ * then refuses the launch (audit round 17 review, finding 2).
+ */
+export async function workerLaunchConfigAsync(
+  provider: string,
+  cfg: ProviderConfig,
+  log: (m: string) => void = () => undefined,
+  mcpServers: readonly unknown[] = [],
+  profileDir = defaultProfileDir(),
+  onRelease: (release: () => void) => void = () => undefined,
+): Promise<ProviderConfig> {
+  const deadline = Date.now() + lockWaitMs();
+  for (;;) {
+    try {
+      return workerLaunchConfig(provider, cfg, log, mcpServers, profileDir, onRelease, { lockWaitMs: 0, rethrowBusy: true });
+    } catch (e) {
+      if (!(e instanceof MirrorBusyError)) throw e;
+      if (Date.now() >= deadline) {
+        throw new LaunchRefused(`${provider} worker not started: its profile copy without the agent-hub (in ${profileDir}) could not be built: ${mirrorFailureReason(e)}.`);
+      }
+      await new Promise((r) => setTimeout(r, 15 + Math.floor(Math.random() * 35)));
+    }
+  }
 }

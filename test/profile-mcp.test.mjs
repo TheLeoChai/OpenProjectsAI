@@ -19,8 +19,12 @@ import {
   isAgentHubServer,
   isTransientMirrorError,
   LaunchRefused,
+  MirrorBusyError,
+  mirrorFailureReason,
   sweepCodexMirrorAuth,
+  withMirrorLock,
   workerLaunchConfig,
+  workerLaunchConfigAsync,
 } from "../dist/profile-mcp.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -1173,4 +1177,158 @@ test("audit 17 R17-2: cmd's start with a title, for loops and parenthesised bloc
   };
   for (const [what, line] of Object.entries(caught)) assert.ok(isAgentHubServer("server", { command: "cmd", args: ["/c", line] }), what);
   assert.ok(!isAgentHubServer("server", { command: "cmd", args: ["/c", "echo (C:/zz-nowhere/mcp-agent-hub)"] }));
+});
+
+test("PR #8 round 5, 1: a stale lock goes to the one hub that renames it aside; a lock taken over while held is never removed by its first owner", { timeout: 120_000 }, async (t) => {
+  const root = tmp(t, "profile-mcp-r5-lock-");
+  const alt = path.join(root, "codex", "m1");
+  const lock = alt + ".lock";
+  // Several processes find the same stale lock (a dead pid) at once: their builds never overlap.
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, "owner"), "999999999 dead 0");
+  const log = path.join(root, "builds.log");
+  const script = path.join(root, "take.mjs");
+  fs.writeFileSync(
+    script,
+    [
+      `const m = await import(${JSON.stringify(distProfile)});`,
+      'const fs = await import("node:fs");',
+      "const start = Number(process.argv[2]);",
+      "while (Date.now() < start) {}",
+      "try {",
+      `  m.withMirrorLock(${JSON.stringify(alt)}, () => {`,
+      `    fs.appendFileSync(${JSON.stringify(log)}, "in " + Date.now() + "\\n");`,
+      "    const until = Date.now() + 60; while (Date.now() < until) {}",
+      `    fs.appendFileSync(${JSON.stringify(log)}, "out " + Date.now() + "\\n");`,
+      "  }, 5000);",
+      "  console.log('OK');",
+      "} catch (e) { console.log('FAIL ' + e.message); }",
+    ].join("\n"),
+  );
+  const { spawn } = await import("node:child_process");
+  const start = Date.now() + 1500;
+  const outs = await Promise.all(
+    Array.from({ length: 6 }, () => new Promise((resolve) => {
+      const c = spawn(process.execPath, [script, String(start)]);
+      let o = "";
+      c.stdout.on("data", (d) => (o += d));
+      c.on("close", () => resolve(o.trim()));
+    })),
+  );
+  assert.deepEqual(outs, Array(6).fill("OK"));
+  const events = fs.readFileSync(log, "utf8").trim().split("\n").map((l) => l.split(" ")[0]);
+  // Strictly alternating in/out: no two builds ran at once.
+  assert.deepEqual(events, Array.from({ length: 12 }, (_, i) => (i % 2 ? "out" : "in")));
+  assert.ok(!fs.existsSync(lock));
+  assert.deepEqual(fs.readdirSync(path.dirname(alt)).filter((f) => f.includes(".lock")), [], "no stale, new or done folders left");
+  // While this hub holds the lock another try is refused, and a hub that took it over keeps it after our release.
+  withMirrorLock(alt, () => {
+    assert.throws(() => withMirrorLock(alt, () => undefined, 0), MirrorBusyError);
+    fs.renameSync(lock, lock + ".x");
+    fs.rmSync(lock + ".x", { recursive: true });
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, "owner"), `${process.ppid} other-hub ${Date.now()}`);
+  });
+  assert.equal(fs.readFileSync(path.join(lock, "owner"), "utf8").split(" ")[1], "other-hub", "our release left the other hub's lock alone");
+  fs.rmSync(lock, { recursive: true });
+});
+
+test("PR #8 round 5, 2: the hub waits for a busy mirror without blocking its event loop; a lock without owner or too old is stale", async (t) => {
+  const hubHome = tmp(t, "profile-mcp-r5-async-");
+  const real = codexHome(t, HUB_TOML);
+  const first = codexHomeMirror(real, hubHome);
+  first.release();
+  const lock = first.dir + ".lock";
+  const cfg = { command: "node", args: ["codex-acp"], env: { CODEX_HOME: real } };
+  const saved = process.env.AGENT_HUB_MIRROR_LOCK_MS;
+  t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_MIRROR_LOCK_MS : (process.env.AGENT_HUB_MIRROR_LOCK_MS = saved)));
+  // A live hub's fresh lock: the launch waits, the loop keeps turning, and the launch goes on once the lock is free.
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "owner"), `${process.ppid} live ${Date.now()}`);
+  process.env.AGENT_HUB_MIRROR_LOCK_MS = "5000";
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 10);
+  setTimeout(() => fs.rmSync(lock, { recursive: true, force: true }), 300);
+  let release;
+  const t0 = Date.now();
+  const launch = await workerLaunchConfigAsync("codex", cfg, undefined, [], hubHome, (r) => (release = r));
+  clearInterval(timer);
+  assert.equal(launch.env.CODEX_HOME, first.dir);
+  assert.ok(Date.now() - t0 >= 250, "it waited for the lock");
+  assert.ok(ticks >= 10, `the event loop ran while it waited (${ticks} ticks)`);
+  release();
+  // Still held past the wait: refused, naming the busy lock, with no per-session fallback.
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "owner"), `${process.ppid} live ${Date.now()}`);
+  process.env.AGENT_HUB_MIRROR_LOCK_MS = "300";
+  await assert.rejects(workerLaunchConfigAsync("codex", cfg, undefined, [], hubHome), (e) => e instanceof LaunchRefused && /is held/.test(e.message));
+  // The same lock, 25 s old: a live pid that has held it that long is not a build (pid reuse); it is taken over.
+  const old = new Date(Date.now() - 25_000);
+  fs.utimesSync(lock, old, old);
+  const taken = await workerLaunchConfigAsync("codex", cfg, undefined, [], hubHome, (r) => (release = r));
+  assert.equal(taken.env.CODEX_HOME, first.dir);
+  release();
+  // A lock with no owner file: new for 5 s, then stale.
+  fs.mkdirSync(lock);
+  assert.throws(() => withMirrorLock(first.dir, () => undefined, 0), MirrorBusyError);
+  const six = new Date(Date.now() - 6_000);
+  fs.utimesSync(lock, six, six);
+  assert.equal(withMirrorLock(first.dir, () => "built", 0), "built");
+  assert.ok(!fs.existsSync(lock));
+});
+
+test("PR #8 round 5, 3: a folder this user cannot write is retried, then refused with the real cause, not 'try again'", (t) => {
+  const hubHome = tmp(t, "profile-mcp-r5-acl-");
+  const real = codexHome(t, HUB_TOML);
+  const writeFileSync = fs.writeFileSync;
+  let denied = 0;
+  fs.writeFileSync = function (file, ...rest) {
+    if (String(file).startsWith(path.join(hubHome, "codex")) && String(file).includes(".agent-hub-mirror.json")) {
+      denied++;
+      throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES", path: String(file) });
+    }
+    return writeFileSync.call(this, file, ...rest);
+  };
+  t.after(() => (fs.writeFileSync = writeFileSync));
+  const logs = [];
+  assert.throws(
+    () => workerLaunchConfig("codex", { command: "node", args: ["codex-acp"], env: { CODEX_HOME: real } }, (m) => logs.push(m), [], hubHome),
+    (e) => e instanceof LaunchRefused && /permission denied on .*\.agent-hub-mirror\.json/.test(e.message) && /permissions or ACL/.test(e.message) && !/try again/.test(e.message),
+  );
+  assert.equal(denied, 3, "tried three times before refusing");
+  assert.ok(!logs.some((m) => /only turned off per session/.test(m)), "no fallback that would start the profile's agent-hub");
+  assert.match(mirrorFailureReason(Object.assign(new Error("x"), { code: "EBUSY", path: "C:/x/auth.json" })), /held open by another process/);
+  assert.match(mirrorFailureReason(new MirrorBusyError("another hub is building it")), /try again in a moment/);
+});
+
+test("PR #8 round 5, 5 and 6: a runtime word read as another option's value, a subshell's cd, pwsh -File:, and node_options in any case", (t) => {
+  const { root, hub } = hubCheckout(t);
+  const entry = path.join(hub, "dist", "index.js");
+  const url = pathToFileURL(entry).href;
+  const probe = path.join(root, "probe.js");
+  fs.writeFileSync(probe, "");
+  const msysHub = hub.replace(/^([A-Za-z]):/, (_, d) => "/" + d.toLowerCase()).replace(/\\/g, "/");
+  const sub = path.join(root, "sub.sh");
+  fs.writeFileSync(sub, `#!/bin/sh\n(cd "${msysHub}"; echo built)\nnode dist/index.js\n`);
+  const inSub = path.join(root, "insub.sh");
+  fs.writeFileSync(inSub, `#!/bin/sh\n(cd "${msysHub}"; node dist/index.js)\n`);
+  const ps1 = path.join(root, "start-hub.ps1");
+  fs.writeFileSync(ps1, `& node "${entry}"\n`);
+  const kept = {
+    "--allow node npm start, cwd in a checkout": { command: "tool", args: ["--allow", "node", "npm", "start"], cwd: hub },
+    "a subshell's cd does not reach the next line": { command: "bash", args: [sub] },
+    "sh -c with a subshell cd": { command: "sh", args: ["-c", `(cd "${msysHub}"; true); node dist/index.js`] },
+  };
+  for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
+  const dropped = {
+    "node inside the subshell, after its cd": { command: "bash", args: [inSub] },
+    "pwsh -File:<script>": { command: "pwsh", args: ["-NoProfile", `-File:${ps1}`] },
+    "powershell -ExecutionPolicy:Bypass -File <script>": { command: "powershell", args: ["-ExecutionPolicy:Bypass", "-File", ps1] },
+    "pwsh -Command:\"node <hub>\"": { command: "pwsh", args: [`-Command:node "${entry}"`] },
+  };
+  for (const [what, spec] of Object.entries(dropped)) assert.ok(isAgentHubServer("server", spec), what);
+  if (process.platform === "win32") {
+    assert.ok(isAgentHubServer("server", { command: "node", args: [probe], env: { node_options: `--import=${url}` } }), "node_options");
+    assert.ok(isAgentHubServer("server", { command: "node", args: [probe], env: [{ name: "Node_Options", value: `-r "${entry}"` }] }), "Node_Options, ACP list");
+  }
 });

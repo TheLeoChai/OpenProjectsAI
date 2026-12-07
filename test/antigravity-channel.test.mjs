@@ -402,3 +402,23 @@ test("PR #44 review: an agy .cmd that is missing or half installed is not a fina
     assert.match(out.detail, /nothing was started$/);
   }
 });
+
+test("PR #8 round 5: a second agy account resumes in its provider's own home (providers.<name>.env from the hub's config)", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-b-"));
+  t.after(() => removeDir(dir));
+  const homeB = path.join(dir, "home-b");
+  fs.mkdirSync(homeB);
+  const cfg = path.join(dir, "config.json");
+  fs.writeFileSync(cfg, JSON.stringify({ providers: { "agy-b": { command: "agy", args: ["acp"], env: { USERPROFILE: homeB, HOME: homeB } } } }));
+  const saved = process.env.AGENT_HUB_CONFIG;
+  process.env.AGENT_HUB_CONFIG = cfg;
+  t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = saved)));
+  const log = path.join(dir, "agy.log");
+  // No USERPROFILE in the channel's own env, so the provider's is the one that counts.
+  const ch = createAntigravityChannels({ launch: { command: process.execPath, args: [fakeAgy] }, env: { FAKE_AGY_LOG: log, FAKE_AGY_SIGNED_IN: "1" }, resumeStartTimeoutMs: 10_000 });
+  const r = await ch.ops.resume.run({ session: { session_id: "agy:c2", provider: "agy-b", provider_session_id: "c2", cwd: dir }, message: {}, envelope: "hello", mode: "queue" });
+  assert.equal(r.ok, true, r.detail);
+  const runs = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(runs.at(-1).home, homeB, "agy ran with the second account's home");
+  assert.deepEqual(runs.at(-1).args.slice(0, 2), ["--conversation", "c2"]);
+});

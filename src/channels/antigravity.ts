@@ -5,6 +5,7 @@ import type { SessionRecord } from "../session-db.js";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { detach } from "./codex.js";
 import { spawnDirect } from "../cloud/exec.js";
+import { providerEnv } from "./provider-env.js";
 import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wake.js";
 import { AGY_SEND_MECHANISM, AGY_SEND_TIMEOUT_MS } from "../cloud/agy-remote-api.js";
 import type { AgySender, AgySendOptions } from "../cloud/agy-remote-send.js";
@@ -166,7 +167,10 @@ function onAbortSignal(signal: AbortSignal, fn: () => void): () => void {
   return () => signal.removeEventListener("abort", fn);
 }
 
-async function agyRun(opts: AntigravityChannelOptions, session: SessionRecord, prompt: string, conversation?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
+async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecord, prompt: string, conversation?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
+  // The provider's own env (`providers.agy-b.env.USERPROFILE`, a second account's home): the conversation and the
+  // sign-in are under that home's .gemini. An env the caller sets (a test sandbox) still wins.
+  const opts: AntigravityChannelOptions = { ...baseOpts, env: { ...providerEnv(session.provider), ...(baseOpts.env ?? {}) } };
   const auth = await agySignedIn(opts);
   // A check that did not answer is retried like any failed resume; only an answer that asks for a sign-in says so.
   // A binary that cannot be started at all fails the message once: retrying the same refusal for a minute changes nothing.
