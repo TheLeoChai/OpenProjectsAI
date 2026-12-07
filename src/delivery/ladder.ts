@@ -21,6 +21,7 @@ import type {
   ListingReport,
   ProviderChannels,
   StdioServerSpec,
+  TurnEnd,
 } from "../wake.js";
 import { escapeEnvelopeMarkers, fenceUntrustedBody, isUntrusted } from "./envelope-text.js";
 import { probeLiveness, type Evidence, type LiveState, type LivenessDeps } from "./liveness.js";
@@ -1065,12 +1066,14 @@ export class DeliveryEngine {
    * one hop deeper in the message's chain, like any reply. When the turn ends the recipient's queue is drained again,
    * since nothing else (no hook) may say so.
    */
-  private relayReply(m: SessionMessage, recipientId: string, reply: Promise<string | null>): void {
+  private relayReply(m: SessionMessage, recipientId: string, reply: Promise<string | TurnEnd | null>): void {
     const fromDaemon = m.metadata?.system === true || m.from_session_id === DAEMON_SENDER;
     void reply.then(
-      (text) => {
+      (raw) => {
         if (this.stopped) return;
-        const body = text?.trim();
+        const end: TurnEnd = raw !== null && typeof raw === "object" ? raw : { text: raw };
+        const body = end.text?.trim();
+        if (!fromDaemon && this.opts.db.getSession(m.from_session_id)) this.tellTurnEnd(m, recipientId, end, !!body);
         if (body && !fromDaemon && this.opts.db.getSession(m.from_session_id)) {
           const cause = m.metadata?.chain as Chain | undefined;
           const chain: Chain =
@@ -1102,6 +1105,34 @@ export class DeliveryEngine {
       },
       (e) => this.log(`reply relay ${m.msg_id}: ${String(e)}`),
     );
+  }
+
+  /**
+   * A resumed turn that ended with no answer, or with actions its vendor denied, is told to the sender once. Without this
+   * the sender saw "delivered" and then nothing (an agy resume that auto-denied its MCP call and answered "").
+   */
+  private tellTurnEnd(m: SessionMessage, recipientId: string, end: TurnEnd, answered: boolean): void {
+    const denied = (end.denied ?? []).map((d) => d.trim()).filter(Boolean);
+    if (answered && denied.length === 0) return;
+    const who = this.nameOf(recipientId);
+    const what = answered
+      ? `${who} answered your message ${m.msg_id} (relayed separately), but in that resumed turn it was refused:`
+      : end.ended === false
+        ? `${who} was resumed for your message ${m.msg_id}, but no final answer was seen before the hub stopped waiting (the turn may still be running).`
+        : `${who} was resumed for your message ${m.msg_id} and its turn ended with an empty answer, so there is no reply to relay.`;
+    const parts = [what];
+    if (denied.length) parts.push(`${answered ? "" : "Denied in that turn: "}${denied.join("; ")}`);
+    if (end.note?.trim()) parts.push(`The vendor said: ${end.note.trim().slice(0, 600)}`);
+    this.opts.db.enqueueIdempotent({
+      msg_id: `notice:${m.msg_id}:resumed_turn`,
+      from_session_id: DAEMON_SENDER,
+      to_session_id: m.from_session_id,
+      kind: denied.length || !answered ? "blocker" : "progress",
+      body: parts.join("\n"),
+      metadata: { system: true, notice: "resumed_turn", about_msg_id: m.msg_id, source_session_id: recipientId },
+    });
+    this.log(`resumed turn for ${m.msg_id}: ${answered ? "answered" : "no answer"}${denied.length ? `, ${denied.length} denied` : ""}`);
+    this.onLivenessChange(m.from_session_id, false);
   }
 
   /**

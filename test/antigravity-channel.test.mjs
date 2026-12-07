@@ -130,8 +130,76 @@ test("resume runs `agy --conversation <id>` with the envelope on stdin, intact e
   assert.ok(out.session.pid > 0);
   assert.equal(out.session.provider_session_id, "c1");
   const [run] = sb.runs();
+  // No hub permission mode on the row (a conversation a person started by hand): agy's own default, no flag.
   assert.deepEqual(run.args, ["--conversation", "c1", "--input-format", "stream-json", "--output-format", "stream-json"]);
   assert.equal(run.prompt, envelope, "the whole envelope, unicode and line breaks intact");
+});
+
+// Audit agy-resume-hang: a resumed agy ran in request-review, auto-denied its MCP call headlessly and answered "", and the
+// sender heard nothing. The resume now carries the posture the hub gave the agent.
+test("resume passes the hub's permission posture: auto skips agy's permission checks, deny passes nothing, ask is refused", async (t) => {
+  const sb = sandbox(t, true);
+  const ch = createAntigravityChannels(sb.opts);
+  const session = (mode) => ({ session_id: `agy:${mode}`, name: `w-${mode}`, provider_session_id: `c-${mode}`, cwd: sb.dir, channel_endpoint: { hub_permission_mode: mode } });
+  const auto = await ch.ops.resume.run({ session: session("auto"), message: {}, envelope: "x", mode: "queue" });
+  assert.equal(auto.ok, true, auto.detail);
+  const deny = await ch.ops.resume.run({ session: session("deny"), message: {}, envelope: "x", mode: "queue" });
+  assert.equal(deny.ok, true, deny.detail);
+  const ask = await ch.ops.resume.run({ session: session("ask"), message: {}, envelope: "x", mode: "queue" });
+  assert.equal(ask.ok, false);
+  assert.equal(ask.permanent, true, "final: the sender is told once");
+  assert.match(ask.detail, /w-ask was dispatched with permission_mode "ask".*cannot be parked for agent_permission.*agent_resume/);
+  const runs = sb.runs();
+  assert.deepEqual(runs.map((r) => r.args), [
+    ["--conversation", "c-auto", "--dangerously-skip-permissions", "--input-format", "stream-json", "--output-format", "stream-json"],
+    ["--conversation", "c-deny", "--input-format", "stream-json", "--output-format", "stream-json"],
+  ], "ask spawned nothing");
+  await auto.reply;
+  await deny.reply;
+});
+
+test("a resumed agy turn that agy denied hands back the empty answer with agy's own denial text", async (t) => {
+  const sb = sandbox(t, true);
+  const ch = createAntigravityChannels({ ...sb.opts, env: { ...sb.opts.env, FAKE_AGY_MODE: "gated", FAKE_AGY_REPLY: "PROBE-OK" } });
+  const deny = await ch.ops.resume.run({ session: { session_id: "agy:d", provider_session_id: "cd", cwd: sb.dir, channel_endpoint: { hub_permission_mode: "deny" } }, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(deny.ok, true, deny.detail);
+  const end = await deny.reply;
+  assert.equal(end.text, null);
+  assert.deepEqual(end.denied, ['permission check failed for mcp "probe/probe_ping": user denied permission for mcp(probe/probe_ping)']);
+  assert.match(end.note, /headless mode cannot prompt for, so it was auto-denied/);
+  const auto = await ch.ops.resume.run({ session: { session_id: "agy:a", provider_session_id: "ca", cwd: sb.dir, channel_endpoint: { hub_permission_mode: "auto" } }, message: {}, envelope: "x", mode: "queue" });
+  const ok = await auto.reply;
+  assert.equal(ok.text.trim(), "PROBE-OK");
+  assert.equal(ok.denied, undefined);
+});
+
+test("through the daemon: a deny-mode agy resume gives the sender one denial notice; an auto-mode one relays the answer", async (t) => {
+  const sb = sandbox(t, true);
+  const ch = createAntigravityChannels({ ...sb.opts, env: { ...sb.opts.env, FAKE_AGY_MODE: "gated", FAKE_AGY_REPLY: "PROBE-OK" } });
+  const { client } = await startDaemon(t, [ch], { uncertainRecheckMs: 150 });
+  await reg(client, "peer");
+  for (const mode of ["deny", "auto"]) {
+    await reg(client, `agy:${mode}`, { cli_type: "antigravity", provider: "antigravity", provider_session_id: `conv-${mode}`, status: "stopped", cwd: sb.dir, human_attended: false, channel_endpoint: { hub_permission_mode: mode } });
+  }
+  const denyId = (await client.sendMessage({ from_session_id: "peer", to_session_id: "agy:deny", kind: "question", body: "call probe_ping" })).message.msg_id;
+  const autoId = (await client.sendMessage({ from_session_id: "peer", to_session_id: "agy:auto", kind: "question", body: "call probe_ping" })).message.msg_id;
+  const end = Date.now() + 20_000;
+  let inbox = [];
+  while (Date.now() < end) {
+    inbox = (await client.getInbox("peer", false)).messages;
+    if (inbox.some((x) => x.msg_id === `notice:${denyId}:resumed_turn`) && inbox.some((x) => x.msg_id === `relay:${autoId}`)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const notices = inbox.filter((x) => x.msg_id.startsWith(`notice:${denyId}:resumed_turn`));
+  assert.equal(notices.length, 1, JSON.stringify(inbox.map((x) => x.msg_id)));
+  assert.match(notices[0].body, /ended with an empty answer/);
+  assert.match(notices[0].body, /user denied permission for mcp\(probe\/probe_ping\)/);
+  assert.match(notices[0].body, /auto-denied/);
+  assert.equal(notices[0].kind, "blocker");
+  assert.equal(inbox.filter((x) => x.msg_id === `relay:${denyId}`).length, 0, "an empty answer is not relayed as a reply");
+  const relay = inbox.find((x) => x.msg_id === `relay:${autoId}`);
+  assert.equal(relay?.body.trim(), "PROBE-OK");
+  assert.equal(inbox.filter((x) => x.msg_id === `notice:${autoId}:resumed_turn`).length, 0, "an answered turn with no denials needs no notice");
 });
 
 test("a resumed agy run hands its final answer back as the reply (result.response, else the last agent step)", async (t) => {
@@ -141,10 +209,10 @@ test("a resumed agy run hands its final answer back as the reply (result.respons
   const out = await ch.ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
   assert.equal(out.ok, true, out.detail);
   assert.equal(out.session.channel_endpoint.reply_relay, true);
-  assert.equal((await out.reply).trim(), "ALPHA done");
+  assert.equal((await out.reply).text.trim(), "ALPHA done");
   const noResult = createAntigravityChannels({ ...sb.opts, env: { ...sb.opts.env, FAKE_AGY_REPLY: "from the step", FAKE_AGY_MODE: "noresult" } });
   const out2 = await noResult.ops.resume.run({ session: { session_id: "agy:c1", provider_session_id: "c1", cwd: sb.dir }, message: {}, envelope: "x", mode: "queue" });
-  assert.equal((await out2.reply).trim(), "from the step");
+  assert.equal((await out2.reply).text.trim(), "from the step");
   const fresh = await ch.ops.start.run({ session: { session_id: "n", cwd: sb.dir }, message: {}, envelope: "p", mode: "queue" });
   assert.equal(fresh.reply, undefined, "a fresh start is registered by its hook, not relayed");
 });

@@ -16,7 +16,7 @@ import { SessionClient } from "../dist/session-client.js";
 import { configDirOf, createClaudeChannels, wireRefusal, parseClaudeVersion } from "../dist/channels/claude-channel.js";
 import { createHash } from "node:crypto";
 import { sendToInbox, inboxPayload, fitEnvelope, pruneSpill, spillFileName } from "../dist/channels/claude-socket.js";
-import { messageIdPresent } from "../dist/channels/claude-transcript.js";
+import { finalReply, messageIdPresent } from "../dist/channels/claude-transcript.js";
 import { parseBackgrounded, accountOfConfigDir, runClaude } from "../dist/channels/claude-cli.js";
 import { syncCliConfigs, installClaudeHooks, removeClaudeHooks } from "../scripts/sync-cli-configs.mjs";
 
@@ -1735,4 +1735,52 @@ test("review of fa48646, 6: a Claude cloud lane records the profile its summon r
   assert.equal(configDirOf(legacy, profiles, dir), work);
   // A hook session of the same account still keeps ~/.claude.
   assert.equal(configDirOf({ session_id: "h", cli_type: "claude-code", provider: "claude", account: "main", channel_endpoint: null }, profiles, dir), null);
+});
+
+// ------------------------------------------------------------------------- resume permission posture (agy-resume-hang)
+
+// A `claude --bg` session has no ACP client: a request the hub would have answered waits for a person who never comes.
+test("a resumed hub agent gets the posture its hub gave it: auto is Claude's auto, deny is dontAsk, ask is refused with a notice", async (t) => {
+  const { client, fake, daemon } = await start(t);
+  await reg(client, "sender");
+  for (const mode of ["auto", "deny", "ask"]) {
+    await reg(client, `w-${mode}`, { provider_session_id: `sess-posture-${mode}`, status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: null, hub_permission_mode: mode } });
+  }
+  fake.set({ listing: [], short: "post0001" });
+  for (const mode of ["auto", "deny"]) {
+    const r = await send(client, "sender", `w-${mode}`, `go ${mode}`);
+    assert.equal(r.rung, "resume", JSON.stringify(r));
+  }
+  const ask = await send(client, "sender", "w-ask", "go ask");
+  assert.notEqual(ask.delivered, true);
+  const calls = fake.callsOf("--bg").map((c) => c.args);
+  assert.deepEqual(calls.map((a) => a.slice(0, 3)), [["--bg", "--permission-mode", "auto"], ["--bg", "--permission-mode", "dontAsk"]], "ask spawned nothing");
+  assert.ok(calls.every((a) => a.indexOf("--permission-mode") < a.indexOf("--resume")));
+  const end = Date.now() + 5000;
+  let notice;
+  while (!notice && Date.now() < end) {
+    notice = (await client.getInbox("sender", false)).messages.find((m) => m.msg_id === `notice:${ask.message.msg_id}:undeliverable`);
+    if (!notice) await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.match(notice?.body ?? "", /w-ask was dispatched with permission_mode "ask"/);
+  assert.equal(daemon.db.getSession("w-ask").status, "stopped");
+});
+
+test("finalReply reports a refused tool call and whether the turn was seen to end", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-final-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const f = path.join(dir, "s.jsonl");
+  const line = (o) => JSON.stringify(o) + "\n";
+  const refusal = "Permission to use mcp__probe__probe_ping has been denied because Claude Code is running in don't ask mode.";
+  fs.writeFileSync(
+    f,
+    line({ type: "user", message: { content: "[agent-hub] message msg_id=m-1 kind=question" } }) +
+      line({ type: "assistant", message: { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "mcp__probe__probe_ping" }] } }) +
+      line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", is_error: true, content: refusal }] } }) +
+      line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t2", is_error: true, content: "Exit code 1: file not found" }] } }) +
+      line({ type: "system", subtype: "turn_duration" }),
+  );
+  assert.deepEqual(await finalReply(f, 0, "m-1", 2000, 20), { text: null, ended: true, denied: [refusal] }, "an ordinary tool error is not a denial");
+  fs.writeFileSync(f, line({ type: "user", message: { content: "msg_id=m-2" } }));
+  assert.deepEqual(await finalReply(f, 0, "m-2", 100, 20), { text: null, ended: false });
 });

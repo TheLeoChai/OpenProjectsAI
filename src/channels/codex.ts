@@ -8,7 +8,8 @@ import { fitsCommandLine, spawnDirect } from "../cloud/exec.js";
 import { CODEX_CLOUD_NO_FOLLOWUP } from "../cloud/codex-cloud.js";
 import { hubSessionEnv } from "./provider-env.js";
 import type { SessionRecord } from "../session-db.js";
-import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels } from "../wake.js";
+import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels, TurnEnd } from "../wake.js";
+import { askModeRefusal, hubPermissionMode } from "./resume-posture.js";
 
 /**
  * Codex channels of the communication contract (comms-contract.md 2.2, WP4).
@@ -490,6 +491,25 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
 }
 
 /**
+ * The flags that give a resumed Codex thread the permission posture its hub gave it. Under `auto` the hub approves every
+ * request the ACP worker makes, sandbox escalations included; `codex exec resume --help` (0.165.0) offers one flag for
+ * that and no `--sandbox` or approval switch: "--dangerously-bypass-approvals-and-sandbox  Skip all confirmation prompts
+ * and execute commands without sandboxing". `deny` and a session with no recorded mode keep Codex's own config.
+ */
+export function codexResumePostureArgs(session: SessionRecord): string[] {
+  return hubPermissionMode(session) === "auto" ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+}
+
+/** A completed item that Codex declined or cancelled because nobody could approve it, in Codex's own words. */
+function codexDenial(item: { type?: string; status?: string; error?: { message?: string } | null; server?: string; tool?: string; command?: string } | undefined): string | undefined {
+  if (!item || (item.status !== "failed" && item.status !== "declined")) return undefined;
+  const why = item.error?.message ?? item.status;
+  if (item.status !== "declined" && !/cancel|denied|declin|reject|approv|permission/i.test(why)) return undefined;
+  const what = item.type === "mcp_tool_call" ? `${item.server ?? "?"}/${item.tool ?? "?"}` : (item.command ?? item.type ?? "an action");
+  return `${what}: ${why}`;
+}
+
+/**
  * `codex exec [resume <id>] -`, prompt on stdin, left running after it has shown a turn starting.
  * Reports the pid and thread id of the process it started, so the engine can write them back (a
  * resumed thread whose row still carries the old, dead pid would be resumed a second time).
@@ -498,9 +518,11 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
  * tracks; the transcript keeps whatever it had done.
  */
 function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: string, resumeId?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
+  // An `ask` agent's requests go to agent_permission; `codex exec` never prompts, so a resume could only deny them.
+  if (resumeId && hubPermissionMode(session) === "ask") return Promise.resolve(askModeRefusal(session, "codex exec"));
   const launch = opts.launch ?? resolveCodexLaunch();
   const args = resumeId
-    ? ["exec", "resume", "--json", "--skip-git-repo-check", resumeId, "-"]
+    ? ["exec", "resume", "--json", "--skip-git-repo-check", ...codexResumePostureArgs(session), resumeId, "-"]
     : ["exec", "--json", "--skip-git-repo-check", "-"];
   const what = resumeId ? `codex exec resume ${resumeId}` : "codex exec";
   const waitMs = opts.resumeStartTimeoutMs ?? 60_000;
@@ -521,8 +543,12 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
     let stderr = "";
     // The resumed process has no agent-hub tools, so the turn's last agent message is handed back as the reply.
     let lastText: string | null = null;
-    let endReply: (t: string | null) => void = () => undefined;
-    const reply = new Promise<string | null>((r) => (endReply = r));
+    // `codex exec` cannot ask anyone: a call it would have asked about is declined or cancelled, and the item says so.
+    const denied: string[] = [];
+    let failure: string | undefined;
+    let endReply: (t: TurnEnd | null) => void = () => undefined;
+    const reply = new Promise<TurnEnd | null>((r) => (endReply = r));
+    const finishReply = () => endReply({ text: lastText, ...(denied.length ? { denied } : {}), ...(failure ? { note: failure } : {}) });
     const done = (o: ChannelOutcome) => {
       if (settled) return;
       settled = true;
@@ -543,11 +569,23 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
         buf = buf.slice(nl + 1);
         if (!line.startsWith("{")) continue;
         try {
-          const ev = JSON.parse(line) as { type?: string; thread_id?: string; item?: { type?: string; text?: string } };
+          const ev = JSON.parse(line) as {
+            type?: string;
+            thread_id?: string;
+            message?: string;
+            error?: { message?: string };
+            item?: { type?: string; text?: string; status?: string; error?: { message?: string } | null; server?: string; tool?: string; command?: string };
+          };
           if (ev.type === "thread.started") startedThread = ev.thread_id;
           if (ev.type === "item.completed" && (ev.item?.type === "agent_message" || ev.item?.type === "assistant_message") && ev.item.text) lastText = ev.item.text;
-          if (ev.type === "turn.completed") endReply(lastText);
-          if (ev.type === "turn.failed" || ev.type === "error") endReply(null);
+          const refusal = ev.type === "item.completed" ? codexDenial(ev.item) : undefined;
+          if (refusal) denied.push(refusal);
+          if (ev.type === "turn.completed") finishReply();
+          if (ev.type === "turn.failed" || ev.type === "error") {
+            failure = ev.error?.message ?? ev.message;
+            lastText = null;
+            finishReply();
+          }
           if (ev.type !== "turn.started") continue;
           if (resumeId && startedThread && startedThread !== resumeId) {
             // A different thread id means the resume did not continue this thread: do not call it delivered.
@@ -575,7 +613,7 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
     });
     child.stderr.on("data", (d) => (stderr += d));
     child.on("error", (e) => done({ ok: false, detail: `could not start codex: ${e.message}` }));
-    child.on("close", (code) => (endReply(lastText), done({ ok: false, detail: `${what} exited ${code} before a turn started: ${stderr.trim().slice(-300)}` })));
+    child.on("close", (code) => (finishReply(), done({ ok: false, detail: `${what} exited ${code} before a turn started: ${stderr.trim().slice(-300)}` })));
     child.stdin.on("error", () => undefined);
     child.stdin.end(prompt);
     if (child.pid) opts.onResumeSpawn?.(child.pid, session);

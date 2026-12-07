@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 
@@ -126,7 +127,43 @@ test("F3 codex exec resume hands back the turn's last agent message, and records
   const session = { session_id: "w2", provider_session_id: "thread-0001", cwd: null, channel_endpoint: null };
   const out = await ch.ops.resume.run({ session, message: { msg_id: "m-1", kind: "question", body: "x", from_session_id: "A" }, envelope: "[agent-hub] message\nANSWER:PINEAPPLE", mode: "queue", signal: new AbortController().signal });
   assert.equal(out.ok, true, out.detail);
-  assert.equal(await out.reply, "PINEAPPLE");
+  assert.equal((await out.reply).text, "PINEAPPLE");
   assert.equal(out.session.channel_endpoint.reply_relay, true);
   assert.equal(out.session.channel_endpoint.exec_pid, out.session.pid);
+});
+
+// The agy-resume-hang gap, in Codex: `codex exec` never prompts, so an MCP call a hub-started `auto` worker would have had
+// approved failed with "requires approval, but approval policy is never" (codex-cli 0.165.0, run live).
+test("codex exec resume passes the hub's posture (auto bypasses approvals, deny keeps Codex's config, ask is refused) and reports denials", async (t) => {
+  const { createCodexChannels } = await import("../dist/channels/codex.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-codex-posture-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fake = path.join(dir, "spy.mjs");
+  const real = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, "$1")), "fixtures", "fake-codex-exec.mjs");
+  const log = path.join(dir, "argv.log");
+  fs.writeFileSync(fake, `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nawait import(${JSON.stringify(pathToFileURL(real).href)});\n`);
+  const ch = createCodexChannels({ launch: { command: process.execPath, args: [fake] } });
+  const run = (mode) =>
+    ch.ops.resume.run({
+      session: { session_id: `w-${mode}`, name: `w-${mode}`, provider_session_id: `thread-${mode}`, cwd: null, channel_endpoint: { hub_permission_mode: mode } },
+      message: { msg_id: `m-${mode}`, kind: "question", body: "x", from_session_id: "A" },
+      envelope: "[agent-hub] message\nNEEDS_MCP\nANSWER:DONE",
+      mode: "queue",
+      signal: new AbortController().signal,
+    });
+  const auto = await run("auto");
+  assert.equal(auto.ok, true, auto.detail);
+  assert.deepEqual(await auto.reply, { text: "DONE" });
+  const deny = await run("deny");
+  assert.equal(deny.ok, true, deny.detail);
+  assert.deepEqual(await deny.reply, { text: "DONE", denied: ["probe/probe_ping: MCP tool call requires approval, but approval policy is never"] });
+  const ask = await run("ask");
+  assert.equal(ask.ok, false);
+  assert.equal(ask.permanent, true);
+  assert.match(ask.detail, /permission_mode "ask".*codex exec/);
+  const argv = fs.readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(argv, [
+    ["exec", "resume", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "thread-auto", "-"],
+    ["exec", "resume", "--json", "--skip-git-repo-check", "thread-deny", "-"],
+  ], "ask spawned nothing");
 });

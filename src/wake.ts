@@ -149,11 +149,23 @@ export interface ChannelOutcome {
   /**
    * The final reply of the turn this delivery started, for a channel whose recipient has no agent-hub tools (a session the
    * provider resumed in a process of its own). The engine sends it back to the sender as a reply. Never rejects; null when
-   * the turn ended without text or could not be read.
+   * the turn ended without text or could not be read. A TurnEnd also says what the vendor denied in that turn; the
+   * engine tells the sender about denials and about a turn that ended with no answer, so neither is silence.
    */
-  reply?: Promise<string | null>;
+  reply?: Promise<string | TurnEnd | null>;
   /** pid, handle and channel of the session after the op (required in practice for resume and start). */
   session?: SessionHandle;
+}
+
+/** How a relayed turn ended. */
+export interface TurnEnd {
+  text: string | null;
+  /** The vendor's own words for each action it denied in the turn (a headless resume cannot ask anyone). */
+  denied?: string[];
+  /** false when the turn was not seen to end before the channel stopped waiting; the turn may still be running. */
+  ended?: boolean;
+  /** The vendor's own explanation (its stderr, an error event), quoted to the sender with the notice. */
+  note?: string;
 }
 
 export type Op<R> =

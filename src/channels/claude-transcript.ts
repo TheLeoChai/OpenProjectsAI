@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
+import type { TurnEnd } from "../wake.js";
 
 /**
  * Evidence that a message reached a Claude session. The inbox socket sends no acknowledgement (checked in
@@ -86,14 +87,17 @@ export function transcriptShows(file: string, msgId: string): boolean {
  * The final reply of the turn message `msgId` started: the text of the `end_turn` assistant entries after the entry that
  * carries the message, read once Claude Code writes the turn's `system`/`turn_duration` entry (measured on 2.1.335: it
  * closes every turn). Reads only what was written after `fromOffset`, a second at a time, for at most `timeoutMs`; at the
- * deadline the text seen so far, or null. Never rejects.
+ * deadline the text seen so far, or null, with `ended: false`. A tool result Claude Code marks as an error because the
+ * permission was refused (nobody at a background session to ask, or `dontAsk`) is reported in `denied`. Never rejects.
  */
-export async function finalReply(file: string, fromOffset: number, msgId: string, timeoutMs: number, pollMs = 1000): Promise<string | null> {
+export async function finalReply(file: string, fromOffset: number, msgId: string, timeoutMs: number, pollMs = 1000): Promise<TurnEnd> {
   const deadline = Date.now() + timeoutMs;
   let from = fromOffset;
   let partial = "";
   let seen = false;
   const texts: string[] = [];
+  const denied: string[] = [];
+  const end = (ended: boolean): TurnEnd => ({ text: texts.join("\n").trim() || null, ended, ...(denied.length ? { denied } : {}) });
   for (;;) {
     try {
       const size = sizeOf(file);
@@ -117,7 +121,14 @@ export async function finalReply(file: string, fromOffset: number, msgId: string
             } catch {
               continue;
             }
-            if (e.type === "system" && e.subtype === "turn_duration") return texts.join("\n").trim() || null;
+            if (e.type === "system" && e.subtype === "turn_duration") return end(true);
+            if (e.type === "user" && Array.isArray(e.message?.content)) {
+              for (const b of e.message.content as { type?: string; is_error?: boolean; content?: unknown }[]) {
+                if (b?.type !== "tool_result" || b.is_error !== true) continue;
+                const t = typeof b.content === "string" ? b.content : Array.isArray(b.content) ? (b.content as { text?: string }[]).map((c) => c?.text ?? "").join(" ") : "";
+                if (/permission|denied|don't ask/i.test(t)) denied.push(t.replace(/\s+/g, " ").trim().slice(0, 300));
+              }
+            }
             if (e.type === "assistant" && e.message?.stop_reason === "end_turn" && Array.isArray(e.message.content)) {
               for (const b of e.message.content as { type?: string; text?: string }[]) if (b?.type === "text" && b.text) texts.push(b.text);
             }
@@ -129,7 +140,7 @@ export async function finalReply(file: string, fromOffset: number, msgId: string
     } catch {
       // Mid-write or locked: the next read picks it up.
     }
-    if (Date.now() >= deadline) return texts.join("\n").trim() || null;
+    if (Date.now() >= deadline) return end(false);
     // Waiting for a reply must not keep a stopping daemon alive.
     await new Promise((r) => setTimeout(r, pollMs).unref());
   }

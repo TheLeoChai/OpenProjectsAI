@@ -5,6 +5,7 @@ import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
 import { claudeProfileMcpServers } from "../profile-mcp.js";
 import { hubSessionEnv, providerEnv } from "./provider-env.js";
+import { askModeRefusal, hubPermissionMode } from "./resume-posture.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
 import { appearsInTranscript, finalReply, sessionTranscriptIn, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
@@ -127,6 +128,20 @@ interface LiveHint {
 }
 
 const BYPASS = "bypassPermissions";
+
+/**
+ * The flags that give a resumed hub agent the permission posture its hub gave it. A `claude --bg` session has no ACP
+ * client: a request it would ask about waits for a person at its terminal, and nobody comes. `claude --help` (2.1.337):
+ * `--permission-mode` choices include "auto" and "dontAsk". The hub's `auto` becomes Claude's "auto": approved without asking,
+ * Claude's own classifier still refusing what it finds risky (a refusal reaches the sender as a notice). "bypassPermissions"
+ * would match more closely but `--bg` refuses it until a person accepts its disclaimer interactively ("--bg with
+ * bypassPermissions requires accepting the disclaimer first", seen live), and the hub never accepts one. The hub's `deny`
+ * becomes "dontAsk", which denies anything not pre-approved without asking. No recorded mode keeps Claude's own.
+ */
+export function claudeResumePostureArgs(session: SessionRecord): string[] {
+  const mode = hubPermissionMode(session);
+  return mode === "auto" ? ["--permission-mode", "auto"] : mode === "deny" ? ["--permission-mode", "dontAsk"] : [];
+}
 
 function endpointString(s: SessionRecord, key: string): string | undefined {
   const v = s.channel_endpoint?.[key];
@@ -433,6 +448,8 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     {
       const sid = claudeSessionId(req.session);
       if (!sid) return { ok: false, detail: "the session has no Claude session id to resume" };
+      // An `ask` agent's requests go to agent_permission; a background session can only wait for a person at its terminal.
+      if (hubPermissionMode(req.session) === "ask") return askModeRefusal(req.session, "claude --bg session");
       const prompt = fitEnvelope(req.envelope, maxPrompt, req.message.msg_id, spillDir).text;
       const configDir = configDirOf(req.session, profiles(), home);
       // `claude --bg --resume` answers with a short id before it looks for the session, so a session that is not in this
@@ -448,7 +465,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const before: string | undefined = own;
       const from = before ? sizeOf(before) : 0;
       // `--mcp-config` takes several values: before `--resume`, or it swallows the prompt (seen live).
-      const r = await runClaude(cmd, ["--bg", ...mcpArgs(req, sid, configDir), "--resume", sid, prompt], {
+      const r = await runClaude(cmd, ["--bg", ...claudeResumePostureArgs(req.session), ...mcpArgs(req, sid, configDir), "--resume", sid, prompt], {
         cwd: req.session.cwd ?? undefined,
         env: profileEnv(configDir),
         timeoutMs: 60_000,
