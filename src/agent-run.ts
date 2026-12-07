@@ -51,6 +51,7 @@ import { wallClockTimeout } from "./wall-clock.js";
 import { redactSecrets, redactedTail } from "./redact.js";
 import { classifyProviderError, refusedBeforeRun, type ProviderErrorKind } from "./provider-errors.js";
 import { setupState } from "./setup-state.js";
+import { defaultPolicyPath, evaluate, loadPolicy, type PolicyDecision } from "./policy/evaluate.js";
 import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
@@ -122,6 +123,12 @@ export interface StartOptions {
   /** Tool-call kinds this agent may use. Unset means no allowlist. */
   tools?: ToolKind[];
   permissionMode: PermissionMode;
+  /**
+   * The policy every tool request is checked against (docs/design/next-phase.md, section 1). Unset: the policy file when
+   * the policy step is set up, else none. With a policy an `auto` agent is put in its asking mode, so the adapter sends
+   * its tool calls here, and `auto` approves only what the policy allows.
+   */
+  policyFile?: string | null;
   maxEvents: number;
   name?: string;
   /** Caller-chosen id of the run (plan) this agent belongs to. */
@@ -205,6 +212,8 @@ export class AgentRun {
   turns: Turn[] = [];
   pendingPermissions = new Map<string, PendingPermission>();
   permissionMode: PermissionMode;
+  /** The policy file this agent's tool requests are checked against, or null for none. */
+  readonly policyFile: string | null;
 
   /** Fired every time a turn reaches a terminal state. */
   onTurnEnd?: (payload: TurnEndPayload) => void;
@@ -264,6 +273,7 @@ export class AgentRun {
     this.cwd = opts.cwd;
     this.model = opts.model;
     this.permissionMode = opts.permissionMode;
+    this.policyFile = opts.policyFile !== undefined ? opts.policyFile : setupState().policy.on ? defaultPolicyPath() : null;
     this.maxEvents = opts.maxEvents;
     this.name = opts.name;
     this.runId = opts.runId;
@@ -443,7 +453,9 @@ export class AgentRun {
             );
           }
 
-          if (this.permissionMode === "ask") await this.enterAskingMode(session);
+          // `ask` parks what the adapter sends, and a policy has to see what `auto` would approve: either way the
+          // adapter must send its tool calls instead of approving them itself (docs/design/next-phase.md, section 1).
+          if (this.permissionMode === "ask" || (this.permissionMode === "auto" && this.policyFile)) await this.enterAskingMode(session);
           if (this.tools) await this.gateTools(this.tools);
 
           this.state = "idle";
@@ -1214,6 +1226,18 @@ export class AgentRun {
     }
   }
 
+  /** The policy's class for an ACP tool request. An unreadable policy file parks the call (stricter, never looser). */
+  private policyDecision(toolCall: any, title: string, kind: string): PolicyDecision {
+    try {
+      const raw = toolCall?.rawInput && typeof toolCall.rawInput === "object" ? toolCall.rawInput : {};
+      const input = { ...raw, ...(Array.isArray(toolCall?.locations) ? { locations: toolCall.locations } : {}) };
+      return evaluate(loadPolicy(this.policyFile!), { cli: "acp", tool: title, kind, input, cwd: this.cwd });
+    } catch (e) {
+      const reason = `the policy file cannot be used: ${e instanceof Error ? e.message : String(e)}`;
+      return { decision: "needs_human", rule: null, reason, fail_closed: false };
+    }
+  }
+
   private handlePermission(
     params: RequestPermissionRequest,
   ): Promise<RequestPermissionResponse> {
@@ -1232,6 +1256,22 @@ export class AgentRun {
       return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
     }
 
+    // The policy runs before the mode (docs/design/next-phase.md, section 1): `refuse` is cancelled whatever the mode, and
+    // in `auto` only what it allows is approved; the approval classes are parked like `ask` until the approvals store
+    // (R8) takes them.
+    let policyParks = false;
+    if (this.policyFile && this.permissionMode !== "deny") {
+      const d = this.policyDecision(toolCall, title, kind);
+      if (d.decision === "refuse") {
+        this.push("permission_denied", `${title} (policy${d.rule ? ` rule ${d.rule}` : ""}: ${d.reason})`, params);
+        return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
+      }
+      if (d.decision !== "allow") {
+        policyParks = true;
+        this.push("policy_decision", `${title}: ${d.decision}${d.rule ? ` (rule ${d.rule})` : ""}: ${d.reason}`, params);
+      }
+    }
+
     if (this.permissionMode === "deny") {
       this.push("permission_denied", title, params);
       return Promise.resolve({
@@ -1239,7 +1279,7 @@ export class AgentRun {
       } as RequestPermissionResponse);
     }
 
-    if (this.permissionMode === "auto") {
+    if (this.permissionMode === "auto" && !policyParks) {
       const pick =
         options.find((o) => o.kind === "allow_always") ??
         options.find((o) => o.kind === "allow_once") ??
