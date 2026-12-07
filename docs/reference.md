@@ -969,17 +969,21 @@ delivery ladder's resume rung) has no `--gemini-dir` flag, and agy 1.5.25 has no
 a configured server out for one run: servers come only from `~/.gemini/config/mcp_config.json` and
 `<workspace>/.agents/mcp_config.json`, and `disabled` lives only in those files. So the resume keeps the real home
 (the turn's tools and MCP servers see the same home as the live worker's) and passes `--settings` ("for this session
-only, never saved") with `mcp(<name>/*)` added to `permissions.deny` for every agent-hub entry of both files, on top
-of the person's own `permissions` from `~/.gemini/antigravity-cli/settings.json`, copied whole. agy applies deny rules
-in every mode, `--dangerously-skip-permissions` included (checked live: "Matches user-configured deny rule", while
-another server's call ran). Limits: agy still starts the entry's process. agy passes its own environment to every MCP
-server (checked live), so the resume sets `AGENT_HUB_NO_PROFILE_HUB=1` and the hub's own entry (`dist/index.js`) exits
-at start under it; an entry that runs something else, or an older hub, starts but cannot be called. If agy merges
-`--settings` into the file, the person's other settings stay; if it replaces a key, only `permissions` is passed and
-it carries their rules. An MCP config or settings file that is there but cannot be read or parsed refuses the resume,
+only, never saved"): the person's whole `~/.gemini/antigravity-cli/settings.json` with `mcp(<name>/*)` added to
+`permissions.deny` for every agent-hub entry of both files (a `deny` written as one string becomes a list holding it).
+agy merges `--settings` into that file object by object, keeping what it does not name, but an array it names
+replaces the file's array (checked live on 1.5.25 in a sandbox home: a file rule allowing a probe server survived a
+`--settings` naming only `permissions.deny`, and a file rule denying it was dropped by one), so the person's own deny
+rules are carried in the array passed. agy applies deny rules in every mode, `--dangerously-skip-permissions` included
+(checked live: "Matches user-configured deny rule", while another server's call ran). Limits: agy still starts the
+entry's process. The resume sets `AGENT_HUB_NO_PROFILE_HUB` to a one-time marker file holding the agy process's pid;
+every process of the resumed turn inherits it, so the hub's own entry (`dist/index.js`) exits at start, with a stderr
+line saying why, only when that agy is its direct parent (checked live: each MCP server agy starts has agy.exe as its
+parent). A hub something else in the turn starts says it ignored the marker and runs as usual. An entry that runs
+another program, a wrapper in between, or an older hub starts but cannot be called. An MCP config or settings file that is there but cannot be read or parsed refuses the resume,
 which is retried inside the usual bound, never run unfiltered. An earlier build moved `USERPROFILE` to
 `<stateDir>/profiles/agy-home/<id>` instead; the hub and the daemon remove those folders at start (the `.gemini`
-junction in each as a link). Codex's resume
+junction in each as a link; `agy-home` or an id folder that is itself a link is skipped). Codex's resume
 rung (`codex exec resume <id>`, `src/channels/codex.ts`) is one process, so it turns every agent-hub entry of the
 home's `config.toml` off with one `-c 'mcp_servers={agent-hub={enabled=false}}'` (checked with `codex mcp list`: the
 entry is listed disabled, the others unchanged); a `config.toml` that cannot be read refuses the resume, and one Codex

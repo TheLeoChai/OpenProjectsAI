@@ -6,7 +6,7 @@ import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { detach } from "./codex.js";
 import { spawnDirect } from "../cloud/exec.js";
 import { hubSessionEnv } from "./provider-env.js";
-import { agyHome, agyResumeSettings, NO_PROFILE_HUB_ENV } from "../profile-mcp.js";
+import { agyHome, agyResumeSettings, NO_PROFILE_HUB_ENV, noProfileHubMarker } from "../profile-mcp.js";
 import { redactSecrets, redactedTail } from "../redact.js";
 import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels, TurnEnd } from "../wake.js";
 import { askModeRefusal, isHubStarted, resumePosture, unrecordedPostureNotice } from "./resume-posture.js";
@@ -198,6 +198,7 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
   // R19-1), whatever its posture, in its real home (profile-mcp.ts agyResumeSettings says how and why). One a person
   // started by hand keeps its profile as it is.
   let hubOff: string[] = [];
+  let marker: string | undefined;
   if (conversation && isHubStarted(session)) {
     let filtered: ReturnType<typeof agyResumeSettings>;
     try {
@@ -208,7 +209,8 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
     }
     if (filtered) {
       hubOff = ["--settings", filtered.settings];
-      opts = { ...opts, env: { ...opts.env, [NO_PROFILE_HUB_ENV]: "1" } };
+      marker = noProfileHubMarker();
+      opts = { ...opts, env: { ...opts.env, [NO_PROFILE_HUB_ENV]: marker } };
     }
   }
   const auth = await agySignedIn(opts);
@@ -239,6 +241,15 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
     });
     if ("refused" in started) return resolve({ ok: false, ...(started.final ? { permanent: true } : {}), detail: `${what} could not be started (${started.refused}); nothing was started` });
     const { child } = started;
+    // The marker names this agy process, so only the MCP servers it starts itself take it as theirs (src/index.ts).
+    if (marker && child.pid) {
+      try {
+        fs.writeFileSync(marker, JSON.stringify({ pid: child.pid }));
+        child.once("exit", () => fs.rmSync(marker!, { force: true }));
+      } catch {
+        // No marker: a profile agent-hub starts, and its calls are still denied by --settings.
+      }
+    }
     child.stdin.on("error", () => undefined);
     child.stdin.end(agyStdinPrompt(prompt));
     let settled = false;

@@ -1812,11 +1812,18 @@ export function agyGeminiDir(realDir = path.join(agyHome(), ".gemini"), profileD
 }
 
 /**
- * The environment variable a resume sets on the vendor process it starts when that process must not serve the profile's
- * agent-hub. Every MCP server agy starts inherits agy's environment (checked live on 1.5.25), and the hub's own entry
- * (src/index.ts) exits at start when it sees this, so the profile's hub never comes up inside a headless resume.
+ * The environment variable a resume sets on the agy process it starts when that process must not serve the profile's
+ * agent-hub. Its value is the path of a one-time marker file (noProfileHubMarker) that holds the agy process's pid.
+ * Every process the resumed turn starts inherits the variable (checked live on 1.5.25), so the hub's own entry
+ * (src/index.ts) exits only when the marker names its direct parent: the profile's agent-hub that agy itself starts.
+ * A hub that something else in the turn starts (a test, a script) runs as usual.
  */
 export const NO_PROFILE_HUB_ENV = "AGENT_HUB_NO_PROFILE_HUB";
+
+/** A new marker path for NO_PROFILE_HUB_ENV; the resume writes the agy pid into it once agy is spawned. */
+export function noProfileHubMarker(): string {
+  return path.join(os.tmpdir(), `agent-hub-no-profile-hub-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.json`);
+}
 
 /**
  * The agent-hub entries of an agy `mcp_config.json`: none when the file is absent or empty. A file that is there but
@@ -1846,11 +1853,13 @@ export function agyHubNamesIn(file: string): string[] {
  * `disabled` exists only in those files. What it does have is permission rules, which `--settings` sets for one session
  * ("Settings for this session only, never saved"), and "Deny rules apply in every mode" (agy CLI reference): checked
  * live, `--dangerously-skip-permissions` with a deny of `mcp(agent-hub/*)` refused the call ("Matches user-configured
- * deny rule") while another server's call ran. So each agent-hub entry of both files gets `mcp(<name>/*)` denied, on top
- * of the person's own rules from `~/.gemini/antigravity-cli/settings.json` (copied whole, so their rules hold whether agy
- * merges `--settings` into the file or replaces its keys). The real home is kept: tools and MCP servers of the resumed
- * turn see the same home as the live worker's. The server process itself may still start; the hub's own entry exits at
- * once under NO_PROFILE_HUB_ENV. A file that cannot be read or parsed throws: the caller refuses and retries.
+ * deny rule") while another server's call ran. So each agent-hub entry of both files gets `mcp(<name>/*)` added to
+ * `permissions.deny`. The `--settings` object is the person's whole `~/.gemini/antigravity-cli/settings.json` with only
+ * that addition (a string `deny` becomes a list holding it), so every setting of theirs reaches the resumed turn whether
+ * agy merges `--settings` into the file key by key or replaces what it names. The real home is kept: tools and MCP
+ * servers of the resumed turn see the same home as the live worker's. The server process itself may still start; the
+ * hub's own entry exits at once under NO_PROFILE_HUB_ENV. A file that cannot be read or parsed throws: the caller
+ * refuses and retries.
  */
 export function agyResumeSettings(realHome: string, cwd: string | null | undefined): { names: string[]; settings: string } | null {
   const names = [...new Set([
@@ -1871,8 +1880,9 @@ export function agyResumeSettings(realHome: string, cwd: string | null | undefin
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e instanceof Error && /could not be parsed/.test(e.message) ? e : new Error(`${file} could not be read (${(e as NodeJS.ErrnoException).code ?? String(e)})`);
   }
   const perms = own.permissions && typeof own.permissions === "object" && !Array.isArray(own.permissions) ? (own.permissions as Record<string, unknown>) : {};
-  const deny = [...(Array.isArray(perms.deny) ? perms.deny.map(String) : []), ...names.map((n) => `mcp(${n}/*)`)];
-  return { names, settings: JSON.stringify({ permissions: { ...perms, deny } }) };
+  const ownDeny = Array.isArray(perms.deny) ? perms.deny.map(String) : typeof perms.deny === "string" ? [perms.deny] : [];
+  const deny = [...ownDeny, ...names.map((n) => `mcp(${n}/*)`).filter((r) => !ownDeny.includes(r))];
+  return { names, settings: JSON.stringify({ ...own, permissions: { ...perms, deny } }) };
 }
 
 /**
@@ -1881,6 +1891,16 @@ export function agyResumeSettings(realHome: string, cwd: string | null | undefin
  */
 export function sweepAgyResumeHomes(profileDir = defaultProfileDir()): string[] {
   const root = path.join(profileDir, "agy-home");
+  // Nothing reached through a link is touched: `agy-home` or an id folder that is a junction or symlink is skipped.
+  const isRealDir = (p: string) => {
+    try {
+      const st = fs.lstatSync(p);
+      return st.isDirectory() && !st.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+  if (!isRealDir(root)) return [];
   let ids: string[];
   try {
     ids = fs.readdirSync(root);
@@ -1890,6 +1910,7 @@ export function sweepAgyResumeHomes(profileDir = defaultProfileDir()): string[] 
   const removed: string[] = [];
   for (const id of ids) {
     const home = path.join(root, id);
+    if (!isRealDir(home)) continue;
     try {
       const link = path.join(home, ".gemini");
       try {
