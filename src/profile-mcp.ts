@@ -130,8 +130,25 @@ function program(cmd: string): string {
 
 const NODE_LIKE = new Set(["node", "nodejs", "tsx", "ts-node", "ts-node-esm", "deno"]);
 const SHELL_SH = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+/** Programs whose arguments this reader follows: what comes after a launcher's `--` counts only when it starts with one. */
+const LAUNCHERS = new Set([...NODE_LIKE, ...SHELL_SH, "bun", "cmd", "pwsh", "powershell", "env", "cross-env", "cross-env-shell", "npx", "bunx", "pnpx", "npm", "pnpm", "yarn"]);
 /** Node, tsx, ts-node, bun and deno flags that take the next word as their value. */
-const RUNTIME_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-e", "--eval", "-p", "--print", "-c", "-C", "--conditions", "--env-file", "--input-type", "--title", "--tsconfig", "-P", "--project", "--cwd", "--config", "--inspect-port"]);
+const RUNTIME_VALUE_FLAGS = new Set([
+  // node (`node --help`, v24): the options that take their value as the next word.
+  "-r", "--require", "--import", "--loader", "--experimental-loader", "-e", "--eval", "-p", "--print", "-C", "--conditions",
+  "--env-file", "--env-file-if-exists", "--input-type", "--title", "--inspect-port", "--debug-port", "--disable-warning",
+  "--unhandled-rejections", "--stack-size", "--max-old-space-size", "--max-semi-space-size", "--redirect-warnings",
+  "--trace-event-categories", "--trace-event-file-pattern", "--diagnostic-dir", "--report-dir", "--report-directory",
+  "--report-filename", "--report-signal", "--icu-data-dir", "--openssl-config", "--secure-heap", "--secure-heap-min",
+  "--heapsnapshot-signal", "--heapsnapshot-near-heap-limit", "--dns-result-order", "--watch-path", "--cpu-prof-dir",
+  "--cpu-prof-name", "--cpu-prof-interval", "--heap-prof-dir", "--heap-prof-name", "--heap-prof-interval",
+  "--experimental-default-type", "--experimental-policy", "--policy-integrity", "--localstorage-file", "--snapshot-blob",
+  "--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency",
+  "--test-timeout", "--watch-kill-signal", "--network-family-autoselection-attempt-timeout", "--experimental-config-file",
+  "--tls-cipher-list", "--tls-keylog", "--es-module-specifier-resolution",
+  // tsx, ts-node, bun, deno.
+  "-c", "--tsconfig", "-P", "--project", "--cwd", "--config", "--compiler", "--preload", "--env", "--import-map", "--lock",
+]);
 /** npx, pnpm dlx, npm exec and the like: flags that take the next word as their value. */
 const RUNNER_VALUE_FLAGS = new Set(["-p", "--package", "-c", "--call", "--cache", "--registry", "-w", "--workspace", "--prefix", "-C", "--dir", "--cwd", "--userconfig", "--shell-mode"]);
 
@@ -144,7 +161,10 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   if (argv.length === 0) return false;
   let [cmd, ...rest] = argv;
   // A whole command line given as one string (`cmd /c "npx -y mcp-agent-hub"` as the command, or one quoted argument).
-  if (/\s/.test(cmd.trim()) && !fs.existsSync(cmd)) {
+  // A path with spaces is not one: a program that exists (Windows adds .exe and the like), or an absolute path whose
+  // arguments come separately (`C:\Program Files\nodejs\node`).
+  const spacedPath = ["", ".exe", ".cmd", ".bat", ".com"].some((e) => fs.existsSync(cmd + e)) || (rest.length > 0 && path.isAbsolute(cmd.trim()));
+  if (/\s/.test(cmd.trim()) && !spacedPath) {
     const split = tokens(cmd);
     if (split.length > 1 || split[0] !== cmd) return launchesHub([...split, ...rest], cwd, depth);
   }
@@ -173,20 +193,45 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
     return false;
   }
   if (prog === "env" || prog === "cross-env" || prog === "cross-env-shell") {
-    const i = rest.findIndex((a) => !a.startsWith("-") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(a));
-    return i >= 0 && launchesHub(rest.slice(i), cwd, depth);
+    // env's own options: `-u NAME` unsets, `-C DIR` moves, `-S "cmd args"` splits one string into the command line.
+    let here = cwd;
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      const eq = a.indexOf("=");
+      const flag = a.startsWith("--") && eq > 0 ? a.slice(0, eq) : a;
+      const value = a.startsWith("--") && eq > 0 ? a.slice(eq + 1) : undefined;
+      if (/^(-u|--unset)$/.test(flag)) {
+        if (value === undefined) i++;
+      } else if (/^(-C|--chdir)$/.test(flag)) {
+        const to = value ?? rest[++i];
+        if (to) here = path.isAbsolute(to) ? to : here ? path.resolve(here, to) : undefined;
+      } else if (/^(-S|--split-string)$/.test(flag)) {
+        return commandLine([[value ?? rest[++i] ?? "", ...rest.slice(i + 1)].join(" ")], here, depth);
+      } else if (/^-[uC]./.test(a)) {
+        // `-uFOO`, `-C/dir`: the value is joined to the option.
+        if (a[1] === "C") here = path.isAbsolute(a.slice(2)) ? a.slice(2) : here ? path.resolve(here, a.slice(2)) : undefined;
+      } else if (a === "--") {
+        return launchesHub(rest.slice(i + 1), here, depth);
+      } else if (!a.startsWith("-") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+        return launchesHub(rest.slice(i), here, depth);
+      }
+    }
+    return false;
   }
   if (prog === "npx" || prog === "bunx" || prog === "pnpx") return runsHubPackage(rest, cwd, depth);
   if (prog === "npm" || prog === "pnpm" || prog === "yarn") return packageManagerLaunchesHub(prog, rest, cwd, depth);
   // `bun <file>`, `bun run <file>`, `bun run <script>`, `bun x <package>`.
   if (prog === "bun") return runtimeLaunchesHub(rest, cwd, depth) || packageManagerLaunchesHub(prog, rest, cwd, depth);
   if (NODE_LIKE.has(prog)) return runtimeLaunchesHub(rest, cwd, depth);
-  // The command is itself a script of the hub, or a wrapper around one.
-  if (isHubScript(cmd, cwd)) return true;
+  // The command is itself a script of the hub, or a wrapper around one. Only a command that reads as a path is a
+  // file: a bare program name (`uvx`, `python`) is found on PATH, never in the cwd (round 16 review, finding 1).
+  if ((looksLikePath(cmd) || /^file:/i.test(cmd)) && isHubScript(cmd, cwd)) return true;
   if (WRAPPER.test(cmd)) return wrapperLaunchesHub(cmd, cwd, depth);
-  // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like).
+  // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like), when what follows is a program this
+  // reader knows how to read; other words after `--` are the launcher's data (`grep -- agent-hub`).
   const dash = rest.indexOf("--");
-  return dash >= 0 && launchesHub(rest.slice(dash + 1), cwd, depth);
+  const next = dash >= 0 ? rest[dash + 1] : undefined;
+  return next !== undefined && LAUNCHERS.has(program(next)) && launchesHub(rest.slice(dash + 1), cwd, depth);
 }
 
 /** A command line given as words or one string, read command by command; `cd` moves the cwd of the ones after it. */
@@ -198,6 +243,7 @@ function commandLine(parts: string[], cwd: string | undefined, depth: number): b
     let argv = tokens(c);
     while (argv.length && /^(@|&|call|exec|start|\.)$/i.test(argv[0])) argv = argv.slice(1);
     if (argv.length && argv[0].startsWith("@")) argv[0] = argv[0].slice(1);
+    argv = withoutCondition(argv);
     if (argv.length === 0) continue;
     if (/^(cd|chdir|pushd|set-location|sl)$/i.test(argv[0])) {
       const to = argv.slice(1).find((a) => !/^(\/d|-path|-literalpath)$/i.test(a));
@@ -207,6 +253,23 @@ function commandLine(parts: string[], cwd: string | undefined, depth: number): b
     if (launchesHub(argv, here, depth)) return true;
   }
   return false;
+}
+
+/**
+ * cmd's `if` before the command it guards: `if [/i] [not] exist X`, `defined X`, `errorlevel N`, `a==b`, `a EQU b`.
+ * What follows is the command (`cmd /c if exist C:\hub node C:\hub\dist\index.js`).
+ */
+function withoutCondition(argv: string[]): string[] {
+  let a = argv;
+  while (a.length && /^if$/i.test(a[0])) {
+    a = a.slice(1);
+    while (a.length && /^(\/i|not)$/i.test(a[0])) a = a.slice(1);
+    if (a.length && /^(exist|defined|errorlevel|cmdextversion)$/i.test(a[0])) a = a.slice(2);
+    else if (a.length > 2 && /^(==|equ|neq|lss|leq|gtr|geq)$/i.test(a[1])) a = a.slice(3);
+    else if (a.length && a[0].includes("==")) a = a.slice(1);
+    while (a.length && a[0] === "(") a = a.slice(1);
+  }
+  return a;
 }
 
 /** A wrapper script's lines, each read as a command line, with the script's own folder filled in. One level deep. */
@@ -248,6 +311,10 @@ function runtimeLaunchesHub(args: string[], cwd: string | undefined, depth: numb
     // bun and deno name a subcommand first; tsx can watch.
     if (/^(run|watch|x)$/.test(a) && i === args.findIndex((x) => !x.startsWith("-"))) continue;
     if (isHubScript(a, cwd)) return true;
+    // After an option this reader does not know, a word that is not a file is taken as that option's value, not the
+    // script (`node --some-new-option value <hub>`).
+    const prev = args[i - 1];
+    if (prev?.startsWith("-") && !prev.includes("=") && !RUNTIME_VALUE_FLAGS.has(prev) && prev !== "--" && !existsForNode(a, cwd)) continue;
     // A runner's own CLI script: `node …/tsx/dist/cli.mjs <file>`, `node …/npm/bin/npx-cli.js -y <package>`.
     const p = a.replace(/\\/g, "/");
     if (/\/node_modules\/(tsx|ts-node)\//i.test(p)) return runtimeLaunchesHub(args.slice(i + 1), cwd, depth);
@@ -373,6 +440,12 @@ function isHubScript(arg: string, cwd: string | undefined, folders = true): bool
     // Not there.
   }
   return false;
+}
+
+/** Whether node would find something to run for this argument (relative ones only with a cwd). */
+function existsForNode(arg: string, cwd: string | undefined): boolean {
+  const file = resolvePath(arg, cwd);
+  return !!file && (fs.existsSync(file) || nodeCandidates(file).some((c) => fs.existsSync(c)));
 }
 
 /** The files node could run for a path: itself, a folder's `main` or index, or the path with an extension added. */
@@ -1058,8 +1131,14 @@ function dropMirrorAuth(alt: string, realHome: string | undefined): boolean {
   }
   const linked = (readJson(path.join(alt, MANIFEST)) as { linked?: unknown } | null)?.linked;
   if (!Array.isArray(linked) || !linked.includes("auth.json")) return false;
-  const realAuth = realHome ? path.join(realHome, "auth.json") : undefined;
-  if (realAuth && fs.existsSync(realAuth) && !sameFile(realAuth, altAuth) && fs.statSync(altAuth).mtimeMs > fs.statSync(realAuth).mtimeMs) return false;
+  if (realHome === undefined) {
+    // No real home to compare with (a mirror from before .agent-hub-home): only a file that is still a hard link to
+    // another one is the hub's link. One with a single name may be a sign-in Codex refreshed in the mirror alone.
+    if (fs.statSync(altAuth).nlink < 2) return false;
+  } else {
+    const realAuth = path.join(realHome, "auth.json");
+    if (fs.existsSync(realAuth) && !sameFile(realAuth, altAuth) && fs.statSync(altAuth).mtimeMs > fs.statSync(realAuth).mtimeMs) return false;
+  }
   try {
     fs.unlinkSync(altAuth);
     return true;
@@ -1089,7 +1168,7 @@ export function sweepCodexMirrorAuth(profileDir = defaultProfileDir()): string[]
       try {
         realHome = fs.readFileSync(path.join(alt, HOME_FILE), "utf8").trim() || undefined;
       } catch {
-        // A mirror from before this change: the newer-sign-in guard has nothing to compare with, and nlink says enough.
+        // A mirror from before this change: dropMirrorAuth removes only a file that is still a hard link.
       }
       if (dropMirrorAuth(alt, realHome)) swept.push(alt);
     } catch {

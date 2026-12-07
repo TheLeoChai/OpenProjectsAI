@@ -294,14 +294,20 @@ export class AgentRun {
       ? cmdInvocation(cmdLine(launch.command, launch.args))
       : { command: launch.command, args: launch.args, options: {} };
 
-    const proc = spawn(invocation.command, invocation.args, {
-      cwd: opts.cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: buildEnv(launch),
-      windowsHide: true,
-      ...invocation.options,
-      ...treeSpawnOptions,
-    });
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = spawn(invocation.command, invocation.args, {
+        cwd: opts.cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: buildEnv(launch),
+        windowsHide: true,
+        ...invocation.options,
+        ...treeSpawnOptions,
+      });
+    } catch (e) {
+      leaveMirror(); // Nothing started, so no exit follows.
+      throw e;
+    }
     this.proc = proc;
     this.owners = opts.owners;
     // Recorded before anything can go wrong with the session: the record is what a later hub

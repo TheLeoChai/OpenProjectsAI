@@ -762,3 +762,98 @@ test("audit 16 R16-6: a registry's Codex worker leaves no auth.json link once it
   while (fs.statSync(realAuth).nlink !== 1 && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
   assert.equal(fs.statSync(realAuth).nlink, 1, "the link went with the worker");
 });
+
+test("PR #8 review 1: a program found on PATH is never read as a file of the cwd, even a cwd in a hub's src or dist", (t) => {
+  const { hub } = hubCheckout(t);
+  for (const cwd of [path.join(hub, "src"), path.join(hub, "dist")]) {
+    const kept = {
+      "uvx mcp-server-git": { command: "uvx", args: ["mcp-server-git", "--repository", "."], cwd },
+      "python -m my_server": { command: "python", args: ["-m", "my_server"], cwd },
+      "npx server-filesystem .": { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "."], cwd },
+      "npx some-server": { command: "npx", args: ["-y", "some-server"], cwd },
+    };
+    for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), `${what} in ${cwd}`);
+  }
+  // A command that reads as a path is still a file: the hub's own script run directly, relative to the cwd.
+  assert.ok(isAgentHubServer("server", { command: "./index.js", cwd: path.join(hub, "dist") }));
+});
+
+test("PR #8 review 2: node options with values, env options, cmd's if, and a spaced program path still reach the hub's script", (t) => {
+  const { root, hub } = hubCheckout(t);
+  const entry = path.join(hub, "dist", "index.js");
+  const caught = {
+    "node --disable-warning X": { command: "node", args: ["--disable-warning", "ExperimentalWarning", entry] },
+    "node --unhandled-rejections strict": { command: "node", args: ["--unhandled-rejections", "strict", entry] },
+    "node --max-old-space-size 4096": { command: "node", args: ["--max-old-space-size", "4096", entry] },
+    "an option this reader does not know, with a value": { command: "node", args: ["--some-future-opt", "value", entry] },
+    "a boolean option": { command: "node", args: ["--no-warnings", entry] },
+    "env -u FOO": { command: "env", args: ["-u", "FOO", "node", entry] },
+    "env -uFOO": { command: "env", args: ["-uFOO", "node", entry] },
+    "env -S one string": { command: "env", args: ["-S", `node ${entry}`] },
+    "env -C <hub> with a relative script": { command: "env", args: ["-C", hub, "node", "dist/index.js"] },
+    "cmd /c if exist X node <hub>": { command: "cmd", args: ["/c", `if exist "${hub}" node "${entry}"`] },
+    "cmd /c if not exist X, separate words": { command: "cmd", args: ["/c", "if", "not", "exist", "C:\\nope", "node", entry] },
+    "cmd /c if a==b": { command: "cmd", args: ["/c", `if 1==1 node "${entry}"`] },
+    "C:\\Program Files\\nodejs\\node, no .exe": { command: "C:\\Program Files\\nodejs\\node", args: [entry] },
+  };
+  for (const [what, spec] of Object.entries(caught)) assert.ok(isAgentHubServer("server", spec), what);
+  // The value of an option and the data after the script are still not the script.
+  const probe = path.join(root, "probe.js");
+  fs.writeFileSync(probe, "");
+  assert.ok(!isAgentHubServer("server", { command: "node", args: ["--disable-warning", "X", probe, "example/mcp-agent-hub"] }));
+  assert.ok(!isAgentHubServer("server", { command: "node", args: ["--title", "example/mcp-agent-hub", probe] }));
+});
+
+test("PR #8 review 6: after a launcher's --, only a program this reader follows is a launch; other words are data", (t) => {
+  const { hub } = hubCheckout(t);
+  const kept = {
+    "grep -- agent-hub": { command: "grep", args: ["--", "agent-hub"] },
+    "proxy -- <hub folder>": { command: "proxy", args: ["--", "example/mcp-agent-hub"] },
+    "proxy -- mcp-agent-hub": { command: "proxy", args: ["--", "mcp-agent-hub"] },
+  };
+  for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
+  assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", "node", path.join(hub, "dist", "index.js")] }));
+  assert.ok(isAgentHubServer("server", { command: "dotenv", args: ["-e", ".env", "--", "npx", "-y", "mcp-agent-hub"] }));
+});
+
+test("PR #8 review 3: the start-up sweep never removes a mirror's own auth.json when the mirror does not name its real home", (t) => {
+  const hubHome = tmp(t, "profile-mcp-hubhome-");
+  const real = codexHome(t, HUB_TOML);
+  const m = codexHomeMirror(real, hubHome);
+  m.release();
+  const altAuth = path.join(m.dir, "auth.json");
+  // A mirror from before .agent-hub-home, whose auth.json Codex refreshed in the mirror alone (its own file).
+  fs.rmSync(path.join(m.dir, ".agent-hub-home"));
+  fs.writeFileSync(altAuth, "refreshed in the mirror");
+  assert.deepEqual(sweepCodexMirrorAuth(hubHome), []);
+  assert.equal(fs.readFileSync(altAuth, "utf8"), "refreshed in the mirror");
+  // The same mirror with auth.json still a hard link to the real one: that is the hub's link, and it goes.
+  fs.rmSync(altAuth);
+  fs.linkSync(path.join(real, "auth.json"), altAuth);
+  assert.deepEqual(sweepCodexMirrorAuth(hubHome), [m.dir]);
+  assert.ok(!fs.existsSync(altAuth));
+  assert.equal(fs.statSync(path.join(real, "auth.json")).nlink, 1);
+});
+
+test("PR #8 review 5: a Codex worker whose spawn throws gives its mirror lease back", async (t) => {
+  const dir = tmp(t, "profile-mcp-r16-spawn-");
+  const real = codexHome(t, HUB_TOML);
+  const reg = new AgentRegistry({
+    // A NUL in the command makes child_process.spawn throw at once, after the mirror was made.
+    providers: { codex: { command: process.execPath + "\0", args: [fixture], env: { CODEX_HOME: real } } },
+    defaultProvider: "codex",
+    permissionMode: "auto",
+    stateDir: path.join(dir, "runs"),
+    maxEvents: 1000,
+    eventsPort: 0,
+    updateCheck: false,
+    autoUpdate: false,
+    hubDepth: 0,
+    maxNestingDepth: 2,
+  });
+  await assert.rejects(reg.spawn({ name: "cx", cwd: dir }));
+  await reg.shutdown();
+  assert.equal(fs.statSync(path.join(real, "auth.json")).nlink, 1, "the link went with the lease");
+  const mirrors = path.join(dir, "runs", "profiles", "codex");
+  for (const id of fs.readdirSync(mirrors)) assert.deepEqual(fs.readdirSync(path.join(mirrors, id, ".agent-hub-leases")), []);
+});
