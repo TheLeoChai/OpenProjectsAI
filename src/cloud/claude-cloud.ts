@@ -268,6 +268,7 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
   return {
     key: "claude",
     accounts: () => Object.keys(claudeAccountDirs(configPath)),
+    configDirFor: (account) => claudeAccountDirs(configPath)[account],
     start_cloud: {
       supported: true,
       mechanism: "claude --cloud <prompt> under a pseudo-terminal (ConPTY on Windows; script(1) elsewhere, UNVERIFIED)",

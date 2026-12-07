@@ -6,6 +6,7 @@ import { WebSocket } from "ws";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { fitsCommandLine, spawnDirect } from "../cloud/exec.js";
 import { CODEX_CLOUD_NO_FOLLOWUP } from "../cloud/codex-cloud.js";
+import { hubSessionEnv } from "./provider-env.js";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels } from "../wake.js";
 
@@ -77,8 +78,18 @@ export interface CodexChannelOptions {
   onResumeSpawn?: (pid: number, session: SessionRecord) => void;
 }
 
-function codexEnv(opts: CodexChannelOptions): NodeJS.ProcessEnv {
-  return opts.codexHome ? { ...process.env, CODEX_HOME: opts.codexHome } : { ...process.env };
+/**
+ * The `env.CODEX_HOME` the hub's config gives this session's provider (`providers.codex-b.env.CODEX_HOME`, a second
+ * account), so a thread is resumed in the home it was written in. The thread of a hub-started worker is in the real
+ * home: the mirror links its sessions folder there.
+ */
+function providerCodexHome(session: SessionRecord | undefined): string | undefined {
+  return hubSessionEnv(session).CODEX_HOME;
+}
+
+function codexEnv(opts: CodexChannelOptions, session?: SessionRecord): NodeJS.ProcessEnv {
+  const home = opts.codexHome ?? providerCodexHome(session);
+  return home ? { ...process.env, CODEX_HOME: home } : { ...process.env };
 }
 
 function appServerUrlOf(opts: CodexChannelOptions, s: SessionRecord): string | undefined {
@@ -159,7 +170,7 @@ function findRollout(opts: CodexChannelOptions, s: SessionRecord): string | unde
     }
     return undefined;
   };
-  return walk(path.join(codexHomeDir(opts), "sessions"), 0);
+  return walk(path.join(codexHomeDir(opts, s), "sessions"), 0);
 }
 
 /** The envelope the model saw carries `msg_id=<id>`; match that token, not a prefix of a longer id. */
@@ -358,10 +369,10 @@ interface RunResult {
   timedOut: boolean;
 }
 
-function runCodex(opts: CodexChannelOptions, args: string[], timeoutMs: number, stdin?: string, signal?: AbortSignal): Promise<RunResult> {
+function runCodex(opts: CodexChannelOptions, session: SessionRecord | undefined, args: string[], timeoutMs: number, stdin?: string, signal?: AbortSignal): Promise<RunResult> {
   const launch = opts.launch ?? resolveCodexLaunch();
   return new Promise((resolve) => {
-    const started = spawnDirect(launch.command, [...launch.args, ...args], { env: codexEnv(opts), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const started = spawnDirect(launch.command, [...launch.args, ...args], { env: codexEnv(opts, session), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     if ("refused" in started) return resolve({ code: null, stdout: "", stderr: started.refused, timedOut: false });
     const { child } = started;
     let stdout = "";
@@ -451,7 +462,7 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
       return failed("reading the thread's turns", e, false);
     }
     const offAbort = onAbort(signal, () => client.close());
-    const r = await runCodex(opts, ["queue", "--thread", threadId, "--message", text], 30_000, undefined, signal).finally(offAbort);
+    const r = await runCodex(opts, session, ["queue", "--thread", threadId, "--message", text], 30_000, undefined, signal).finally(offAbort);
     if (r.code !== 0) {
       return { ok: false, detail: `codex queue exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`, ambiguous: r.timedOut };
     }
@@ -495,7 +506,7 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
   const waitMs = opts.resumeStartTimeoutMs ?? 60_000;
   return new Promise((resolve) => {
     const started = spawnDirect(launch.command, [...launch.args, ...args], {
-      env: codexEnv(opts),
+      env: codexEnv(opts, session),
       cwd: session.cwd && fs.existsSync(session.cwd) ? session.cwd : undefined,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -576,9 +587,9 @@ export const codexExecResume = (opts: CodexChannelOptions, session: SessionRecor
 export const codexExecStart = (opts: CodexChannelOptions, session: SessionRecord, prompt: string, signal?: AbortSignal) =>
   codexExec(opts, session, prompt, undefined, signal);
 
-/** Where Codex reads its config: the sandbox home when one is set, else the caller's own. */
-function codexHomeDir(opts: CodexChannelOptions): string {
-  return opts.codexHome ?? process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex");
+/** Where Codex reads its config: the sandbox home when one is set, else the session's provider's, else the caller's own. */
+function codexHomeDir(opts: CodexChannelOptions, session?: SessionRecord): string {
+  return opts.codexHome ?? providerCodexHome(session) ?? process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex");
 }
 
 /**

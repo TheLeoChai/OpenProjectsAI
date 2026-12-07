@@ -51,7 +51,7 @@ import { wallClockTimeout } from "./wall-clock.js";
 import { redactSecrets, redactedTail } from "./redact.js";
 import { classifyProviderError, refusedBeforeRun, type ProviderErrorKind } from "./provider-errors.js";
 import { setupState } from "./setup-state.js";
-import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfig } from "./profile-mcp.js";
+import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -281,20 +281,39 @@ export class AgentRun {
     // cmd.exe would otherwise expand `%VAR%` in a provider's args and eat a trailing
     // backslash. See src/win-cmd.ts.
     // The profile's MCP servers reach the worker, but never a second agent-hub (example's example 2, src/profile-mcp.ts).
-    const launch = workerLaunchConfig(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? [], opts.profileDir);
+    let leftMirror: (() => void) | undefined;
+    const launch = await workerLaunchConfigAsync(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? [], opts.profileDir, (r) => (leftMirror = r));
+    // The last Codex worker out of a mirror takes its auth.json link with it (audit round 16, R16-6).
+    const leaveMirror = () => {
+      const r = leftMirror;
+      leftMirror = undefined;
+      r?.();
+    };
+    // The launch may have waited for another hub's mirror build; a stop (hub shutdown) in that time means no adapter is
+    // started at all, so none is left running with nothing to end it.
+    if (this.state === "stopped") {
+      leaveMirror();
+      throw new Error("stopped before its adapter started");
+    }
     const viaCmd = needsCmd(launch.command);
     const invocation = viaCmd
       ? cmdInvocation(cmdLine(launch.command, launch.args))
       : { command: launch.command, args: launch.args, options: {} };
 
-    const proc = spawn(invocation.command, invocation.args, {
-      cwd: opts.cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: buildEnv(launch),
-      windowsHide: true,
-      ...invocation.options,
-      ...treeSpawnOptions,
-    });
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = spawn(invocation.command, invocation.args, {
+        cwd: opts.cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: buildEnv(launch),
+        windowsHide: true,
+        ...invocation.options,
+        ...treeSpawnOptions,
+      });
+    } catch (e) {
+      leaveMirror(); // Nothing started, so no exit follows.
+      throw e;
+    }
     this.proc = proc;
     this.owners = opts.owners;
     // Recorded before anything can go wrong with the session: the record is what a later hub
@@ -304,8 +323,12 @@ export class AgentRun {
     proc.stderr?.on("data", (d: Buffer) => {
       this.stderrTail = (this.stderrTail + d.toString()).slice(-4000);
     });
-    proc.on("error", (e) => this.fail(`adapter process error: ${e.message}`));
+    proc.on("error", (e) => {
+      if (proc.pid === undefined) leaveMirror(); // It never started, so no exit follows.
+      this.fail(`adapter process error: ${e.message}`);
+    });
     proc.on("exit", (code, signal) => {
+      leaveMirror();
       const exitedAt = new Date();
       if (this.state !== "stopped") {
         this.fail(

@@ -18,6 +18,7 @@ import {
 } from "./worktree.js";
 import type { HubInbox } from "./comms.js";
 import { accountOfConfigDir } from "./channels/claude-cli.js";
+import { claudeConfigDir, isAgyProvider, isClaudeProvider, isCodexProvider } from "./profile-mcp.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 import type { ToolKind } from "./tool-kinds.js";
 
@@ -62,18 +63,35 @@ export const CHAT_CONFIG_OPTIONS: Record<string, string | boolean> = {
  * memory; every run is also recorded in an on-disk store so that after a hub restart a
  * reference to it resumes the provider session instead of failing as "unknown agent".
  */
-/** The vendor a configured provider name runs ("example" is Claude), and the Claude account its config dir names. */
-export function vendorOfProvider(key: string, env?: Record<string, string>): { vendor: string; account?: string } {
-  const dir = env?.CLAUDE_CONFIG_DIR;
-  if (dir || /^claude(-|$)/i.test(key)) {
+/**
+ * The vendor a configured provider runs, by what it launches as well as its name ("example" and a provider whose
+ * command is claude-agent-acp are Claude; "codex-b" and any codex-acp command are Codex; any `agy` command is
+ * Antigravity), and the Claude account its config dir names. The daemon finds a vendor's channels (wake, resume) by
+ * this, so a second account of any vendor resumes like the first (audit round 17, R17-3).
+ */
+export function vendorOfProvider(
+  key: string,
+  env?: Record<string, string>,
+  launch?: { command?: string; args?: string[] },
+  /** The CLAUDE_CONFIG_DIR the worker really runs with (its provider's, else the one it inherits from the hub). */
+  effectiveClaudeDir?: string,
+): { vendor: string; account?: string } {
+  const cfg = { command: launch?.command ?? "", args: launch?.args ?? [], env };
+  const dir = effectiveClaudeDir ?? env?.CLAUDE_CONFIG_DIR;
+  if (isClaudeProvider(key, cfg)) {
     const account = dir ? accountOfConfigDir(dir) : undefined;
     return { vendor: "claude", ...(account && account !== "main" ? { account } : {}) };
   }
+  if (isCodexProvider(key, cfg)) return { vendor: "codex" };
+  if (isAgyProvider(key, cfg)) return { vendor: "antigravity" };
   return { vendor: key };
 }
 
 export class AgentRegistry {
   private agents = new Map<string, AgentRun>();
+  /** Runs whose start has not finished: not in `agents` yet, but shutdown must stop them too. */
+  private starting = new Set<AgentRun>();
+  private shuttingDown = false;
   private resuming = new Map<string, Promise<AgentRun>>();
   readonly store: AgentStore;
   readonly claims: ClaimStore;
@@ -414,19 +432,28 @@ export class AgentRegistry {
       run.onLifecycle = (e) => this.reportLifecycle(run, e.event, e.detail);
     }
 
+    // A run still starting (waiting for another hub's mirror, or for its adapter) is stopped by shutdown too.
+    this.starting.add(run);
     try {
       await run.start(start);
+      if (this.shuttingDown) throw new Error("the hub is shutting down");
     } catch (e) {
       await run.stop().catch(() => undefined);
       // A tree made for an agent that never started holds nothing worth keeping.
       if (worktree && !opts.worktree) await releaseWorktree(worktree).catch(() => undefined);
       const detail = run.error ?? (e instanceof Error ? e.message : String(e));
       throw new Error(`failed to start provider "${key}": ${detail}`);
+    } finally {
+      this.starting.delete(run);
     }
 
     this.agents.set(run.id, run);
     persist();
-    const vendor = vendorOfProvider(key, cfg.env);
+    // A Claude worker runs in its provider's CLAUDE_CONFIG_DIR, else the one this hub's own process has (a hub started by
+    // a second-account Claude Code passes its dir on). Recorded as it is, so the account label is the real one and a
+    // resume after the hub is gone runs in the same profile (R18-2).
+    const claudeDir = isClaudeProvider(key, cfg) ? claudeConfigDir(cfg) : undefined;
+    const vendor = vendorOfProvider(key, cfg.env, cfg, claudeDir);
     if (sessionLink && this.sessionClient) {
       const registered = this.sessionClient
         .registerSession({
@@ -456,6 +483,7 @@ export class AgentRegistry {
           // What this agent can call to answer, so the envelope names a tool it really has.
           channel_endpoint: {
             ...(this.inbox ? this.inbox.endpoint : {}),
+            ...(vendor.vendor === "claude" ? { config_dir: claudeDir ? path.resolve(claudeDir) : null } : {}),
             // Every tool it really has: with the contract on the uplink also carries peer_send, which reaches any
             // agent by name. Without it here the envelope told a worker it had no tool to answer its sender, and
             // it answered its parent instead.
@@ -504,8 +532,10 @@ export class AgentRegistry {
   async shutdown(): Promise<void> {
     // With the contract on, the daemon is told these agents are gone, so a message to one is
     // reported unreachable instead of being retried at an inbox that no longer exists.
+    this.shuttingDown = true;
     const told = this.comms && this.sessionClient ? this.list().map((a) => this.sessionClient!.updateSession(a.id, { status: "stopped" })) : [];
-    await Promise.allSettled([...this.list().map((a) => a.stop()), ...told]);
+    // A run still starting is stopped too: its start sees the stop and spawns no adapter (src/agent-run.ts).
+    await Promise.allSettled([...this.list().map((a) => a.stop()), ...[...this.starting].map((r) => r.stop()), ...told]);
     this.agents.clear();
   }
 

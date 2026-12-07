@@ -6,6 +6,7 @@
 // hook against that daemon, and the one real-binary check that needs no account: `agy acp`
 // `initialize`, whose capabilities the descriptors are set from.
 // Nothing here touches the user's ~/.gemini or agy config: the real binary runs with a sandbox home.
+import "./fixtures/temp-hub-config.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -401,4 +402,30 @@ test("PR #44 review: an agy .cmd that is missing or half installed is not a fina
     assert.notEqual(out.permanent, true, cmd);
     assert.match(out.detail, /nothing was started$/);
   }
+});
+
+test("PR #8 round 5: a second agy account resumes in its provider's own home (providers.<name>.env from the hub's config)", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-agy-b-"));
+  t.after(() => removeDir(dir));
+  const homeB = path.join(dir, "home-b");
+  fs.mkdirSync(homeB);
+  const cfg = path.join(dir, "config.json");
+  fs.writeFileSync(cfg, JSON.stringify({ providers: { "agy-b": { command: "agy", args: ["acp"], env: { USERPROFILE: homeB, HOME: homeB } } } }));
+  const saved = process.env.AGENT_HUB_CONFIG;
+  process.env.AGENT_HUB_CONFIG = cfg;
+  t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = saved)));
+  const log = path.join(dir, "agy.log");
+  // No USERPROFILE in the channel's own env, so the provider's is the one that counts.
+  const ch = createAntigravityChannels({ launch: { command: process.execPath, args: [fakeAgy] }, env: { FAKE_AGY_LOG: log, FAKE_AGY_SIGNED_IN: "1" }, resumeStartTimeoutMs: 10_000 });
+  const r = await ch.ops.resume.run({ session: { session_id: "agy:c2", cli_type: "acp-antigravity", provider: "agy-b", provider_session_id: "c2", cwd: dir }, message: {}, envelope: "hello", mode: "queue" });
+  assert.equal(r.ok, true, r.detail);
+  const runs = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(runs().at(-1).home, homeB, "agy ran with the second account's home");
+  assert.deepEqual(runs().at(-1).args.slice(0, 2), ["--conversation", "c2"]);
+  // A conversation the person's own agy hook registered (cli_type `antigravity`) keeps the home it runs in, whatever the
+  // hub's provider of that name says.
+  const hook = await ch.ops.resume.run({ session: { session_id: "agy:c3", cli_type: "antigravity", provider: "agy-b", provider_session_id: "c3", cwd: dir }, message: {}, envelope: "hello", mode: "queue" });
+  assert.equal(hook.ok, true, hook.detail);
+  assert.equal(runs().at(-1).home, process.env.USERPROFILE ?? null, "the hook session ran in the hub's own home");
+  assert.notEqual(runs().at(-1).home, homeB);
 });

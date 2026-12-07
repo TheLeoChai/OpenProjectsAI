@@ -30,7 +30,7 @@ A full implementation means the code exists and an independent audit ran it agai
 
 ### Built for example's rulings of 7 December 2026, not yet audited
 
-- Setup steps instead of switches (example's example 3). With nothing set up the hub has eight simple tools. `node dist/setup.js comms`, `cloud` and `advanced` record a step in the hub's config file and bring in the rest of the tools; `agent_status` and the doctor say what is not set up and how. The environment variables still work as overrides. Covered by tests, not yet audited live (G1, A6).
+- Setup steps instead of switches (example's example 3). With nothing set up the hub has eight simple tools. `node dist/setup.js comms`, `cloud` and `advanced` record a step in the hub's config file, with a `setupStamp` that says `setup.js` wrote it, and bring in the rest of the tools; `agent_status` and the doctor say what is not set up and how. The top hub ignores a step the file turns on without a matching stamp, so a config written by hand or by an older `setup.js` stops working after an upgrade until you run `node dist/setup.js accept` once (see [After upgrading](#after-upgrading-from-a-config-without-a-setup-stamp)). The environment variables still work as overrides. Covered by tests, not yet audited live (G1, A6).
 - Hub-started workers get the profile's own MCP servers, without a second agent-hub, on Claude, Codex and agy (example's example 2). Run live for Claude on example. Codex and agy: the mechanism was checked live with each CLI, the worker path is covered by tests.
 - The 1M context window rule (example's example 4): with hub memory on, an agent whose model has under 1M tokens is refused; otherwise the hub warns once. Windows come from Claude's model ids and Codex's own model cache; anything else is UNKNOWN and only warned about. Covered by tests (C1).
 
@@ -136,7 +136,7 @@ The hub also gives its own short guide to your CLI when it connects (MCP server 
 
 ## Part 2. Agents talking to each other
 
-This part needs comms set up. From the hub's checkout run `node dist/setup.js comms`, then restart your CLI. It records `"comms": true` in `~/.agent-hub/config.json`, which the hub and the daemon both read. A daemon that was already running keeps the setting it started with, so stop it once. [Guide 2](docs/learn/02-two-agents-talking.md) has the steps. (`AGENT_HUB_COMMS=1` still works, as an override of the file.)
+This part needs comms set up. From the hub's checkout run `node dist/setup.js comms`, then restart your CLI. It records `"comms": true` in `~/.agent-hub/config.json`, with a `setupStamp` that says `setup.js` wrote it, and the hub and the daemon both read it. Writing `"comms": true` into the file by hand does not turn comms on. A daemon that was already running keeps the setting it started with, so stop it once. [Guide 2](docs/learn/02-two-agents-talking.md) has the steps. (`AGENT_HUB_COMMS=1` still works, as an override of the file.)
 
 Once it is set up:
 
@@ -154,7 +154,7 @@ The full tool list, the delivery ladder and the limits are in [Agents talking to
 
 ## Part 3. Cloud sessions
 
-This part needs cloud set up: `node dist/setup.js cloud` records `remoteMcp.enabled` and comms in the config file, which the daemon and `summon` read. Stop a running daemon once, as for Part 2. (`AGENT_HUB_REMOTE=1` still works, as an override.)
+This part needs cloud set up: `node dist/setup.js cloud` records `remoteMcp.enabled` and comms in the config file, with its `setupStamp`, and the daemon and `summon` read it. Stop a running daemon once, as for Part 2. (`AGENT_HUB_REMOTE=1` still works, as an override.)
 
 Start a cloud session with:
 
@@ -216,7 +216,7 @@ The hub stores no credentials. Each provider signs in the way its own CLI does.
 | Google Gemini | `gemini` | Fetched on demand. Sign in with `gemini` or set `GEMINI_API_KEY`. |
 | Any ACP agent | your key | Add it under `providers` in `~/.agent-hub/config.json`. |
 
-A second account for the same vendor is one more provider entry. For a second Claude account, add a provider whose `env` sets `CLAUDE_CONFIG_DIR` to the second profile, name it something like `example`, and pass `provider: "example"`. `agent_auth` runs a provider's login flow from inside your CLI (advanced step).
+A second account for the same vendor is one more provider entry, whose `env` names that account's home: `CLAUDE_CONFIG_DIR` for Claude (`example`), `CODEX_HOME` for Codex (`codex-b`), and `USERPROFILE` (Windows) or `HOME` for agy (`agy-b`, whose `.gemini` holds the account). Pass `provider: "example"` and so on. The worker starts, filters its MCP servers and resumes in that home. A `claude` provider with no `CLAUDE_CONFIG_DIR` runs on the profile of the CLI that started the hub (a second-account Claude Code passes its own on), and the agent is labelled and resumed with that account. `agent_auth` runs a provider's login flow from inside your CLI (advanced step).
 
 ### More features
 
@@ -234,6 +234,16 @@ Several of these come with the advanced step (`node dist/setup.js advanced`): `a
 ### Configuration and updates
 
 Settings live in `~/.agent-hub/config.json`, and most have an `AGENT_HUB_*` environment variable. When the hub runs from a git checkout of `main`, it updates itself at startup and keeps the existing build if anything fails. `agent_status` (its `build` field) and `hub_version` report which build is running. `agent_update` installs newer provider adapters. The full list is in the [reference](docs/reference.md#configuration).
+
+### After upgrading from a config without a setup stamp
+
+Since PR #6 the top hub turns comms, cloud or the advanced tools on only when `setup.js` recorded the step, in a `setupStamp` beside it in `~/.agent-hub/config.json`. A config that turns a step on by hand, through the installer, or with a `setup.js` from before PR #6 has no stamp, so after self-update the hub starts with the eight simple tools only. It says so in its log, in `agent_status` under `setup.warning`, and in the doctor (`WARN setup`). To fix it, run from the hub's checkout:
+
+```
+node dist/setup.js accept
+```
+
+`accept` takes the steps the file turns on now and prints which ones it accepted, so look at the file first: a worker may have edited it. Or run `node dist/setup.js comms`, `cloud` or `advanced` for each step you want. Then restart your CLI. A step set through an environment variable in your CLI's MCP entry (`AGENT_HUB_COMMS=1` and the like) is not affected. Details: [Setup steps](docs/reference.md#setup-steps) in the reference.
 
 ### Roadmap
 

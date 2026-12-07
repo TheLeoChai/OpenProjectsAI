@@ -4,8 +4,9 @@ import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
 import { claudeProfileMcpServers } from "../profile-mcp.js";
+import { hubSessionEnv, providerEnv } from "./provider-env.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
-import { appearsInTranscript, finalReply, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
+import { appearsInTranscript, finalReply, sessionTranscriptIn, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
   accountOfConfigDir,
   defaultClaudeCommand,
@@ -137,10 +138,36 @@ function claudeSessionId(s: SessionRecord): string | undefined {
   return s.provider_session_id ?? undefined;
 }
 
-function configDirOf(s: SessionRecord, profiles: ClaudeProfile[]): string | null {
+/**
+ * The profile a session runs in: the one it recorded (its resume, or the CLI hook), else, for a session the hub started,
+ * its provider's own CLAUDE_CONFIG_DIR in the hub's config (a provider of any name whose command is claude-agent-acp),
+ * else the account's. A hook-registered session takes the hub provider's dir only when it names the same account.
+ */
+export function configDirOf(s: SessionRecord, profiles: ClaudeProfile[], home = os.homedir()): string | null {
   const dir = endpointString(s, "config_dir");
   if (dir) return dir;
-  const byAccount = profiles.find((p) => p.account === (s.account ?? "main"));
+  const account = s.account ?? "main";
+  if (s.channel_endpoint?.cloud === true) {
+    // A cloud lane the hub summoned: like a hub row, it runs in the profile the summon used. Since the review of fa48646 the
+    // summon records it (`config_dir`, above); an older lane is looked up as the summon does (src/cloud/claude-cloud.ts,
+    // claudeAccountDirs): a hub provider's CLAUDE_CONFIG_DIR that names this account, else the account's own profile.
+    const named = providerEnv(s.provider).CLAUDE_CONFIG_DIR;
+    if (named && accountOfConfigDir(named, home) === account) return named;
+  } else if (/^acp-/i.test(s.cli_type ?? "")) {
+    // A session the hub started. It recorded the dir it ran with (`config_dir`, null for the default profile) since R18-2;
+    // an older row falls back to its provider's dir in the hub's config.
+    if (s.channel_endpoint && "config_dir" in s.channel_endpoint && s.channel_endpoint.config_dir === null) return null;
+    const own = hubSessionEnv(s).CLAUDE_CONFIG_DIR;
+    if (own) return own;
+  } else {
+    // A session the person's own CLI hook registered keeps the profile it recorded: no `config_dir` means the default
+    // `~/.claude` for the main account, whatever a hub provider of the same name points at (R18-4). A second-account hook
+    // row without a dir (no socket) is looked up by its account, the person's own `~/.claude-<account>` first.
+    if (account === "main") return null;
+    const own = path.join(home, `.claude-${account}`);
+    if (fs.existsSync(own)) return own;
+  }
+  const byAccount = profiles.find((p) => p.account === account);
   return byAccount?.configDir ?? null;
 }
 
@@ -407,8 +434,18 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const sid = claudeSessionId(req.session);
       if (!sid) return { ok: false, detail: "the session has no Claude session id to resume" };
       const prompt = fitEnvelope(req.envelope, maxPrompt, req.message.msg_id, spillDir).text;
-      const configDir = configDirOf(req.session, profiles());
-      const before = transcriptPathOf(req.session, home);
+      const configDir = configDirOf(req.session, profiles(), home);
+      // `claude --bg --resume` answers with a short id before it looks for the session, so a session that is not in this
+      // profile would be reported resumed and the message lost (R18-2). Claude Code keeps every session's transcript in
+      // `<profile>/projects/<folder>/<id>.jsonl`: without one here there is nothing to resume, and the sender is told.
+      // The transcript path a hook recorded is Claude Code's own file for this session, in the profile it recorded.
+      const given = endpointString(req.session, "transcript_path");
+      const own = (given && fs.existsSync(given) ? given : undefined) ?? sessionTranscriptIn(configDir ?? path.join(home, ".claude"), sid);
+      if (!own) {
+        const where = configDir ?? path.join(home, ".claude");
+        return { ok: false, permanent: true, detail: `${req.session.provider ?? "claude"} (${accountOfConfigDir(configDir, home)}) has no session ${sid} in ${where} (no transcript under its projects folder), so it cannot be resumed there; the message was not delivered. Dispatch a new agent` };
+      }
+      const before: string | undefined = own;
       const from = before ? sizeOf(before) : 0;
       // `--mcp-config` takes several values: before `--resume`, or it swallows the prompt (seen live).
       const r = await runClaude(cmd, ["--bg", ...mcpArgs(req, sid, configDir), "--resume", sid, prompt], {
@@ -469,7 +506,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     const shortId = endpointString(s, "short_id");
     const sid = claudeSessionId(s);
     if (!shortId || !sid || s.channel_type !== "claude_socket") return null;
-    const configDir = configDirOf(s, profiles());
+    const configDir = configDirOf(s, profiles(), home);
     const resumedAt = Date.parse(endpointString(s, "resumed_at") ?? "");
     const waitMs = hasSessionStartHook(configDir) ? registerWaitMs : 0;
     if (Number.isFinite(resumedAt) && Date.now() - resumedAt < waitMs) {
@@ -516,7 +553,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     verified: "confirmed",
     run: async (req): Promise<ChannelOutcome> => {
       const prompt = fitEnvelope(req.envelope, maxPrompt, req.message.msg_id, spillDir).text;
-      const configDir = configDirOf(req.session, profiles());
+      const configDir = configDirOf(req.session, profiles(), home);
       const r = await runClaude(cmd, ["--bg", ...(req.session.name ? ["--name", req.session.name] : []), prompt], {
         cwd: req.session.cwd ?? undefined,
         env: profileEnv(configDir),
@@ -549,7 +586,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     verified: "confirmed",
     run: async (req): Promise<ChannelOutcome> => {
       const sid = claudeSessionId(req.session);
-      const configDir = configDirOf(req.session, profiles());
+      const configDir = configDirOf(req.session, profiles(), home);
       let target = endpointString(req.session, "short_id");
       if (!target && sid) {
         const e = (await listAgents(cmd, configDir).catch(() => [])).find((a) => a.sessionId === sid);
@@ -575,7 +612,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       // message as an argument could never start (audit round 10 F1). "You can also pipe the message on stdin instead of
       // passing it as an argument: echo "your message" | claude -p --cloud <session-id>" (code.claude.com/docs/en/claude-code-on-the-web).
       const r = await runClaude(cmd, ["-p", "--cloud", cloudId, "--output-format", "json"], {
-        env: profileEnv(configDirOf(req.session, profiles())),
+        env: profileEnv(configDirOf(req.session, profiles(), home)),
         timeoutMs: 60_000,
         input: req.envelope,
       });
@@ -595,7 +632,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     mechanism: "Stop and Notification hooks (hooks/claude)",
     verified: "confirmed",
     run: async (req): Promise<ChannelOutcome> => {
-      const dir = configDirOf(req.session, profiles()) ?? path.join(home, ".claude");
+      const dir = configDirOf(req.session, profiles(), home) ?? path.join(home, ".claude");
       try {
         const settings = fs.readFileSync(path.join(dir, "settings.json"), "utf8");
         const has = (name: string) => settings.includes(`hooks/claude/${name}`);
