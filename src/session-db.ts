@@ -472,12 +472,16 @@ export class SessionDb {
     this.ensureColumn("sessions", "cred_parent", "TEXT");
     // A resumed turn whose answer the daemon is waiting to relay (audit round 19, R19-3). The wait lives in the daemon's
     // memory; this row outlives it, so a daemon that starts after one died mid-turn tells the sender instead of nothing.
+    // `daemon_run`: the daemon run that started the turn. A daemon finishes only the rows of earlier runs: one it
+    // resumed itself while its start-up sweep was still running is its own, and its answer is still coming.
     this.db.exec(`CREATE TABLE IF NOT EXISTS resumed_turns (
       msg_id TEXT PRIMARY KEY,
       recipient_session_id TEXT NOT NULL,
       pid INTEGER,
-      started_at TEXT NOT NULL
+      started_at TEXT NOT NULL,
+      daemon_run TEXT
     )`);
+    this.ensureColumn("resumed_turns", "daemon_run", "TEXT");
     this.db.exec(`CREATE TABLE IF NOT EXISTS chains_stopped (
       chain_id TEXT PRIMARY KEY,
       origin TEXT NOT NULL,
@@ -1029,10 +1033,10 @@ export class SessionDb {
   }
 
   /** Record a resumed turn whose answer is being waited for, until forgetResumedTurn. */
-  recordResumedTurn(msgId: string, recipientSessionId: string, pid: number | null | undefined): void {
+  recordResumedTurn(msgId: string, recipientSessionId: string, pid: number | null | undefined, daemonRun: string): void {
     this.db
-      .prepare("INSERT OR REPLACE INTO resumed_turns (msg_id, recipient_session_id, pid, started_at) VALUES (?, ?, ?, ?)")
-      .run(msgId, recipientSessionId, pid ?? null, new Date().toISOString());
+      .prepare("INSERT OR REPLACE INTO resumed_turns (msg_id, recipient_session_id, pid, started_at, daemon_run) VALUES (?, ?, ?, ?, ?)")
+      .run(msgId, recipientSessionId, pid ?? null, new Date().toISOString(), daemonRun);
   }
 
   forgetResumedTurn(msgId: string): void {
@@ -1040,19 +1044,25 @@ export class SessionDb {
   }
 
   /** Resumed turns a daemon was waiting on when it went away. */
-  resumedTurns(): { msg_id: string; recipient_session_id: string; pid: number | null; started_at: string }[] {
-    const rows = this.db.prepare("SELECT msg_id, recipient_session_id, pid, started_at FROM resumed_turns ORDER BY started_at").all() as Record<string, unknown>[];
+  resumedTurns(): { msg_id: string; recipient_session_id: string; pid: number | null; started_at: string; daemon_run: string | null }[] {
+    const rows = this.db.prepare("SELECT msg_id, recipient_session_id, pid, started_at, daemon_run FROM resumed_turns ORDER BY started_at").all() as Record<string, unknown>[];
     return rows.map((r) => ({
       msg_id: String(r.msg_id),
       recipient_session_id: String(r.recipient_session_id),
       pid: r.pid === null || r.pid === undefined ? null : Number(r.pid),
       started_at: String(r.started_at),
+      daemon_run: r.daemon_run === null || r.daemon_run === undefined ? null : String(r.daemon_run),
     }));
   }
 
-  /** Every session whose row names this provider conversation (a Codex thread, an agy conversation, a Claude session). */
+  /**
+   * Every session whose row names this provider conversation (a Codex thread, an agy conversation, a Claude session),
+   * compared trimmed and without case: vendors print these ids in either case.
+   */
   providerSessionHolders(providerSessionId: string): string[] {
-    const rows = this.db.prepare("SELECT session_id FROM sessions WHERE provider_session_id = ?").all(providerSessionId) as { session_id: string }[];
+    const rows = this.db
+      .prepare("SELECT session_id FROM sessions WHERE lower(trim(provider_session_id)) = ?")
+      .all(providerSessionId.trim().toLowerCase()) as { session_id: string }[];
     return rows.map((r) => String(r.session_id));
   }
 

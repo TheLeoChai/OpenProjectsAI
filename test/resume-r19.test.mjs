@@ -104,57 +104,104 @@ test("R19-1: what sync-cli-configs.mjs writes into the Codex and agy profiles is
   assert.equal(isAgentHubServer("linear", { command: "npx", args: ["linear"] }), false);
 });
 
-test("R19-1: a hub-started agy conversation resumes on the profile copy without the agent-hub, in every posture; a hand-started one keeps its profile", async (t) => {
+test("R19-1: a hub-started agy conversation resumes in its real home with every agent-hub entry denied for the session, in every posture; a hand-started one keeps its profile", async (t) => {
   const dir = tempDir(t, "agent-hub-r19-agy-");
   const home = path.join(dir, "home");
-  const profileDir = path.join(dir, "profiles");
+  const work = path.join(dir, "work");
   fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
   fs.mkdirSync(path.join(home, ".gemini", "antigravity-cli"), { recursive: true });
-  fs.writeFileSync(path.join(home, ".gemini", "antigravity-cli", "conv.txt"), "conversation");
+  fs.mkdirSync(path.join(work, ".agents"), { recursive: true });
   fs.writeFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { "agent-hub": SYNC_AGY_ENTRY, probe: { command: "node", args: ["probe.js"] } } }));
+  // A workspace config (agy loads <workspace>/.agents/mcp_config.json too) with a hub under another name.
+  fs.writeFileSync(path.join(work, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { "team hub": { command: "node", args: ["C:/z/mcp-agent-hub/dist/index.js"] }, lint: { command: "eslint-mcp" } } }));
+  // The person's own rules: kept, whatever agy does with --settings.
+  fs.writeFileSync(path.join(home, ".gemini", "antigravity-cli", "settings.json"), "{\n  // own rules\n  \"permissions\": { \"allow\": [\"command(git status)\"], \"deny\": [\"command(rm)\"] },\n  \"model\": \"x\"\n}\n");
   const log = path.join(dir, "agy.log");
-  const ch = createAntigravityChannels({
-    launch: { command: process.execPath, args: [fakeAgy] },
-    env: { FAKE_AGY_LOG: log, FAKE_AGY_SIGNED_IN: "1", USERPROFILE: home, HOME: home },
-    resumeStartTimeoutMs: 10_000,
-    profileDir,
-  });
+  const ch = createAntigravityChannels({ launch: { command: process.execPath, args: [fakeAgy] }, env: { FAKE_AGY_LOG: log, FAKE_AGY_SIGNED_IN: "1", USERPROFILE: home, HOME: home }, resumeStartTimeoutMs: 10_000 });
   const runs = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const resume = async (id, cli_type, endpoint) => {
-    const out = await ch.ops.resume.run({ session: { session_id: id, name: id, cli_type, provider: "antigravity", provider_session_id: `c-${id}`, cwd: dir, channel_endpoint: endpoint }, message: {}, envelope: "x", mode: "queue" });
+    const out = await ch.ops.resume.run({ session: { session_id: id, name: id, cli_type, provider: "antigravity", provider_session_id: `c-${id}`, cwd: work, channel_endpoint: endpoint }, message: {}, envelope: "x", mode: "queue" });
     assert.equal(out.ok, true, out.detail);
     await out.reply;
     return runs().at(-1);
   };
   for (const [id, ep] of [["auto", { hub_permission_mode: "auto" }], ["deny", { hub_permission_mode: "deny" }], ["legacy", null]]) {
     const run = await resume(id, "acp-antigravity", ep);
-    assert.notEqual(run.home, home, `${id}: not the real profile`);
-    assert.ok(run.home.startsWith(profileDir), `${id}: ${run.home}`);
-    const cfg = JSON.parse(fs.readFileSync(path.join(run.home, ".gemini", "config", "mcp_config.json"), "utf8"));
-    assert.deepEqual(Object.keys(cfg.mcpServers), ["probe"], `${id}: the agent-hub is left out, the rest kept`);
-    assert.equal(fs.readFileSync(path.join(run.home, ".gemini", "antigravity-cli", "conv.txt"), "utf8"), "conversation", "conversations stay linked to the real folder");
-    if (process.platform === "win32") assert.equal(run.homeEnv, home, "HOME stays the real one for the turn's own tools");
+    assert.equal(run.home, home, `${id}: the real home, for agy and everything the turn runs`);
+    assert.equal(run.homeEnv, home, `${id}: HOME too`);
+    assert.equal(run.noHub, "1", `${id}: the hub's own entry exits at start under this`);
+    const i = run.args.indexOf("--settings");
+    assert.ok(i > 0, `${id}: ${JSON.stringify(run.args)}`);
+    assert.deepEqual(JSON.parse(run.args[i + 1]), { permissions: { allow: ["command(git status)"], deny: ["command(rm)", "mcp(agent-hub/*)", "mcp(team hub/*)"] } }, `${id}: own rules kept, both hub entries denied`);
   }
   const hand = await resume("hand", "antigravity", null);
-  assert.equal(hand.home, home, "a session a person started keeps its profile as it is");
-  assert.deepEqual(hand.args.slice(0, 2), ["--conversation", "c-hand"]);
+  assert.equal(hand.home, home);
+  assert.equal(hand.args.includes("--settings"), false, "a session a person started keeps its profile as it is");
+  assert.equal(hand.noHub, null);
   assert.equal(hand.args.includes("--mode"), false, "and its vendor default");
+  // No agent-hub anywhere: nothing added.
+  fs.writeFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { probe: { command: "node", args: ["probe.js"] } } }));
+  fs.rmSync(path.join(work, ".agents"), { recursive: true });
+  const plain = await resume("plain", "acp-antigravity", { hub_permission_mode: "auto" });
+  assert.equal(plain.args.includes("--settings"), false);
+  assert.equal(plain.noHub, null);
 });
 
-test("R19-1: a hub-started agy resume whose profile copy cannot be built is not started on the real profile", async (t) => {
+test("R19-1 review, finding 3: an agy MCP config or settings file that cannot be read or parsed refuses the resume; nothing starts", async (t) => {
   const dir = tempDir(t, "agent-hub-r19-agyfail-");
   const home = path.join(dir, "home");
   fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
-  fs.writeFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { "agent-hub": SYNC_AGY_ENTRY } }));
-  // A file where the profile folder should be: nothing can be made under it.
-  const profileDir = path.join(dir, "not-a-folder");
-  fs.writeFileSync(profileDir, "x");
+  fs.mkdirSync(path.join(home, ".gemini", "antigravity-cli"), { recursive: true });
   const log = path.join(dir, "agy.log");
-  const ch = createAntigravityChannels({ launch: { command: process.execPath, args: [fakeAgy] }, env: { FAKE_AGY_LOG: log, FAKE_AGY_SIGNED_IN: "1", USERPROFILE: home, HOME: home }, profileDir });
-  const out = await ch.ops.resume.run({ session: { session_id: "x", cli_type: "acp-antigravity", provider_session_id: "c-x", cwd: dir, channel_endpoint: { hub_permission_mode: "auto" } }, message: {}, envelope: "x", mode: "queue" });
+  const ch = createAntigravityChannels({ launch: { command: process.execPath, args: [fakeAgy] }, env: { FAKE_AGY_LOG: log, FAKE_AGY_SIGNED_IN: "1", USERPROFILE: home, HOME: home } });
+  const run = () => ch.ops.resume.run({ session: { session_id: "x", cli_type: "acp-antigravity", provider_session_id: "c-x", cwd: dir, channel_endpoint: { hub_permission_mode: "auto" } }, message: {}, envelope: "x", mode: "queue" });
+  const cfg = path.join(home, ".gemini", "config", "mcp_config.json");
+  fs.writeFileSync(cfg, '{ "mcpServers": { "agent-hub": { "command": ');
+  let out = await run();
   assert.equal(out.ok, false);
-  assert.match(out.detail, /profile copy without the agent-hub could not be built.*nothing was started/);
+  assert.notEqual(out.permanent, true, "retried inside the ladder's bound, like a failed copy build");
+  assert.match(out.detail, /MCP configuration could not be read to leave the agent-hub out \(.*mcp_config\.json could not be parsed\); nothing was started/);
+  // A folder where the file should be: cannot be read.
+  fs.rmSync(cfg);
+  fs.mkdirSync(cfg);
+  out = await run();
+  assert.match(out.detail, /mcp_config\.json could not be read/);
+  fs.rmdirSync(cfg);
+  // The person's settings.json, needed to keep their rules, unparseable.
+  fs.writeFileSync(cfg, JSON.stringify({ mcpServers: { "agent-hub": SYNC_AGY_ENTRY } }));
+  fs.writeFileSync(path.join(home, ".gemini", "antigravity-cli", "settings.json"), "{ not json");
+  out = await run();
+  assert.match(out.detail, /settings\.json could not be parsed/);
   assert.equal(fs.existsSync(log), false, "agy never ran");
+});
+
+test("R19-1 review, finding 5: the agy resume homes an earlier build made are swept, links removed as links", async (t) => {
+  const { sweepAgyResumeHomes } = await import("../dist/profile-mcp.js");
+  const dir = tempDir(t, "agent-hub-r19-sweep-");
+  const target = path.join(dir, "profiles", "agy", "abc123");
+  fs.mkdirSync(path.join(target, "config"), { recursive: true });
+  fs.writeFileSync(path.join(target, "config", "keep.txt"), "real");
+  const home = path.join(dir, "profiles", "agy-home", "abc123");
+  fs.mkdirSync(home, { recursive: true });
+  fs.symlinkSync(target, path.join(home, ".gemini"), process.platform === "win32" ? "junction" : "dir");
+  // A folder holding something the hub did not make is left alone.
+  const other = path.join(dir, "profiles", "agy-home", "zzz");
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, "note.txt"), "x");
+  assert.deepEqual(sweepAgyResumeHomes(path.join(dir, "profiles")), [home]);
+  assert.equal(fs.existsSync(home), false);
+  assert.equal(fs.readFileSync(path.join(target, "config", "keep.txt"), "utf8"), "real", "the link's target is untouched");
+  assert.equal(fs.existsSync(path.join(other, "note.txt")), true);
+  assert.deepEqual(sweepAgyResumeHomes(path.join(dir, "nothing")), []);
+});
+
+test("R19-1 review: the hub's own entry exits at once when a resumed agy starts it as a profile server", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const env = { ...process.env, AGENT_HUB_NO_PROFILE_HUB: "1" };
+  delete env.AGENT_HUB_MODE;
+  const r = spawnSync(process.execPath, [path.join(here, "..", "dist", "index.js")], { env, input: "", encoding: "utf8", timeout: 20_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /not started: this process is a profile agent-hub inside a resumed agent/);
 });
 
 test("R19-1: a hub-started Codex thread resumes with the profile's agent-hub entries turned off, in every posture; a hand-started one keeps its config", async (t) => {
@@ -185,6 +232,16 @@ test("R19-1: a hub-started Codex thread resumes with the profile's agent-hub ent
     ["exec", "resume", "--json", "--skip-git-repo-check", "thread-hand", "-"],
   ]);
   assert.match(legacy.notice, /legacy has no recorded permission mode.*most restrictive mode \(Codex's read-only sandbox/);
+  // A config.toml that cannot be read refuses the resume, nothing spawned (finding 3). One Codex cannot parse is refused
+  // by Codex itself ("Error loading config.toml: ... unclosed table", codex-cli 0.165.0), so it never runs unfiltered.
+  const before = fs.readFileSync(log, "utf8");
+  fs.rmSync(path.join(codexHome, "config.toml"));
+  fs.mkdirSync(path.join(codexHome, "config.toml"));
+  const refused = await ch.ops.resume.run({ session: { session_id: "r", cli_type: "acp-codex", provider_session_id: "thread-r", cwd: null, channel_endpoint: { hub_permission_mode: "auto" } }, message: { msg_id: "m-r", kind: "question", body: "x", from_session_id: "A" }, envelope: "x", mode: "queue", signal: new AbortController().signal });
+  assert.equal(refused.ok, false);
+  assert.match(refused.detail, /config could not be read to leave the agent-hub out \(.*config\.toml could not be read.*nothing was started/);
+  assert.equal(fs.readFileSync(log, "utf8"), before, "codex never ran");
+  fs.rmdirSync(path.join(codexHome, "config.toml"));
   // No agent-hub in the profile: nothing is added.
   fs.writeFileSync(path.join(codexHome, "config.toml"), `[mcp_servers.probe]\ncommand = "node"\nargs = ["probe.js"]\n`);
   assert.deepEqual(codexResumeHubOffArgs({ session_id: "x", cli_type: "acp-codex" }, codexHome), []);
@@ -297,6 +354,41 @@ test("R19-3: a resumed turn the daemon was waiting on when it stopped is told to
   assert.deepEqual(toPeer.map((m) => m.msg_id), [`notice:${slow}:resumed_turn`], "still the one notice");
 });
 
+test("R19-3 review, finding 1: a turn the new daemon resumes while its start-up hub sweep is still running is not reported lost", async (t) => {
+  const dir = tempDir(t, "agent-hub-r19-race-");
+  // A hub row whose identity probe is slow: recover() awaits it before it finishes earlier daemons' turns.
+  const slowProbe = async () => {
+    await new Promise((r) => setTimeout(r, 3000));
+    return "same";
+  };
+  const replyAfter = (ms, text) => new Promise((r) => setTimeout(() => r({ text }), ms));
+  const channel = {
+    key: "fake",
+    ops: { resume: { supported: true, mechanism: "fake resume", relaysReply: true, run: async () => ({ ok: true, mode: "queue", detail: "fake", reply: replyAfter(5000, "LATE ANSWER") }) } },
+    status: async () => null,
+  };
+  // The database as a previous daemon left it: a hub row, and one turn of its own that it never finished.
+  const first = await startDaemon(t, [], dir);
+  await reg(first.client, "peer");
+  await reg(first.client, "hubrow", { cli_type: "claude", status: "active", hub_pid: process.ppid });
+  first.daemon.db.setHubIdentity("hubrow", `${process.ppid}:same`);
+  await reg(first.client, "worker", { cli_type: "fake", provider: "fake", provider_session_id: "c-w", status: "stopped", human_attended: false });
+  // The earlier run's turn went to another agent, one no channel here serves.
+  await reg(first.client, "gone", { cli_type: "other", provider: "other", provider_session_id: "c-g", status: "stopped", human_attended: false });
+  const old = (await first.client.sendMessage({ from_session_id: "peer", to_session_id: "gone", kind: "question", body: "old" })).message.msg_id;
+  first.daemon.db.recordResumedTurn(old, "gone", null, "an-earlier-run");
+  await first.stop();
+  // The new daemon: the message sent right after its start is resumed during the 3 s sweep.
+  const second = await startDaemon(t, [channel], dir, { liveness: { pidIdentity: slowProbe } });
+  const fresh = (await second.client.sendMessage({ from_session_id: "peer", to_session_id: "worker", kind: "question", body: "new" })).message.msg_id;
+  const oldNotice = await waitFor(() => second.daemon.db.getMessage(`notice:${old}:resumed_turn`), 10_000);
+  assert.ok(oldNotice, "the earlier run's turn is reported lost");
+  const relay = await waitFor(() => second.daemon.db.getMessage(`relay:${fresh}`), 15_000);
+  assert.equal(relay?.body, "LATE ANSWER", "the new turn's real answer arrives");
+  assert.equal(second.daemon.db.getMessage(`notice:${fresh}:resumed_turn`), null, "and it was never called lost");
+  assert.deepEqual(second.daemon.db.resumedTurns(), []);
+});
+
 // ---------------------------------------------------------------- R19-4
 
 test("R19-4: a session credential cannot register or repoint a row onto a conversation another row holds", async (t) => {
@@ -310,6 +402,10 @@ test("R19-4: a session credential cannot register or repoint a row onto a conver
   await assert.rejects(child("twin2", "conv-other", "acp-antigravity"), /belongs to session other/, "another agent's");
   await assert.rejects(child("twin3", "thread-1", "codex"), /belongs to session wk/, "under a hand-started cli_type too");
   assert.equal(daemon.db.getSession("twin"), null);
+  // Compared trimmed and without case; an id with whitespace is refused (review finding 4).
+  await assert.rejects(child("twin4", "THREAD-1"), /belongs to session wk/, "another case");
+  await assert.rejects(child("twin5", " thread-1 "), /without whitespace/);
+  await assert.rejects(child("twin6", "thread-1\n"), /without whitespace/);
   // A child on a conversation of its own is allowed, and recorded as deny whatever it asked for.
   await child("kid", "thread-kid");
   assert.equal(resumePosture(daemon.db.getSession("kid")), "deny");

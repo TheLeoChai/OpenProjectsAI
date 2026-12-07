@@ -6,7 +6,7 @@ import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { detach } from "./codex.js";
 import { spawnDirect } from "../cloud/exec.js";
 import { hubSessionEnv } from "./provider-env.js";
-import { agyHome, agyResumeHome, mirrorFailureReason } from "../profile-mcp.js";
+import { agyHome, agyResumeSettings, NO_PROFILE_HUB_ENV } from "../profile-mcp.js";
 import { redactSecrets, redactedTail } from "../redact.js";
 import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels, TurnEnd } from "../wake.js";
 import { askModeRefusal, isHubStarted, resumePosture, unrecordedPostureNotice } from "./resume-posture.js";
@@ -66,8 +66,6 @@ export interface AntigravityChannelOptions {
   onResumeSpawn?: (pid: number, session: SessionRecord) => void;
   /** The remote send's API, token and timing (tests point it at a fake API). */
   cloudSend?: AgySendOptions;
-  /** Where the profile copies without the agent-hub live. Default `<state dir>/profiles` (defaultProfileDir). */
-  profileDir?: string;
 }
 
 /**
@@ -196,18 +194,22 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
   // The provider's own env (`providers.agy-b.env.USERPROFILE`, a second account's home): the conversation and the
   // sign-in are under that home's .gemini. An env the caller sets (a test sandbox) still wins.
   let opts: AntigravityChannelOptions = { ...baseOpts, env: { ...hubSessionEnv(session), ...(baseOpts.env ?? {}) } };
-  // A conversation the hub started is resumed on the same profile copy its live worker had, without the profile's
-  // agent-hub (audit round 19, R19-1), whatever its posture. One a person started by hand keeps its profile as it is.
+  // A conversation the hub started is resumed without the profile's agent-hub, as its live worker ran (audit round 19,
+  // R19-1), whatever its posture, in its real home (profile-mcp.ts agyResumeSettings says how and why). One a person
+  // started by hand keeps its profile as it is.
+  let hubOff: string[] = [];
   if (conversation && isHubStarted(session)) {
-    const realHome = agyHome(opts.env);
-    let home: string | null;
+    let filtered: ReturnType<typeof agyResumeSettings>;
     try {
-      home = agyResumeHome(realHome, baseOpts.profileDir);
+      filtered = agyResumeSettings(agyHome(opts.env), session.cwd);
     } catch (e) {
-      // Never resumed on the real profile instead: its agent-hub would start, and under auto its calls would be approved.
-      return { ok: false, detail: `agy --conversation ${conversation} not started: its profile copy without the agent-hub could not be built (${mirrorFailureReason(e)}); nothing was started` };
+      // Never resumed with an unknown set of servers: its agent-hub could start, and under auto its calls be approved.
+      return { ok: false, detail: `agy --conversation ${conversation} not started: its MCP configuration could not be read to leave the agent-hub out (${e instanceof Error ? e.message : String(e)}); nothing was started` };
     }
-    if (home) opts = { ...opts, env: { ...opts.env, ...(process.platform === "win32" ? { USERPROFILE: home, HOME: opts.env?.HOME ?? realHome } : { HOME: home }) } };
+    if (filtered) {
+      hubOff = ["--settings", filtered.settings];
+      opts = { ...opts, env: { ...opts.env, [NO_PROFILE_HUB_ENV]: "1" } };
+    }
   }
   const auth = await agySignedIn(opts);
   // A check that did not answer is retried like any failed resume; only an answer that asks for a sign-in says so.
@@ -223,7 +225,7 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
   // as `-p <prompt>` could never start (audit round 10 F2). `agy --help` (1.5.23): "--input-format  Input format for print
   // mode (text, stream-json). stream-json reads one NDJSON message per line from stdin and runs a turn for each; it requires
   // --output-format stream-json". One line, then stdin is closed, so agy runs exactly one turn and exits.
-  const args = [...launch.args, ...(conversation ? ["--conversation", conversation, ...agyResumePostureArgs(session)] : []), "--input-format", "stream-json", "--output-format", "stream-json"];
+  const args = [...launch.args, ...(conversation ? ["--conversation", conversation, ...agyResumePostureArgs(session), ...hubOff] : []), "--input-format", "stream-json", "--output-format", "stream-json"];
   const what = conversation ? `agy --conversation ${conversation}` : "agy";
   // A hub-started conversation with no recorded posture resumes in plan mode, and the sender is told why (R19-2).
   const postureNotice = conversation ? unrecordedPostureNotice(session, "agy's plan mode, --mode plan") : undefined;

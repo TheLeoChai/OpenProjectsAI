@@ -314,6 +314,8 @@ export class DeliveryEngine {
   private readonly noticeLog = new Map<string, number[]>();
   /** Resumes this daemon carried out, until a provider listing shows the session loaded or its process ends. */
   private readonly resumed = new Map<string, { pid: number; identity?: string }>();
+  /** This daemon run, written on each resumed turn it waits for (resumed_turns.daemon_run). */
+  readonly runId = randomUUID();
   private readonly aborts = new Set<AbortController>();
   /** Sessions with a resume op still running (one the engine gave up waiting for included): never a second one. */
   private readonly pendingResume = new Set<string>();
@@ -500,12 +502,14 @@ export class DeliveryEngine {
    * never arrive), then everything queued is tried again, once, in order.
    */
   async recover(): Promise<void> {
+    // Taken before the first await: only what earlier daemon runs left is theirs to finish.
+    const orphaned = this.opts.db.resumedTurns().filter((t) => t.daemon_run !== this.runId);
     this.opts.db.clearLeases();
     this.pruneNow();
     await this.sweepDeadHubs().catch((e) => this.log(`hub sweep: ${String(e)}`));
     this.startHubSweep();
     try {
-      this.finishOrphanedTurns();
+      this.finishOrphanedTurns(orphaned);
     } catch (e) {
       this.log(`resumed turns: ${String(e)}`);
     }
@@ -1123,9 +1127,12 @@ export class DeliveryEngine {
    * be relayed, since the wait and the process's pipes died with it. Each sender is told once, instead of "delivered" and
    * then nothing (audit round 19, R19-3). A turn whose answer or notice was already sent is only forgotten.
    */
-  finishOrphanedTurns(): number {
+  finishOrphanedTurns(turns = this.opts.db.resumedTurns()): number {
     let told = 0;
-    for (const t of this.opts.db.resumedTurns()) {
+    for (const t of turns) {
+      // A turn this daemon run resumed itself (the daemon takes messages before its start-up sweep ends) is still
+      // waited for here: its answer is coming (review of 799ac5c, finding 1).
+      if (t.daemon_run === this.runId) continue;
       this.opts.db.forgetResumedTurn(t.msg_id);
       const m = this.opts.db.getMessage(t.msg_id);
       if (!m || m.metadata?.system === true || m.from_session_id === DAEMON_SENDER || !this.opts.db.getSession(m.from_session_id)) continue;
@@ -1659,7 +1666,7 @@ export class DeliveryEngine {
     }
     if (out.ok && out.reply) {
       // Kept until the answer is relayed: a daemon that dies before then leaves the row for the next one (R19-3).
-      if (!(m.metadata?.system === true || m.from_session_id === DAEMON_SENDER)) this.opts.db.recordResumedTurn(m.msg_id, ctx.session.session_id, out.session?.pid);
+      if (!(m.metadata?.system === true || m.from_session_id === DAEMON_SENDER)) this.opts.db.recordResumedTurn(m.msg_id, ctx.session.session_id, out.session?.pid, this.runId);
       this.relayReply(m, ctx.session.session_id, out.reply);
     }
     if (out.ok) return { kind: "ok", via: name, mechanism: op.mechanism, mode: out.mode, detail: out.detail, outcome: out, seq };

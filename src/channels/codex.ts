@@ -514,17 +514,25 @@ export function codexResumePostureArgs(session: SessionRecord): string[] {
  * approved. `codex exec` is a single process, so the override reaches every thread it opens, unlike codex-acp's own
  * title thread that made the live worker need the copy. A nested table merges into config.toml (checked with
  * `codex -c 'mcp_servers={"agent-hub"={enabled=false}}' mcp list` on 0.165.0: the entry is listed disabled, the others
- * unchanged). A session a person started by hand keeps its profile as it is.
+ * unchanged). A session a person started by hand keeps its profile as it is. No config.toml means no entry; one that is
+ * there but cannot be read or parsed throws, and the resume is refused and retried rather than run unfiltered.
  */
 export function codexResumeHubOffArgs(session: SessionRecord, codexHome: string): string[] {
   if (!isHubStarted(session)) return [];
+  const file = path.join(codexHome, "config.toml");
   let toml: string;
   try {
-    toml = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
-  } catch {
-    return [];
+    toml = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new Error(`${file} could not be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
   }
-  const names = codexAgentHubNames(toml);
+  let names: string[];
+  try {
+    names = codexAgentHubNames(toml);
+  } catch (e) {
+    throw new Error(`${file} could not be parsed (${e instanceof Error ? e.message : String(e)})`);
+  }
   if (names.length === 0) return [];
   const key = (k: string) => (/^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k));
   return ["-c", `mcp_servers={${names.map((n) => `${key(n)}={enabled=false}`).join(",")}}`];
@@ -551,8 +559,17 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
   // An `ask` agent's requests go to agent_permission; `codex exec` never prompts, so a resume could only deny them.
   if (resumeId && resumePosture(session) === "ask") return Promise.resolve(askModeRefusal(session, "codex exec"));
   const launch = opts.launch ?? resolveCodexLaunch();
+  let hubOff: string[] = [];
+  if (resumeId) {
+    try {
+      hubOff = codexResumeHubOffArgs(session, codexHomeDir(opts, session));
+    } catch (e) {
+      // Never resumed with an unknown set of servers: its agent-hub could start, and under auto its calls be approved.
+      return Promise.resolve({ ok: false, detail: `codex exec resume ${resumeId} not started: its config could not be read to leave the agent-hub out (${e instanceof Error ? e.message : String(e)}); nothing was started` });
+    }
+  }
   const args = resumeId
-    ? ["exec", "resume", "--json", "--skip-git-repo-check", ...codexResumePostureArgs(session), ...codexResumeHubOffArgs(session, codexHomeDir(opts, session)), resumeId, "-"]
+    ? ["exec", "resume", "--json", "--skip-git-repo-check", ...codexResumePostureArgs(session), ...hubOff, resumeId, "-"]
     : ["exec", "--json", "--skip-git-repo-check", "-"];
   const what = resumeId ? `codex exec resume ${resumeId}` : "codex exec";
   const waitMs = opts.resumeStartTimeoutMs ?? 60_000;

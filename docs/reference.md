@@ -965,13 +965,25 @@ running that word's script or bin: at worst a server is dropped, never a hub kep
 
 Resumes (audit round 19, R19-1). A stopped agent the hub started is resumed without the profile's agent-hub too, in
 every permission mode, since its resume may approve every call. The top-level `agy` (`agy --conversation <id>`, the
-delivery ladder's resume rung) has no `--gemini-dir` flag and reads `.gemini` only from `USERPROFILE` on Windows
-(`HOME` elsewhere), so it runs with that variable pointing at `<stateDir>/profiles/agy-home/<id>`, whose `.gemini` is a
-junction to the same filtered copy the live worker used (`HOME` stays the real one on Windows, for the turn's own
-tools). If that copy cannot be built the resume is refused and retried, never run on the real profile. Codex's resume
+delivery ladder's resume rung) has no `--gemini-dir` flag, and agy 1.5.25 has no flag, variable or setting that leaves
+a configured server out for one run: servers come only from `~/.gemini/config/mcp_config.json` and
+`<workspace>/.agents/mcp_config.json`, and `disabled` lives only in those files. So the resume keeps the real home
+(the turn's tools and MCP servers see the same home as the live worker's) and passes `--settings` ("for this session
+only, never saved") with `mcp(<name>/*)` added to `permissions.deny` for every agent-hub entry of both files, on top
+of the person's own `permissions` from `~/.gemini/antigravity-cli/settings.json`, copied whole. agy applies deny rules
+in every mode, `--dangerously-skip-permissions` included (checked live: "Matches user-configured deny rule", while
+another server's call ran). Limits: agy still starts the entry's process. agy passes its own environment to every MCP
+server (checked live), so the resume sets `AGENT_HUB_NO_PROFILE_HUB=1` and the hub's own entry (`dist/index.js`) exits
+at start under it; an entry that runs something else, or an older hub, starts but cannot be called. If agy merges
+`--settings` into the file, the person's other settings stay; if it replaces a key, only `permissions` is passed and
+it carries their rules. An MCP config or settings file that is there but cannot be read or parsed refuses the resume,
+which is retried inside the usual bound, never run unfiltered. An earlier build moved `USERPROFILE` to
+`<stateDir>/profiles/agy-home/<id>` instead; the hub and the daemon remove those folders at start (the `.gemini`
+junction in each as a link). Codex's resume
 rung (`codex exec resume <id>`, `src/channels/codex.ts`) is one process, so it turns every agent-hub entry of the
 home's `config.toml` off with one `-c 'mcp_servers={agent-hub={enabled=false}}'` (checked with `codex mcp list`: the
-entry is listed disabled, the others unchanged). A session the person started by hand keeps its profile as it is,
+entry is listed disabled, the others unchanged); a `config.toml` that cannot be read refuses the resume, and one Codex
+cannot parse is refused by Codex itself ("Error loading config.toml"). A session the person started by hand keeps its profile as it is,
 agent-hub included. The Codex resume runs on the real `CODEX_HOME`, because it also serves sessions the person started
 by hand. That home is the session's
 provider's own `env.CODEX_HOME` from the hub's config when it sets one (a second Codex account resumes in its own
@@ -1345,7 +1357,7 @@ An `ask` agent's requests are parked for `agent_permission`, and no headless res
 
 What reaches the sender: a non-empty final answer is relayed as a `reply` (`relay:<msg_id>`). When the turn ended with an empty answer, the hub did not see it end (no transcript, or the process exited without a result), or the vendor denied something in it, the sender also gets one notice (`notice:<msg_id>:resumed_turn`) that says which, quotes the vendor's denial text, and is passed through secret redaction first. The same notice goes with an answered turn when the resume itself has something to report: Claude ran in another mode than the one asked for, or the agent had no recorded posture and was resumed in the most restrictive one. A Claude turn whose end the hub did not see within 30 minutes of watching its transcript is reported as not seen to end. The vendor's text is redacted before it is cut to length, so a cut inside a token cannot leave the rest of it readable. For Claude only Claude Code's own refusal wording counts as a denial ("Permission to use … has been denied", "Permission for this action … was denied", "Permission for this tool use … was denied", "The user doesn't want to proceed with this tool use"), not a tool's output such as an OS "Permission denied".
 
-A resumed turn whose answer the daemon is waiting for is recorded in the sessions database (`resumed_turns`) until the answer or the notice is sent. If the daemon dies or stops first, the next daemon to start on that database sends the sender one notice (`notice:<msg_id>:resumed_turn`) that the answer was lost, whether the process still seemed to run, and to read the agent's transcript before sending again (audit round 19, R19-3).
+A resumed turn whose answer the daemon is waiting for is recorded in the sessions database (`resumed_turns`, with the daemon run that started it) until the answer or the notice is sent. If the daemon dies or stops first, the next daemon to start on that database (only for the rows of earlier runs: a turn it resumed itself before its start-up sweep ended is still its own) sends the sender one notice (`notice:<msg_id>:resumed_turn`) that the answer was lost, whether the process still seemed to run, and to read the agent's transcript before sending again (audit round 19, R19-3).
 
 ### Cloud sessions (summon)
 

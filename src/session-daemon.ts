@@ -412,7 +412,9 @@ export class SessionDaemon {
    * the hub recorded for it. Undefined when the write is allowed.
    */
   private providerSessionTaken(caller: Caller, providerSessionId: unknown, sessionId: string | undefined): string | undefined {
-    if (caller.admin || typeof providerSessionId !== "string" || !providerSessionId) return undefined;
+    if (caller.admin || providerSessionId === undefined || providerSessionId === null || providerSessionId === "") return undefined;
+    // Compared trimmed and without case (providerSessionHolders); an id with whitespace in it is no vendor's id.
+    if (typeof providerSessionId !== "string" || /\s/.test(providerSessionId)) return "provider_session_id must be a string without whitespace";
     const holder = this.db.providerSessionHolders(providerSessionId).find((id) => id !== sessionId);
     return holder
       ? `provider_session_id ${providerSessionId} belongs to session ${holder}; a session credential cannot register another row on that conversation`

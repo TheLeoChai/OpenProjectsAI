@@ -104,8 +104,8 @@ An agent seems stuck
 `... but the hub's session daemon stopped before that turn ended, so its answer was not relayed and never will be`
 : The daemon died or was stopped while a resumed agent was working. Read the agent's transcript (`agent_transcript`) to see whether it finished, then send again if it did not.
 
-`... not started: its profile copy without the agent-hub could not be built (...)`
-: A resume of an agent the hub started needs the copy of the vendor profile without its agent-hub. The reason names the folder (`<stateDir>/profiles`) and the cause; it is retried for a minute, then failed with one notice.
+`... not started: its MCP configuration could not be read to leave the agent-hub out (...)` or `... its config could not be read to leave the agent-hub out (...)`
+: A resume of an agent the hub started must leave the profile's agent-hub out, so it reads agy's `mcp_config.json` files and `settings.json`, or Codex's `config.toml`. The reason names the file. Fix or remove it; the resume is retried for a minute, then failed with one notice.
 
 A message to an idle `codex` TUI waits
 : A plain `codex` TUI cannot be woken. The message is handed over at its next turn end. Start the TUI with `codex --remote ws://...` to make it wakeable. See [Codex and Antigravity channels and hooks](../reference.md#codex-and-antigravity-channels-and-hooks).

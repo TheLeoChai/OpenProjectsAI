@@ -39,11 +39,13 @@ import {
 } from "./comms.js";
 import { modelWindow, windowVerdict } from "./model-window.js";
 import { ADVANCED_TOOLS, COMMS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarning } from "./setup-state.js";
-import { sweepCodexMirrorAuth } from "./profile-mcp.js";
+import { sweepAgyResumeHomes, sweepCodexMirrorAuth } from "./profile-mcp.js";
 
 const config = loadConfig();
 // Audit round 16, R16-6: no Codex mirror keeps a link to the sign-in while no worker runs on it.
 for (const dir of sweepCodexMirrorAuth(path.join(config.stateDir, "profiles"))) console.error(`[agent-hub] removed the auth.json link a stopped hub left in ${dir}`);
+// The homes an earlier version built to resume agy with USERPROFILE moved; resumes keep the real home now.
+for (const dir of sweepAgyResumeHomes(path.join(config.stateDir, "profiles"))) console.error(`[agent-hub] removed the unused agy resume home ${dir}`);
 let bus: EventBus | null = null;
 let sessionClient: SessionClient | null = null;
 const hubSessionId = config.selfSessionId ?? randomUUID();

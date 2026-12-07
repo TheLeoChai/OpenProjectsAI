@@ -1812,20 +1812,104 @@ export function agyGeminiDir(realDir = path.join(agyHome(), ".gemini"), profileD
 }
 
 /**
- * The home to resume a hub-started agy conversation in, or null when the real `.gemini` names no agent-hub (audit round
- * 19, R19-1). The live worker ran `agy acp --gemini-dir <copy without the agent-hub>`; agy's resume (`agy --conversation`,
- * 1.5.25) takes no `--gemini-dir` ("flags provided but not defined: -gemini-dir") and reads `.gemini` only from
- * USERPROFILE on Windows (HOME elsewhere; HOME alone did not move it, checked with `agy mcp list`). So the resume runs
- * with that variable pointing at `<profileDir>/agy-home/<id>`, whose only entry is `.gemini`, a junction to the same
- * filtered copy the live worker used; conversations and the sign-in stay linked to the real folder.
+ * The environment variable a resume sets on the vendor process it starts when that process must not serve the profile's
+ * agent-hub. Every MCP server agy starts inherits agy's environment (checked live on 1.5.25), and the hub's own entry
+ * (src/index.ts) exits at start when it sees this, so the profile's hub never comes up inside a headless resume.
  */
-export function agyResumeHome(realHome: string, profileDir = defaultProfileDir(), lockWait?: number): string | null {
-  const alt = agyGeminiDir(path.join(realHome, ".gemini"), profileDir, lockWait);
-  if (!alt) return null;
-  const home = path.join(profileDir, "agy-home", path.basename(alt));
-  fs.mkdirSync(home, { recursive: true });
-  mirror(alt, path.join(home, ".gemini"), false, true);
-  return home;
+export const NO_PROFILE_HUB_ENV = "AGENT_HUB_NO_PROFILE_HUB";
+
+/**
+ * The agent-hub entries of an agy `mcp_config.json`: none when the file is absent or empty. A file that is there but
+ * cannot be read or parsed throws, so the caller refuses rather than resume with an unknown set of servers.
+ */
+export function agyHubNamesIn(file: string): string[] {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new Error(`${file} could not be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
+  }
+  if (!text.trim()) return [];
+  const parsed = parseJsonc(text);
+  if (!parsed) throw new Error(`${file} could not be parsed`);
+  const servers = (parsed.mcpServers ?? {}) as Record<string, unknown>;
+  if (typeof servers !== "object" || Array.isArray(servers)) throw new Error(`${file} has an mcpServers that is not an object`);
+  return Object.keys(servers).filter((n) => isAgentHubServer(n, servers[n]));
+}
+
+/**
+ * The `--settings` for resuming a hub-started agy conversation without the profile's agent-hub (audit round 19, R19-1,
+ * and its review), or null when no agent-hub is configured. agy 1.5.25 has no per-run way to leave a configured MCP
+ * server out: the top-level command takes no `--gemini-dir` ("flags provided but not defined: -gemini-dir"), servers are
+ * read only from `~/.gemini/config/mcp_config.json` and `<workspace>/.agents/mcp_config.json` (agy's MCP docs), and
+ * `disabled` exists only in those files. What it does have is permission rules, which `--settings` sets for one session
+ * ("Settings for this session only, never saved"), and "Deny rules apply in every mode" (agy CLI reference): checked
+ * live, `--dangerously-skip-permissions` with a deny of `mcp(agent-hub/*)` refused the call ("Matches user-configured
+ * deny rule") while another server's call ran. So each agent-hub entry of both files gets `mcp(<name>/*)` denied, on top
+ * of the person's own rules from `~/.gemini/antigravity-cli/settings.json` (copied whole, so their rules hold whether agy
+ * merges `--settings` into the file or replaces its keys). The real home is kept: tools and MCP servers of the resumed
+ * turn see the same home as the live worker's. The server process itself may still start; the hub's own entry exits at
+ * once under NO_PROFILE_HUB_ENV. A file that cannot be read or parsed throws: the caller refuses and retries.
+ */
+export function agyResumeSettings(realHome: string, cwd: string | null | undefined): { names: string[]; settings: string } | null {
+  const names = [...new Set([
+    ...agyHubNamesIn(path.join(realHome, ".gemini", "config", "mcp_config.json")),
+    ...(cwd ? agyHubNamesIn(path.join(cwd, ".agents", "mcp_config.json")) : []),
+  ])];
+  if (names.length === 0) return null;
+  const file = path.join(realHome, ".gemini", "antigravity-cli", "settings.json");
+  let own: Record<string, any> = {};
+  try {
+    const text = fs.readFileSync(file, "utf8");
+    if (text.trim()) {
+      const parsed = parseJsonc(text);
+      if (!parsed) throw new Error(`${file} could not be parsed`);
+      own = parsed;
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e instanceof Error && /could not be parsed/.test(e.message) ? e : new Error(`${file} could not be read (${(e as NodeJS.ErrnoException).code ?? String(e)})`);
+  }
+  const perms = own.permissions && typeof own.permissions === "object" && !Array.isArray(own.permissions) ? (own.permissions as Record<string, unknown>) : {};
+  const deny = [...(Array.isArray(perms.deny) ? perms.deny.map(String) : []), ...names.map((n) => `mcp(${n}/*)`)];
+  return { names, settings: JSON.stringify({ permissions: { ...perms, deny } }) };
+}
+
+/**
+ * Remove `<profileDir>/agy-home`, the homes commit 799ac5c built to resume agy with USERPROFILE moved (no longer used).
+ * Each `.gemini` in it is a junction to a profile copy and is removed as a link, never followed. Returns what it removed.
+ */
+export function sweepAgyResumeHomes(profileDir = defaultProfileDir()): string[] {
+  const root = path.join(profileDir, "agy-home");
+  let ids: string[];
+  try {
+    ids = fs.readdirSync(root);
+  } catch {
+    return [];
+  }
+  const removed: string[] = [];
+  for (const id of ids) {
+    const home = path.join(root, id);
+    try {
+      const link = path.join(home, ".gemini");
+      try {
+        if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link);
+      } catch {
+        // not there
+      }
+      // Only an empty folder is removed: anything else in it was not the hub's.
+      fs.rmdirSync(home);
+      removed.push(home);
+    } catch {
+      // left as it is
+    }
+  }
+  try {
+    fs.rmdirSync(root);
+  } catch {
+    // not empty or already gone
+  }
+  return removed;
 }
 
 function buildAgyMirror(realDir: string, alt: string, parsed: Record<string, unknown>, kept: Record<string, unknown>, lockWait?: number): string {
