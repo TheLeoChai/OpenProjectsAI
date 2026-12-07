@@ -47,14 +47,10 @@ export async function setupPolicyHooks(on: boolean, opts: PolicySetupOptions = {
   const missing = policyPrerequisites();
   if (missing.length) return { ok: false, lines: missing, results: [] };
   const policyFile = opts.policyFile ?? defaultPolicyPath();
+  let writePolicy = false;
   if (on) {
-    if (!fs.existsSync(policyFile)) {
-      if (opts.dryRun) lines.push(`would write the default policy to ${policyFile}`);
-      else {
-        writeDefaultPolicy(policyFile);
-        lines.push(`wrote the default policy to ${policyFile}`);
-      }
-    } else {
+    if (!fs.existsSync(policyFile)) writePolicy = true;
+    else {
       try {
         const p = loadPolicy(policyFile);
         lines.push(`kept the existing policy ${policyFile} (${p.rules.length} rules)`);
@@ -68,18 +64,59 @@ export async function setupPolicyHooks(on: boolean, opts: PolicySetupOptions = {
   const sync = (await import(pathToFileURL(path.join(packageRoot, "scripts", "sync-cli-configs.mjs")).href)) as {
     syncCliConfigs: (o: Record<string, unknown>) => PolicySetupResult["results"];
   };
-  const results = sync.syncCliConfigs({
-    home: opts.home ?? os.homedir(),
-    apply: !opts.dryRun,
-    policyHooks: true,
-    policyFile,
-    hubConfig: opts.hubConfig ?? null,
-    mcpEntries: false,
-    uninstall: !on,
-    claudeProfiles: opts.claudeProfiles ?? null,
-    daemonUrl: opts.daemonUrl ?? null,
-    tokenFile: opts.tokenFile ?? null,
-  });
-  for (const r of results) lines.push(`${r.target}: ${r.status} ${r.file}${r.note ? ` (${r.note})` : ""}${r.error ? `: ${r.error}` : ""}`);
-  return { ok: !results.some((r) => r.status === "skipped_invalid_json"), lines, results };
+  const run = (apply: boolean, uninstall: boolean) =>
+    sync.syncCliConfigs({
+      home: opts.home ?? os.homedir(),
+      apply,
+      policyHooks: true,
+      policyFile,
+      hubConfig: opts.hubConfig ?? null,
+      mcpEntries: false,
+      uninstall,
+      claudeProfiles: opts.claudeProfiles ?? null,
+      daemonUrl: opts.daemonUrl ?? null,
+      tokenFile: opts.tokenFile ?? null,
+    });
+  const report = (results: PolicySetupResult["results"]) => {
+    for (const r of results) lines.push(`${r.target}: ${r.status} ${r.file}${r.note ? ` (${r.note})` : ""}${r.error ? `: ${r.error}` : ""}`);
+  };
+  const broken = (results: PolicySetupResult["results"]) => results.filter((r) => r.status === "skipped_invalid_json");
+
+  // All or nothing (review of PR #10, S5): every profile is read first, and one that cannot be read stops the step
+  // before any file, policy.json included, is written. A write that fails half way is undone from the pristine copies.
+  const planned = run(false, !on);
+  if (on && broken(planned).length) {
+    report(broken(planned));
+    lines.push("Nothing was changed: fix the file(s) above (they are not valid JSON) and run the step again.");
+    return { ok: false, lines, results: planned };
+  }
+  if (opts.dryRun) {
+    if (writePolicy) lines.push(`would write the default policy to ${policyFile}`);
+    report(planned);
+    return { ok: !broken(planned).length, lines, results: planned };
+  }
+  if (!on) {
+    const results = run(true, true);
+    report(results);
+    return { ok: !broken(results).length, lines, results };
+  }
+  if (writePolicy) {
+    writeDefaultPolicy(policyFile);
+    lines.push(`wrote the default policy to ${policyFile}`);
+  }
+  let results: PolicySetupResult["results"];
+  try {
+    results = run(true, false);
+  } catch (e) {
+    results = [{ target: "policy-hooks", file: "", status: "failed", error: e instanceof Error ? e.message : String(e) }];
+  }
+  if (broken(results).length || results.some((r) => r.status === "failed")) {
+    report(results);
+    const undone = run(true, true);
+    if (writePolicy) fs.rmSync(policyFile, { force: true });
+    lines.push(`The install failed part way, so it was undone (${undone.filter((r) => /restored|removed/.test(r.status)).length} file(s) put back). Fix the problem above and run the step again.`);
+    return { ok: false, lines, results };
+  }
+  report(results);
+  return { ok: true, lines, results };
 }

@@ -150,6 +150,54 @@ const SPELLINGS = [
   [...PS("Select-String -Pattern token -Path $env:USERPROFILE"), "secrets-home-search"],
   ["Grep", { path: "C:/Users/x", pattern: "access_token" }, "secrets-home-search-tool"],
   ["Grep", { path: "~", pattern: "access_token" }, "secrets-home-search-tool"],
+  // Follow-up S1: PowerShell assignments, casts and pipelines into Out-Null.
+  [...PS("$out = git push origin feat 2>&1"), "git-push"],
+  [...PS("$null = git push origin feat"), "git-push"],
+  [...PS("$x = & git push origin feat"), "git-push"],
+  [...PS("[void](git push origin feat)"), "git-push"],
+  [...PS("[void] (git push origin feat)"), "git-push"],
+  [...PS("git push origin feat | Out-Null"), "git-push"],
+  [...PS("Out-Null -InputObject (git push origin feat)"), "git-push"],
+  [...PS("[string]$r = git push origin feat"), "git-push"],
+  [...PS("$r += git push origin feat"), "git-push"],
+  [...PS("$out=git push origin feat"), "git-push"],
+  [...PS("$global:r = git push origin feat"), "git-push"],
+  [...PS("$r = (git push origin feat)"), "git-push"],
+  [...PS("$r = $(git push origin feat)"), "git-push"],
+  [...PS("$r = @(git push origin feat)"), "git-push"],
+  [...PS("git push origin feat > $null"), "git-push"],
+  // Follow-up S2: redirect targets and xargs input are paths.
+  [...BASH("echo x > ~/.codex/auth.json"), "secrets"],
+  [...BASH("echo x >> ~/.claude/.credentials.json"), "secrets"],
+  [...BASH("echo x 1> ~/.codex/auth.json"), "secrets"],
+  [...BASH("echo x >~/.codex/auth.json"), "secrets"],
+  [...BASH("echo x 2> ~/.azure/err.log"), "secrets"],
+  [...BASH("cat < ~/.codex/auth.json"), "secrets"],
+  [...BASH("echo ~/.codex/auth.json | xargs cat"), "secrets"],
+  [...BASH("printf '%s' ~/.codex/auth.json | xargs cat"), "secrets"],
+  [...BASH("echo x | tee ~/.codex/auth.json"), "secrets"],
+  [...PS("Write-Output ~/.codex/auth.json | Get-Content"), "secrets"],
+  [...PS("'x' | Set-Content ~/.codex/auth.json"), "secrets"],
+  // Follow-up S3: the rarer spellings.
+  [...BASH(`echo "it's $(git push origin feat)"`), "git-push"],
+  [...BASH("echo \"it's `git push origin feat`\""), "git-push"],
+  [...BASH("cat <<'EOF' | bash\ngit push origin feat\nEOF"), "git-push"],
+  [...BASH("cat <<EOF | sh\ngit push origin feat\nEOF"), "git-push"],
+  [...BASH("cat <<EOF | /usr/bin/bash -s\ngit push origin feat\nEOF"), "git-push"],
+  [...PS("Start-Process -FilePath git -ArgumentList @('push','origin','feat')"), "git-push"],
+  [...PS("Start-Process -FilePath git -ArgumentList @('push', 'origin', 'feat') -Wait"), "git-push"],
+  [...PS("Start-Process git @('push','origin','feat')"), "git-push"],
+  [...BASH("ionice -c3 git push origin feat"), "git-push"],
+  [...BASH("ionice -c 3 -n 7 git push origin feat"), "git-push"],
+  [...BASH("watch -n 5 git push origin feat"), "git-push"],
+  [...BASH("parallel git push origin ::: a b"), "git-push"],
+  [...BASH("parallel -j 2 git push origin ::: a b"), "git-push"],
+  [...BASH("grep -r token /home"), "secrets-home-search"],
+  [...BASH("rg access_token C:/Users"), "secrets-home-search"],
+  ["Grep", { path: "C:/Users", pattern: "access_token" }, "secrets-home-search-tool"],
+  ["Grep", { path: "C:\\Users\\", pattern: "access_token" }, "secrets-home-search-tool"],
+  [...BASH("gh api -X DELETE https://api.github.com/repos/o/r"), "api-repo-delete"],
+  [...BASH("gh api --method DELETE https://ghe.example.com/api/v3/repos/o/r"), "api-repo-delete"],
 ];
 
 test("F1: every listed spelling of a guarded command is caught (one row each)", () => {
@@ -190,6 +238,15 @@ test("F1, F7: what stays allowed: a project's own .azure (azd) and .claude, ment
     BASH('echo "see ~/.codex/auth.json"'),
     BASH("rg access_token src"),
     BASH("git pushx origin feat"),
+    // Follow-ups: still allowed.
+    BASH(`echo "it's fine"`),
+    BASH("echo x > notes.txt"),
+    BASH("echo x | tee notes.txt"),
+    PS("$out = git status"),
+    PS("[void](Get-Date)"),
+    PS("Start-Process notepad"),
+    BASH("rg token src"),
+    BASH("cat <<'EOF' > notes.md\nrg token ~\nEOF"),
     ["Read", { file_path: "C:/repo/.azure/dev/config.json" }],
     ["Grep", { path: "C:/repo/.claude", pattern: "x" }],
   ]) {
@@ -201,6 +258,11 @@ test("F1, F7: what stays allowed: a project's own .azure (azd) and .claude, ment
   assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "cat .azure/x" }, cwd: "C:/Users/x" }).rule, "secrets");
   assert.equal(evaluate(DEFAULT_POLICY, { cli: "codex", tool: "exec_command", input: { cmd: "cat auth.json", workdir: "C:/Users/x/.codex" } }).rule, "secrets");
   assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Read", input: { file_path: "auth.json" }, cwd: "/home/x/.codex" }).rule, "secrets");
+  // Follow-up S3: a search of "." is a search of the session's folder; the home folder is refused, a repo is not.
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "rg access_token ." }, cwd: "C:/Users/x" }).rule, "secrets-home-search");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "codex", tool: "exec_command", input: { cmd: "rg access_token .", workdir: "/home/x" } }).rule, "secrets-home-search");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Grep", input: { path: ".", pattern: "access_token" }, cwd: "C:/Users/x" }).rule, "secrets-home-search-tool");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "rg access_token ." }, cwd: "C:/repo" }).decision, "allow");
 });
 
 test("the parser's pieces: tokens, canonical forms, cd tracking", () => {
@@ -210,6 +272,13 @@ test("the parser's pieces: tokens, canonical forms, cd tracking", () => {
   assert.equal(programOf("/usr/bin/git push"), "git");
   const a = analyzeShell("cd ~/.codex && cat auth.json");
   assert.ok(a.paths.includes("~/.codex/auth.json"), JSON.stringify(a));
+});
+
+test("follow-up S5: the credential rules fail closed, the others do not", () => {
+  const closed = DEFAULT_POLICY.rules.filter((r) => r.fail_closed).map((r) => r.id).sort();
+  assert.deepEqual(closed, ["secrets", "secrets-home-search", "secrets-home-search-tool", "secrets-token"]);
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "cat ~/.codex/auth.json" } }).fail_closed, true);
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "git push origin x" } }).fail_closed, false);
 });
 
 test("F3: approval classes are deny for Codex with what to do instead, ask elsewhere", () => {

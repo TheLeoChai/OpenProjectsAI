@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { AgentRegistry } from "../dist/registry.js";
 import { DEFAULT_POLICY } from "../dist/policy/evaluate.js";
+import { newOwnedToken, ownedByWalk, processName, recordOwned, verifyOwned } from "../dist/policy/owned.js";
 import { parseInput, render } from "../hooks/policy/pre-tool-use.mjs";
 import { installClaudeHooks, installClaudePolicyHook, mergeHooks, policyHooksTemplate, removeClaudeHooks, removeClaudePolicyHook, removePolicyHooks } from "../scripts/sync-cli-configs.mjs";
 
@@ -62,7 +63,7 @@ function runHook(cli, stdin, { url, policyFile, env = {} } = {}) {
   const dir = { claude: "claude", codex: "codex", agy: "antigravity" }[cli];
   const args = [path.join(root, "hooks", dir, "pre-tool-use.mjs"), "--url", url, ...(policyFile ? ["--policy", policyFile] : [])];
   const childEnv = { ...process.env, AGENT_HUB_DAEMON_TOKEN: TOKEN, ...env };
-  for (const k of ["AGENT_HUB_DAEMON_URL", "AGENT_HUB_POLICY_FILE", "AGENT_HUB_HOOK_LOG", "AGENT_HUB_OWNED_SESSION", "AGENT_HUB_DECIDE_TIMEOUT_MS"]) if (!(k in env)) delete childEnv[k];
+  for (const k of ["AGENT_HUB_DAEMON_URL", "AGENT_HUB_POLICY_FILE", "AGENT_HUB_HOOK_LOG", "AGENT_HUB_OWNED_SESSION", "AGENT_HUB_DECIDE_TIMEOUT_MS", "AGENT_HUB_OWNED_TOKEN"]) if (!(k in env)) delete childEnv[k];
   return new Promise((resolve) => {
     const p = spawn(process.execPath, args, { env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -213,9 +214,13 @@ test("hook scripts when the daemon cannot decide (down, 404): nothing, except a 
   ];
   for (const [label, url, why] of cases) {
     for (const [cli, make] of [["claude", claudeIn], ["codex", codexIn], ["agy", agyIn]]) {
-      for (const c of ["az account get-access-token", "git push origin feat"]) {
-        const plainRun = await runHook(cli, make(c), { url, policyFile: plain });
-        assert.deepEqual(plainRun, { out: "", code: 0 }, `${label} ${cli} ${c}: only fail_closed rules apply when the hub is down`);
+      const plainRun = await runHook(cli, make("git push origin feat"), { url, policyFile: plain });
+      assert.deepEqual(plainRun, { out: "", code: 0 }, `${label} ${cli}: only fail_closed rules apply when the hub is down`);
+      // Follow-up S5: the default credential rules fail closed, so they hold with the hub down too.
+      for (const c of ["az account get-access-token", "cat ~/.codex/auth.json", "echo x > ~/.codex/auth.json"]) {
+        const secret = await runHook(cli, make(c), { url, policyFile: plain });
+        assert.match(secret.out, /fails closed/, `${label} ${cli} ${c}`);
+        assert.match(secret.out, /"deny"/, `${label} ${cli} ${c}`);
       }
       const denied = await runHook(cli, make("az.cmd group list"), { url, policyFile: closed });
       assert.match(denied.out, why, `${label} ${cli}`);
@@ -244,25 +249,95 @@ test("hook scripts with a slow daemon: the hook reads policy.json itself, so app
     const fine = await runHook(cli, make("git status"), { url, policyFile: plain, env });
     assert.equal(fine.out, cli === "agy" ? "" : "", `${cli} allowed call prints nothing`);
   }
-  // A hub-started Codex is left to the hub, which parks the call over ACP without the daemon.
+  // Follow-up S4: without the daemon a hub-owned claim cannot be proved, so a Codex that claims it is refused too.
   const owned = await runHook("codex", codexIn("git push origin feat"), { url, policyFile: plain, env: { ...env, AGENT_HUB_OWNED_SESSION: "1" } });
-  assert.equal(owned.out, "");
+  assert.equal(JSON.parse(owned.out).hookSpecificOutput.permissionDecision, "deny");
 });
 
-test("hub-started Codex: the daemon and the hook leave approval calls to the hub (R2); refuse is still deny", async (t) => {
-  const { daemon } = await daemonWith(t, DEFAULT_POLICY);
-  const owned = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: true });
-  assert.deepEqual([owned.json.decision, owned.json.class, owned.json.rule], ["allow", "needs_supervisor", "git-push"]);
-  assert.match(owned.json.reason, /the hub that started this agent parks the call/);
-  const hand = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: false });
-  assert.equal(hand.json.decision, "deny");
-  assert.match(hand.json.reason, /hand-started session/);
-  const env = { AGENT_HUB_OWNED_SESSION: "1" };
-  assert.equal((await runHook("codex", codexIn("git push origin feat"), { url: daemon.address, env })).out, "");
-  const secret = await runHook("codex", codexIn("cat ~/.codex/auth.json"), { url: daemon.address, env });
-  assert.equal(JSON.parse(secret.out).hookSpecificOutput.permissionDecision, "deny");
+/** A process table from rows of [pid, ppid, command]. */
+const table = (rows) => new Map(rows.map(([pid, ppid, command]) => [pid, { pid, ppid, command, identity: String(pid), startedAt: null }]));
+
+test("follow-up S4: the ownership walk accepts the adapter's own Codex and refuses a Codex run under it by hand", () => {
+  assert.equal(processName('"C:\\x\\codex-x86_64-pc-windows-msvc.exe" app-server'), "codex-x86_64-pc-windows-msvc");
+  assert.equal(processName("C:\\Windows\\system32\\cmd.exe /d /s /c codex app-server"), "cmd");
+  // hub-started: hook <- cmd (hook command) <- codex.exe app-server <- node codex.js <- cmd (codex.cmd) <- cmd (spawn shell) <- adapter
+  const genuine = table([
+    [10, 1, "node C:/hub/dist/index.js"],
+    [20, 10, "node C:/hub/node_modules/@agentclientprotocol/codex-acp/dist/index.js"],
+    [21, 20, "C:\\Windows\\system32\\cmd.exe /d /s /c codex app-server"],
+    [22, 21, "C:\\Windows\\system32\\cmd.exe /c codex.cmd app-server"],
+    [23, 22, '"C:\\Program Files\\nodejs\\node.exe" C:/npm/codex/bin/codex.js app-server'],
+    [24, 23, '"C:\\npm\\codex\\vendor\\codex-x86_64-pc-windows-msvc.exe" app-server'],
+    [25, 24, "C:\\Windows\\system32\\cmd.exe /c node hook.mjs"],
+    [26, 25, "node C:/hub/hooks/codex/pre-tool-use.mjs"],
+  ]);
+  assert.equal(ownedByWalk(genuine, 26, 20), true);
+  assert.equal(ownedByWalk(genuine, 26, 21), true, "the adapter may be the cmd wrapper the hub spawned");
+  // the same agent runs `codex exec` from its shell: a second codex on the path
+  const nested = table([
+    ...[...genuine.values()].filter((p) => p.pid <= 24).map((p) => [p.pid, p.ppid, p.command]),
+    [30, 24, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -Command codex exec push"],
+    [31, 30, '"C:\\npm\\codex\\vendor\\codex-x86_64-pc-windows-msvc.exe" exec push'],
+    [32, 31, "cmd.exe /c node hook.mjs"],
+    [33, 32, "node C:/hub/hooks/codex/pre-tool-use.mjs"],
+  ]);
+  assert.equal(ownedByWalk(nested, 33, 20), false);
+  // a hub-started Claude agent runs codex by hand: claude and codex on the path
+  const underClaude = table([
+    [40, 1, "node claude-agent-acp/dist/index.js"],
+    [41, 40, '"C:\\Users\\x\\.local\\bin\\claude.exe" --output-format stream-json'],
+    [42, 41, "bash -c codex exec push"],
+    [43, 42, "codex.exe exec push"],
+    [44, 43, "node C:/hub/hooks/codex/pre-tool-use.mjs"],
+  ]);
+  assert.equal(ownedByWalk(underClaude, 44, 40), false);
+  assert.equal(ownedByWalk(genuine, 999, 20), false, "a hook pid that is not in the table");
+  assert.equal(ownedByWalk(genuine, 26, 77), false, "an adapter that is not above the hook");
+});
+
+test("follow-up S4: verifyOwned needs a record, the hook's own vendor, and a process table in time", async (t) => {
+  const dir = tempDir(t, "owned");
+  const token = newOwnedToken();
+  recordOwned(token, 20, "codex", dir);
+  const tbl = table([[20, 1, "node codex-acp"], [24, 20, "codex.exe app-server"], [26, 24, "node hook"]]);
+  const list = async () => tbl;
+  assert.equal(await verifyOwned(token, 26, "codex", { dir, list }), true);
+  assert.equal(await verifyOwned(token, 26, "claude", { dir, list }), false, "a token recorded for another vendor");
+  assert.equal(await verifyOwned(newOwnedToken(), 26, "codex", { dir, list }), false, "no record");
+  assert.equal(await verifyOwned("../../etc", 26, "codex", { dir, list }), false, "not a token");
+  assert.equal(await verifyOwned(token, "26", "codex", { dir, list }), false, "not a pid");
+  assert.equal(await verifyOwned(token, 26, "codex", { dir, list: async () => null }), false, "no process table");
+  assert.equal(await verifyOwned(token, 26, "codex", { dir, list: () => new Promise(() => {}), timeoutMs: 50 }), false, "a table that never comes");
+});
+
+test("follow-up S4: hub-started Codex is believed only with the proof; the env var alone is a hand-started Codex", async (t) => {
+  const dir = tempDir(t, "owned-live");
+  const { daemon } = await daemonWith(t, DEFAULT_POLICY, { owned: { dir, timeoutMs: 20_000 } });
+  // The claim without a token: denied, with the hand-started message.
+  const claimed = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: true });
+  assert.equal(claimed.json.decision, "deny");
+  assert.match(claimed.json.reason, /hand-started session/);
+  const env = { AGENT_HUB_OWNED_SESSION: "1", AGENT_HUB_DECIDE_TIMEOUT_MS: "20000" };
+  const verdict = (out) => (out ? JSON.parse(out).hookSpecificOutput.permissionDecision : "nothing");
+  assert.equal(verdict((await runHook("codex", codexIn("git push origin feat"), { url: daemon.address, env })).out), "deny", "the inherited env var alone");
+  // The real process table: this test process stands in for the adapter, and the hook it spawns is its child.
+  const token = newOwnedToken();
+  recordOwned(token, process.pid, "codex", dir);
+  const proved = await runHook("codex", codexIn("git push origin feat"), { url: daemon.address, env: { ...env, AGENT_HUB_OWNED_TOKEN: token } });
+  assert.equal(verdict(proved.out), "nothing", "a proved hub-started Codex is left to the hub, which parks the call");
+  const secret = await runHook("codex", codexIn("cat ~/.codex/auth.json"), { url: daemon.address, env: { ...env, AGENT_HUB_OWNED_TOKEN: token } });
+  assert.equal(verdict(secret.out), "deny", "refuse is still deny");
+  // A token whose adapter is not above the hook (another process tree), and one recorded for Claude.
+  const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  t.after(() => sleeper.kill());
+  const elsewhere = newOwnedToken();
+  recordOwned(elsewhere, sleeper.pid, "codex", dir);
+  assert.equal(verdict((await runHook("codex", codexIn("git push origin feat"), { url: daemon.address, env: { ...env, AGENT_HUB_OWNED_TOKEN: elsewhere } })).out), "deny");
+  const claudeToken = newOwnedToken();
+  recordOwned(claudeToken, process.pid, "claude", dir);
+  assert.equal(verdict((await runHook("codex", codexIn("git push origin feat"), { url: daemon.address, env: { ...env, AGENT_HUB_OWNED_TOKEN: claudeToken } })).out), "deny");
   // Claude and agy hub-started sessions still ask: their ask becomes an ACP permission request the hub parks.
-  assert.equal(JSON.parse((await runHook("claude", claudeIn("git push origin feat"), { url: daemon.address, env })).out).hookSpecificOutput.permissionDecision, "ask");
+  assert.equal(verdict((await runHook("claude", claudeIn("git push origin feat"), { url: daemon.address, env })).out), "ask");
 });
 
 // ------------------------------------------------------------------ installer
@@ -487,6 +562,20 @@ test("setup.js policy: an invalid existing policy stops the step before anything
   assert.match(r.stdout, /not a valid policy/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(hub, "config.json"), "utf8")).policy, undefined);
   assert.equal(fs.existsSync(path.join(home, ".claude", "settings.json")), false);
+});
+
+test("follow-up S5: one profile that is not valid JSON stops setup.js policy before any file is written", (t) => {
+  const home = profileHome(t);
+  fs.mkdirSync(path.join(home, ".example"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".example", "settings.json"), "{ not json");
+  const hub = path.join(home, ".agent-hub");
+  assert.equal(setupRun(["advanced"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
+  const before = snapshot(home);
+  const r = setupRun(["policy", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /skipped_invalid_json .*example/);
+  assert.match(r.stdout, /Nothing was changed: fix the file\(s\) above/);
+  assert.deepEqual(snapshot(home), before, "no profile hooked, no policy.json, no pristine store, the config unchanged");
 });
 
 // ------------------------------------------------------------------ hub-started agents

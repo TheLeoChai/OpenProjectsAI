@@ -348,6 +348,7 @@ export class AgentRegistry {
       tools: opts.tools,
       permissionMode,
       ...(this.config.policyFile !== undefined ? { policyFile: this.config.policyFile } : {}),
+      vendor: vendorOfProvider(key, cfg.env, cfg).vendor,
       maxEvents: this.config.maxEvents,
       name: opts.name,
       runId: opts.runId,
