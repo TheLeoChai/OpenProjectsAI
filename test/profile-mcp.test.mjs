@@ -808,8 +808,7 @@ test("PR #8 review 6: after a launcher's --, only a program this reader follows 
   const { hub } = hubCheckout(t);
   const kept = {
     "grep -- agent-hub": { command: "grep", args: ["--", "agent-hub"] },
-    "proxy -- <hub folder>": { command: "proxy", args: ["--", "example/mcp-agent-hub"] },
-    "proxy -- mcp-agent-hub": { command: "proxy", args: ["--", "mcp-agent-hub"] },
+    "proxy -- a folder named mcp-agent-hub that is not here": { command: "proxy", args: ["--", "C:/nowhere/mcp-agent-hub"] },
   };
   for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
   assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", "node", path.join(hub, "dist", "index.js")] }));
@@ -856,4 +855,45 @@ test("PR #8 review 5: a Codex worker whose spawn throws gives its mirror lease b
   assert.equal(fs.statSync(path.join(real, "auth.json")).nlink, 1, "the link went with the lease");
   const mirrors = path.join(dir, "runs", "profiles", "codex");
   for (const id of fs.readdirSync(mirrors)) assert.deepEqual(fs.readdirSync(path.join(mirrors, id, ".agent-hub-leases")), []);
+});
+
+test("PR #8 re-review 1: after an option that takes no value, a word that reads as a script is the script, and the data after it stays data", (t) => {
+  const { root, hub } = hubCheckout(t);
+  const kept = {
+    "relative script, no cwd": { command: "node", args: ["--no-warnings", "build/server.js", "example\\mcp-agent-hub"] },
+    "relative script, cwd elsewhere": { command: "node", args: ["--no-warnings", "server.js", hub], cwd: root },
+    "absolute script not built yet": { command: "node", args: ["--enable-source-maps", path.join(root, "srv", "build", "server.js"), hub] },
+    "an experimental flag before a script with an extension": { command: "node", args: ["--experimental-vm-modules", "server.mjs", hub] },
+  };
+  for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
+  // The hub after such an option is still the hub, here or not.
+  assert.ok(isAgentHubServer("server", { command: "node", args: ["--enable-source-maps", path.join(hub, "dist", "index.js")] }));
+  assert.ok(isAgentHubServer("server", { command: "node", args: ["--no-warnings", "C:/nowhere/agent-hub-dev/dist/index.js"] }));
+  // A word that is neither a path nor a file is still the unknown option's value.
+  assert.ok(isAgentHubServer("server", { command: "node", args: ["--some-future-opt", "value", path.join(hub, "dist", "index.js")] }));
+});
+
+test("PR #8 re-review 2: after a launcher's --, the hub's bin and its dist entry or package main are a launch; other checkout files are data", (t) => {
+  const { root, hub } = hubCheckout(t);
+  const shim = path.join(root, "bin", "mcp-agent-hub");
+  fs.mkdirSync(path.dirname(shim));
+  fs.writeFileSync(shim, "#!/bin/sh\n");
+  const dropped = {
+    "the bin by name": ["--", "mcp-agent-hub"],
+    "the .cmd shim": ["--", "mcp-agent-hub.cmd"],
+    "the .ps1 shim by path": ["--", "C:/Users/x/AppData/Roaming/npm/mcp-agent-hub.ps1"],
+    "an extensionless shim file": ["--", shim],
+    "the dist entry": ["--", path.join(hub, "dist", "index.js")],
+    "the checkout, through its package main": ["--", hub],
+    "a relative dist entry with a cwd": ["--", "dist/index.js"],
+  };
+  for (const [what, args] of Object.entries(dropped)) assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args, cwd: hub }), what);
+  const kept = {
+    "a linter given a src file": ["--", path.join(hub, "src", "index.ts")],
+    "a word agent-hub": ["--", "agent-hub"],
+    "a folder named mcp-agent-hub that is not here": ["--", "C:/nowhere/mcp-agent-hub"],
+    "another package's name": ["--", "mcp-agent-hub-extras"],
+    "a script outside dist": ["--", path.join(hub, "scripts", "tool.js")],
+  };
+  for (const [what, args] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", { command: "probe", args }), what);
 });

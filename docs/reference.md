@@ -823,7 +823,8 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
   - the script that `node`, `tsx`, `ts-node`, `bun` or `deno` runs (its first argument that is not an option or an
     option's value, and what `-e`, `-p`, `--import` and `--require` load) is a script of a checkout. Node's options that
     take a value (`--disable-warning X`, `--unhandled-rejections strict`) are listed; after an option that is not on
-    the list, a word that names no file is read as its value. The script is a `.js`/`.mjs`/`.cjs`/`.ts` file under the
+    the list, a word that neither reads as a script (a `\` or `/`, or a script extension) nor names a file is read as
+    its value, so `node --no-warnings build/server.js example\mcp-agent-hub` runs `build/server.js` and is kept. The script is a `.js`/`.mjs`/`.cjs`/`.ts` file under the
     `dist/` or `src/` folder of the nearest package whose `package.json` is `mcp-agent-hub`, reached as node reaches
     it: relative to the entry's `cwd`, a `file:` URL, through a junction, a folder through its `package.json` `main`
     or `index.js` (`node C:\tools\hub2`, `node C:\tools\hub2\dist`, `node .` with a `cwd`), and a path without an
@@ -842,8 +843,11 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
   - a command line handed to `cmd /c`, `sh -c` / `bash -lc`, `pwsh -Command` or `-File`, or `env` / `cross-env`
     (with `env -u NAME`, `-C DIR` and `-S "..."`), read the same way, `cd` and cmd's `if exist`, `if defined`,
     `if errorlevel` and `if a==b` included (`cmd /c "cd /d C:\tools\hub2 && node dist\index.js"`); and what
-    another program runs after `--`, when the word after `--` is one of the programs above (`mcp-proxy -- node …`).
-    Other words after `--` are that program's data (`grep -- agent-hub`).
+    another program runs after `--`: one of the programs above (`mcp-proxy -- node …`), the hub's bin by its exact
+    name (`mcp-agent-hub`, `.cmd`, `.ps1`, `.exe`, or an extensionless shim file that exists), or a script that
+    resolves to a checkout's `dist/` entry or, for a folder, its package `main`. Other words after `--` are that
+    program's data (`grep -- agent-hub`, a linter given `-- <checkout>\src\index.ts`, a folder named
+    `mcp-agent-hub` that is not on this machine).
 
 The command itself is read as a file only when it reads as a path (it has a `\` or `/`, or a script extension). A
 bare program name such as `uvx`, `python` or `npx` is found on `PATH`, so a server whose `cwd` is inside a hub
@@ -855,8 +859,8 @@ by a name that says nothing (`start-hub` with no path), a path assembled at run 
 relative path when the entry has no `cwd` (Codex resolves it against the worker's folder, which is not known when the
 profile is read), a copy of the hub whose `package.json` was renamed, a git URL or registry alias under another name
 (a fork renamed on GitHub, `npm:other-name`), a proxy or container that takes the command as plain arguments without
-`--` (`uvx mcp-proxy node …`, `docker run … `), a launcher whose `--` is followed by the hub's bin or script itself
-rather than by node, npx or a shell (`proxy -- mcp-agent-hub`), an unlisted node option whose value is an existing
+`--` (`uvx mcp-proxy node …`, `docker run … `), after a launcher's `--`, an extensionless bin shim path that is not on
+this machine or a hub script outside `dist/` (`proxy -- <checkout>\src\index.ts`, read as data), an unlisted node option whose value is an existing
 file (that file is taken as the script), cmd constructs other than the `if` forms above (`for`, parenthesised
 blocks), and a hub reached over HTTP. No entry is ever started to find out what
 it is.

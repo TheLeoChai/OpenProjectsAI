@@ -227,11 +227,31 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   // file: a bare program name (`uvx`, `python`) is found on PATH, never in the cwd (round 16 review, finding 1).
   if ((looksLikePath(cmd) || /^file:/i.test(cmd)) && isHubScript(cmd, cwd)) return true;
   if (WRAPPER.test(cmd)) return wrapperLaunchesHub(cmd, cwd, depth);
-  // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like), when what follows is a program this
-  // reader knows how to read; other words after `--` are the launcher's data (`grep -- agent-hub`).
+  // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like): a program this reader follows, the
+  // hub's bin by its exact name, or a script that resolves to a checkout's dist/ entry or its package main. Other words
+  // after `--` are the launcher's data (`grep -- agent-hub`, a linter given `-- <hub>/src/index.ts`).
   const dash = rest.indexOf("--");
   const next = dash >= 0 ? rest[dash + 1] : undefined;
-  return next !== undefined && LAUNCHERS.has(program(next)) && launchesHub(rest.slice(dash + 1), cwd, depth);
+  if (next === undefined) return false;
+  if (LAUNCHERS.has(program(next))) return launchesHub(rest.slice(dash + 1), cwd, depth);
+  return isHubBinOrEntry(next, cwd);
+}
+
+/** The hub's bin (`mcp-agent-hub`, `.cmd`, `.ps1`, `.exe`, by path or name) or a script that resolves to its dist/ entry. */
+function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
+  // The bin by name, a shim with its extension, or an extensionless shim file (a folder of that name is data).
+  if (/^mcp-agent-hub\.(cmd|ps1|exe)$/i.test(path.basename(arg.replace(/\\/g, "/")))) return true;
+  if (/^mcp-agent-hub$/i.test(arg)) return true;
+  if (/(^|[\\/])mcp-agent-hub$/i.test(arg)) {
+    try {
+      if (fs.statSync(resolvePath(arg, cwd) ?? arg).isFile()) return true;
+    } catch {
+      // Not on this machine: a path, not the bin.
+    }
+  }
+  if (/(^|\/)(mcp-)?agent-hub(-[^/]*)?\/dist\/(index|hub)(\.(c|m)?js)?$/i.test(arg.replace(/\\/g, "/"))) return true;
+  const file = resolvePath(arg, cwd);
+  return !!file && nodeCandidates(file).some((c) => inHubPackage(c, /^dist\//));
 }
 
 /** A command line given as words or one string, read command by command; `cd` moves the cwd of the ones after it. */
@@ -311,10 +331,11 @@ function runtimeLaunchesHub(args: string[], cwd: string | undefined, depth: numb
     // bun and deno name a subcommand first; tsx can watch.
     if (/^(run|watch|x)$/.test(a) && i === args.findIndex((x) => !x.startsWith("-"))) continue;
     if (isHubScript(a, cwd)) return true;
-    // After an option this reader does not know, a word that is not a file is taken as that option's value, not the
-    // script (`node --some-new-option value <hub>`).
+    // After an option this reader does not know, a word that neither reads as a script nor names a file is taken as
+    // that option's value (`node --some-new-option value <hub>`). Most unlisted options take no value (`--no-warnings`),
+    // so a word that reads as a path is the script even when it is not on this machine (`build/server.js`, no cwd).
     const prev = args[i - 1];
-    if (prev?.startsWith("-") && !prev.includes("=") && !RUNTIME_VALUE_FLAGS.has(prev) && prev !== "--" && !existsForNode(a, cwd)) continue;
+    if (prev?.startsWith("-") && !prev.includes("=") && !RUNTIME_VALUE_FLAGS.has(prev) && prev !== "--" && !looksLikePath(a) && !existsForNode(a, cwd)) continue;
     // A runner's own CLI script: `node …/tsx/dist/cli.mjs <file>`, `node …/npm/bin/npx-cli.js -y <package>`.
     const p = a.replace(/\\/g, "/");
     if (/\/node_modules\/(tsx|ts-node)\//i.test(p)) return runtimeLaunchesHub(args.slice(i + 1), cwd, depth);
@@ -496,7 +517,7 @@ function resolvePath(arg: string, cwd: string | undefined): string | null {
  * above it (followed through junctions), and that package.json is `mcp-agent-hub`. A dependency has its own package.json,
  * and a path elsewhere in a checkout (its docs, a worktree folder handed to another server) is not the hub.
  */
-function inHubPackage(file: string): boolean {
+function inHubPackage(file: string, under: RegExp = /^(dist|src)\//): boolean {
   if (!/\.(c|m)?[jt]s$/i.test(file)) return false;
   let real = file;
   try {
@@ -510,7 +531,7 @@ function inHubPackage(file: string): boolean {
       const pkg = readJson(path.join(dir, "package.json"));
       if (pkg) {
         const rel = path.relative(dir, start === path.dirname(file) ? file : real).replace(/\\/g, "/");
-        if (pkg.name === HUB_PACKAGE && /^(dist|src)\//.test(rel)) return true;
+        if (pkg.name === HUB_PACKAGE && under.test(rel)) return true;
         break;
       }
       const up = path.dirname(dir);
