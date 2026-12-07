@@ -6,10 +6,12 @@
 //   allow  Claude and Codex print nothing (the CLI's own permission rules still decide); agy prints {"decision":"allow"},
 //          which hands the call on to agy's own rules.
 //   deny   Claude and Codex: hookSpecificOutput.permissionDecision "deny" with the reason; agy: {"decision":"deny"}.
-//   ask    Claude: permissionDecision "ask"; agy: {"decision":"ask"}; Codex has no ask in a PreToolUse hook, so nothing
-//          is printed and Codex's own approval policy decides.
-// The policy not set up (404): nothing. The daemon unreachable or failing: nothing, unless a rule marked fail_closed in
-// policy.json matches the call, which is denied. Unlike the registration hooks, this one runs in hub-owned sessions too.
+//   ask    Claude: permissionDecision "ask"; agy: {"decision":"force_ask"} (a plain "ask" would let agy's "Always Allow"
+//          list skip the prompt). Codex has no ask in a PreToolUse hook (it ignores one and runs the call), so the daemon
+//          answers "deny" for Codex, and an "ask" that still reaches this hook is printed as a deny.
+// When the daemon cannot decide (unreachable, slower than DECIDE_TIMEOUT_MS, an error, or a 404 because it does not
+// serve the policy, for example a daemon started before setup): nothing, unless a rule marked fail_closed in policy.json
+// matches the call, which is denied. Unlike the registration hooks, this one runs in hub-owned sessions too.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,8 +19,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { arg, call, daemonTarget, readStdin, trace } from "../claude/lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-/** The daemon answers in at most 20 s (the enforcer's bound); the installed hook entries allow 30 s. */
-export const DECIDE_TIMEOUT_MS = 25_000;
+/**
+ * The daemon answers from the policy alone, in milliseconds. A daemon that accepts the connection and then hangs must not
+ * hold every tool call of every session, so the wait is short and a timeout takes the fail mode of the matching rule.
+ * (The enforcer of R7, which may take up to 20 s, will raise this for the calls it sees.)
+ */
+export const DECIDE_TIMEOUT_MS = Number(process.env.AGENT_HUB_DECIDE_TIMEOUT_MS) || 3000;
 
 /** The tool call in one shape, from the CLI's stdin. */
 export function parseInput(cli, input) {
@@ -35,12 +41,14 @@ export function render(cli, verdict, reason) {
   const text = reason ? `agent-hub policy: ${reason}` : "agent-hub policy";
   if (cli === "agy") {
     if (verdict === "deny") return JSON.stringify({ decision: "deny", reason: text });
-    if (verdict === "ask") return JSON.stringify({ decision: "ask", reason: text });
+    if (verdict === "ask") return JSON.stringify({ decision: "force_ask", reason: text });
     if (verdict === "allow") return JSON.stringify({ decision: "allow" });
     return null;
   }
-  if (verdict === "deny" || (verdict === "ask" && cli === "claude")) {
-    return JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: verdict, permissionDecisionReason: text } });
+  if (verdict === "deny" || verdict === "ask") {
+    // Codex cannot ask: the stricter answer is a deny.
+    const decision = cli === "codex" ? "deny" : verdict;
+    return JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: text } });
   }
   return null;
 }
@@ -54,7 +62,7 @@ function policyFile() {
  * The daemon cannot answer: deny only what a fail_closed rule matches. The evaluator is the hub's own (dist/); when it
  * cannot be loaded and the file has fail_closed rules, every call is denied, which is what fail closed means.
  */
-export async function offlineVerdict(cli, call_, file = policyFile()) {
+export async function offlineVerdict(cli, call_, file = policyFile(), why = "the hub cannot be reached") {
   let policy;
   try {
     policy = JSON.parse(fs.readFileSync(file, "utf8").replace(/^﻿/, ""));
@@ -64,12 +72,12 @@ export async function offlineVerdict(cli, call_, file = policyFile()) {
   if (!Array.isArray(policy?.rules) || !policy.rules.some((r) => r?.fail_closed === true)) return null;
   try {
     const mod = await import(pathToFileURL(path.resolve(here, "..", "..", "dist", "policy", "evaluate.js")).href);
-    const d = mod.evaluate(mod.validatePolicy(policy), { cli, tool: call_.tool_name ?? "", input: call_.tool_input });
-    if (d.fail_closed && d.decision !== "allow") return { verdict: "deny", reason: `the hub cannot be reached and rule ${d.rule} fails closed (${d.reason})` };
+    const d = mod.evaluate(mod.validatePolicy(policy), { cli, tool: call_.tool_name ?? "", input: call_.tool_input, ...(call_.cwd ? { cwd: call_.cwd } : {}) });
+    if (d.fail_closed && d.decision !== "allow") return { verdict: "deny", reason: `${why} and rule ${d.rule} fails closed (${d.reason})` };
     return null;
   } catch (e) {
     trace("pre-tool-use", `offline evaluator unavailable: ${e instanceof Error ? e.message : String(e)}`);
-    return { verdict: "deny", reason: "the hub cannot be reached, its policy evaluator cannot be loaded, and policy.json has fail-closed rules" };
+    return { verdict: "deny", reason: `${why}, its policy evaluator cannot be loaded, and policy.json has fail-closed rules` };
   }
 }
 
@@ -93,8 +101,8 @@ export async function decide(cli, input, target = daemonTarget()) {
     DECIDE_TIMEOUT_MS,
   );
   if (res?.status === 200 && res.json && typeof res.json.decision === "string") return { verdict: res.json.decision, reason: res.json.reason };
-  if (res?.status === 404) return null; // the policy is not set up in this daemon
-  return offlineVerdict(cli, c);
+  // Anything else, a 404 included (a daemon that does not serve the policy), is a daemon that cannot decide.
+  return offlineVerdict(cli, c, undefined, res?.status === 404 ? "the hub does not serve the policy (restart its session daemon)" : "the hub cannot be reached");
 }
 
 export async function run(cli) {

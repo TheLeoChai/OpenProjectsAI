@@ -6,11 +6,13 @@
  *   node dist/setup.js                 what is set up, and how to set up the rest
  *   node dist/setup.js comms           agents message each other (also: cloud, advanced)
  *   node dist/setup.js policy          the tool-call policy: policy.json, the PreToolUse policy hook in every CLI profile
- *                                      (options: --home <dir>, --claude-profile <dir>..., --daemon-url <url>,
- *                                      --token-file <file>, --dry-run)
+ *                                      (options: --home <dir>, which also moves the hub config, policy.json and
+ *                                      the token file to <dir>/.agent-hub; --claude-profile <dir>...;
+ *                                      --daemon-url <url>; --token-file <file>; --dry-run)
  *   node dist/setup.js off <step>      take a step back out (off policy also removes the policy hook)
  *   node dist/setup.js accept          accept the steps the file turns on now (a config from before setup stamps)
  */
+import path from "node:path";
 import { defaultConfigPath } from "./remote/callers.js";
 import { setupPolicyHooks } from "./setup-policy.js";
 import { SETUP_STEPS, acceptSetup, describeSetup, fileSteps, setupCommand, setupState, unstampedSteps, writeSetup, type SetupStep } from "./setup-state.js";
@@ -26,9 +28,9 @@ const NEXT: Record<SetupStep, string[]> = {
   ],
   advanced: ["Restart the CLI you use the hub from, so it reads the new tool list."],
   policy: [
-    "Stop a running session daemon once, so the next one serves POST /v1/hooks/decide; until then the hook does nothing.",
+    "Stop a running session daemon once, so the next one serves POST /v1/hooks/decide; until then the hook lets the CLI decide, except that rules marked fail_closed deny.",
     "Restart the CLI you use the hub from, so agents it starts in `auto` are checked against the policy.",
-    "Codex asks you to trust the new hook once: run /hooks in the Codex TUI.",
+    "Codex asks you to trust the new hook once: run /hooks in the Codex TUI. Codex hooks cannot ask, so a call the policy says needs approval is refused in a hand-started Codex session.",
     "Edit policy.json to change the rules; the daemon and the hub read it again when it changes.",
   ],
 };
@@ -43,8 +45,7 @@ function usage(): never {
   process.exit(2);
 }
 
-function status(): void {
-  const file = defaultConfigPath();
+function status(file = defaultConfigPath()): void {
   console.log(`hub config: ${file}`);
   for (const [step, line] of Object.entries(describeSetup(setupState(file)))) console.log(`  ${step}: ${line}`);
 }
@@ -62,7 +63,7 @@ if (args.length === 0 || args[0] === "status") {
   const step = (off ? args[1] : args[0]) as SetupStep;
   const rest = args.slice(off ? 2 : 1);
   if (!SETUP_STEPS.includes(step) || (step !== "policy" && rest.length)) usage();
-  const file = defaultConfigPath();
+  let file = defaultConfigPath();
   if (step === "policy") {
     const flags: Record<string, string[]> = {};
     let dryRun = false;
@@ -72,6 +73,11 @@ if (args.length === 0 || args[0] === "status") {
       else usage();
     }
     const one = (k: string) => flags[k]?.[flags[k].length - 1] ?? null;
+    // --home moves everything the step writes: the CLI profiles, the hub config, the policy file and the token the hooks
+    // read, so a sandbox home never touches the real ~/.agent-hub.
+    const home = one("--home");
+    const hubDir = home ? path.join(path.resolve(home), ".agent-hub") : null;
+    if (hubDir) file = path.join(hubDir, "config.json");
     // A call the policy parks for approval is answered with agent_permission, a tool of the advanced step.
     if (!off && !setupState(file).advanced.on) {
       console.error(`The policy step needs the advanced step first (agent_permission answers the calls it parks): ${setupCommand("advanced")}`);
@@ -79,10 +85,11 @@ if (args.length === 0 || args[0] === "status") {
     }
     // Hooks first: a profile that cannot be changed leaves the step not set up, rather than set up with no hook.
     const r = await setupPolicyHooks(!off, {
-      home: one("--home") ?? undefined,
+      home: home ?? undefined,
       claudeProfiles: flags["--claude-profile"] ?? null,
       daemonUrl: one("--daemon-url"),
-      tokenFile: one("--token-file"),
+      tokenFile: one("--token-file") ?? (hubDir ? path.join(hubDir, "daemon.token") : null),
+      ...(hubDir ? { policyFile: path.join(hubDir, "policy.json") } : {}),
       dryRun,
     });
     for (const line of r.lines) console.log(`- ${line}`);
@@ -104,5 +111,5 @@ if (args.length === 0 || args[0] === "status") {
   if (!off) for (const line of NEXT[step]) console.log(`- ${line}`);
   const env = { comms: "AGENT_HUB_COMMS", cloud: "AGENT_HUB_REMOTE", advanced: "AGENT_HUB_ADVANCED", policy: "AGENT_HUB_POLICY" }[step];
   if (process.env[env] !== undefined) console.log(`Note: ${env}=${process.env[env]} in this environment overrides the file.`);
-  status();
+  status(file);
 }

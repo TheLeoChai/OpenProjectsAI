@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { defaultConfigPath } from "../remote/callers.js";
-import { shellCommands } from "./shell-parse.js";
+import { analyzeShell } from "./shell-parse.js";
 
 /**
  * The policy (docs/design/next-phase.md, section 1): ordered rules in `~/.agent-hub/policy.json` that classify a tool
@@ -49,6 +49,8 @@ export interface ToolAction {
   input: unknown;
   /** ACP's tool kind (`execute`, `edit`, `read`, ...), for hub-started agents. */
   kind?: string;
+  /** The session's working folder, so a relative path (`.azure/x` in the home folder) is read where it points. */
+  cwd?: string;
 }
 
 export interface NormalizedAction {
@@ -73,7 +75,21 @@ export function defaultPolicyPath(env: NodeJS.ProcessEnv = process.env): string 
   return env.AGENT_HUB_POLICY_FILE ?? path.join(path.dirname(defaultConfigPath(env)), "policy.json");
 }
 
-const SECRETS = String.raw`(az\s+account\s+get-access-token|[\\/]\.azure([\\/]|\b)|\.claude[^\\/\s"']*[\\/]\.credentials\.json|\.codex[\\/]auth\.json|\.gemini[\\/]oauth_creds\.json)`;
+/** A user's home folder however a command spells it: `~`, `$HOME`, `%USERPROFILE%`, `$env:USERPROFILE`, `C:\Users\x`, `/home/x`. */
+const HOME = String.raw`(?:~|\$\{?HOME\}?|\$env:(?:USERPROFILE|HOME)|%USERPROFILE%|%HOMEDRIVE%%HOMEPATH%|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"']+|/(?:[a-z]|mnt/[a-z])/Users/[^/\s"']+|/home/[^/\s"']+|/Users/[^/\s"']+|/root)`;
+const END = String.raw`(?:[\\/]|$|[\s"'])`;
+/**
+ * Credentials: the Azure CLI's folder in the home folder (not a project's own `.azure/`, which azd keeps in the repo),
+ * the CLIs' login files wherever their folder is, and the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a
+ * search or listing of the folder reads the login file with everything else).
+ */
+const SECRETS =
+  String.raw`(az\s+account\s+get-access-token` +
+  String.raw`|${HOME}[\\/]+\.azure${END}` +
+  String.raw`|(?:\.claude[^\\/\s"']*|CLAUDE_CONFIG_DIR\}?%?)[\\/]+\.credentials\.json` +
+  String.raw`|(?:\.codex|CODEX_HOME\}?%?)[\\/]+auth\.json` +
+  String.raw`|\.gemini[\\/]+oauth_creds\.json` +
+  String.raw`|${HOME}[\\/]+(?:\.codex|\.claude[^\\/\s"']*|\.gemini)[\\/]*(?:$|[\s"'*]))`;
 
 /**
  * The rules setup writes (R8 "Policy rules shipped as defaults"). Azure writes come with the Azure gate (R9); the rest of
@@ -101,7 +117,7 @@ export const DEFAULT_POLICY: PolicyFile = {
       id: "force-push-default",
       decision: "needs_human",
       tools: ["shell"],
-      command: String.raw`^git\s+push\b(?=.*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s\+))(?=.*[\s:]\+?(main|master)(\s|$))`,
+      command: String.raw`^git\s+push\b(?=.*(\s--force\b|\s--force-with-lease\b|\s-(?!-)[A-Za-z]*f[A-Za-z]*(?=\s|$)|\s\+))(?=.*[\s:]\+?(refs/heads/)?(main|master)(\s|$))`,
       reason: "a force push to a default branch needs example",
     },
     {
@@ -222,6 +238,7 @@ const SHELL_TOOLS = /^(bash|powershell|shell|exec_command|local_shell|run_comman
 export function normalizeAction(a: ToolAction): NormalizedAction {
   const input = (a.input && typeof a.input === "object" ? a.input : {}) as Record<string, unknown>;
   const tool = a.tool ?? "";
+  let cwd = a.cwd;
   let kind: ActionKind = "other";
   let line: string | undefined;
   let paths: string[] = [];
@@ -243,6 +260,7 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
       mcp = m;
     }
     paths = pathsIn(input);
+    if (typeof input.cwd === "string") cwd ??= input.cwd;
     const locations = (a.input as { locations?: { path?: string }[] } | undefined)?.locations;
     if (Array.isArray(locations)) paths.push(...locations.map((l) => l?.path).filter((p): p is string => typeof p === "string"));
   } else if (a.cli === "agy" && tool === "call_mcp_tool") {
@@ -258,6 +276,8 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
   } else if (SHELL_TOOLS.test(tool)) {
     kind = "shell";
     line = commandText(input.command) ?? str(input.CommandLine) ?? str(input.cmd);
+    // Codex's exec_command runs in `workdir`, agy's run_command in `Cwd`.
+    cwd = str(input.workdir) ?? str(input.Cwd) ?? str(input.cwd) ?? cwd;
   } else if (EDIT_TOOLS.test(tool)) {
     kind = "edit";
     paths = pathsIn(input);
@@ -266,11 +286,15 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
   } else if (READ_TOOLS.test(tool)) {
     kind = "read";
     paths = pathsIn(input);
+    // Glob's pattern is where it looks (`~/.codex/**`).
+    if (/^glob$/i.test(tool) && typeof input.pattern === "string") paths.push(input.pattern);
   } else {
     paths = pathsIn(input);
   }
-  const commands = line ? [line, ...shellCommands(line)] : [];
-  return { kind, tool, commands: [...new Set(commands)], paths, ...(mcp ? { mcp } : {}) };
+  const shell = line ? analyzeShell(line, cwd) : { commands: [], paths: [] };
+  const resolved = cwd ? paths.filter((p) => !/^([A-Za-z]:[\\/]|[\\/]|~|\$|%)/.test(p)).map((p) => `${cwd.replace(/[\\/]+$/, "")}/${p}`) : [];
+  const commands = line ? [line, ...shell.commands] : [];
+  return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...paths, ...resolved, ...shell.paths])], ...(mcp ? { mcp } : {}) };
 }
 
 // ------------------------------------------------------------------ evaluating
@@ -314,13 +338,24 @@ export function evaluate(policy: PolicyFile, action: ToolAction | NormalizedActi
 
 /**
  * What a hook does with a decision (step 0): `allow` lets the CLI's own permission rules decide, `refuse` is a `deny`,
- * and the two approval classes are `ask` (the CLI's own prompt) until the approvals store of R8 parks them.
+ * and the two approval classes are `ask` (the CLI's own prompt) until the approvals store of R8 parks them. Codex's
+ * PreToolUse hook cannot ask (an `ask` is ignored and the call runs), so for Codex they are `deny`, the stricter choice.
  */
 export type HookVerdict = "allow" | "deny" | "ask";
-export function hookVerdict(d: PolicyDecision): HookVerdict {
+export function hookVerdict(d: PolicyDecision, cli?: PolicyCli): HookVerdict {
   if (d.decision === "allow") return "allow";
   if (d.decision === "refuse") return "deny";
-  return "ask";
+  return cli === "codex" ? "deny" : "ask";
+}
+
+/** The reason a hook shows. For a Codex call that needs approval, it also says what the person can do instead. */
+export function hookReason(d: PolicyDecision, cli?: PolicyCli): string {
+  if (cli !== "codex" || (d.decision !== "needs_supervisor" && d.decision !== "needs_human")) return d.reason;
+  const who = d.decision === "needs_human" ? "a person" : "a supervisor (the orchestrator, the manager or a person)";
+  return (
+    `${d.reason}. This needs approval by ${who}, and a Codex hook cannot ask, so the hub refuses it here: ` +
+    "run the command yourself outside the agent, or have the work done by a hub-started agent, whose call the hub parks for approval (agent_permission)"
+  );
 }
 
 /** The file setup writes when there is none: the default rules. */

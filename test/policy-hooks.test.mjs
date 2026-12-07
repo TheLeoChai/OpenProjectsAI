@@ -143,29 +143,43 @@ test("hook formats: each CLI's output for allow, deny and ask", () => {
   assert.equal(JSON.parse(render("claude", "ask", "why")).hookSpecificOutput.permissionDecision, "ask");
   assert.equal(render("claude", "allow"), null, "Claude: allow leaves Claude's own permission rules in charge");
   assert.equal(JSON.parse(render("codex", "deny", "no")).hookSpecificOutput.permissionDecision, "deny");
-  assert.equal(render("codex", "ask", "why"), null, "Codex has no ask in PreToolUse: its own approval policy decides");
+  assert.equal(JSON.parse(render("codex", "ask", "why")).hookSpecificOutput.permissionDecision, "deny", "F3: Codex cannot ask, so an ask is a deny");
   assert.equal(render("codex", "allow"), null);
   assert.deepEqual(JSON.parse(render("agy", "deny", "no")), { decision: "deny", reason: "agent-hub policy: no" });
-  assert.deepEqual(JSON.parse(render("agy", "ask", "why")), { decision: "ask", reason: "agent-hub policy: why" });
+  assert.deepEqual(JSON.parse(render("agy", "ask", "why")), { decision: "force_ask", reason: "agent-hub policy: why" }, "F5: agy's Always Allow cannot skip it");
   assert.deepEqual(JSON.parse(render("agy", "allow")), { decision: "allow" });
 });
 
-test("hook scripts against a daemon: each CLI allows one call and denies another", async (t) => {
+test("decide endpoint: a call that needs approval is deny for Codex, naming what to do, and ask for Claude and agy", async (t) => {
+  const { daemon } = await daemonWith(t, DEFAULT_POLICY);
+  const codex = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git -C /r push origin feat" } });
+  assert.deepEqual([codex.json.decision, codex.json.class, codex.json.rule], ["deny", "needs_supervisor", "git-push"]);
+  assert.match(codex.json.reason, /a Codex hook cannot ask.*run the command yourself/);
+  const human = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "gh repo delete a/b --yes" } });
+  assert.deepEqual([human.json.decision, human.json.class], ["deny", "needs_human"]);
+  assert.equal((await decide(daemon, { cli: "claude", tool_name: "Bash", tool_input: { command: "git -C /r push origin feat" } })).json.decision, "ask");
+  assert.equal((await decide(daemon, { cli: "agy", tool_name: "run_command", tool_input: { CommandLine: "git -C /r push origin feat" } })).json.decision, "ask");
+  // The session's folder resolves a relative path: cat .azure/x in the home folder is a credential read.
+  const home = await decide(daemon, { cli: "claude", tool_name: "Bash", tool_input: { command: "cat .azure/x" }, cwd: "C:/Users/x" });
+  assert.equal(home.json.rule, "secrets");
+});
+
+test("hook scripts against a daemon: each CLI allows one call, denies another, and treats approval its own way", async (t) => {
   const { daemon } = await daemonWith(t, DEFAULT_POLICY);
   const url = daemon.address;
+  const verdictOf = (cli, out) => (cli === "agy" ? JSON.parse(out).decision : JSON.parse(out).hookSpecificOutput.permissionDecision);
   for (const [cli, make] of [["claude", claudeIn], ["codex", codexIn], ["agy", agyIn]]) {
-    const allowed = await runHook(cli, make("git status"), { url });
+    const allowed = await runHook(cli, make("git -C /r status"), { url });
     assert.equal(allowed.code, 0);
     assert.equal(allowed.out, cli === "agy" ? '{"decision":"allow"}' : "", `${cli} allow`);
-    const denied = await runHook(cli, make("az account get-access-token"), { url });
-    assert.equal(denied.code, 0);
-    const j = JSON.parse(denied.out);
-    if (cli === "agy") assert.equal(j.decision, "deny");
-    else assert.equal(j.hookSpecificOutput.permissionDecision, "deny");
-    assert.match(denied.out, /credential/);
+    for (const c of ["az account get-access-token", "cd ~/.codex && cat auth.json", "bash -lc 'cat ~/.codex/auth.json'"]) {
+      const denied = await runHook(cli, make(c), { url });
+      assert.equal(verdictOf(cli, denied.out), "deny", `${cli} ${c}`);
+      assert.match(denied.out, /credential/);
+    }
+    const approval = await runHook(cli, make("GIT_TRACE=0 git -C /r push origin feat"), { url });
+    assert.equal(verdictOf(cli, approval.out), { claude: "ask", codex: "deny", agy: "force_ask" }[cli], cli);
   }
-  const ask = await runHook("claude", claudeIn("git push origin feat/x"), { url });
-  assert.equal(JSON.parse(ask.out).hookSpecificOutput.permissionDecision, "ask");
 });
 
 test("hook scripts run in hub-owned sessions too", async (t) => {
@@ -174,26 +188,42 @@ test("hook scripts run in hub-owned sessions too", async (t) => {
   assert.equal(JSON.parse(r.out).hookSpecificOutput.permissionDecision, "ask");
 });
 
-test("hook scripts with the hub down: nothing printed, except a fail_closed rule denies", async (t) => {
-  const url = `http://127.0.0.1:${await closedPort()}`;
+/** A server that accepts connections and never answers: a wedged daemon. */
+async function hungDaemon(t) {
+  const sockets = new Set();
+  const s = net.createServer((sock) => sockets.add(sock));
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => {
+    for (const sock of sockets) sock.destroy();
+    s.close(() => r());
+  }));
+  return `http://127.0.0.1:${s.address().port}`;
+}
+
+test("hook scripts when the daemon cannot decide (down, 404, hung): nothing, except a fail_closed rule denies", async (t) => {
   const dir = tempDir(t, "offline");
   const plain = path.join(dir, "plain.json");
   fs.writeFileSync(plain, JSON.stringify(DEFAULT_POLICY));
-  for (const [cli, make] of [["claude", claudeIn], ["codex", codexIn], ["agy", agyIn]]) {
-    const r = await runHook(cli, make("az account get-access-token"), { url, policyFile: plain });
-    assert.deepEqual(r, { out: "", code: 0 }, `${cli}: a plain rule does not fail closed`);
-  }
   const closed = path.join(dir, "closed.json");
   fs.writeFileSync(closed, JSON.stringify({ version: 1, rules: [{ id: "az-shell", decision: "needs_human", tools: ["shell"], command: "^az\\b", fail_closed: true }] }));
-  for (const [cli, make] of [["claude", claudeIn], ["codex", codexIn], ["agy", agyIn]]) {
-    const denied = await runHook(cli, make("az group list"), { url, policyFile: closed });
-    assert.match(denied.out, /cannot be reached and rule az-shell fails closed/, cli);
-    const other = await runHook(cli, make("git status"), { url, policyFile: closed });
-    assert.equal(other.out, "", `${cli}: a call no fail_closed rule matches passes`);
+  const off = await daemonWith(t, null); // reachable, policy not served: 404
+  const cases = [
+    ["down", `http://127.0.0.1:${await closedPort()}`, /the hub cannot be reached and rule az-shell fails closed/],
+    ["404", off.daemon.address, /the hub does not serve the policy \(restart its session daemon\) and rule az-shell fails closed/],
+    ["hung", await hungDaemon(t), /the hub cannot be reached and rule az-shell fails closed/],
+  ];
+  for (const [label, url, why] of cases) {
+    for (const [cli, make] of [["claude", claudeIn], ["codex", codexIn], ["agy", agyIn]]) {
+      const plainRun = await runHook(cli, make("az account get-access-token"), { url, policyFile: plain });
+      assert.deepEqual(plainRun, { out: "", code: 0 }, `${label} ${cli}: a plain rule does not fail closed`);
+      const started = Date.now();
+      const denied = await runHook(cli, make("az.cmd group list"), { url, policyFile: closed });
+      assert.match(denied.out, why, `${label} ${cli}`);
+      assert.ok(Date.now() - started < 9000, `${label} ${cli}: the hook gave up on the daemon within seconds (${Date.now() - started} ms)`);
+      const other = await runHook(cli, make("git status"), { url, policyFile: closed });
+      assert.equal(other.out, "", `${label} ${cli}: a call no fail_closed rule matches passes`);
+    }
   }
-  // A daemon with the policy not set up (404) is not "down": nothing, even with fail_closed rules.
-  const { daemon } = await daemonWith(t, null);
-  assert.equal((await runHook("claude", claudeIn("az group list"), { url: daemon.address, policyFile: closed })).out, "");
 });
 
 // ------------------------------------------------------------------ installer
@@ -206,7 +236,7 @@ test("installer: the Claude policy hook goes in once, beside other hooks, and co
   assert.equal(once.hooks.PreToolUse.length, 2);
   const entry = once.hooks.PreToolUse[1];
   assert.equal(entry.matcher, "*");
-  assert.equal(entry.hooks[0].timeout, 30);
+  assert.equal(entry.hooks[0].timeout, 10);
   assert.ok(entry.hooks[0].args[0].endsWith("hooks/claude/pre-tool-use.mjs"));
   assert.deepEqual(entry.hooks[0].args.slice(1), ["--url", "http://127.0.0.1:9701", "--policy", "C:/h/policy.json", "--agent-hub-hook"]);
   // The comms hooks and the policy hook are installed and removed separately.
@@ -221,7 +251,7 @@ test("installer: the Codex and agy policy hooks merge beside the comms hooks and
     const t = policyHooksTemplate(provider, { daemonUrl: "http://127.0.0.1:9702", tokenFile: "C:\\s\\daemon.token" });
     const h = t.hooks.PreToolUse[0];
     assert.match(h.hooks[0].command, new RegExp(`hooks/${provider}/pre-tool-use\\.mjs" --url "http://127.0.0.1:9702" --token-file "C:/s/daemon.token"$`));
-    assert.equal(h.hooks[0].timeout, 30);
+    assert.equal(h.hooks[0].timeout, 10);
     assert.equal(h.matcher, provider === "antigravity" ? "*" : undefined);
     const own = { hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "mine.sh" }] }], Stop: [{ hooks: [{ type: "command", command: `node "${root}/hooks/${provider}/${provider === "codex" ? "hook" : "stop"}.mjs" Stop` }] }] } };
     const merged = mergeHooks(own, t);
@@ -232,6 +262,83 @@ test("installer: the Codex and agy policy hooks merge beside the comms hooks and
   }
 });
 
+/** Every file under `dir` with its bytes as hex, for a byte-for-byte comparison. */
+function snapshot(dir) {
+  const out = {};
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) {
+        out[path.relative(dir, p) + "/"] = "dir";
+        walk(p);
+      } else out[path.relative(dir, p)] = fs.readFileSync(p).toString("hex");
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+function profileHome(t) {
+  const home = tempDir(t, "pristine");
+  fs.mkdirSync(path.join(home, ".claude"));
+  fs.mkdirSync(path.join(home, ".example")); // a profile with no settings.json yet
+  fs.mkdirSync(path.join(home, ".codex"));
+  fs.mkdirSync(path.join(home, ".gemini")); // agy installed, no config folder yet
+  // 4-space indent, CRLF, a BOM, the user's own PreToolUse hook: none of it may change.
+  fs.writeFileSync(path.join(home, ".claude", "settings.json"), "\uFEFF" + JSON.stringify({ model: "x", hooks: { PreToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "mine" }] }] } }, null, 4).replace(/\n/g, "\r\n") + "\r\n");
+  fs.writeFileSync(path.join(home, ".codex", "hooks.json"), '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}');
+  return home;
+}
+
+test("F4: off restores every profile file byte for byte, removes files and folders the install created, and leaves no backups", async (t) => {
+  const { syncCliConfigs, pristineDir } = await import("../scripts/sync-cli-configs.mjs");
+  const home = profileHome(t);
+  const before = snapshot(home);
+  const run = (uninstall) => syncCliConfigs({ home, apply: true, policyHooks: true, mcpEntries: false, uninstall, daemonUrl: "http://127.0.0.1:9704" });
+  const first = run(false);
+  assert.deepEqual(first.filter((r) => /policy-hook/.test(r.target)).map((r) => r.status), ["updated", "updated", "updated", "updated"]);
+  assert.match(fs.readFileSync(path.join(home, ".gemini", "config", "hooks.json"), "utf8"), /pre-tool-use/);
+  assert.match(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8"), /\r\n/, "the install keeps CRLF");
+  const second = run(false);
+  assert.ok(second.filter((r) => /policy-hook/.test(r.target)).every((r) => r.status === "unchanged"), "a second install changes nothing");
+  const offRun = run(true);
+  assert.deepEqual(
+    offRun.filter((r) => /policy-hook/.test(r.target)).map((r) => r.status).sort(),
+    ["removed", "removed", "restored", "restored"],
+  );
+  assert.deepEqual(snapshot(home), before, "every file and folder is as it was, byte for byte; no .bak, no journal, no pristine store");
+  assert.equal(fs.existsSync(pristineDir(home)), false);
+});
+
+test("F4: a hooks file with an empty hooks object comes back as it was", async (t) => {
+  const { syncCliConfigs } = await import("../scripts/sync-cli-configs.mjs");
+  const home = profileHome(t);
+  fs.writeFileSync(path.join(home, ".codex", "hooks.json"), '{"hooks":{}}');
+  fs.mkdirSync(path.join(home, ".gemini", "config"));
+  fs.writeFileSync(path.join(home, ".gemini", "config", "hooks.json"), "{\n  \"hooks\": {}\n}\n");
+  const before = snapshot(home);
+  syncCliConfigs({ home, apply: true, policyHooks: true, mcpEntries: false });
+  const off = syncCliConfigs({ home, apply: true, policyHooks: true, mcpEntries: false, uninstall: true });
+  assert.ok(off.filter((r) => /policy-hook/.test(r.target)).every((r) => r.status === "restored" || r.status === "removed"), JSON.stringify(off));
+  assert.deepEqual(snapshot(home), before);
+});
+
+test("F4: a file changed between install and off keeps the change and loses only the hook", async (t) => {
+  const { syncCliConfigs } = await import("../scripts/sync-cli-configs.mjs");
+  const home = profileHome(t);
+  const run = (uninstall) => syncCliConfigs({ home, apply: true, policyHooks: true, mcpEntries: false, uninstall });
+  run(false);
+  const file = path.join(home, ".claude", "settings.json");
+  const edited = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  edited.theme = "dark";
+  fs.writeFileSync(file, JSON.stringify(edited, null, 2));
+  const r = run(true).find((x) => x.file === file);
+  assert.equal(r.status, "updated_changed_since_install");
+  const after = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  assert.equal(after.theme, "dark");
+  assert.deepEqual(after.hooks, { PreToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "mine" }] }] });
+});
+
 // ------------------------------------------------------------------ setup.js policy
 
 function setupRun(args, env) {
@@ -240,12 +347,13 @@ function setupRun(args, env) {
   return spawnSync(process.execPath, [path.join(root, "dist", "setup.js"), ...args], { env: childEnv, encoding: "utf8", timeout: 60_000 });
 }
 
-test("setup.js policy: writes the policy and stamp, installs the hook in every CLI, and off takes the hook out", (t) => {
-  const home = tempDir(t, "setup-home");
-  for (const d of [".claude", ".example", ".codex", path.join(".gemini", "config")]) fs.mkdirSync(path.join(home, d), { recursive: true });
+test("setup.js policy: writes the policy and stamp, installs the hook in every CLI, and off restores the profiles", (t) => {
+  const home = profileHome(t);
   fs.writeFileSync(path.join(home, ".example", "settings.json"), JSON.stringify({ model: "x" }));
-  const hub = path.join(home, "hub");
-  const env = { AGENT_HUB_CONFIG: path.join(hub, "config.json") };
+  // F8: --home moves the hub config and policy too; the hub config the environment names is never touched.
+  const hub = path.join(home, ".agent-hub");
+  const elsewhere = path.join(home, "real-hub", "config.json");
+  const env = { AGENT_HUB_CONFIG: elsewhere };
   fs.mkdirSync(path.join(home, ".cursor"));
   const cursorBefore = JSON.stringify({ mcpServers: { other: { command: "x" } } });
   fs.writeFileSync(path.join(home, ".cursor", "mcp.json"), cursorBefore);
@@ -254,15 +362,13 @@ test("setup.js policy: writes the policy and stamp, installs the hook in every C
   const early = setupRun(["policy", "--home", home], env);
   assert.equal(early.status, 1);
   assert.match(early.stderr, /needs the advanced step first/);
-  assert.equal(fs.existsSync(path.join(home, ".claude", "settings.json")), false);
-  assert.equal(setupRun(["advanced"], env).status, 0);
+  assert.equal(setupRun(["advanced"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
+  const before = snapshot(home);
 
   const dry = setupRun(["policy", "--home", home, "--dry-run"], env);
   assert.equal(dry.status, 0, dry.stderr);
   assert.match(dry.stdout, /would write the default policy/);
-  assert.equal(fs.existsSync(path.join(hub, "policy.json")), false, "a dry run writes nothing");
-  assert.equal(JSON.parse(fs.readFileSync(path.join(hub, "config.json"), "utf8")).policy, undefined);
-  assert.equal(fs.existsSync(path.join(home, ".claude", "settings.json")), false);
+  assert.deepEqual(snapshot(home), before, "a dry run writes nothing");
 
   const on = setupRun(["policy", "--home", home, "--daemon-url", "http://127.0.0.1:9703"], env);
   assert.equal(on.status, 0, on.stderr);
@@ -271,36 +377,38 @@ test("setup.js policy: writes the policy and stamp, installs the hook in every C
   const cfg = JSON.parse(fs.readFileSync(path.join(hub, "config.json"), "utf8"));
   assert.equal(cfg.policy.enabled, true);
   assert.equal(cfg.setupStamp.policy, true);
+  assert.equal(fs.existsSync(path.dirname(elsewhere)), false, "the hub config named by the environment is not touched");
   assert.equal(JSON.parse(fs.readFileSync(path.join(hub, "policy.json"), "utf8")).rules.length, DEFAULT_POLICY.rules.length);
-  for (const f of [path.join(".claude", "settings.json"), path.join(".example", "settings.json")]) {
-    const s = JSON.parse(fs.readFileSync(path.join(home, f), "utf8"));
-    assert.ok(s.hooks.PreToolUse[0].hooks[0].args.includes("http://127.0.0.1:9703"), f);
-  }
-  assert.equal(JSON.parse(fs.readFileSync(path.join(home, ".example", "settings.json"), "utf8")).model, "x");
+  const claudeHook = JSON.parse(fs.readFileSync(path.join(home, ".example", "settings.json"), "utf8")).hooks.PreToolUse[0].hooks[0];
+  assert.ok(claudeHook.args.includes("http://127.0.0.1:9703"));
+  assert.ok(claudeHook.args.includes(path.join(hub, "daemon.token").replace(/\\/g, "/")), "the token file is the home's");
+  assert.ok(claudeHook.args.includes(path.join(hub, "policy.json").replace(/\\/g, "/")), "the policy file is the home's");
   assert.match(fs.readFileSync(path.join(home, ".codex", "hooks.json"), "utf8"), /codex\/pre-tool-use\.mjs/);
   assert.match(fs.readFileSync(path.join(home, ".gemini", "config", "hooks.json"), "utf8"), /antigravity\/pre-tool-use\.mjs/);
   assert.equal(fs.existsSync(path.join(home, ".codex", "config.toml")), false, "no MCP entry or notify line is written");
   assert.equal(fs.readFileSync(path.join(home, ".cursor", "mcp.json"), "utf8"), cursorBefore, "other CLIs' MCP configs are left alone");
-  assert.equal(fs.existsSync(path.join(home, ".agent-hub", "config.json")), false, "the installer's own hub config step is skipped");
 
   const off = setupRun(["off", "policy", "--home", home], env);
   assert.equal(off.status, 0, off.stderr);
   assert.match(off.stdout, /policy is no longer set up/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(hub, "config.json"), "utf8")).policy.enabled, false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, ".example", "settings.json"), "utf8")), { model: "x" });
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, ".codex", "hooks.json"), "utf8")), {});
+  // Every profile file is back byte for byte; only the hub's own files changed (config, the kept policy.json).
+  const after = snapshot(home);
+  for (const k of Object.keys({ ...before, ...after })) {
+    if (k.startsWith(".agent-hub")) continue;
+    assert.equal(after[k], before[k], k);
+  }
   assert.ok(fs.existsSync(path.join(hub, "policy.json")), "the policy file is kept");
 });
 
 test("setup.js policy: an invalid existing policy stops the step before anything is written", (t) => {
   const home = tempDir(t, "setup-bad");
   fs.mkdirSync(path.join(home, ".claude"));
-  const hub = path.join(home, "hub");
+  const hub = path.join(home, ".agent-hub");
   fs.mkdirSync(hub);
   fs.writeFileSync(path.join(hub, "policy.json"), JSON.stringify({ version: 1, rules: [{ id: "x", decision: "nope" }] }));
   assert.equal(setupRun(["advanced"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
-  fs.rmSync(path.join(home, ".claude", "settings.json"), { force: true });
-  const r = setupRun(["policy", "--home", home], { AGENT_HUB_CONFIG: path.join(hub, "config.json") });
+  const r = setupRun(["policy", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
   assert.equal(r.status, 1);
   assert.match(r.stdout, /not a valid policy/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(hub, "config.json"), "utf8")).policy, undefined);

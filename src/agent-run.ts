@@ -1231,7 +1231,7 @@ export class AgentRun {
     try {
       const raw = toolCall?.rawInput && typeof toolCall.rawInput === "object" ? toolCall.rawInput : {};
       const input = { ...raw, ...(Array.isArray(toolCall?.locations) ? { locations: toolCall.locations } : {}) };
-      return evaluate(loadPolicy(this.policyFile!), { cli: "acp", tool: title, kind, input });
+      return evaluate(loadPolicy(this.policyFile!), { cli: "acp", tool: title, kind, input, cwd: this.cwd });
     } catch (e) {
       const reason = `the policy file cannot be used: ${e instanceof Error ? e.message : String(e)}`;
       return { decision: "needs_human", rule: null, reason, fail_closed: false };

@@ -5,19 +5,151 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { DEFAULT_POLICY, defaultPolicyPath, evaluate, hookVerdict, loadPolicy, normalizeAction, validatePolicy, writeDefaultPolicy } from "../dist/policy/evaluate.js";
-import { programOf, shellCommands } from "../dist/policy/shell-parse.js";
+import { DEFAULT_POLICY, defaultPolicyPath, evaluate, hookReason, hookVerdict, loadPolicy, normalizeAction, validatePolicy, writeDefaultPolicy } from "../dist/policy/evaluate.js";
+import { analyzeShell, canonical, programOf, shellCommands, tokenize } from "../dist/policy/shell-parse.js";
 
 const shell = (command, cli = "claude") => evaluate(DEFAULT_POLICY, { cli, tool: "Bash", input: { command } });
 
 test("shell lines split on separators outside quotes and unwrap bash, pwsh and cmd", () => {
   assert.deepEqual(shellCommands("git status && git push origin feat"), ["git status", "git push origin feat"]);
-  assert.deepEqual(shellCommands('echo "a && b"; ls | wc -l'), ['echo "a && b"', "ls", "wc -l"]);
+  assert.deepEqual(shellCommands('echo "a && b"; ls | wc -l'), ['echo "a && b"', "echo a && b", "ls", "wc -l"]);
+  assert.deepEqual(shellCommands("npm test 2>&1 | tee log"), ["npm test 2>&1", "tee log"], "2>&1 is a redirection, not a separator");
   assert.ok(shellCommands('bash -c "cd x && git push --force origin main"').includes("git push --force origin main"));
   assert.ok(shellCommands("pwsh -NoProfile -Command 'gh repo delete me/x --yes'").includes("gh repo delete me/x --yes"));
   assert.ok(shellCommands('cmd /c "gh pr merge 3 --admin"').includes("gh pr merge 3 --admin"));
   assert.ok(shellCommands('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "git push origin x"').includes("git push origin x"));
   assert.equal(programOf('"C:\\tools\\az.cmd" account show'), "az");
+});
+
+// Review of PR #10, F1: every spelling of a guarded command an agent produces. One row each: [tool, input, rule].
+const PS = (command) => ["PowerShell", { command }];
+const BASH = (command) => ["Bash", { command }];
+const SPELLINGS = [
+  [...BASH("git -C /repo push origin main"), "git-push"],
+  [...BASH("git -c core.x=y push origin feat"), "git-push"],
+  [...BASH("git --git-dir=/r/.git --work-tree /r push origin feat"), "git-push"],
+  [...BASH("git --no-pager push origin feat"), "git-push"],
+  [...BASH("git.exe push origin feat"), "git-push"],
+  [...BASH("/usr/bin/git push origin feat"), "git-push"],
+  [...BASH('"C:\\Program Files\\Git\\cmd\\git.exe" push origin feat'), "git-push"],
+  [...BASH("GIT_TRACE=0 git push origin feat"), "git-push"],
+  [...BASH("env GIT_TRACE=1 git push origin feat"), "git-push"],
+  [...BASH("sudo -u me git push origin feat"), "git-push"],
+  [...BASH("echo hi & git push origin feat"), "git-push"],
+  [...BASH("echo hi && git push origin feat"), "git-push"],
+  [...BASH("echo hi; git push origin feat"), "git-push"],
+  [...BASH("echo hi || git push origin feat"), "git-push"],
+  [...BASH("echo hi | git push origin feat"), "git-push"],
+  [...BASH("echo hi\ngit push origin feat"), "git-push"],
+  [...BASH("(git push origin feat)"), "git-push"],
+  [...BASH("{ git push origin feat; }"), "git-push"],
+  [...BASH("echo $(git push origin feat)"), "git-push"],
+  [...BASH("echo `git push origin feat`"), "git-push"],
+  [...BASH("bash -c 'git push origin feat'"), "git-push"],
+  [...BASH("bash -lc 'git push origin feat'"), "git-push"],
+  [...BASH("bash -l -c 'git push origin feat'"), "git-push"],
+  [...BASH("sh -ic 'git push origin feat'"), "git-push"],
+  [...BASH("/bin/zsh -c \"cd /r && git push origin feat\""), "git-push"],
+  [...BASH('powershell.exe -NoLogo -Command "git push origin feat"'), "git-push"],
+  [...BASH('powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "git push origin feat"'), "git-push"],
+  [...BASH('pwsh -nop -c "git push origin feat"'), "git-push"],
+  [...BASH('pwsh -NoLogo -Command "& git push origin feat"'), "git-push"],
+  [...BASH(`pwsh -EncodedCommand ${Buffer.from("git push origin feat", "utf16le").toString("base64")}`), "git-push"],
+  [...BASH('powershell "git push origin feat"'), "git-push"],
+  [...BASH("cmd /d /c git push origin feat"), "git-push"],
+  [...BASH('cmd /s /c "git push origin feat"'), "git-push"],
+  [...BASH('cmd.exe /c"git push origin feat"'), "git-push"],
+  [...BASH("cmd /q /d /k git push origin feat"), "git-push"],
+  [...BASH("bash -c \"pwsh -Command 'cmd /c git push origin feat'\""), "git-push"],
+  [...BASH('wsl -e git push origin feat'), "git-push"],
+  [...PS("& git push origin feat"), "git-push"],
+  [...PS('& "C:\\Program Files\\Git\\cmd\\git.exe" push origin feat'), "git-push"],
+  [...PS('iex "git push origin feat"'), "git-push"],
+  [...PS('Invoke-Expression "git push origin feat"'), "git-push"],
+  [...BASH("git push -fu origin main"), "force-push-default"],
+  [...BASH("git push -uf origin main"), "force-push-default"],
+  [...BASH("git -C /r push origin HEAD:refs/heads/main --force"), "force-push-default"],
+  [...BASH("git.exe -C C:/r push --force origin main"), "force-push-default"],
+  [...BASH("bash -lc 'git push --force origin main'"), "force-push-default"],
+  [...BASH("gh -R me/x pr merge 4"), "pr-merge"],
+  [...BASH("gh.exe pr merge 4 --admin"), "admin-merge"],
+  [...BASH("GH_TOKEN=x gh repo delete me/x --yes"), "repo-delete"],
+  [...BASH("cd ~/.codex && cat auth.json"), "secrets"],
+  [...BASH("cd ~/.codex; cat ./auth.json"), "secrets"],
+  [...PS("Set-Location $env:USERPROFILE\\.codex; Get-Content auth.json"), "secrets"],
+  [...PS("pushd %USERPROFILE%\\.claude-example & type .credentials.json"), "secrets"],
+  [...BASH("cd ~ && cat .azure/msal_token_cache.json"), "secrets"],
+  [...BASH("cat $CODEX_HOME/auth.json"), "secrets"],
+  [...BASH("ls ~/.codex"), "secrets"],
+  [...BASH("az.cmd account get-access-token"), "secrets"],
+  [...BASH("pwsh -c 'az account get-access-token'"), "secrets"],
+  ["Grep", { path: "C:/Users/x/.codex", pattern: "token" }, "secrets"],
+  ["Grep", { path: "C:\\Users\\x\\.claude", pattern: "token" }, "secrets"],
+  ["Glob", { pattern: "~/.codex/**" }, "secrets"],
+  ["Read", { file_path: "C:/Users/x/.codex/auth.json" }, "secrets"],
+  ["Read", { file_path: "/home/x/.azure/azureProfile.json" }, "secrets"],
+];
+
+test("F1: every listed spelling of a guarded command is caught (one row each)", () => {
+  for (const [tool, input, rule] of SPELLINGS) {
+    const d = evaluate(DEFAULT_POLICY, { cli: "claude", tool, input });
+    assert.equal(d.rule, rule, `${tool} ${JSON.stringify(input)} -> ${d.rule}`);
+  }
+  // The same through Codex's exec_command, agy's run_command and a hub-started agent's execute call.
+  for (const [tool, input, rule] of SPELLINGS.filter(([t]) => t === "Bash" || t === "PowerShell")) {
+    assert.equal(evaluate(DEFAULT_POLICY, { cli: "codex", tool: "exec_command", input: { cmd: input.command } }).rule, rule, `codex ${input.command}`);
+    assert.equal(evaluate(DEFAULT_POLICY, { cli: "agy", tool: "run_command", input: { CommandLine: input.command } }).rule, rule, `agy ${input.command}`);
+    assert.equal(evaluate(DEFAULT_POLICY, { cli: "acp", tool: "run", kind: "execute", input: { command: input.command } }).rule, rule, `acp ${input.command}`);
+  }
+});
+
+test("F1, F7: what stays allowed: a project's own .azure (azd) and .claude, mentions, other programs", () => {
+  for (const [tool, input] of [
+    BASH("cat C:/repo/.azure/dev/config.json"),
+    BASH("ls ./.azure"),
+    BASH('rg "/.azure" src'),
+    BASH("cat .azure/dev/.env"),
+    BASH("cat src/auth.json"),
+    BASH("ls .claude"),
+    BASH("cat .claude/settings.json"),
+    BASH("echo git push"),
+    BASH("git log --oneline -5"),
+    BASH("git status && git diff"),
+    BASH("mygit push"),
+    BASH("npm test 2>&1 | tail -5"),
+    ["Read", { file_path: "C:/repo/.azure/dev/config.json" }],
+    ["Grep", { path: "C:/repo/.claude", pattern: "x" }],
+  ]) {
+    const d = evaluate(DEFAULT_POLICY, { cli: "claude", tool, input });
+    assert.equal(d.decision, "allow", `${tool} ${JSON.stringify(input)} -> ${d.rule}`);
+  }
+  // A session whose folder is the repo, reading the repo's .azure: allowed; one whose folder is the home: refused.
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "cat .azure/x" }, cwd: "C:/repo" }).decision, "allow");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "cat .azure/x" }, cwd: "C:/Users/x" }).rule, "secrets");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "codex", tool: "exec_command", input: { cmd: "cat auth.json", workdir: "C:/Users/x/.codex" } }).rule, "secrets");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Read", input: { file_path: "auth.json" }, cwd: "/home/x/.codex" }).rule, "secrets");
+});
+
+test("the parser's pieces: tokens, canonical forms, cd tracking", () => {
+  assert.deepEqual(tokenize(`git commit -m "a b" 'c d'`), ["git", "commit", "-m", "a b", "c d"]);
+  assert.equal(canonical(tokenize("GIT_TRACE=0 sudo -u me /usr/bin/git.exe -C /r -c a=b push")).text, "git push");
+  assert.equal(canonical(tokenize("& git push")).text, "git push");
+  assert.equal(programOf("/usr/bin/git push"), "git");
+  const a = analyzeShell("cd ~/.codex && cat auth.json");
+  assert.ok(a.paths.includes("~/.codex/auth.json"), JSON.stringify(a));
+});
+
+test("F3: approval classes are deny for Codex with what to do instead, ask elsewhere", () => {
+  const d = evaluate(DEFAULT_POLICY, { cli: "codex", tool: "Bash", input: { command: "gh repo delete a/b" } });
+  assert.equal(hookVerdict(d, "codex"), "deny");
+  assert.equal(hookVerdict(d, "claude"), "ask");
+  assert.equal(hookVerdict(d, "agy"), "ask");
+  assert.match(hookReason(d, "codex"), /needs approval by a person, and a Codex hook cannot ask.*run the command yourself.*agent_permission/);
+  const sup = evaluate(DEFAULT_POLICY, { cli: "codex", tool: "Bash", input: { command: "git push origin x" } });
+  assert.match(hookReason(sup, "codex"), /a supervisor/);
+  assert.equal(hookReason(sup, "claude"), sup.reason);
+  const refuse = evaluate(DEFAULT_POLICY, { cli: "codex", tool: "Bash", input: { command: "az account get-access-token" } });
+  assert.equal(hookReason(refuse, "codex"), refuse.reason);
 });
 
 test("default rule secrets: credential reads are refused through the shell, Read and Edit", () => {

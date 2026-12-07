@@ -30,6 +30,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -235,16 +236,102 @@ export function mergeHooks(existing, template) {
 
 /**
  * The policy hook entry for Codex's or agy's hooks.json. Codex runs the command through a shell; agy's matcher is a regex
- * over the tool name, and `*` matches every tool. 30 s, inside agy's default (30 s) and Codex's, so the daemon's own
- * bound (20 s) always answers first.
+ * over the tool name, and `*` matches every tool. 10 s: the hook waits at most 3 s for the daemon
+ * (hooks/policy/pre-tool-use.mjs), and agy's default is 30 s.
  */
 export function policyHooksTemplate(provider, { daemonUrl = null, tokenFile = null, policyFile = null } = {}) {
   const fwd = (x) => x.replace(/\\/g, "/");
   const script = fwd(path.join(repoRoot, "hooks", provider, "pre-tool-use.mjs"));
   const extra = [...(daemonUrl ? [`--url "${daemonUrl}"`] : []), ...(tokenFile ? [`--token-file "${fwd(tokenFile)}"`] : []), ...(policyFile ? [`--policy "${fwd(policyFile)}"`] : [])].join(" ");
   const command = `node "${script}"${extra ? ` ${extra}` : ""}`;
-  const entry = { hooks: [{ type: "command", command, timeout: 30 }] };
+  const entry = { hooks: [{ type: "command", command, timeout: 10 }] };
   return { hooks: { PreToolUse: [provider === "antigravity" ? { matcher: "*", ...entry } : entry] } };
+}
+
+/**
+ * Where the policy step keeps each profile file as it was before the first policy install, byte for byte, so `off`
+ * can put it back exactly (or delete it, when the install created it). One record per file, never overwritten by a
+ * later install, removed by the uninstall that uses it. No `.bak-*` files are taken for the policy hook.
+ */
+export function pristineDir(home) {
+  return path.join(home, ".agent-hub", "policy-pristine");
+}
+
+const CREATED_PARENT = ".created-agent-hub-folder";
+
+function pristinePaths(home, file) {
+  const id = createHash("sha256").update(path.resolve(file).toLowerCase()).digest("hex").slice(0, 24);
+  return { meta: path.join(pristineDir(home), `${id}.json`), copy: path.join(pristineDir(home), `${id}.orig`) };
+}
+
+/** Record `file` as it is now, unless a record exists already (a second install keeps the first). */
+function savePristine(home, file) {
+  const p = pristinePaths(home, file);
+  if (fs.existsSync(p.meta)) return;
+  const parent = path.dirname(pristineDir(home));
+  const parentIsNew = !fs.existsSync(parent);
+  fs.mkdirSync(pristineDir(home), { recursive: true });
+  // A home with no ~/.agent-hub gets it only for this store; the last restore takes it away again.
+  if (parentIsNew) fs.writeFileSync(path.join(pristineDir(home), CREATED_PARENT), "");
+  const existed = fs.existsSync(file);
+  if (existed) fs.copyFileSync(file, p.copy);
+  fs.writeFileSync(p.meta, JSON.stringify({ file: path.resolve(file), existed, dirExisted: fs.existsSync(path.dirname(file)) }, null, 2) + "\n");
+}
+
+/** JSON with its keys sorted, to compare two parsed files whatever order their keys were written in. */
+function stable(v) {
+  if (Array.isArray(v)) return `[${v.map(stable).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
+
+/**
+ * The uninstall of one file with a pristine record: when the file without the policy hook is the same JSON as before the
+ * install (both read through the same removal, so an empty `hooks` the removal drops still counts as the same), the
+ * original bytes go back (or the file goes, if the install created it, and its folder, if that was created
+ * too). When something else changed in between, only the hook is taken out. The record is removed either way.
+ */
+function restorePristine(home, file, next, writeNormalised, remove = (x) => x) {
+  const p = pristinePaths(home, file);
+  if (!fs.existsSync(p.meta)) return null;
+  const meta = JSON.parse(fs.readFileSync(p.meta, "utf8"));
+  const original = meta.existed ? fs.readFileSync(p.copy) : null;
+  let before = {};
+  try {
+    const text = original ? original.toString("utf8").replace(/^\uFEFF/, "").trim() : "";
+    before = text ? JSON.parse(text) : {};
+  } catch {
+    before = undefined;
+  }
+  let status;
+  if (before !== undefined && stable(remove(before)) === stable(next)) {
+    if (original) {
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, original);
+      fs.renameSync(tmp, file);
+    } else {
+      fs.rmSync(file, { force: true });
+      const dir = path.dirname(file);
+      if (!meta.dirExisted && fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+    }
+    status = original ? "restored" : "removed";
+  } else {
+    writeNormalised();
+    status = "updated_changed_since_install";
+  }
+  fs.rmSync(p.meta, { force: true });
+  fs.rmSync(p.copy, { force: true });
+  try {
+    const left = fs.readdirSync(pristineDir(home));
+    if (left.every((n) => n === CREATED_PARENT)) {
+      fs.rmSync(pristineDir(home), { recursive: true, force: true });
+      const parent = path.dirname(pristineDir(home));
+      if (left.includes(CREATED_PARENT) && fs.readdirSync(parent).length === 0) fs.rmdirSync(parent);
+    }
+  } catch {
+    // Not there.
+  }
+  return status;
 }
 
 /** `existing` without the policy hook entries (and without an event left empty by that); every other hook is kept. */
@@ -413,7 +500,7 @@ function claudePolicyEntry(opts) {
   const entry = claudeHookEntry("pre-tool-use.mjs", opts);
   // The policy file, for the offline fallback (rules marked fail_closed), before the marker.
   if (opts.policyFile) entry.args.splice(entry.args.length - 1, 0, "--policy", opts.policyFile.replace(/\\/g, "/"));
-  return { ...entry, timeout: 30 };
+  return { ...entry, timeout: 10 };
 }
 
 /** A policy hook this script wrote: the marker and hooks/claude/pre-tool-use.mjs. */
@@ -730,8 +817,35 @@ export function syncCliConfigs({
     }
   }
 
-  // 4d. The PreToolUse policy hook (only with `policyHooks: true`): every Claude profile, Codex, agy.
+  // 4d. The PreToolUse policy hook (only with `policyHooks: true`): every Claude profile, Codex, agy. No `.bak-*`
+  // files and no --undo journal: the pristine record (savePristine) is what `off policy` restores from.
   if (policyHooks) {
+    const policyFileWrite = (file, existing, next, remove) => {
+      const changed = stable(existing) !== stable(next) || !fs.existsSync(file);
+      if (!apply) {
+        if (uninstall && fs.existsSync(pristinePaths(home, file).meta)) return { status: "would_restore" };
+        if (changed) write(file, JSON.stringify(next, null, 2) + "\n");
+        return { status: changed ? "would_update" : "unchanged" };
+      }
+      const normalised = () => {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+        atomicWrite(file, inShapeOf(before, JSON.stringify(next, null, 2) + "\n"));
+      };
+      if (uninstall) {
+        const restored = restorePristine(home, file, next, normalised, remove);
+        if (restored) return { status: restored };
+        if (stable(existing) !== stable(next)) {
+          normalised();
+          return { status: "updated" };
+        }
+        return { status: "unchanged" };
+      }
+      if (stable(existing) === stable(next) && fs.existsSync(file)) return { status: "unchanged" };
+      savePristine(home, file);
+      normalised();
+      return { status: "updated" };
+    };
     const mainDir = path.resolve(path.join(home, ".claude"));
     for (const dir of (claudeProfiles ?? discoverClaudeProfiles(home)).map((d) => path.resolve(d))) {
       const target = dir === mainDir ? "claude-code-policy-hook" : `claude-code:${path.basename(dir).replace(/^\.claude-?/, "") || path.basename(dir)}-policy-hook`;
@@ -741,12 +855,14 @@ export function syncCliConfigs({
         continue;
       }
       try {
-        const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "";
+        const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "").trim() : "";
         const existing = text ? JSON.parse(text) : {};
         const next = uninstall ? removeClaudePolicyHook(existing) : installClaudePolicyHook(existing, { daemonUrl, tokenFile, policyFile });
-        const changed = JSON.stringify(existing) !== JSON.stringify(next);
-        const backup = changed ? write(file, JSON.stringify(next, null, 2) + "\n") : null;
-        push({ target, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+        if (uninstall && !fs.existsSync(file)) {
+          push({ target, file, status: "unchanged" });
+          continue;
+        }
+        push({ target, file, ...policyFileWrite(file, existing, next, removeClaudePolicyHook) });
       } catch (e) {
         push({ target, file, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
       }
@@ -761,11 +877,13 @@ export function syncCliConfigs({
         continue;
       }
       try {
+        if (uninstall && !fs.existsSync(file)) {
+          push({ target, file, status: "unchanged" });
+          continue;
+        }
         const prev = readJsonOrEmpty(file);
         const next = uninstall ? removePolicyHooks(prev) : mergeHooks(prev, policyHooksTemplate(provider, { daemonUrl, tokenFile, policyFile }));
-        const changed = JSON.stringify(prev) !== JSON.stringify(next);
-        const backup = changed ? write(file, JSON.stringify(next, null, 2) + "\n") : null;
-        push({ target, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup, ...(note && !uninstall ? { note } : {}) });
+        push({ target, file, ...policyFileWrite(file, prev, next, removePolicyHooks), ...(note && !uninstall ? { note } : {}) });
       } catch (e) {
         push({ target, file, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
       }

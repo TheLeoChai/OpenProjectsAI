@@ -28,7 +28,7 @@ import type { LivenessDeps } from "./delivery/liveness.js";
 import { createChannelRegistry, type ChannelRegistry, type ProviderChannels, type StdioServerSpec } from "./wake.js";
 import { uplinkMcpServer } from "./nesting.js";
 import { HUB_POSTURE_KEYS } from "./channels/resume-posture.js";
-import { evaluate, hookVerdict, loadPolicy } from "./policy/evaluate.js";
+import { evaluate, hookReason, hookVerdict, loadPolicy } from "./policy/evaluate.js";
 
 export const DEFAULT_DAEMON_PORT = 8786;
 
@@ -499,8 +499,10 @@ export class SessionDaemon {
     } catch (e) {
       return this.sendJson(res, 500, { error: `policy file ${this.policyFile}: ${e instanceof Error ? e.message : String(e)}` });
     }
-    const d = evaluate(policy, { cli, tool: body.tool_name, input: body.tool_input });
-    this.sendJson(res, 200, { decision: hookVerdict(d), class: d.decision, rule: d.rule, reason: d.reason, fail_closed: d.fail_closed });
+    const cwd = typeof body.cwd === "string" && body.cwd ? body.cwd : undefined;
+    const d = evaluate(policy, { cli, tool: body.tool_name, input: body.tool_input, ...(cwd ? { cwd } : {}) });
+    // Codex cannot ask, so a call that needs approval is denied there, with what to do instead (hookReason).
+    this.sendJson(res, 200, { decision: hookVerdict(d, cli), class: d.decision, rule: d.rule, reason: hookReason(d, cli), fail_closed: d.fail_closed });
   }
 
   private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
