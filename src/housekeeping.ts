@@ -94,7 +94,7 @@ async function cleanWorktrees(opts: CleanupOptions, report: CleanupReport): Prom
     }
     // Review F6: a hub that resumes or starts an agent in this tree holds its lock for as long as the agent runs, and
     // waits for this pass while it holds it. Everything below runs under the lock, and the record is read again here.
-    const lock = tryWorktreeLock(info, "cleanup");
+    const lock = await tryWorktreeLock(info, "cleanup");
     if (!("release" in lock)) {
       const h = lock.heldBy;
       report.kept.push(item(h ? `in use: ${h.kind === "hub" ? "a hub runs an agent in it" : "another cleanup pass is on it"} (pid ${h.pid})` : "its lock could not be taken"));
@@ -125,7 +125,7 @@ async function cleanWorktrees(opts: CleanupOptions, report: CleanupReport): Prom
       } else if (out.note?.startsWith("cleanup failed")) {
         report.errors.push(item(out.note));
       } else {
-        report.kept.push(item(keepReason({ dirty: Boolean(out.uncommitted_changes), unpushed: out.unpushed_commits ?? 0 }) ?? out.note ?? "kept by the release check"));
+        report.kept.push(item(out.note ?? keepReason({ dirty: Boolean(out.uncommitted_changes), unpushed: out.unpushed_commits ?? 0 }) ?? "kept by the release check"));
       }
     } finally {
       lock.release();
@@ -148,8 +148,9 @@ async function cleanWorktrees(opts: CleanupOptions, report: CleanupReport): Prom
   }
 }
 
-function keepReason(st: { dirty: boolean; unpushed: number; locked?: boolean }): string | null {
+function keepReason(st: { dirty: boolean; unpushed: number; locked?: boolean; nestedRepos?: string[] }): string | null {
   if (st.locked) return "the worktree is locked (git worktree lock)";
+  if (st.nestedRepos?.length) return `it holds a git repository in an ignored folder (${st.nestedRepos.join(", ")})`;
   if (st.dirty) return "it has uncommitted changes";
   if (st.unpushed > 0) return `${st.unpushed} commit(s) on its branch, HEAD or a branch it checked out are not on any remote`;
   return null;

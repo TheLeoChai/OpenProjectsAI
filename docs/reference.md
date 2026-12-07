@@ -1112,10 +1112,16 @@ folder, so a sandbox or test state dir never touches the real home.
 
 A worktree is never handed to `git worktree remove`, which follows a junction and empties its target (seen with git
 2.52.0.windows.1). The cleanup and `agent_stop` both remove it the same way: every symlink and junction in the tree,
-ignored folders included, is unlinked as a link first; then the tree is removed entry by entry with `lstat`; then git
-only prunes the registration. The whole check and removal runs under the tree's lock file (`<tree>.lock`, beside it):
+ignored folders included, is unlinked as a link first; then the tree is removed entry by entry with `lstat`; then only
+this tree's own registration (`$GIT_DIR/worktrees/<id>`, checked to name this tree, not locked) is deleted. The hub
+never runs `git worktree prune`: that drops every missing worktree of the repo, one on an unplugged drive included, with
+its index, HEAD and reflog. A tree that holds a git repository inside an ignored folder (a clone under `vendor/`) is
+kept, since that repository's own commits would go with it. A stopped agent whose tree and empty branch were removed
+stays resumable: `agent_resume` makes the branch again from the recorded base and checks it out. The whole check and removal runs under the tree's lock file (`<tree>.lock`, beside it):
 a hub takes it before it resumes or starts an agent in the tree and holds it until the adapter stops, waiting while a
-cleanup pass holds it, and the cleanup reads the agent's record again once it has the lock.
+cleanup pass holds it, and the cleanup reads the agent's record again once it has the lock. The lock records its
+holder's pid and start time, so a lock left by a process that died, whose pid has since gone to another program, is
+taken over at once instead of stalling a resume.
 
 A mirror is renamed aside under its lock before removal, and the leases are checked again on the moved folder, so a hub
 launching at that moment builds a fresh one. Every removal walks with `lstat` and unlinks a symlink or junction as a
@@ -1894,7 +1900,7 @@ Three scripts in `scripts/`. None run automatically except where stated.
 | Script | What it does |
 |---|---|
 | `node scripts/sync-cli-configs.mjs [--apply]` | Dry run by default. Edits the MCP config of Claude Code, Codex, Antigravity, Cursor and OpenCode (and `~/.agent-hub/config.json`) so each sets `AGENT_HUB_CLIENT_CLI` and points at this checkout's `dist/index.js`. Writes a timestamped `.bak-` copy of every file it changes. A dry run lists each change with its `diff`. `--compact` also sets automatic compaction at 70% in every Claude profile and in Codex (`--codex-context-window <tokens>` when Codex does not name the window). An applying run records its files in `~/.agent-hub/install-backups/`, and `--undo --apply` puts the newest run back. Every change, with its vendor source, is in [install/cli-settings.md](install/cli-settings.md). |
-| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive drive. Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--run-age-days` (7), `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, nor a reaped agent (resumable). It never deletes a worktree: removal is the daemon's cleanup, and `--prune-clean-worktrees` is retired (reported, nothing pruned). A tree holding a symlink or junction is not copied across volumes. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
+| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive drive. Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--run-age-days` (7), `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, nor a reaped agent (resumable). It never deletes a worktree: removal is the daemon's cleanup, and `--prune-clean-worktrees` is retired (reported, nothing pruned). A tree holding a symlink or junction is not copied across volumes. Each archived worktree is locked (`git worktree lock`), git's own advice for a tree on a drive that is not always mounted; `--restore <agent_id> --apply` unlocks it, moves it back under the state dir and updates the agent's record. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
 | `node dist/cleanup.js [--dry-run] [--json] [--retention-days N]` | The file cleanup the daemon runs at start and on its timer ([Idle agents and cleanup](#idle-agents-and-cleanup)). `--dry-run` lists each item it would remove and each it keeps, with the reason. `--keep-alive <agent> [--off]` sets or clears keep_alive on an agent. |
 | `pwsh scripts/register-nightly-task.ps1` | Windows only. Registers a daily Task Scheduler job (`AgentHub-Nightly-Archive`, 03:30, parameters `-Time`, `-ArchiveDir`) that runs `migrate-runs.mjs --apply`. |
 
@@ -2031,6 +2037,15 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
 ---
 
 ## Limits and known gaps
+
+- **A background job that detaches from its shell is invisible to the hub.** A command started with `start`,
+  `Start-Process`, `cmd /c start` or `nohup … &` whose shell then exits keeps running with a parent pid that no longer
+  exists. `taskkill /T` and the reaper's process-tree check both walk from live parents, so neither `agent_stop` nor the
+  idle reaper sees it: `agent_stop` can leave it running, and a Codex agent whose only work is such a job can be reaped
+  while it runs (its result then never reaches the agent). Claude's own `run_in_background` jobs are still caught, by the
+  task reports with comms on and by the `run_in_background` flag with comms off. Nothing is killed wrongly and no data
+  is lost; the cost is a process that runs on unattended. The planned fix is a Windows Job Object per adapter, with
+  kill-on-close, which holds every process the adapter starts, orphans included, and ends them all with it.
 
 - **Agents' adapter processes live in the server process**, so a restart kills them — which is
   also why a running hub is not hot-reloaded onto a new build, only reported stale. The registry

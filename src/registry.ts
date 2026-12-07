@@ -280,7 +280,10 @@ export class AgentRegistry {
   }
 
   /** Reattach to a stored agent's provider session under its original agent_id. */
-  async resume(record: AgentRecord, overrides: Partial<DispatchOptions> = {}): Promise<AgentRun> {
+  async resume(given: AgentRecord, overrides: Partial<DispatchOptions> = {}): Promise<AgentRun> {
+    // The record as it is on disk now: another process may have changed it (migrate-runs moving or restoring its tree).
+    this.store.reload();
+    const record = this.store.find(given.agent_id, { includeStopped: true }) ?? given;
     const live = this.agents.get(record.agent_id);
     if (live && live.state !== "stopped" && live.state !== "failed") return live;
 

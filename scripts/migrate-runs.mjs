@@ -9,7 +9,9 @@
  *      stopped_at), which is resumable.
  *   2. Never deletes a worktree. Removing old worktrees is the session daemon's cleanup
  *      (src/housekeeping.ts); this script only moves them to the archive, and never copies a tree
- *      that holds a symlink or junction across volumes.
+ *      that holds a symlink or junction across volumes. An archived worktree is locked
+ *      (`git worktree lock`), so its registration survives while the archive drive is away;
+ *      `--restore <agent_id> --apply` unlocks it and moves it back.
  *   3. Cross-drive worktree moves use `git worktree move` (or robocopy /MOVE + `git worktree repair`)
  *      so git back-pointers remain valid, and atomically rewrite `agents.json`.
  */
@@ -260,6 +262,11 @@ export function migrateRuns(opts = {}) {
               }
             }
           }
+          // The archive may be a drive that is not always mounted. Git's own advice for such a worktree is to lock it,
+          // so that nothing (a `git worktree prune`, by a person or a tool) drops its index, HEAD and reflog while the
+          // drive is away (git-worktree: "If a linked working tree is stored on a portable device or network share
+          // which is not always mounted, you can prevent its administrative files from being pruned").
+          if (repo && fs.existsSync(repo)) lockArchived(repo, dst);
           if (record?.worktree) {
             const oldWt = record.worktree.path;
             record.worktree.path = dst;
@@ -371,6 +378,62 @@ export function migrateRuns(opts = {}) {
   return report;
 }
 
+export const ARCHIVE_LOCK_REASON = "archived by agent-hub migrate-runs; restore with migrate-runs --restore <agent_id>";
+
+function lockArchived(repo, dst) {
+  try {
+    git(repo, ["worktree", "lock", "--reason", ARCHIVE_LOCK_REASON, dst]);
+  } catch (e) {
+    // Already locked is fine; anything else is reported by the caller's next inspection.
+    if (!/already locked/i.test(String(e?.stderr ?? e?.message ?? e))) throw e;
+  }
+}
+
+/**
+ * Bring an archived worktree back into `<stateDir>/worktrees`: unlock it, move it (a rename, or a copy of a tree with no
+ * links), repair git's back-pointers, and point the agent's record at it again. On failure the archived tree is locked
+ * again and left where it was.
+ */
+export function restoreWorktree(opts) {
+  const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
+  const agentsFile = path.join(stateDir, "agents.json");
+  const data = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
+  const record = (data.agents ?? []).find((a) => a.agent_id === opts.agentId);
+  if (!record?.worktree?.path) throw new Error(`no recorded worktree for agent ${opts.agentId}`);
+  const src = record.worktree.path;
+  const repo = record.worktree.repo;
+  const dst = path.join(stateDir, "worktrees", path.basename(src));
+  if (path.resolve(src).toLowerCase() === path.resolve(dst).toLowerCase()) return { agent_id: opts.agentId, path: dst, restored: false, note: "already in place" };
+  if (fs.existsSync(dst)) throw new Error(`${dst} already exists`);
+  if (!opts.apply) return { agent_id: opts.agentId, from: src, to: dst, restored: false, note: "dry run" };
+  git(repo, ["worktree", "unlock", src]);
+  try {
+    let moved = false;
+    try {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      git(repo, ["worktree", "move", src, dst]);
+      moved = true;
+    } catch {
+      // Across volumes: the guarded copy below.
+    }
+    if (!moved) {
+      moveDirCrossVolume(src, dst);
+      git(repo, ["worktree", "repair", dst]);
+    }
+  } catch (e) {
+    if (fs.existsSync(src)) lockArchived(repo, src);
+    throw e;
+  }
+  const latest = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
+  for (const r of latest.agents ?? []) {
+    if (r.agent_id !== opts.agentId || !r.worktree) continue;
+    if (r.cwd && r.cwd.toLowerCase().startsWith(src.toLowerCase())) r.cwd = dst + r.cwd.slice(src.length);
+    r.worktree.path = dst;
+  }
+  replaceFileSync(agentsFile, JSON.stringify(latest, null, 2));
+  return { agent_id: opts.agentId, from: src, to: dst, restored: true };
+}
+
 // CLI entrypoint
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const argv = process.argv.slice(2);
@@ -381,6 +444,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   };
 
   const apply = flag("--apply") && !flag("--dry-run");
+  const restore = opt("--restore", null);
+  if (restore) {
+    try {
+      console.log(JSON.stringify(restoreWorktree({ stateDir: opt("--state-dir", undefined), agentId: restore, apply }), null, 2));
+      process.exit(0);
+    } catch (e) {
+      console.error(e instanceof Error ? e.message : String(e));
+      process.exit(1);
+    }
+  }
   const result = migrateRuns({
     apply,
     pruneCleanWorktrees: flag("--prune-clean-worktrees"), // retired: reported, nothing pruned

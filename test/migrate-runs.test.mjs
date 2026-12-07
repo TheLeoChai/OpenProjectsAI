@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { firstLinkIn, migrateRuns } from "../scripts/migrate-runs.mjs";
+import { firstLinkIn, migrateRuns, restoreWorktree } from "../scripts/migrate-runs.mjs";
 
 function git(cwd, args) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", windowsHide: true }).trim();
@@ -155,6 +155,19 @@ test("migrateRuns protects live adapters, never deletes a worktree (archives cle
 
   // Verify moved git worktree is still valid git
   assert.match(git(movedDirty, ["status", "--porcelain"]), /notes\.txt/);
+  // An archived tree is locked, so its registration survives while the archive drive is away (review round 2, R2-1).
+  const listing = git(repo, ["worktree", "list", "--porcelain"]);
+  const block = listing.split(/\n\n/).find((b) => b.includes("bbbb2222"));
+  assert.match(block, /locked archived by agent-hub migrate-runs/);
+
+  // --restore unlocks it and brings it back where the hub expects it.
+  const back = restoreWorktree({ stateDir, agentId: dirtyId, apply: true });
+  assert.equal(back.restored, true);
+  const home = path.join(stateDir, "worktrees", "bbbb2222");
+  assert.ok(fs.existsSync(path.join(home, "notes.txt")));
+  assert.doesNotMatch(git(repo, ["worktree", "list", "--porcelain"]).split(/\n\n/).find((b) => b.includes("bbbb2222")), /locked/);
+  const restored = JSON.parse(fs.readFileSync(path.join(stateDir, "agents.json"), "utf8")).agents.find((a) => a.agent_id === dirtyId);
+  assert.equal(restored.worktree.path, home);
 });
 
 test("a reaped agent is resumable: migrateRuns leaves its worktree and turn files where they are", (t) => {

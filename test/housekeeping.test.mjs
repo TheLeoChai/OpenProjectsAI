@@ -10,7 +10,8 @@ import { fileURLToPath } from "node:url";
 import { AgentRegistry } from "../dist/registry.js";
 import { AgentStore } from "../dist/store.js";
 import { AdapterOwners } from "../dist/adapter-owners.js";
-import { createWorktree, holdWorktree, releaseWorktree, tryWorktreeLock } from "../dist/worktree.js";
+import { createWorktree, ensureWorktree, holdWorktree, releaseWorktree, tryWorktreeLock } from "../dist/worktree.js";
+import { processIdentity } from "../dist/process-table.js";
 import { hubHomeFor, removeTreeNoFollow, runCleanup } from "../dist/housekeeping.js";
 import { listProcesses } from "../dist/process-table.js";
 import { SessionDaemon } from "../dist/session-daemon.js";
@@ -799,7 +800,7 @@ describe("review F6: cleanup and a resume never act on the same tree at once", (
 
   test("a hub that wants the tree waits while a cleanup pass holds it", async (t) => {
     const s = await stoppedTree(t, "f6b");
-    const lock = tryWorktreeLock(s.info, "cleanup");
+    const lock = await tryWorktreeLock(s.info, "cleanup");
     assert.ok("release" in lock);
     let got = false;
     const waiting = holdWorktree(s.info).then((r) => ((got = true), r));
@@ -818,10 +819,10 @@ describe("review F6: cleanup and a resume never act on the same tree at once", (
     t.after(() => reg.shutdown());
     const run = await reg.spawn({ name: "iso", cwd: repo, isolation: "worktree" });
     fs.writeFileSync(path.join(run.worktree.path, "wip.txt"), "wip\n");
-    const held = tryWorktreeLock(run.worktree, "cleanup");
+    const held = await tryWorktreeLock(run.worktree, "cleanup");
     assert.ok(!("release" in held) && held.heldBy.kind === "hub");
     await reg.remove(run.id);
-    const free = tryWorktreeLock(run.worktree, "cleanup");
+    const free = await tryWorktreeLock(run.worktree, "cleanup");
     assert.ok("release" in free, "released at agent_stop");
     free.release();
   });
@@ -944,5 +945,141 @@ describe("review F9 and F10", () => {
     assert.equal(back?.id, run.id);
     const turn = await ask(back, "and delta");
     assert.match(turn.text, /remember gamma \| and delta/);
+  });
+});
+
+// ---------------------------------------------------------------------------- review of PR #12, round 2
+
+describe("review R2-1: a removal never touches another worktree's registration", () => {
+  /** A second worktree of the same repo, made by hand, with a staged change and a commit on a detached HEAD. */
+  function offlineSibling(dir, repo) {
+    const other = path.join(dir, "elsewhere-wt");
+    git(repo, "worktree", "add", "-q", "--detach", other);
+    fs.writeFileSync(path.join(other, "a.txt"), "detached work\n");
+    git(other, "commit", "-q", "-am", "detached work");
+    const commit = git(other, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(other, "staged.txt"), "staged\n");
+    git(other, "add", "staged.txt");
+    // The drive it lives on is unplugged.
+    const away = `${other}-unplugged`;
+    fs.renameSync(other, away);
+    return { other, away, commit };
+  }
+
+  function stillIntact(sib) {
+    fs.renameSync(sib.away, sib.other);
+    assert.equal(git(sib.other, "rev-parse", "HEAD"), sib.commit, "HEAD kept");
+    assert.equal(git(sib.other, "diff", "--cached", "--name-only"), "staged.txt", "index kept");
+    assert.match(git(sib.other, "reflog", "--format=%H"), new RegExp(sib.commit), "reflog kept");
+  }
+
+  test("a cleanup pass that removes a tree leaves an offline sibling's index, HEAD and reflog", async (t) => {
+    const s = await stoppedTree(t, "r21");
+    const sib = offlineSibling(s.dir, s.repo);
+    const report = await runCleanup({ stateDir: s.stateDir });
+    assert.deepEqual(report.removed.filter((i) => i.kind === "worktree").map((i) => i.agent_id), [s.id]);
+    assert.ok(!fs.existsSync(s.info.path));
+    assert.doesNotMatch(git(s.repo, "worktree", "list", "--porcelain"), new RegExp(path.basename(s.info.path)), "its own registration is gone");
+    stillIntact(sib);
+  });
+
+  test("agent_stop's release and a resume of a removed tree leave it too", async (t) => {
+    const s = await stoppedTree(t, "r21b");
+    const sib = offlineSibling(s.dir, s.repo);
+    assert.equal((await releaseWorktree(s.info)).removed, true);
+    await ensureWorktree(s.info);
+    assert.ok(fs.existsSync(s.info.path));
+    stillIntact(sib);
+  });
+});
+
+describe("review R2-2 to R2-4", () => {
+  test("R2-2: a stopped agent whose tree and empty branch were removed is resumable: both are made again from its base", async (t) => {
+    const dir = tmp(t, "r22");
+    const repo = makeRepo(dir);
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const run = await reg.spawn({ name: "comeback", cwd: repo, isolation: "worktree" });
+    await ask(run, "remember epsilon");
+    const info = run.worktree;
+    // agent_stop removes a clean tree and its empty branch, by the same release the cleanup uses.
+    assert.equal((await reg.remove(run.id)).worktree.removed, true);
+    assert.ok(!fs.existsSync(info.path) && !branchExists(repo, info.branch));
+    const back = await reg.resume(reg.store.find(run.id, { includeStopped: true }));
+    assert.equal(back.worktree.path, info.path);
+    assert.ok(fs.existsSync(info.path));
+    assert.equal(git(info.path, "rev-parse", "HEAD"), info.base);
+    assert.equal(git(info.path, "rev-parse", "--abbrev-ref", "HEAD"), info.branch);
+    assert.match((await ask(back, "and zeta")).text, /remember epsilon \| and zeta/, "its history came back too");
+  });
+
+  test("R2-3: a git repository inside an ignored folder keeps the tree", async (t) => {
+    const s = await stoppedTree(t, "r23", ({ info }) => {
+      const lib = path.join(info.path, "node_modules", "lib");
+      fs.mkdirSync(lib, { recursive: true });
+      git(lib, "init", "-q");
+      git(lib, "config", "user.email", "t@example.invalid");
+      git(lib, "config", "user.name", "t");
+      git(lib, "config", "commit.gpgsign", "false");
+      fs.writeFileSync(path.join(lib, "x.txt"), "x");
+      git(lib, "add", ".");
+      git(lib, "commit", "-q", "-m", "nested");
+    });
+    const report = await runCleanup({ stateDir: s.stateDir });
+    assert.match(report.kept.find((i) => i.agent_id === s.id).reason, /git repository in an ignored folder \(node_modules[\\/]lib\)/);
+    assert.ok(fs.existsSync(path.join(s.info.path, "node_modules", "lib", ".git")));
+    const out = await releaseWorktree(s.info);
+    assert.equal(out.removed, false);
+  });
+
+  test("R2-4: a lock whose pid now belongs to another process does not stall a resume; a real holder still does", async (t) => {
+    const s = await stoppedTree(t, "r24");
+    const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore", windowsHide: true });
+    t.after(() => other.kill());
+    await sleep(300);
+    const lockPath = `${path.resolve(s.info.path)}.lock`;
+    // The holder died and its pid went to an unrelated process: same pid, another start time.
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: other.pid, identity: "1999-01-01T00:00:00.0000000Z", kind: "cleanup", at: new Date().toISOString(), nonce: "dead" }));
+    const started = Date.now();
+    const release = await holdWorktree(s.info, 20_000);
+    assert.ok(Date.now() - started < 15_000, "taken over, not waited out");
+    release();
+    // The same pid with its true start time is a live holder: waited for.
+    const real = await processIdentity(other.pid);
+    assert.ok(real, "start time readable");
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: other.pid, identity: real, kind: "cleanup", at: new Date().toISOString(), nonce: "live" }));
+    await assert.rejects(holdWorktree(s.info, 1_500), /being cleaned up/);
+    fs.rmSync(lockPath, { force: true });
+  });
+});
+
+describe("review round 2, live finding: a resume after a restore", () => {
+  test("a resume reads the record as it is on disk, and never checks its branch out a second time", async (t) => {
+    const dir = tmp(t, "restore");
+    const repo = makeRepo(dir);
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const run = await reg.spawn({ name: "moved", cwd: repo, isolation: "worktree" });
+    fs.writeFileSync(path.join(run.worktree.path, "wip.txt"), "wip\n");
+    await reg.remove(run.id);
+    // Another process moves the tree and records the new place (as migrate-runs --restore does).
+    const moved = `${run.worktree.path}-moved`;
+    git(repo, "worktree", "move", run.worktree.path, moved);
+    const file = path.join(dir, "runs", "agents.json");
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    const rec = data.agents.find((a) => a.agent_id === run.id);
+    rec.worktree.path = moved;
+    rec.cwd = moved;
+    fs.writeFileSync(file, JSON.stringify(data));
+    const back = await reg.resume(reg.store.find(run.id, { includeStopped: true }));
+    assert.equal(back.worktree.path, moved, "the moved tree, not the old path");
+    assert.ok(!fs.existsSync(run.worktree.path), "no second checkout at the old path");
+    await reg.remove(run.id);
+
+    // A record still naming the old path, while the branch is checked out elsewhere: refused, nothing checked out.
+    const stale = { ...rec.worktree, path: run.worktree.path };
+    await assert.rejects(ensureWorktree(stale), /is checked out at/);
+    assert.ok(!fs.existsSync(run.worktree.path));
+    assert.ok(fs.existsSync(path.join(moved, "wip.txt")));
   });
 });

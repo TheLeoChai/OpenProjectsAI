@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { removeTreeNoFollow, unlinkLinksIn } from "./safe-remove.js";
+import { pidAlive as processAlive, processIdentity } from "./process-table.js";
 
 const execFileP = promisify(execFile);
 
@@ -117,14 +118,34 @@ function realPath(p: string): string {
 }
 
 /**
- * A resumed agent must land in the tree it was editing. If the directory went missing
- * (pruned, or deleted by hand) but the branch survives, check the branch out again.
+ * A resumed agent must land in the tree it was editing. If the directory went missing (removed by the cleanup or by
+ * agent_stop, or deleted by hand), it is checked out again from its branch; a branch the cleanup deleted because it held
+ * no commit of its own is made again from the recorded base (review round 2, R2-2), so a stopped agent stays resumable.
+ *
+ * `--force` only lets `add` reuse this one path while git still lists it as registered but missing. Nothing here runs
+ * `git worktree prune`, which would drop the registration of every other missing worktree of the repo, an unmounted
+ * archive drive included, with its index, HEAD and reflog (R2-1).
  */
 export async function ensureWorktree(info: WorktreeInfo): Promise<void> {
   if (fs.existsSync(info.path)) return;
+  // Who has what checked out now. `--force` is used only to reuse this path while git still lists it as missing, never
+  // to check the branch out a second time: a tree elsewhere that has it (moved, archived, restored) is the agent's work.
+  const entries = (await git(info.repo, "worktree", "list", "--porcelain")).split(/\r?\n\s*\r?\n/).map((b) => ({
+    path: /^worktree (.+)$/m.exec(b)?.[1]?.trim() ?? "",
+    branch: /^branch refs\/heads\/(.+)$/m.exec(b)?.[1]?.trim(),
+  }));
+  const same = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+  const elsewhere = entries.find((e) => e.branch === info.branch && !same(e.path, info.path));
+  if (elsewhere) {
+    throw new Error(`worktree ${info.path} is gone and its branch ${info.branch} is checked out at ${elsewhere.path}; the agent's record points at the wrong place, so nothing was checked out`);
+  }
+  const registered = entries.some((e) => same(e.path, info.path));
   try {
-    await git(info.repo, "worktree", "prune");
-    await git(info.repo, "worktree", "add", info.path, info.branch);
+    if (await refExists(info.repo, `refs/heads/${info.branch}`)) {
+      await git(info.repo, "worktree", "add", ...(registered ? ["--force"] : []), info.path, info.branch);
+    } else {
+      await git(info.repo, "worktree", "add", ...(registered ? ["--force"] : []), "-b", info.branch, info.path, info.base);
+    }
   } catch (e) {
     throw new Error(`worktree ${info.path} is gone and branch ${info.branch} could not be checked out again: ${stderrOf(e)}`);
   }
@@ -142,6 +163,8 @@ export interface WorktreeState {
   branchCommits: number;
   /** `git worktree lock` was used on it. */
   locked: boolean;
+  /** Git repositories inside ignored folders (a clone under `vendor/`): their own commits would go with the tree (R2-3). */
+  nestedRepos: string[];
 }
 
 /** git with input on stdin, for a revision list that could outgrow a command line. */
@@ -215,7 +238,43 @@ export async function inspectWorktree(info: WorktreeInfo): Promise<WorktreeState
     : 0;
   const admin = adminDirOf(info.path);
   const locked = admin ? fs.existsSync(path.join(admin, "locked")) : false;
-  return { dirty: status.length > 0, commits, unpushed, branchCommits, locked };
+  const nestedRepos = await nestedReposIn(info.path);
+  return { dirty: status.length > 0, commits, unpushed, branchCommits, locked, nestedRepos };
+}
+
+/**
+ * Nested git repositories inside the tree's ignored folders. An untracked one already shows in `git status`; one in an
+ * ignored folder does not, and its own commits would be deleted with the tree. Found by walking the ignored folders git
+ * lists, with lstat, never through a link.
+ */
+async function nestedReposIn(wt: string): Promise<string[]> {
+  const listed = await git(wt, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory");
+  const found: string[] = [];
+  const walk = (dir: string) => {
+    if (found.length >= 5) return;
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    if (names.includes(".git")) {
+      found.push(path.relative(wt, dir) || ".");
+      return;
+    }
+    for (const n of names) {
+      const p = path.join(dir, n);
+      const st = fs.lstatSync(p, { throwIfNoEntry: false });
+      if (st?.isDirectory() && !st.isSymbolicLink()) walk(p);
+    }
+  };
+  for (const entry of listed.split("\0").filter(Boolean)) {
+    const p = path.join(wt, entry);
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (st?.isDirectory() && !st.isSymbolicLink()) walk(p);
+    if (found.length >= 5) break;
+  }
+  return found;
 }
 
 /**
@@ -236,6 +295,9 @@ export async function releaseWorktree(info: WorktreeInfo, opts: { allowPushed?: 
   }
   const { commits, dirty, unpushed } = state;
   if (state.locked) return { ...kept, commits, uncommitted_changes: dirty, note: "the worktree is locked (git worktree lock), so it was kept" };
+  if (state.nestedRepos.length) {
+    return { ...kept, commits, uncommitted_changes: true, note: `it holds a git repository in an ignored folder (${state.nestedRepos.join(", ")}), so it was kept` };
+  }
   if (dirty || unpushed > 0 || (commits > 0 && !opts.allowPushed)) {
     return { ...kept, commits, uncommitted_changes: dirty, ...(unpushed ? { unpushed_commits: unpushed } : {}) };
   }
@@ -265,11 +327,41 @@ export async function releaseWorktree(info: WorktreeInfo, opts: { allowPushed?: 
  * agent's adapter was killed just before) are retried for about 12 s without blocking the event loop.
  */
 export async function removeWorktreeDir(info: WorktreeInfo): Promise<void> {
+  // Read before the folder goes: its `.git` file names its own admin folder.
+  const admin = adminDirOf(info.path);
   // About 35 s of retries in all: the stopped adapter ran with its cwd in the tree, and Windows holds the folder until
   // that process is fully gone, which under load was seen to take well over ten seconds.
   await unlinkLinksIn(info.path, 30);
   await removeTreeNoFollow(info.path, path.dirname(info.path), 30);
-  await git(info.repo, "worktree", "prune");
+  await dropRegistration(info, admin);
+}
+
+/**
+ * Remove this worktree's own registration (`$GIT_DIR/worktrees/<id>`) and nothing else (review round 2, R2-1).
+ * `git worktree prune` is never run: it drops every missing worktree of the repo, including one on an unmounted drive
+ * and the person's own, with their index, HEAD and reflog. The admin folder is removed only when it sits directly in the
+ * repo's `worktrees` folder, its `gitdir` file names this tree, and it is not locked. Otherwise it stays, and git lists
+ * the tree as prunable, which loses nothing.
+ */
+async function dropRegistration(info: WorktreeInfo, admin: string | null): Promise<void> {
+  if (!admin || !fs.existsSync(admin)) return;
+  let common: string;
+  try {
+    common = path.resolve(info.repo, await git(info.repo, "rev-parse", "--git-common-dir"));
+  } catch {
+    return;
+  }
+  const root = path.join(common, "worktrees");
+  if (path.resolve(path.dirname(admin)).toLowerCase() !== path.resolve(root).toLowerCase()) return;
+  if (fs.existsSync(path.join(admin, "locked"))) return;
+  let named: string;
+  try {
+    named = fs.readFileSync(path.join(admin, "gitdir"), "utf8").trim();
+  } catch {
+    return;
+  }
+  if (path.resolve(admin, named).toLowerCase() !== path.resolve(info.path, ".git").toLowerCase()) return;
+  await removeTreeNoFollow(admin, root);
 }
 
 /**
@@ -279,6 +371,8 @@ export async function removeWorktreeDir(info: WorktreeInfo): Promise<void> {
  */
 export interface WorktreeLockHolder {
   pid: number;
+  /** The holder's start time (src/process-table.ts): a pid reused after a crash does not match it (R2-4). */
+  identity?: string | null;
   kind: "hub" | "cleanup";
   at: string;
   nonce: string;
@@ -288,13 +382,20 @@ function lockFile(info: Pick<WorktreeInfo, "path">): string {
   return `${path.resolve(info.path)}.lock`;
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
+let myIdentity: Promise<string | null> | null = null;
+function ownIdentity(): Promise<string | null> {
+  return (myIdentity ??= processIdentity(process.pid).catch(() => null));
+}
+
+/**
+ * Whether the holder is gone: its pid is not running, or a process with that pid runs but started at another time (the
+ * pid was reused after the holder died). A start time that cannot be read counts as the same process.
+ */
+async function holderGone(h: WorktreeLockHolder): Promise<boolean> {
+  if (!processAlive(h.pid)) return true;
+  if (h.pid === process.pid || !h.identity) return false;
+  const now = await processIdentity(h.pid).catch(() => null);
+  return now !== null && now !== h.identity;
 }
 
 export function readWorktreeLock(info: Pick<WorktreeInfo, "path">): WorktreeLockHolder | null {
@@ -312,9 +413,9 @@ let lockSeq = 0;
  * Take the lock, or answer who holds it. A holder whose pid is gone, or a file nobody can read that is older than a
  * minute, is stale: it is renamed aside to a name of this process's own and removed, and the take is tried again.
  */
-export function tryWorktreeLock(info: Pick<WorktreeInfo, "path">, kind: "hub" | "cleanup"): { release: () => void } | { heldBy: WorktreeLockHolder | null } {
+export async function tryWorktreeLock(info: Pick<WorktreeInfo, "path">, kind: "hub" | "cleanup"): Promise<{ release: () => void } | { heldBy: WorktreeLockHolder | null }> {
   const file = lockFile(info);
-  const me: WorktreeLockHolder = { pid: process.pid, kind, at: new Date().toISOString(), nonce: `${process.pid}-${Date.now()}-${++lockSeq}` };
+  const me: WorktreeLockHolder = { pid: process.pid, identity: await ownIdentity(), kind, at: new Date().toISOString(), nonce: `${process.pid}-${Date.now()}-${++lockSeq}` };
   for (let tries = 0; tries < 3; tries++) {
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -338,7 +439,7 @@ export function tryWorktreeLock(info: Pick<WorktreeInfo, "path">, kind: "hub" | 
     } catch {
       continue; // Released in between.
     }
-    const stale = holder ? !pidAlive(holder.pid) : age > 60_000;
+    const stale = holder ? await holderGone(holder) : age > 60_000;
     if (!stale) return { heldBy: holder };
     const aside = `${file}.stale-${me.nonce}`;
     try {
@@ -359,11 +460,11 @@ export function tryWorktreeLock(info: Pick<WorktreeInfo, "path">, kind: "hub" | 
 export async function holdWorktree(info: Pick<WorktreeInfo, "path">, waitMs = 120_000): Promise<() => void> {
   const deadline = Date.now() + waitMs;
   for (;;) {
-    const got = tryWorktreeLock(info, "hub");
+    const got = await tryWorktreeLock(info, "hub");
     if ("release" in got) return got.release;
     const holder = got.heldBy;
     if (holder?.kind === "hub" || holder === null) {
-      const me: WorktreeLockHolder = { pid: process.pid, kind: "hub", at: new Date().toISOString(), nonce: `${process.pid}-${Date.now()}-${++lockSeq}` };
+      const me: WorktreeLockHolder = { pid: process.pid, identity: await ownIdentity(), kind: "hub", at: new Date().toISOString(), nonce: `${process.pid}-${Date.now()}-${++lockSeq}` };
       fs.writeFileSync(lockFile(info), JSON.stringify(me));
       return () => {
         try {
