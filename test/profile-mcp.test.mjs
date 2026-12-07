@@ -211,7 +211,7 @@ test("Codex: a mirror of CODEX_HOME whose config.toml has no agent-hub, sign-in 
   const real = codexHome(t, toml);
   assert.deepEqual(codexAgentHubNames(toml), ["agent-hub", "orch"]);
 
-  const alt = codexHomeMirror(real, hubHome);
+  const alt = codexHomeMirror(real, hubHome)?.dir;
   assert.ok(alt && alt.startsWith(hubHome), alt);
   const mirrored = fs.readFileSync(path.join(alt, "config.toml"), "utf8");
   assert.deepEqual(codexAgentHubNames(mirrored), []);
@@ -229,7 +229,7 @@ test("Codex: a mirror of CODEX_HOME whose config.toml has no agent-hub, sign-in 
   // The databases stay in the real home only (CODEX_SQLITE_HOME), so no WAL is ever split between two folders.
   assert.deepEqual(fs.readdirSync(alt).filter((f) => f.includes("sqlite")), []);
   // The next launch leaves what is right alone; the real home is untouched.
-  assert.equal(codexHomeMirror(real, hubHome), alt);
+  assert.equal(codexHomeMirror(real, hubHome).dir, alt);
   assert.equal(fs.readFileSync(path.join(real, "config.toml"), "utf8"), toml);
   assert.equal(fs.readFileSync(path.join(real, "sessions", "2026", "rollout-1.jsonl"), "utf8"), "old");
 
@@ -432,20 +432,124 @@ test("audit 15 F3: entries whose name and path do not say agent-hub are still re
   assert.deepEqual(codexAgentHubNames(toml), ["orch", "marked", "inline", "inline_env"]);
 });
 
-test("audit 15 F5: the mirrors live in the hub's own state dir, never the real ~/.agent-hub of a sandboxed hub", (t) => {
-  const state = tmp(t, "profile-mcp-state-");
+test("audit 15 F5: a registry starts Codex on a mirror in its own state dir, never the real ~/.agent-hub", async (t) => {
+  const dir = tmp(t, "profile-mcp-f5-");
+  const real = codexHome(t, HUB_TOML);
+  const envOut = path.join(dir, "env.json");
+  const reg = new AgentRegistry({
+    providers: {
+      codex: { command: process.execPath, args: [fixture], env: { FAKE_ACP_STATE: path.join(dir, "cx.json"), FAKE_ACP_ENV_OUT: envOut, CODEX_HOME: real } },
+    },
+    defaultProvider: "codex",
+    permissionMode: "auto",
+    stateDir: path.join(dir, "runs"),
+    maxEvents: 1000,
+    eventsPort: 0,
+    updateCheck: false,
+    autoUpdate: false,
+    hubDepth: 0,
+    maxNestingDepth: 2,
+  });
+  await reg.spawn({ name: "cx", cwd: dir });
+  await reg.shutdown();
+  const env = JSON.parse(fs.readFileSync(envOut, "utf8"));
+  assert.ok(env.CODEX_HOME.startsWith(path.join(dir, "runs", "profiles", "codex")), env.CODEX_HOME);
+  assert.deepEqual(codexAgentHubNames(fs.readFileSync(path.join(env.CODEX_HOME, "config.toml"), "utf8")), []);
+  if (!process.env.CODEX_SQLITE_HOME) assert.equal(env.CODEX_SQLITE_HOME, real);
+  // The default for a caller that names no hub follows AGENT_HUB_STATE_DIR.
   const r = spawnSync(
     process.execPath,
     ["--input-type=module", "-e", `const m = await import(${JSON.stringify(distProfile)}); console.log(m.defaultProfileDir());`],
-    { env: { ...process.env, AGENT_HUB_STATE_DIR: state }, encoding: "utf8" },
+    { env: { ...process.env, AGENT_HUB_STATE_DIR: dir }, encoding: "utf8" },
   );
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), path.join(state, "profiles"));
-  // The registry hands each run `<stateDir>/profiles` (src/registry.ts), which workerLaunchConfig passes to both mirrors.
-  const registrySrc = fs.readFileSync(path.join(here, "..", "src", "registry.ts"), "utf8");
-  assert.match(registrySrc, /profileDir: path\.join\(this\.config\.stateDir, "profiles"\)/);
-  const real = tmp(t, "profile-mcp-gemini-");
-  fs.mkdirSync(path.join(real, "config"));
-  fs.writeFileSync(path.join(real, "config", "mcp_config.json"), JSON.stringify({ mcpServers: { "agent-hub": { command: "node", args: ["a/dist/index.js"] } } }));
-  assert.ok(agyGeminiDir(real, path.join(state, "profiles")).startsWith(path.join(state, "profiles", "agy")));
+  assert.equal(r.stdout.trim(), path.join(dir, "profiles"));
+});
+
+test("review: a server that only mentions the hub, or sits next to it, is not dropped", (t) => {
+  const root = tmp(t, "profile-mcp-fp-");
+  const hub = path.join(root, "mcp-agent-hub");
+  fs.mkdirSync(path.join(hub, "docs"), { recursive: true });
+  fs.mkdirSync(path.join(hub, "tools"));
+  fs.writeFileSync(path.join(hub, "package.json"), JSON.stringify({ name: "mcp-agent-hub" }));
+  const kept = {
+    "a filesystem server rooted in a hub checkout": ["fs", { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", path.join(hub, "docs")] }],
+    "a script elsewhere in the checkout": ["tool", { command: "node", args: [path.join(hub, "tools", "lint.mjs")] }],
+    "a cwd inside the checkout": ["db", { command: "python", args: ["server.py"], cwd: path.join(hub, "tools") }],
+    "a bare agent-hub word inside a longer argument": ["proxy", { command: "proxy", args: ["--exclude agent-hub"] }],
+    "an env value naming the hub": ["proxy2", { command: "proxy", args: ["x"], env: { TARGET: "agent-hub" } }],
+    "agent-hubspot": ["agent-hubspot", { command: "node", args: ["x.js"] }],
+    "reagent-hub": ["reagent-hub", { command: "node", args: ["x.js"] }],
+  };
+  for (const [what, [name, spec]] of Object.entries(kept)) assert.ok(!isAgentHubServer(name, spec), what);
+  // Codex: a cwd or an env value is not read as an argument.
+  const toml = [
+    "[mcp_servers.fs]",
+    'command = "npx"',
+    `args = ["-y", "@modelcontextprotocol/server-filesystem", ${JSON.stringify(path.join(hub, "docs"))}]`,
+    "[mcp_servers.db]",
+    'command = "python"',
+    'args = ["server.py"]',
+    `cwd = ${JSON.stringify(path.join(hub, "tools"))}`,
+    'env = { TARGET = "agent-hub" }',
+  ].join("\n");
+  assert.deepEqual(codexAgentHubNames(toml), []);
+});
+
+test("review: the TOML filter keeps the next table's comments and handles a top-level mcp_servers table", () => {
+  const toml = [
+    "[mcp_servers.agent-hub]",
+    'command = "node"',
+    'args = ["C:/x/mcp-agent-hub/dist/index.js"]',
+    "",
+    "# the database server",
+    "[mcp_servers.db]",
+    'command = "python"',
+  ].join("\n");
+  assert.equal(codexConfigWithout(toml, ["agent-hub"]), ["# the database server", "[mcp_servers.db]", 'command = "python"'].join("\n"));
+  const root = [
+    'model = "x"',
+    'mcp_servers = { agent-hub = { command = "node", args = ["C:/x/mcp-agent-hub/dist/index.js"] }, db = { command = "python", args = ["a, b"] } }',
+    "",
+  ].join("\n");
+  assert.deepEqual(codexAgentHubNames(root), ["agent-hub"]);
+  const out = codexConfigWithout(root, ["agent-hub"]);
+  assert.equal(out, ['model = "x"', 'mcp_servers = { db = { command = "python", args = ["a, b"] } }', ""].join("\n"));
+  assert.deepEqual(codexAgentHubNames(out), []);
+});
+
+test("review: the Codex mirror drops what the real home dropped, keeps what Codex wrote in it, and never overwrites a newer sign-in", (t) => {
+  const hubHome = tmp(t, "profile-mcp-hubhome-");
+  const real = codexHome(t, HUB_TOML);
+  fs.writeFileSync(path.join(real, "AGENTS.md"), "global rules");
+  const alt = codexHomeMirror(real, hubHome).dir;
+  assert.equal(fs.readFileSync(path.join(alt, "AGENTS.md"), "utf8"), "global rules");
+  // Codex writes a file and a folder inside the mirror that the real home lacks.
+  fs.writeFileSync(path.join(alt, "mine.txt"), "worker data");
+  fs.mkdirSync(path.join(alt, "rules"));
+  fs.writeFileSync(path.join(alt, "rules", "default.rules"), "allow");
+  // The person deletes AGENTS.md and logs out.
+  fs.rmSync(path.join(real, "AGENTS.md"));
+  fs.rmSync(path.join(real, "auth.json"));
+  fs.mkdirSync(path.join(real, "rules"));
+  codexHomeMirror(real, hubHome);
+  assert.ok(!fs.existsSync(path.join(alt, "AGENTS.md")), "a deleted AGENTS.md is gone from the mirror");
+  assert.ok(!fs.existsSync(path.join(alt, "auth.json")), "a logout reaches the mirror");
+  assert.equal(fs.readFileSync(path.join(alt, "mine.txt"), "utf8"), "worker data", "what Codex wrote in the mirror stays");
+  const aside = fs.readdirSync(alt).find((e) => e.startsWith("rules.mirror-only-"));
+  assert.ok(aside, "a folder Codex made is renamed aside, not deleted, when the real home gets one");
+  assert.equal(fs.readFileSync(path.join(alt, aside, "default.rules"), "utf8"), "allow");
+  assert.equal(fs.readlinkSync(path.join(alt, "rules")).replace(/[\\/]+$/, "").toLowerCase(), path.join(real, "rules").toLowerCase());
+  // A sign-in refreshed only in the mirror (its own, newer file) is never replaced by the older real one.
+  fs.writeFileSync(path.join(real, "auth.json"), "old");
+  fs.writeFileSync(path.join(alt, "auth.json"), "newer");
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(path.join(alt, "auth.json"), later, later);
+  assert.throws(() => codexHomeMirror(real, hubHome), /newer/);
+  assert.equal(fs.readFileSync(path.join(alt, "auth.json"), "utf8"), "newer");
+  // A profile with its own sqlite_home keeps it: the launch does not set CODEX_SQLITE_HOME.
+  const own = codexHome(t, 'sqlite_home = "C:/db"\n' + HUB_TOML);
+  const launch = workerLaunchConfig("codex", { command: "node", args: ["codex-acp"], env: { CODEX_HOME: own } }, undefined, [], hubHome);
+  assert.ok(launch.env.CODEX_HOME.startsWith(path.join(hubHome, "codex")));
+  assert.equal(launch.env.CODEX_SQLITE_HOME, undefined);
 });

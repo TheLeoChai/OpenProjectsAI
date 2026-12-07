@@ -52,12 +52,18 @@ interface ServerSpec {
  * What it cannot see is in docs/reference.md (a binary wrapper, a command found on PATH, a path built at run time).
  */
 export function isAgentHubServer(name: string, spec: unknown): boolean {
-  if (HUB_NAME.test(name) || /agenthub/i.test(name.replace(/[\s_.-]+/g, ""))) return true;
+  if (HUB_NAME.test(name) || hubWords(name)) return true;
   const s = (spec ?? {}) as ServerSpec;
   if (envNames(s.env).some((k) => /^AGENT_HUB_/i.test(k))) return true;
   const cwd = typeof s.cwd === "string" && s.cwd ? s.cwd : undefined;
   const parts = [s.command, ...(Array.isArray(s.args) ? s.args : [])].filter((x): x is string => typeof x === "string");
-  return parts.some((p) => words(p).some((w) => pointsAtHub(w, cwd, 1)));
+  return parts.some((p) => pointsAtHub(p, cwd, 1, true) || words(p).some((w) => pointsAtHub(w, cwd, 1, false)));
+}
+
+/** `agenthub`, `my-agent-hub`, `Agent Hub`: "agent" then "hub" as whole words, or the word "agenthub". Not `agent-hubspot`. */
+function hubWords(name: string): boolean {
+  const w = name.toLowerCase().split(/[\s_.-]+/);
+  return w.includes("agenthub") || w.some((x, i) => x === "agent" && w[i + 1] === "hub");
 }
 
 function envNames(env: unknown): string[] {
@@ -65,17 +71,22 @@ function envNames(env: unknown): string[] {
   return env && typeof env === "object" ? Object.keys(env) : [];
 }
 
-/** The string itself, its quoted parts and its words, so a command line given as one string is read word by word. */
+/** The quoted parts and words of a command line given as one string. */
 function words(s: string): string[] {
   const quoted = [...s.matchAll(/"([^"]*)"|'([^']*)'/g)].map((m) => m[1] ?? m[2]);
-  return [s, ...quoted, ...s.split(/[\s"']+/)].filter((w) => w.length > 0);
+  return [...quoted, ...s.split(/[\s"']+/)].filter((w) => w.length > 0 && w !== s);
 }
 
-function pointsAtHub(arg: string, cwd: string | undefined, depth: number): boolean {
+/**
+ * `whole` is a command or argument as the entry gives it; otherwise a word split out of a longer one, which counts only
+ * as the full package name (`mcp-agent-hub`), never as a bare `agent-hub` (`--exclude agent-hub` is not a hub).
+ */
+function pointsAtHub(arg: string, cwd: string | undefined, depth: number, whole: boolean): boolean {
   const a = arg.replace(/\\/g, "/");
   // The npm package run through npx (`mcp-agent-hub`, `mcp-agent-hub@latest`, `github:x/mcp-agent-hub`), or its global
   // bin shim (`.../npm/mcp-agent-hub.cmd`), or a folder that says so.
-  if (/^((@|github:)[^/]+\/)?(mcp-)?agent-hub(@[^/]*)?$/i.test(a)) return true;
+  if (/^((@|github:)[^/]+\/)?mcp-agent-hub(@[^/]*)?$/i.test(a)) return true;
+  if (whole && /^(@[^/]+\/)?agent-hub(@[^/]*)?$/i.test(a)) return true;
   if (/(^|\/)mcp-agent-hub(\.cmd|\.ps1|\.exe)?$/i.test(a)) return true;
   if (/(^|\/)(mcp-)?agent-hub[^/]*\/(dist\/(index|hub)\.js|src\/(index|hub)\.ts)$/i.test(a)) return true;
   const file = resolvePath(arg, cwd);
@@ -90,7 +101,7 @@ function pointsAtHub(arg: string, cwd: string | undefined, depth: number): boole
         .replace(/%~dp0/gi, dir + path.sep)
         .replace(/\$PSScriptRoot/g, dir)
         .replace(/\$\(\s*dirname\s+"?\$0"?\s*\)|\$\{0%\/\*\}/g, dir);
-      return words(text).some((w) => pointsAtHub(w.replace(/[;,()]+$/, ""), dir, depth - 1));
+      return words(text).some((w) => pointsAtHub(w.replace(/[;,()]+$/, ""), dir, depth - 1, false));
     } catch {
       return false;
     }
@@ -116,8 +127,13 @@ function resolvePath(arg: string, cwd: string | undefined): string | null {
   return p;
 }
 
-/** The nearest package.json above the file (followed through junctions) is this package. A dependency has its own. */
+/**
+ * A script of this package: a .js/.mjs/.cjs/.ts file under the `dist/` or `src/` folder of the nearest package.json
+ * above it (followed through junctions), and that package.json is `mcp-agent-hub`. A dependency has its own package.json,
+ * and a path elsewhere in a checkout (its docs, a worktree folder handed to another server) is not the hub.
+ */
 function inHubPackage(file: string): boolean {
+  if (!/\.(c|m)?[jt]s$/i.test(file)) return false;
   let real = file;
   try {
     real = fs.realpathSync(file);
@@ -129,7 +145,8 @@ function inHubPackage(file: string): boolean {
     for (;;) {
       const pkg = readJson(path.join(dir, "package.json"));
       if (pkg) {
-        if (pkg.name === HUB_PACKAGE) return true;
+        const rel = path.relative(dir, start === path.dirname(file) ? file : real).replace(/\\/g, "/");
+        if (pkg.name === HUB_PACKAGE && /^(dist|src)\//.test(rel)) return true;
         break;
       }
       const up = path.dirname(dir);
@@ -215,6 +232,8 @@ interface TomlStatement {
   key?: string[];
   /** For a key/value: the value text. */
   value?: string;
+  /** For a top-level `mcp_servers = { ... }`: its members, one per server. */
+  members?: { key: string[]; value: string }[];
 }
 
 /**
@@ -291,57 +310,116 @@ function tomlStatements(configToml: string): TomlStatement[] {
       st.server = full[1];
       st.key = full.slice(2);
       st.value = kv[2];
+    } else if (full.length === 1 && full[0] === "mcp_servers" && kv[2].trim().startsWith("{")) {
+      // `mcp_servers = { a = {...}, b = {...} }` at the top level: one statement holds every server.
+      st.members = inlineMembers(kv[2]);
     }
   }
   return out;
 }
 
+/** The `key = value` members of an inline table, split at its top-level commas. */
+function inlineMembers(value: string): { key: string[]; value: string }[] {
+  const body = value.trim().replace(/^\{/, "").replace(/\}$/, "");
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let cur = "";
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (quote) {
+      if (c === "\\" && quote === '"') {
+        cur += c + (body[++i] ?? "");
+        continue;
+      }
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === "[" || c === "{") depth++;
+    else if (c === "]" || c === "}") depth--;
+    else if (c === "," && depth === 0) {
+      parts.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += c;
+  }
+  parts.push(cur);
+  return parts
+    .map((p) => /^\s*((?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_.\s-])+?)\s*=\s*([\s\S]*?)\s*$/.exec(p))
+    .filter((m): m is RegExpExecArray => m !== null)
+    .map((m) => ({ key: keyPath(m[1]), value: m[2] }));
+}
+
+interface CodexEntry {
+  args: string[];
+  env: Record<string, string>;
+  cwd?: string;
+}
+
+/** Add one key of a server's entry (relative to the server: `[]` for the whole inline table) to what the check reads. */
+function addCodexKey(e: CodexEntry, key: string[], value: string): void {
+  const [k, sub] = key;
+  if (k === undefined) for (const m of inlineMembers(value)) addCodexKey(e, m.key, m.value);
+  else if (k === "command" || k === "args") e.args.push(...tomlStrings(value));
+  else if (k === "cwd") e.cwd = tomlStrings(value)[0];
+  else if (k === "env" && sub !== undefined) e.env[sub] = "";
+  else if (k === "env") for (const m of inlineMembers(value)) if (m.key[0]) e.env[m.key[0]] = "";
+}
+
 /**
- * The names of the agent-hub entries in a Codex config.toml. Every string an entry holds is read as an argument (the
- * command and args are among them), with its `cwd` and the names of its `env` variables.
+ * The names of the agent-hub entries in a Codex config.toml, read from each entry's command, args, cwd and the names
+ * (not values) of its env variables.
  */
 export function codexAgentHubNames(configToml: string): string[] {
-  const entries = new Map<string, { args: string[]; env: Record<string, string>; cwd?: string }>();
+  const entries = new Map<string, CodexEntry>();
+  const entry = (name: string) => entries.get(name) ?? entries.set(name, { args: [], env: {} }).get(name)!;
   for (const st of tomlStatements(configToml)) {
+    for (const m of st.members ?? []) if (m.key[0] !== undefined) addCodexKey(entry(m.key[0]), m.key.slice(1), m.value);
     if (st.server === undefined) continue;
-    const e = entries.get(st.server) ?? { args: [], env: {} };
-    entries.set(st.server, e);
-    if (st.value === undefined || !st.key) continue;
-    e.args.push(...tomlStrings(st.value));
-    const [key, sub] = st.key;
-    // `cwd = "..."`, or the cwd and env of an inline table (`x = { command = ..., cwd = ..., env = { A = "1" } }`).
-    const body = key === undefined ? st.value : "";
-    if (key === "cwd") e.cwd = tomlStrings(st.value)[0];
-    else if (key === undefined) e.cwd ??= tomlStrings(/\bcwd\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')/.exec(body)?.[1] ?? "")[0];
-    if (key === "env" && sub !== undefined) e.env[sub] = "";
-    const inline = key === "env" && sub === undefined ? st.value : /\benv\s*=\s*\{([^}]*)\}/.exec(body)?.[1];
-    for (const m of (inline ?? "").matchAll(/([A-Za-z0-9_]+)\s*=/g)) e.env[m[1]] = "";
+    const e = entry(st.server);
+    if (st.value !== undefined && st.key) addCodexKey(e, st.key, st.value);
   }
   return [...entries].filter(([name, spec]) => isAgentHubServer(name, spec)).map(([name]) => name);
 }
 
 /**
- * config.toml without the given MCP servers: their tables and sub-tables (with the comments inside them), their
- * inline tables and their dotted keys are left out, and every other line is kept as it was.
+ * config.toml without the given MCP servers: their tables and sub-tables (with the comments among their keys), their
+ * inline tables, their dotted keys and their members of a top-level `mcp_servers = { ... }` are left out, and every
+ * other line is kept as it was. Comments just above the next table stay with that table.
  */
 export function codexConfigWithout(configToml: string, names: readonly string[]): string {
   const drop = new Set(names);
   const raw = configToml.split(/(?<=\r?\n)/);
   const keep = raw.map(() => true);
+  const replace = new Map<number, string>();
   const statements = tomlStatements(configToml);
   for (let s = 0; s < statements.length; s++) {
     const st = statements[s];
+    if (st.members?.some((m) => drop.has(m.key[0]))) {
+      const kept = st.members.filter((m) => !drop.has(m.key[0])).map((m) => `${m.key.map(tomlKey).join(".")} = ${m.value}`);
+      const eol = /\r?\n$/.exec(raw[st.last] ?? "")?.[0] ?? "";
+      for (let n = st.first; n <= st.last; n++) keep[n] = false;
+      replace.set(st.first, `mcp_servers = { ${kept.join(", ")} }${eol}`);
+      continue;
+    }
     if (st.server === undefined || !drop.has(st.server)) continue;
-    const isTable = st.text.startsWith("[");
-    // A dropped table runs to the next header; its blank and comment lines go with it.
     let end = st.last;
-    if (isTable) {
-      const next = statements.slice(s + 1).find((x) => x.text.startsWith("["));
-      end = next ? next.first - 1 : raw.length - 1;
+    if (st.text.startsWith("[")) {
+      // The table's own keys run to the next header; blank lines after the last one go too, comments above the next stay.
+      const nextHeader = statements.findIndex((x, i) => i > s && x.text.startsWith("["));
+      const own = statements.slice(s + 1, nextHeader < 0 ? undefined : nextHeader);
+      end = own.length ? own[own.length - 1].last : st.last;
+      const limit = nextHeader < 0 ? raw.length - 1 : statements[nextHeader].first - 1;
+      while (end < limit && raw[end + 1].trim() === "") end++;
     }
     for (let n = st.first; n <= end; n++) keep[n] = false;
   }
-  return raw.filter((_, n) => keep[n]).join("");
+  return raw.map((line, n) => (keep[n] ? line : (replace.get(n) ?? ""))).join("");
+}
+
+/** A TOML key part, quoted when it is not a bare key. */
+function tomlKey(k: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k);
 }
 
 /** An ACP stdio server as the hub passes it (`env` as a name/value list). */
@@ -440,9 +518,10 @@ function sameFile(a: string, b: string): boolean {
  * is already right is left alone, so a running agy that holds a file open is not disturbed by the next launch. A new
  * entry is made under a temporary name and renamed into place, so two hubs launching at once never write through each
  * other's link (a copy onto a hard link would write into the real file). Without `copy`, a file that cannot be hard
- * linked is an error rather than a copy that would go its own way.
+ * linked is an error rather than a copy that would go its own way. `owned` says the hub linked this entry before; an
+ * entry it did not link was written inside the mirror by the CLI and is renamed aside, never deleted.
  */
-function mirror(src: string, dst: string, copy = true): void {
+function mirror(src: string, dst: string, copy = true, owned = true): void {
   const stat = fs.statSync(src);
   let link: string | null = null;
   let exists = true;
@@ -451,12 +530,16 @@ function mirror(src: string, dst: string, copy = true): void {
   } catch (e) {
     exists = (e as NodeJS.ErrnoException).code !== "ENOENT";
   }
+  if (exists && link === null && !owned && !sameFile(src, dst)) {
+    fs.renameSync(dst, `${dst}.mirror-only-${Date.now()}`);
+    exists = false;
+  }
   if (stat.isDirectory()) {
     if (link !== null && sameDir(link, src)) return;
-    // A link is removed as a link (never followed: its target may be the person's real folder). Anything else in its
-    // place was made inside the mirror itself and may go.
+    // A link is removed as a link (never followed: its target may be the person's real folder). A folder made inside the
+    // mirror is kept aside: the CLI may have written there.
     if (link !== null) fs.unlinkSync(dst);
-    else if (exists) fs.rmSync(dst, { recursive: true, force: true });
+    else if (exists) fs.renameSync(dst, `${dst}.mirror-only-${Date.now()}`);
     try {
       fs.symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
     } catch (e) {
@@ -479,6 +562,52 @@ function mirror(src: string, dst: string, copy = true): void {
     // An entry agy holds open stays as it is; the launch goes on with it.
     if (!exists) throw e;
   }
+}
+
+const MANIFEST = ".agent-hub-mirror.json";
+
+/**
+ * Link every entry of `realDir` that `skip` does not name into `altDir`, and unlink the ones the hub linked at an earlier
+ * launch whose real entry is gone (a deleted AGENTS.md, an auth.json removed by logout), so the mirror never keeps what
+ * the real folder dropped. What the hub linked is listed in `altDir/.agent-hub-mirror.json`; anything else in the mirror
+ * was written there by the CLI and is left alone. `onError` decides whether an entry that cannot be linked stops the launch.
+ */
+function linkAll(realDir: string, altDir: string, skip: (entry: string) => boolean, copy: boolean, onError: (entry: string, e: unknown) => void): void {
+  const manifest = path.join(altDir, MANIFEST);
+  const before = new Set<string>(((readJson(manifest) as { linked?: string[] } | null)?.linked ?? []).filter((x) => typeof x === "string"));
+  const linked: string[] = [];
+  const real = fs.readdirSync(realDir).filter((e) => !skip(e) && e !== MANIFEST);
+  for (const entry of real) {
+    try {
+      mirror(path.join(realDir, entry), path.join(altDir, entry), copy, before.has(entry));
+      linked.push(entry);
+    } catch (e) {
+      if (before.has(entry)) linked.push(entry); // Still ours, even if it could not be refreshed now.
+      onError(entry, e);
+    }
+  }
+  for (const gone of before) {
+    if (real.includes(gone)) continue;
+    const dst = path.join(altDir, gone);
+    try {
+      let isLink = false;
+      try {
+        fs.readlinkSync(dst);
+        isLink = true;
+      } catch {
+        // Not a link.
+      }
+      // A link goes as a link; a file the hub linked is a hard link, so unlinking it leaves the real data alone.
+      if (isLink || fs.lstatSync(dst).isFile()) fs.unlinkSync(dst);
+    } catch {
+      // Already gone, or held open: tried again at the next launch.
+      if (fs.existsSync(dst)) linked.push(gone);
+    }
+  }
+  const body = JSON.stringify({ linked: linked.sort() }) + "\n";
+  const tmp = `${manifest}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, body);
+  fs.renameSync(tmp, manifest);
 }
 
 /**
@@ -505,21 +634,9 @@ export function agyGeminiDir(realDir = path.join(os.homedir(), ".gemini"), profi
   fs.mkdirSync(path.join(alt, "config"), { recursive: true });
   // Only the filtered mcp_config.json must be right for the launch to use the mirror. An entry that cannot be linked
   // (a file another agy holds open, say) is skipped rather than sending the worker back to the unfiltered profile.
-  const each = (from: string, to: string) => {
-    try {
-      mirror(from, to);
-    } catch {
-      // Left as it was.
-    }
-  };
-  for (const entry of fs.readdirSync(realDir)) {
-    if (entry === "config") continue;
-    each(path.join(realDir, entry), path.join(alt, entry));
-  }
-  for (const entry of fs.readdirSync(path.join(realDir, "config"))) {
-    if (entry === "mcp_config.json") continue;
-    each(path.join(realDir, "config", entry), path.join(alt, "config", entry));
-  }
+  const leave = () => undefined;
+  linkAll(realDir, alt, (e) => e === "config", true, leave);
+  linkAll(path.join(realDir, "config"), path.join(alt, "config"), (e) => e === "mcp_config.json", true, leave);
   const target = path.join(alt, "config", "mcp_config.json");
   const body = JSON.stringify({ ...parsed, mcpServers: kept }, null, 2) + "\n";
   let current: string | null = null;
@@ -549,7 +666,15 @@ const CODEX_HISTORY_FILES = ["history.jsonl", "session_index.jsonl"];
  * copies, so a refreshed sign-in reaches both). SQLite keeps its WAL beside the database, so the databases are not
  * linked: the launch sets CODEX_SQLITE_HOME to the real home instead.
  */
-export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir()): string | null {
+export interface CodexMirror {
+  dir: string;
+  /** The agent-hub entries left out. */
+  dropped: string[];
+  /** config.toml names its own `sqlite_home`, which Codex uses in the mirror as it does at home. */
+  ownSqliteHome: boolean;
+}
+
+export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir()): CodexMirror | null {
   let toml: string;
   try {
     toml = fs.readFileSync(path.join(realHome, "config.toml"), "utf8");
@@ -566,15 +691,24 @@ export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir
   fs.mkdirSync(alt, { recursive: true });
   for (const dir of CODEX_HISTORY_DIRS) fs.mkdirSync(path.join(realHome, dir), { recursive: true });
   for (const file of CODEX_HISTORY_FILES) fs.closeSync(fs.openSync(path.join(realHome, file), "a", 0o600));
-  for (const entry of fs.readdirSync(realHome)) {
-    if (entry === "config.toml" || /\.sqlite(-wal|-shm|-journal)?$/i.test(entry)) continue;
-    try {
-      mirror(path.join(realHome, entry), path.join(alt, entry), false);
-    } catch (e) {
+  // Codex rewrites auth.json in place (login/src/auth/storage.rs, `save`: truncate and write), so the hard link stays
+  // shared. Should a mirror's auth.json ever be its own file and newer, it holds a refreshed sign-in: stop rather than
+  // replace it with an older one whose refresh token may be spent.
+  const realAuth = path.join(realHome, "auth.json");
+  const altAuth = path.join(alt, "auth.json");
+  if (fs.existsSync(realAuth) && fs.existsSync(altAuth) && !sameFile(realAuth, altAuth) && fs.statSync(altAuth).mtimeMs > fs.statSync(realAuth).mtimeMs) {
+    throw new Error(`${altAuth} is newer than ${realAuth} and not the same file; left as it is`);
+  }
+  linkAll(
+    realHome,
+    alt,
+    (e) => e === "config.toml" || /\.sqlite(-wal|-shm|-journal)?$/i.test(e) || /\.mirror-only-\d+$/.test(e),
+    false,
+    (entry, e) => {
       // Without the real sign-in the worker cannot run; anything else is left as it was (a file another Codex holds open).
       if (entry === "auth.json") throw e;
-    }
-  }
+    },
+  );
   const target = path.join(alt, "config.toml");
   const body = codexConfigWithout(toml, names);
   let current: string | null = null;
@@ -588,7 +722,7 @@ export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir
     fs.writeFileSync(tmp, body);
     fs.renameSync(tmp, target);
   }
-  return alt;
+  return { dir: alt, dropped: names, ownSqliteHome: /^\s*sqlite_home\s*=/m.test(toml) };
 }
 
 export function isClaudeProvider(provider: string, cfg: ProviderConfig): boolean {
@@ -621,7 +755,7 @@ export function workerLaunchConfig(
   try {
     if (isCodexProvider(provider, cfg)) {
       const codexHome = cfg.env?.CODEX_HOME ?? process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex");
-      let alt: string | null;
+      let alt: CodexMirror | null;
       try {
         alt = codexHomeMirror(codexHome, profileDir);
       } catch (e) {
@@ -631,9 +765,10 @@ export function workerLaunchConfig(
         return override ? { ...cfg, env: { ...(cfg.env ?? {}), CODEX_CONFIG: override } } : cfg;
       }
       if (!alt) return cfg;
+      log(`Codex worker starts on ${alt.dir}: left out of ${codexHome}/config.toml as agent-hub: ${alt.dropped.join(", ")}`);
       // With no agent-hub left in the profile, codex-acp adds an orchestrator's own `agent-hub` server as it is.
-      const env: Record<string, string> = { ...(cfg.env ?? {}), CODEX_HOME: alt };
-      if (!cfg.env?.CODEX_SQLITE_HOME && !process.env.CODEX_SQLITE_HOME) env.CODEX_SQLITE_HOME = codexHome;
+      const env: Record<string, string> = { ...(cfg.env ?? {}), CODEX_HOME: alt.dir };
+      if (!alt.ownSqliteHome && !cfg.env?.CODEX_SQLITE_HOME && !process.env.CODEX_SQLITE_HOME) env.CODEX_SQLITE_HOME = codexHome;
       return { ...cfg, env };
     }
     if (isAgyProvider(provider, cfg) && (cfg.args ?? [])[0] === "acp" && !(cfg.args ?? []).some((a) => /^--gemini[-_]dir/.test(a))) {
