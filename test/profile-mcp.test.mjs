@@ -873,7 +873,7 @@ test("PR #8 re-review 1: after an option that takes no value, a word that reads 
   assert.ok(isAgentHubServer("server", { command: "node", args: ["--some-future-opt", "value", path.join(hub, "dist", "index.js")] }));
 });
 
-test("PR #8 re-review 2: after a launcher's --, the hub's bin and its dist entry or package main are a launch; other checkout files are data", (t) => {
+test("PR #8 re-review 2: after a launcher's --, the hub's bin and its dist entry file are a launch; folders and other checkout files are data", (t) => {
   const { root, hub } = hubCheckout(t);
   const shim = path.join(root, "bin", "mcp-agent-hub");
   fs.mkdirSync(path.dirname(shim));
@@ -884,7 +884,6 @@ test("PR #8 re-review 2: after a launcher's --, the hub's bin and its dist entry
     "the .ps1 shim by path": ["--", "C:/Users/x/AppData/Roaming/npm/mcp-agent-hub.ps1"],
     "an extensionless shim file": ["--", shim],
     "the dist entry": ["--", path.join(hub, "dist", "index.js")],
-    "the checkout, through its package main": ["--", hub],
     "a relative dist entry with a cwd": ["--", "dist/index.js"],
   };
   for (const [what, args] of Object.entries(dropped)) assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args, cwd: hub }), what);
@@ -894,6 +893,69 @@ test("PR #8 re-review 2: after a launcher's --, the hub's bin and its dist entry
     "a folder named mcp-agent-hub that is not here": ["--", "C:/nowhere/mcp-agent-hub"],
     "another package's name": ["--", "mcp-agent-hub-extras"],
     "a script outside dist": ["--", path.join(hub, "scripts", "tool.js")],
+    "the checkout folder (round 3: a proxy cannot run a folder)": ["--", hub],
+    "the checkout's dist folder": ["--", path.join(hub, "dist")],
   };
   for (const [what, args] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", { command: "probe", args }), what);
+});
+
+test("PR #8 round 3, 1: a folder after a launcher's -- is data; the bin and a dist entry file are still a launch", (t) => {
+  const { hub } = hubCheckout(t);
+  for (const dir of [hub, path.join(hub, "dist")]) assert.ok(!isAgentHubServer("server", { command: "mcp-proxy", args: ["--", dir] }), dir);
+  assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", "mcp-agent-hub"] }));
+  assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", path.join(hub, "dist", "index.js")] }));
+  assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", path.join(hub, "dist", "index")] }), "node's extensions");
+});
+
+test("PR #8 round 3, 3: a launcher that runs its remaining words, without --, is read from the runtime it names", (t) => {
+  const { root, hub } = hubCheckout(t);
+  const entry = path.join(hub, "dist", "index.js");
+  const caught = {
+    "dotenv node <hub>": { command: "dotenv", args: ["node", entry] },
+    "dotenv -e .env node <hub>": { command: "dotenv", args: ["-e", ".env", "node", entry] },
+    "mcp-proxy node <hub>": { command: "mcp-proxy", args: ["node", entry] },
+    "uvx mcp-proxy node <hub>": { command: "uvx", args: ["mcp-proxy", "node", entry] },
+    "mcp-proxy npx -y mcp-agent-hub": { command: "mcp-proxy", args: ["npx", "-y", "mcp-agent-hub"] },
+    "npx some-proxy node <hub>": { command: "npx", args: ["-y", "some-proxy", "node", entry] },
+    "supergateway --stdio \"node <hub>\"": { command: "npx", args: ["-y", "supergateway", "--stdio", `node "${entry}"`] },
+    "a wrapper exec'ing cmd /c": { command: "launcher", args: ["cmd", "/c", `node "${entry}"`] },
+  };
+  for (const [what, spec] of Object.entries(caught)) assert.ok(isAgentHubServer("server", spec), what);
+  // R16-1 still holds: no runtime among the words, or a runtime whose script is not the hub.
+  const probe = path.join(root, "probe.js");
+  fs.writeFileSync(probe, "");
+  fs.mkdirSync(path.join(root, "repos", "node"), { recursive: true });
+  const kept = {
+    "uvx mcp-server-git on a checkout": { command: "uvx", args: ["mcp-server-git", "--repository", hub] },
+    "a filesystem server on a checkout": { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", hub] },
+    "--exclude agent-hub": { command: "proxy", args: ["--exclude", "agent-hub"] },
+    "a linter given a checkout file": { command: "eslint-mcp", args: [path.join(hub, "src", "index.ts")] },
+    "dotenv node <other script> <checkout as data>": { command: "dotenv", args: ["node", probe, hub] },
+    "a folder whose name is a runtime": { command: "tool", args: ["--repository", path.join(root, "repos", "node"), path.join(hub, "dist", "index.js")] },
+    "a runtime word with no hub after it": { command: "tool", args: ["--lang", "node", "--exclude", "agent-hub"] },
+  };
+  for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
+});
+
+test("PR #8 round 3, 4: a path after an unlisted node option that node could not run is that option's value when the hub follows", (t) => {
+  const { root, hub } = hubCheckout(t);
+  const entry = path.join(hub, "dist", "index.js");
+  const emptyDir = path.join(root, "cache");
+  fs.mkdirSync(emptyDir);
+  const caught = {
+    "a path that is not here": { command: "node", args: ["--unknown-dir", "C:\\x", entry] },
+    "a folder with nothing to run": { command: "node", args: ["--unknown-dir", emptyDir, entry] },
+    "the hub's checkout folder after it": { command: "node", args: ["--unknown-dir", "C:\\x", hub] },
+  };
+  for (const [what, spec] of Object.entries(caught)) assert.ok(isAgentHubServer("server", spec), what);
+  // A path with a script extension, or a folder node can run, stays the script (round 2).
+  const runnable = path.join(root, "srv");
+  fs.mkdirSync(runnable);
+  fs.writeFileSync(path.join(runnable, "index.js"), "");
+  const kept = {
+    "build/server.js, no cwd": { command: "node", args: ["--no-warnings", "build/server.js", "example\\mcp-agent-hub"] },
+    "an absolute script not built yet": { command: "node", args: ["--no-warnings", path.join(root, "out", "server.mjs"), hub] },
+    "a folder with an index.js": { command: "node", args: ["--no-warnings", runnable, hub] },
+  };
+  for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
 });

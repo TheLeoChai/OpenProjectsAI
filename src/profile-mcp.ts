@@ -227,17 +227,32 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   // file: a bare program name (`uvx`, `python`) is found on PATH, never in the cwd (round 16 review, finding 1).
   if ((looksLikePath(cmd) || /^file:/i.test(cmd)) && isHubScript(cmd, cwd)) return true;
   if (WRAPPER.test(cmd)) return wrapperLaunchesHub(cmd, cwd, depth);
-  // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like): a program this reader follows, the
-  // hub's bin by its exact name, or a script that resolves to a checkout's dist/ entry or its package main. Other words
-  // after `--` are the launcher's data (`grep -- agent-hub`, a linter given `-- <hub>/src/index.ts`).
+  // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like): the hub's bin by its exact name, or a
+  // file that is a checkout's dist/ entry. A folder after `--` is data (a proxy cannot run a folder), and so are other
+  // words (`grep -- agent-hub`, a linter given `-- <hub>/src/index.ts`).
   const dash = rest.indexOf("--");
-  const next = dash >= 0 ? rest[dash + 1] : undefined;
-  if (next === undefined) return false;
-  if (LAUNCHERS.has(program(next))) return launchesHub(rest.slice(dash + 1), cwd, depth);
-  return isHubBinOrEntry(next, cwd);
+  if (dash >= 0 && rest[dash + 1] !== undefined && !LAUNCHERS.has(program(rest[dash + 1])) && isHubBinOrEntry(rest[dash + 1], cwd)) return true;
+  // A launcher that runs its remaining words, with or without `--` (`dotenv node <hub>`, `uvx mcp-proxy node <hub>`,
+  // `supergateway --stdio "node <hub>"`): from a word that is a runtime, a package runner, a shell or env, the rest is
+  // read as that program's command line. A server whose words name no such program keeps its data as data.
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i];
+    if (w.startsWith("-")) continue;
+    // A bare program name, or a path to one that exists (`--repository C:\repos\node` is a folder, not node).
+    if (LAUNCHERS.has(program(w)) && (!/[\\/]/.test(w) || isFileAt(w, cwd)) && launchesHub(rest.slice(i), cwd, depth)) return true;
+    if (/\s/.test(w.trim())) {
+      const line = tokens(w);
+      if (line.length > 1 && LAUNCHERS.has(program(line[0])) && commandLine([w], cwd, depth)) return true;
+    }
+  }
+  return false;
 }
 
-/** The hub's bin (`mcp-agent-hub`, `.cmd`, `.ps1`, `.exe`, by path or name) or a script that resolves to its dist/ entry. */
+/**
+ * The hub's bin (`mcp-agent-hub`, `.cmd`, `.ps1`, `.exe`, by name or path, or an extensionless shim file) or a file
+ * that is a checkout's dist/ entry (with node's extensions). Never a folder: what follows a launcher's `--` is run as a
+ * program, and a folder is not one.
+ */
 function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
   // The bin by name, a shim with its extension, or an extensionless shim file (a folder of that name is data).
   if (/^mcp-agent-hub\.(cmd|ps1|exe)$/i.test(path.basename(arg.replace(/\\/g, "/")))) return true;
@@ -251,7 +266,13 @@ function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
   }
   if (/(^|\/)(mcp-)?agent-hub(-[^/]*)?\/dist\/(index|hub)(\.(c|m)?js)?$/i.test(arg.replace(/\\/g, "/"))) return true;
   const file = resolvePath(arg, cwd);
-  return !!file && nodeCandidates(file).some((c) => inHubPackage(c, /^dist\//));
+  if (!file) return false;
+  try {
+    if (fs.statSync(file).isDirectory()) return false;
+  } catch {
+    // Not on this machine: read by its name, with node's extensions.
+  }
+  return nodeCandidates(file).some((c) => inHubPackage(c, /^dist\//));
 }
 
 /** A command line given as words or one string, read command by command; `cd` moves the cwd of the ones after it. */
@@ -335,7 +356,12 @@ function runtimeLaunchesHub(args: string[], cwd: string | undefined, depth: numb
     // that option's value (`node --some-new-option value <hub>`). Most unlisted options take no value (`--no-warnings`),
     // so a word that reads as a path is the script even when it is not on this machine (`build/server.js`, no cwd).
     const prev = args[i - 1];
-    if (prev?.startsWith("-") && !prev.includes("=") && !RUNTIME_VALUE_FLAGS.has(prev) && prev !== "--" && !looksLikePath(a) && !existsForNode(a, cwd)) continue;
+    const unlisted = prev?.startsWith("-") && !prev.includes("=") && !RUNTIME_VALUE_FLAGS.has(prev) && prev !== "--";
+    if (unlisted && !looksLikePath(a) && !existsForNode(a, cwd)) continue;
+    // A path after an unlisted option that node could not run (a folder with no entry, or a path with no script
+    // extension that is not here) is that option's value when the next word is the hub (`node --unknown-dir C:\x <hub>`).
+    // A path with a script extension stays the script (`node --no-warnings build/server.js <checkout>`).
+    if (unlisted && !couldBeScript(a, cwd) && args[i + 1] !== undefined && isHubScript(args[i + 1], cwd)) return true;
     // A runner's own CLI script: `node …/tsx/dist/cli.mjs <file>`, `node …/npm/bin/npx-cli.js -y <package>`.
     const p = a.replace(/\\/g, "/");
     if (/\/node_modules\/(tsx|ts-node)\//i.test(p)) return runtimeLaunchesHub(args.slice(i + 1), cwd, depth);
@@ -461,6 +487,29 @@ function isHubScript(arg: string, cwd: string | undefined, folders = true): bool
     // Not there.
   }
   return false;
+}
+
+function isFileAt(arg: string, cwd: string | undefined): boolean {
+  const file = resolvePath(arg, cwd);
+  try {
+    return !!file && fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** A word node could run as its script: one with a script extension, a file, or a folder with a `main` or index. */
+function couldBeScript(arg: string, cwd: string | undefined): boolean {
+  if (/\.(c|m)?[jt]sx?$/i.test(arg)) return true;
+  const file = resolvePath(arg, cwd);
+  if (!file) return false;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return false;
+  }
+  return stat.isFile() || nodeCandidates(file).some((c) => fs.existsSync(c));
 }
 
 /** Whether node would find something to run for this argument (relative ones only with a cwd). */
