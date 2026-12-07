@@ -249,10 +249,21 @@ test("stopped session: resumed once with `--bg --resume <id>` in its own cwd, an
   assert.equal(row.channel_endpoint.socket, null, "the old process's socket is forgotten until the resumed session registers its own");
 });
 
-test("a resumed hub agent gets only its uplink to this daemon (--strict-mcp-config), never the profile's MCP servers; a hand-started session keeps its own", async (t) => {
+test("a resumed hub agent gets its uplink to this daemon and the profile's MCP servers except agent-hub (--strict-mcp-config); a hand-started session keeps its own", async (t) => {
   const spill = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-uplink-"));
   t.after(() => fs.rmSync(spill, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const { client, fake, daemon } = await start(t, { channelOptions: { spillDir: path.join(spill, "messages") } });
+  // The main profile's ~/.claude.json (example's example 2): a user server, a second hub, and a server local to the worker's folder.
+  fs.writeFileSync(
+    path.join(spill, ".claude.json"),
+    JSON.stringify({
+      mcpServers: {
+        probe: { type: "stdio", command: "node", args: ["probe.js"] },
+        "agent-hub": { type: "stdio", command: "node", args: ["example/mcp-agent-hub/dist/index.js"] },
+      },
+      projects: { [os.tmpdir()]: { mcpServers: { local1: { type: "http", url: "http://127.0.0.1:9/mcp" } } } },
+    }),
+  );
+  const { client, fake, daemon } = await start(t, { channelOptions: { spillDir: path.join(spill, "messages"), home: spill } });
   await reg(client, "sender");
   await reg(client, "worker", { provider_session_id: "sess-worker-001", status: "stopped", cwd: os.tmpdir(), parent_session_id: "sender", agent_id: "agent-w1" });
   await reg(client, "hand", { provider_session_id: "sess-hand-00001", status: "stopped", cwd: os.tmpdir() });
@@ -268,7 +279,8 @@ test("a resumed hub agent gets only its uplink to this daemon (--strict-mcp-conf
   assert.deepEqual(call.args.slice(-3, -1), ["--resume", "sess-worker-001"]);
   assert.match(call.args.at(-1), /resume with uplink/);
   const cfg = JSON.parse(fs.readFileSync(call.args[at + 1], "utf8"));
-  assert.deepEqual(Object.keys(cfg.mcpServers), ["agent-hub-uplink"], "the uplink and nothing else");
+  assert.deepEqual(Object.keys(cfg.mcpServers).sort(), ["agent-hub-uplink", "local1", "probe"], "the uplink and the profile's servers, never a second agent-hub");
+  assert.deepEqual(cfg.mcpServers.probe, { type: "stdio", command: "node", args: ["probe.js"] });
   const env = cfg.mcpServers["agent-hub-uplink"].env;
   assert.equal(env.AGENT_HUB_MODE, "uplink");
   assert.equal(env.AGENT_HUB_DAEMON_URL, daemon.address, "the daemon that resumed it");

@@ -61,7 +61,7 @@ export function removeDir(dir) {
  * or `{ error }` for a tool error. Passing the `dir` of an earlier hub (after its `close()`)
  * starts a restarted hub on the same state and provider sessions.
  */
-export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd, dir: reuse } = {}) {
+export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd, dir: reuse, setup = { advancedTools: true } } = {}) {
   // Real path: on macOS the temp dir is under the /var -> /private/var symlink, and the hub's
   // process.cwd() would not compare equal to a HOME given the unresolved form.
   const dir = reuse ?? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-client-")));
@@ -73,6 +73,8 @@ export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd
       eventsPort: 0,
       updateCheck: false,
       selfUpdate: false,
+      // The tools these tests drive include the advanced tier (example's example 3: a setup step, recorded here).
+      ...setup,
       providers: Object.fromEntries(
         Object.entries(providers).map(([key, env]) => [
           key,

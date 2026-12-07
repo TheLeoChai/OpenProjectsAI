@@ -802,14 +802,23 @@ under an MCP server named `agent-hub`, and `agent_dispatch` reports back what it
 | **No event bus** | The wake-up channel stays with the top-level hub; the child blocks on `agent_wait` instead |
 | **Needs tool permission** | `permission_mode` must be `auto` or `ask`. Under `deny` — which `chat_mode` implies — the child would see the tools and have every call refused, so the dispatch fails with that reason instead |
 
-**Which MCP servers a dispatched agent has.** The hub passes a worker its uplink (`agent-hub-uplink`, when the
-daemon is on) and an orchestrator also the `agent-hub` server above. What else it loads depends on the vendor:
+**Which MCP servers a dispatched agent has.** example's example 2 (7 December 2026): no gatekeeping of tools for
+workers. A worker gets the MCP servers of the profile it runs in, like a session the person starts by hand, minus
+any server that is another agent-hub, plus its uplink (`agent-hub-uplink`, when the daemon is on) and, for an
+orchestrator, the `agent-hub` server above. A server counts as an agent-hub when its name is `agent-hub` (also
+`mcp-agent-hub`, `agent_hub`, `agent-hub-<anything>`), or its command or an argument is an agent-hub build
+(`.../agent-hub*/dist/index.js`, a `dist/index.js` whose `package.json` is `mcp-agent-hub`, or the `mcp-agent-hub`
+npm package). The code is `src/profile-mcp.ts`.
 
-| Vendor | The profile's own MCP servers | How |
-|---|---|---|
-| Claude (every account, `claude`, `example`, ...) | **Not loaded.** Only the servers the hub passes | The hub sends `_meta.claudeCode.options.strictMcpConfig: true` on `session/new`, `session/resume` and `session/load`, so Claude Code ignores the profile's user, project, local and plugin servers (which may include another agent-hub). A resumed session gets the same rule with `--strict-mcp-config` (see [Claude channel and hooks](#claude-channel-and-hooks-both-accounts)) |
-| Codex | Loaded, beside the hub's | `codex-acp` 2.13.0 adds the client's servers to the `mcp_servers` of `~/.codex/config.toml` and has no strict switch. To keep one out of hub agents, turn it off in the Codex config (`enabled = false` under `[mcp_servers.<name>]`), which affects every Codex session of that profile |
-| Antigravity | Loaded, beside the hub's (UNVERIFIED: no server was configured to test with) | `agy acp` (1.5.23) has no flag to ignore its own servers. `agy mcp list` shows them, and `agy mcp disable <name>` turns one off for every agy session |
+| Vendor | How the profile's servers reach the worker, without agent-hub |
+|---|---|
+| Claude (every account, `claude`, `example`, ...) | The hub keeps `_meta.claudeCode.options.strictMcpConfig: true` on `session/new`, `session/resume` and `session/load`, so Claude Code adds nothing on its own, and passes the profile's servers itself as `_meta.claudeCode.options.mcpServers`: the user scope `mcpServers` of the profile's `.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`) and the local scope of the worker's folder (`projects["<cwd>"].mcpServers`, which wins on a shared name), without the ones `/mcp` disabled for that folder. A resumed session (`claude --bg --resume`) gets the same servers in its `--mcp-config` file beside the uplink. Not read: a project's `.mcp.json`, plugin servers, and claude.ai connectors, which need the account's own sign-in |
+| Codex | Codex loads `config.toml` (`$CODEX_HOME` or `~/.codex`) itself. When it has an agent-hub table, the hub starts `codex-acp` with `CODEX_CONFIG` set to `{"mcp_servers":{"<name>":{"enabled":false}}}` (merged into a `CODEX_CONFIG` you set), which turns that server off for this launch only. An orchestrator worker is the exception: codex-acp drops an ACP server whose name the Codex config already has, and the hub's nested server is also called `agent-hub`, so that entry is replaced by the hub's nested server rather than turned off. The reader follows table headers, dotted keys, inline tables and values over several lines. Checked live through codex-acp 2.13.0 with a sandbox Codex home (one session, no prompt): a worker started the profile's other server and its uplink but not the profile's agent-hub; an orchestrator started the hub's nested server in its place. A table override merges into `config.toml`: checked with `codex -c 'mcp_servers={agent-hub={enabled=false}}' mcp list`, which shows the hub `disabled` and the other servers `enabled`. Project `.codex/config.toml` files are not read |
+| Antigravity | `agy acp` loads `~/.gemini/config/mcp_config.json` and has no per-session switch for it. When that file names an agent-hub, the hub starts `agy acp --gemini-dir <mirror>`, where the mirror (`~/.agent-hub/agy-profile/<id>`) links every entry of `~/.gemini` to the real one (folders as junctions or symlinks, files as hard links, else copies) except `config/mcp_config.json`, which is written without the agent-hub entries. Conversations stay in the real `~/.gemini/antigravity-cli` (a top-level folder agy creates later, one that `~/.gemini` did not have when the mirror was built, stays in the mirror). An entry already right is left alone at the next launch, and one a running agy holds open is skipped, so parallel agy workers keep the filtered config. Checked live with the installed agy: `--gemini-dir` loads the mirror's MCP servers, sign-in is unaffected (agy keeps it in the Windows Credential Manager), and the session opens. A `--gemini-dir` you put in the provider's `args` is kept. A file agy replaces by renaming inside the mirror is not written back to `~/.gemini` |
+
+What remains: a stopped agy agent resumed by its vendor command (`agy --conversation <id>`, the delivery ladder's
+resume rung) runs the top-level `agy`, which has no `--gemini-dir` flag, so it loads the profile's agent-hub as it
+is. A hub started that way is a separate top-level hub; the worker's uplink is not affected.
 
 `agent_status` (no arguments) reports the policy in force under `orchestration`, including *why*
 nesting is unavailable when it is — a parent that has to dispatch everything itself should be able
@@ -1428,7 +1437,47 @@ is worth keeping — in a decision doc you write deliberately.
 Providers you define are merged over the built-ins, so you can override one without redefining the
 rest.
 
-`comms` (off by default; in progress, with `AGENT_HUB_COMMS=1` the same switch as the delivery daemon's) turns on the provider capability descriptors of
+### Setup steps
+
+example's example 3 (7 December 2026): no gatekeeping by switches. The simple tools (`agent_dispatch`, `agent_wait`,
+`agent_status`, `agent_stop`, `agent_ask`, `agent_send`, `agent_transcript`, `agent_models`) are always there. The
+rest appear once their setup step is recorded in the config file, and a restart of your CLI reads the new tool list:
+
+| Step | Command | Recorded as | Adds |
+|---|---|---|---|
+| comms | `node dist/setup.js comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
+| cloud | `node dist/setup.js cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Cloud sessions: `summon`, the reply poller and the remote MCP endpoint's five tools for cloud lanes. The hub itself has no cloud-only tools |
+| advanced | `node dist/setup.js advanced` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `agent_auth`, `agent_update`, `hub_version`, `agent_events`, `agent_wake`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
+
+`node dist/setup.js` alone lists each step as set up or not, with the command for the rest; `node dist/setup.js off
+<step>` takes one back out (taking cloud out leaves comms). `agent_status` (no arguments) carries the same lines under
+`setup`, the hub's MCP instructions name the steps not set up, and `node dist/cloud/cli.js doctor` lists them too. The
+environment variables `AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE` and `AGENT_HUB_ADVANCED` still work, as overrides of the
+file: `1` turns a step on, and any other value, an empty one included, turns it off (`AGENT_HUB_REMOTE` keeps its own rule: `1` on, `0` off, anything else defers to the file). The installer sets no step up by itself: after its consent page, the install prompt asks
+which steps you want and runs `setup.js` for them.
+
+Self-update stays on by default (example's example 1).
+
+**Hub memory and the 1M window (example's example 4).** Hub memory is not built yet. `"memory": true` in the config file or
+`AGENT_HUB_MEMORY=1` turns it on ahead of time. With it on, the hub refuses to start an agent whose model has a context
+window under 1M tokens, with the reason and the window it found. With it off, the hub warns once per provider and
+model (`context_window_warning` on that agent's result, and the hub's log). A window comes from each CLI's own data:
+
+- Claude: a model id with `[1m]` is 1M; a full model id is looked up in Anthropic's model table (all current models
+  are 1M; `claude-haiku-4-5` is 200K). This holds on any provider that serves Claude models, agy included.
+- Codex: `model_context_window` in `config.toml` when it is set for that model, else the model's `context_window` in
+  Codex's `models_cache.json` (the same rule the installer uses for the 70% trigger).
+- Anything else, and Claude Code aliases such as `opus` or `default`: UNKNOWN. An unknown window is warned about and
+  never refused.
+
+The model checked is the one named at dispatch or, when none is named, the one the adapter reports once the session
+is open; a refused agent is stopped at once.
+
+**Compaction (example's example 5).** The default is each CLI's own compaction: Claude Code, Codex and agy compact on their
+own, and the installer sets the trigger to 70% for Claude and Codex. Hub memory is opt-in and, once it is built, takes
+over for the agents the hub runs; the CLI's compaction stays available as the fallback.
+
+`comms` (off until set up; the same setting the delivery daemon reads) also turns on the provider capability descriptors of
 the [communication contract](design/comms-contract.md): one declaration per provider of what it can do
 for start, cloud start, resume, wake, deliver, send, notify, status and stop, and what stands in for
 what it cannot. A provider entry may carry its own `capabilities` block, so a new CLI that speaks ACP
@@ -1438,7 +1487,9 @@ on changes nothing you can see until that lands.
 Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_DEFAULT_PROVIDER`,
 `AGENT_HUB_PERMISSION_MODE`, `AGENT_HUB_ON_TURN_END`, `AGENT_HUB_WEBHOOK_URL`,
 `AGENT_HUB_MAX_EVENTS`, `AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`, `AGENT_HUB_UPDATE_CHECK` (`0` disables),
-`AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_COMMS` (`1` enables `comms`),
+`AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_COMMS` (`1` sets up comms, `0` takes it out, over the file),
+`AGENT_HUB_REMOTE` (`1` sets up cloud, `0` takes it out), `AGENT_HUB_ADVANCED` (`1` sets up the advanced tools, `0` takes
+them out), `AGENT_HUB_MEMORY` (`1` turns hub memory on; see [Setup steps](#setup-steps)),
 `AGENT_HUB_SELF_UPDATE` (`0` disables, `1` overrides
 `"selfUpdate": false`), `AGENT_HUB_SELF_UPDATE_TIMEOUT_MS`, `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
 entirely), `AGENT_HUB_STRUCTURED_RETRIES` (correction turns for an `output_schema` reply that does
@@ -1481,7 +1532,7 @@ Session daemon and archive settings (each also readable from `config.json` as `d
 | `AGENT_HUB_PAIR_RATE_MAX`, `AGENT_HUB_PAIR_RATE_HOURLY`, `AGENT_HUB_PAIR_RATE_DAILY` | With the contract on: real messages per minute, per hour and per day from one session to one other. Defaults 6, 60 and 200. |
 | `AGENT_HUB_WEBHOOK_ALLOW` | With the contract on: comma separated origins or hosts a session credential may point a channel URL at, besides the hub's own inbox. Default none. |
 | `AGENT_HUB_SESSIONS_DB` | SQLite file for the registry. Default `~/.agent-hub/sessions.db`. |
-| `AGENT_HUB_COMMS` | `1` starts the daemon with the communication contract: delivery ladder, liveness, idempotent and ordered delivery, sender notices, and the event bus on the daemon's port. Off by default. Read by the daemon process (`dist/daemon-entry.js`), so set it where the daemon is started. The hub reads it too: with it on, the hub serves an inbox for the agents it holds and registers `agent_notify`; agents it spawns get it in their environment. See [Delivery daemon](#delivery-daemon-communication-contract-off-by-default) and [Agents talking to each other](#agents-talking-to-each-other). In the hub's own environment it also turns on the wake of a hub-run agent whose background task finished while it was idle ([Claude channel and hooks](#claude-channel-and-hooks-both-accounts)). |
+| `AGENT_HUB_COMMS` | Overrides the comms setup step (`"comms": true`, see [Setup steps](#setup-steps)): `1` on, any other value off. With comms on the daemon starts with the communication contract: delivery ladder, liveness, idempotent and ordered delivery, sender notices, and the event bus on the daemon's port. Off by default. Read by the daemon process (`dist/daemon-entry.js`), so set it where the daemon is started. The hub reads it too: with it on, the hub serves an inbox for the agents it holds and registers `agent_notify`; agents it spawns get it in their environment. See [Delivery daemon](#delivery-daemon-communication-contract-off-by-default) and [Agents talking to each other](#agents-talking-to-each-other). In the hub's own environment it also turns on the wake of a hub-run agent whose background task finished while it was idle ([Claude channel and hooks](#claude-channel-and-hooks-both-accounts)). |
 | `AGENT_HUB_CLAUDE_BIN`, `AGENT_HUB_CLAUDE_BIN_ARGS` | The `claude` command the Claude channel and the Claude hooks run (default `claude`), and a JSON array of arguments placed before theirs. For tests. |
 | `AGENT_HUB_HOME` | Where the Claude hooks look for `config.json` (the daemon port) and `daemon.token` (default `~/.agent-hub`). `AGENT_HUB_DAEMON_URL`, `AGENT_HUB_DAEMON_TOKEN` and `AGENT_HUB_DAEMON_TOKEN_FILE` override them. |
 | `AGENT_HUB_HOOK_LOG` | A file the Claude hooks append one line per step to, for finding out why a hook did nothing. Off unless set. |

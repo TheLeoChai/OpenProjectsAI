@@ -6,7 +6,7 @@ What is tested live: Claude lanes (start, reply, follow-up) and Antigravity lane
 
 ## Prerequisites
 
-- [Guide 2](02-two-agents-talking.md) works for you. The reply poller needs `AGENT_HUB_COMMS=1`.
+- [Guide 2](02-two-agents-talking.md) works for you. The reply poller needs comms, which the cloud setup step turns on too.
 - One of:
   - Claude: a Claude account that trusts the folder you summon from.
   - Antigravity: `agy` signed in, on Windows. The reply poller reads agy lanes on Windows only.
@@ -16,7 +16,7 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
 
 ## Steps
 
-1. Turn on remote access for the daemon. Add `AGENT_HUB_REMOTE=1` next to `AGENT_HUB_COMMS=1` in the agent-hub MCP entry's `env` (see guide 2, step 1). Then stop the running daemon and restart your CLI, as in guide 2, steps 2 and 3. Check:
+1. Set up cloud. In the hub's checkout run `node dist/setup.js cloud`. It writes `"remoteMcp": { "enabled": true }` and `"comms": true` into `~/.agent-hub/config.json`. Then stop the running daemon and restart your CLI, as in guide 2, steps 2 and 3. Check:
 
    ```
    curl http://127.0.0.1:8786/v1/health
@@ -24,13 +24,13 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
 
    `"comms": true` and a `cloud_poll` list that names your provider mean the poller will read your lane. `cloud_poll` names `antigravity` only on Windows.
 
-2. Run the doctor in a terminal, from the hub's checkout, with the same switches:
+2. Run the doctor in a terminal, from the hub's checkout:
 
    ```bash
-   AGENT_HUB_REMOTE=1 AGENT_HUB_COMMS=1 node dist/cloud/cli.js doctor
+   node dist/cloud/cli.js doctor
    ```
 
-   In PowerShell, set them first: `$env:AGENT_HUB_REMOTE = "1"; $env:AGENT_HUB_COMMS = "1"`.
+   Its `setup` lines say which setup steps are done; `setup cloud` should read `ok`.
 
    Without `--read-only` the doctor runs `agy usage` to check the agy sign-in. Read each `WARN` and `FAIL` line. The ones about remote callers, `cloudflared`, the tunnel and the GitHub relay secret do not matter for this guide. With no remote callers the doctor prints `FAIL remote callers` and exits 1; that is expected here.
 
@@ -92,7 +92,7 @@ The live tests of the reply poller subscribed the parent through the daemon dire
 
 ## If it does not work
 
-- `remote access is off. Turn it on with AGENT_HUB_REMOTE=1 or remoteMcp.enabled in the config file before summoning cloud sessions.` Set `AGENT_HUB_REMOTE=1` in the terminal that runs the summon.
+- `cloud is not set up. Set it up with `node dist/setup.js cloud` ...` Step 1. `AGENT_HUB_REMOTE=0` in the terminal also turns it off; remove it.
 - `remote access is switched off (remote.off exists): nothing is summoned while it does`. The kill switch file is there. The doctor's `kill switch` line names it. Remove it only if you put it there on purpose and now want remote access back.
 - `Codex Cloud needs an environment id and none is configured. ...` Step 3.
 - `agy is not signed in (...): a person must run `agy acp --login` (Google sign-in in the terminal, then it exits), then summon again`. Run `agy acp --login`.

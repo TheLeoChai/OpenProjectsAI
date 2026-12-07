@@ -25,6 +25,7 @@ import { agyCommand } from "./antigravity-remote.js";
 import { parseCodexCloudList, parseCodexCloudStatus, type CodexTaskState } from "./codex-cloud.js";
 import { brief, runCli, type CliRunner, type RunResult } from "./exec.js";
 import { defaultConfigPath, remoteEnabled } from "../remote/callers.js";
+import { setupState } from "../setup-state.js";
 
 /**
  * The no-tunnel reply path for Claude cloud lanes (audit `cloud-verify`, "Proposal"). A cloud session cannot reach a
@@ -610,7 +611,7 @@ export function cloudPollEnabled(remote: boolean, comms: boolean, env: NodeJS.Pr
  * uses it; a summon asks the daemon instead (`cloud_poll` on /v1/health), since the daemon is what polls.
  */
 export function agyPollerActive(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
-  return platform === "win32" && cloudPollEnabled(remoteEnabled(defaultConfigPath(env), env), env.AGENT_HUB_COMMS === "1", env);
+  return platform === "win32" && cloudPollEnabled(remoteEnabled(defaultConfigPath(env), env), setupState(defaultConfigPath(env), env).comms.on, env);
 }
 
 /** The providers the poller reads on this platform; the daemon reports them on /v1/health as `cloud_poll`. */
@@ -623,7 +624,7 @@ export function polledProviders(platform: NodeJS.Platform = process.platform): s
  * daemon-entry.ts does). The Codex reader needs only the `codex` CLI, so it runs on every platform. `doctor` uses it.
  */
 export function codexPollerActive(env: NodeJS.ProcessEnv = process.env): boolean {
-  return cloudPollEnabled(remoteEnabled(defaultConfigPath(env), env), env.AGENT_HUB_COMMS === "1", env);
+  return cloudPollEnabled(remoteEnabled(defaultConfigPath(env), env), setupState(defaultConfigPath(env), env).comms.on, env);
 }
 
 function codexMissing(r: RunResult): string {

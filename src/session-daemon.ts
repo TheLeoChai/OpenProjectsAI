@@ -641,7 +641,7 @@ export class SessionDaemon {
 
   // ---------------------------------------------------------------- communication contract
 
-  private static readonly COMMS_OFF = "communication contract is off: start the daemon with AGENT_HUB_COMMS=1";
+  private static readonly COMMS_OFF = "communication contract is off: set up comms (node dist/setup.js comms) and restart the daemon, or start it with AGENT_HUB_COMMS=1";
 
   /**
    * Turn an address (comms-contract.md 1.4) into the session id a message is stored under. An id the

@@ -16,9 +16,9 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 
    Every target should read `unchanged`, `not_installed`, `no_setting`, `skipped_no_mcp_json` (no Cursor) or `skipped_remote_or_absent` (no OpenCode). A `would_update` line means that change is not applied yet. `needs_context_window` means Codex needs `--codex-context-window <tokens>`.
 
-3. Which build runs? Ask your CLI to call `hub_version`.
+3. Which build runs, and what is set up? Ask your CLI to call `agent_status()`. Its `build` field names the build, and its `setup` field lists comms, cloud and advanced, each as set up or with the command that sets it up. `node dist/setup.js` prints the same from a terminal.
 
-4. Is the daemon up, and with which switches?
+4. Is the daemon up, and with comms?
 
    ```
    curl http://127.0.0.1:8786/v1/health
@@ -57,12 +57,12 @@ An agent seems stuck
 `session registry daemon is disabled or unavailable`
 : The `session_*`, `child_reply` and `parent_message` tools need the daemon. Remove `AGENT_HUB_DAEMON_PORT=0` from the hub's environment, or check that nothing else holds port 8786.
 
-## Messaging errors (AGENT_HUB_COMMS=1)
+## Messaging errors (comms set up)
 
-`agent-to-agent messaging needs the communication contract: start the daemon and the hub with AGENT_HUB_COMMS=1.`
-: The daemon runs without the switch. Stop it and restart your CLI, as in [guide 2](02-two-agents-talking.md), steps 2 and 3.
+`agent-to-agent messaging needs comms set up: run `node dist/setup.js comms`, then stop the session daemon so the next hub starts it with comms ...`
+: Comms is not set up, or the daemon started before it was. Run the setup step, stop the daemon and restart your CLI, as in [guide 2](02-two-agents-talking.md), steps 1 to 3.
 
-`comms is on here but the daemon runs without AGENT_HUB_COMMS=1; agent messaging stays off`
+`comms is set up here but the running daemon started without it; stop the daemon so the next hub starts it with comms`
 : The same cause, written to the hub's log at start. Same fix.
 
 `no session daemon: agent messaging needs it (is AGENT_HUB_DAEMON_PORT 0?)`
@@ -78,7 +78,7 @@ An agent seems stuck
 : Agents kept answering each other. The session that started the chain was told. A person should decide what happens next. The numbers come from `AGENT_HUB_MAX_CHAIN_HOPS` and `AGENT_HUB_MAX_CHAIN_MESSAGES`.
 
 `agent_notify` or `peer_send` is not a known tool
-: The hub, or the agent's uplink, runs without `AGENT_HUB_COMMS=1`. Add it to the MCP entry's `env` and restart the CLI.
+: Comms is not set up for this hub. Run `node dist/setup.js comms` and restart the CLI. A tool of the advanced step (`agent_resume`, `agent_permission`, `hub_version` and the others in [Setup steps](../reference.md#setup-steps)) needs `node dist/setup.js advanced` the same way.
 
 A message to an idle `codex` TUI waits
 : A plain `codex` TUI cannot be woken. The message is handed over at its next turn end. Start the TUI with `codex --remote ws://...` to make it wakeable. See [Codex and Antigravity channels and hooks](../reference.md#codex-and-antigravity-channels-and-hooks).
@@ -86,10 +86,10 @@ A message to an idle `codex` TUI waits
 The same message arrives twice
 : Delivery is at least once. Both copies have the same `msg_id`. Skip an id you already handled.
 
-## Cloud errors (AGENT_HUB_REMOTE=1)
+## Cloud errors (cloud set up)
 
-`remote access is off. Turn it on with AGENT_HUB_REMOTE=1 or remoteMcp.enabled in the config file before summoning cloud sessions.`
-: Set `AGENT_HUB_REMOTE=1` in the terminal that runs the summon.
+`cloud is not set up. Set it up with `node dist/setup.js cloud` ...`
+: Run that command. `AGENT_HUB_REMOTE=0` in the terminal also turns it off.
 
 `remote access is switched off (remote.off exists): nothing is summoned while it does`
 : The kill switch file exists. The doctor's `kill switch` line names it.

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
+import { claudeProfileMcpServers } from "../profile-mcp.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
 import { appearsInTranscript, finalReply, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
@@ -382,18 +383,21 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
   };
 
   /**
-   * A resumed hub agent gets its uplink to the daemon that resumed it as its only MCP server: without
-   * `--strict-mcp-config` it loads every server in the profile, which on a machine with agent-hub installed is a second,
-   * unrelated hub (seen in a resumed transcript). The config holds a secret scoped to this session, so it goes in a file
-   * under the hub's home (one per session, replaced on the next resume) rather than on the command line.
+   * A resumed hub agent gets its uplink to the daemon that resumed it, and the profile's own MCP servers except any
+   * agent-hub (example's example 2, src/profile-mcp.ts). `--strict-mcp-config` stays: without it Claude Code loads every
+   * server in the profile, which on a machine with agent-hub installed is a second, unrelated hub (seen in a resumed
+   * transcript). The config holds a secret scoped to this session, so it goes in a file under the hub's home (one per
+   * session, replaced on the next resume) rather than on the command line.
    */
-  function mcpArgs(req: ChannelRequest, sid: string): string[] {
+  function mcpArgs(req: ChannelRequest, sid: string, configDir: string | null): string[] {
     if (!req.uplink) return [];
     const dir = path.join(path.dirname(spillDir), "resume-mcp");
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${sid.replace(/[^\w.-]/g, "_")}.json`);
     const { name, ...server } = req.uplink;
-    fs.writeFileSync(file, JSON.stringify({ mcpServers: { [name]: { type: "stdio", ...server } } }, null, 2), { mode: 0o600 });
+    const profile = claudeProfileMcpServers(configDir ?? undefined, req.session.cwd ?? undefined, home).servers;
+    const servers = { ...profile, [name]: { type: "stdio", ...server } };
+    fs.writeFileSync(file, JSON.stringify({ mcpServers: servers }, null, 2), { mode: 0o600 });
     return ["--strict-mcp-config", "--mcp-config", file];
   }
 
@@ -407,7 +411,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const before = transcriptPathOf(req.session, home);
       const from = before ? sizeOf(before) : 0;
       // `--mcp-config` takes several values: before `--resume`, or it swallows the prompt (seen live).
-      const r = await runClaude(cmd, ["--bg", ...mcpArgs(req, sid), "--resume", sid, prompt], {
+      const r = await runClaude(cmd, ["--bg", ...mcpArgs(req, sid, configDir), "--resume", sid, prompt], {
         cwd: req.session.cwd ?? undefined,
         env: profileEnv(configDir),
         timeoutMs: 60_000,

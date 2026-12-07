@@ -99,6 +99,11 @@ export interface HubConfig {
    * daemon reads the same AGENT_HUB_COMMS variable.
    */
   comms?: boolean;
+  /**
+   * Hub memory (not built yet). On, the hub refuses to start an agent whose model has a context window under 1M tokens
+   * (example's example 4). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
+   */
+  memory?: boolean;
   /** Optional bearer token for the event bus. */
   eventsToken?: string;
   /** Check npm for newer provider adapters at startup. Off means never phone home. */

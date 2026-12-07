@@ -50,6 +50,8 @@ import { TurnRefused, type TurnExpectation, type TurnGate } from "./claims.js";
 import { wallClockTimeout } from "./wall-clock.js";
 import { redactSecrets, redactedTail } from "./redact.js";
 import { classifyProviderError, refusedBeforeRun, type ProviderErrorKind } from "./provider-errors.js";
+import { setupState } from "./setup-state.js";
+import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfig } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -74,17 +76,17 @@ export const HUB_OWNED_ENV = "AGENT_HUB_OWNED_SESSION";
 
 /**
  * `_meta` for session/new, resume and load. The Claude adapter spreads `_meta.claudeCode.options` into the Agent SDK
- * options, and without `strictMcpConfig` Claude Code adds every MCP server of the profile (user, project and local
- * settings, plugins) to the ones the hub passes: a worker on a machine with agent-hub installed would get the hub's
- * whole tool set beside its uplink. Strict keeps it to the servers in `mcpServers`, the same rule the resume path
- * applies with `--strict-mcp-config` (src/channels/claude-channel.ts).
+ * options. Without `strictMcpConfig` Claude Code adds every MCP server of the profile on its own, agent-hub included,
+ * so a worker would start a second hub beside its uplink. Strict keeps Claude Code to what the hub passes, and the hub
+ * passes the profile's servers itself, without any agent-hub (example's example 2, src/profile-mcp.ts). The adapter merges
+ * `options.mcpServers` under the ACP list, so the uplink keeps its name.
  */
-export function adapterSessionMeta(provider: string, cfg: ProviderConfig): Record<string, unknown> | undefined {
-  const claude =
-    !!cfg.env?.CLAUDE_CONFIG_DIR ||
-    /^claude(-|$)/i.test(provider) ||
-    [cfg.command, ...(cfg.args ?? [])].some((a) => /claude-agent-acp/i.test(a));
-  return claude ? { claudeCode: { options: { strictMcpConfig: true } } } : undefined;
+export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: string): Record<string, unknown> | undefined {
+  if (!isClaudeProvider(provider, cfg)) return undefined;
+  const profile = claudeProfileMcpServers(claudeConfigDir(cfg), cwd).servers;
+  const options: Record<string, unknown> = { strictMcpConfig: true };
+  if (Object.keys(profile).length) options.mcpServers = profile;
+  return { claudeCode: { options } };
 }
 
 /** A running turn with no adapter output for this long is reported as stalled. */
@@ -139,7 +141,7 @@ export interface StartOptions {
   stallAfterMs?: number;
   /**
    * Wake the agent with the result when its own background task finishes while it is idle
-   * (src/background-wake.ts). Defaults to on when the communication contract is on (AGENT_HUB_COMMS=1).
+   * (src/background-wake.ts). Defaults to on when comms is set up (src/setup-state.ts).
    * `graceMs` is how long to wait for the adapter to start a turn of its own before the hub does; `maxChain` (default 3)
    * caps wake turns in a row without a turn from an orchestrator, so an agent that always starts more background work
    * cannot loop; `retryMs` is the first delay before a wake the hub could not send is tried again (three tries, tripling).
@@ -253,7 +255,7 @@ export class AgentRun {
     this.priorTurns = opts.priorTurns ?? 0;
     this.stopTimeoutMs = opts.stopTimeoutMs ?? 500;
     this.stallAfterMs = opts.stallAfterMs ?? DEFAULT_STALL_AFTER_MS;
-    const bg = opts.backgroundWake ?? process.env.AGENT_HUB_COMMS === "1";
+    const bg = opts.backgroundWake ?? setupState().comms.on;
     const o = typeof bg === "object" ? bg : {};
     this.bgWake = bg ? { graceMs: o.graceMs ?? 3000, maxChain: o.maxChain ?? 3, retryMs: o.retryMs ?? 5000 } : null;
     this.provider = opts.provider;
@@ -276,15 +278,17 @@ export class AgentRun {
     // ourselves — `{shell: true}` with an args array only concatenates (DEP0190), and
     // cmd.exe would otherwise expand `%VAR%` in a provider's args and eat a trailing
     // backslash. See src/win-cmd.ts.
-    const viaCmd = needsCmd(opts.providerConfig.command);
+    // The profile's MCP servers reach the worker, but never a second agent-hub (example's example 2, src/profile-mcp.ts).
+    const launch = workerLaunchConfig(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? []);
+    const viaCmd = needsCmd(launch.command);
     const invocation = viaCmd
-      ? cmdInvocation(cmdLine(opts.providerConfig.command, opts.providerConfig.args))
-      : { command: opts.providerConfig.command, args: opts.providerConfig.args, options: {} };
+      ? cmdInvocation(cmdLine(launch.command, launch.args))
+      : { command: launch.command, args: launch.args, options: {} };
 
     const proc = spawn(invocation.command, invocation.args, {
       cwd: opts.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildEnv(opts.providerConfig),
+      env: buildEnv(launch),
       windowsHide: true,
       ...invocation.options,
       ...treeSpawnOptions,
@@ -442,7 +446,7 @@ export class AgentRun {
   }
 
   private sessionMeta(opts: StartOptions): { _meta?: Record<string, unknown> } {
-    const meta = adapterSessionMeta(opts.provider, opts.providerConfig);
+    const meta = adapterSessionMeta(opts.provider, opts.providerConfig, opts.cwd);
     return meta ? { _meta: meta } : {};
   }
 

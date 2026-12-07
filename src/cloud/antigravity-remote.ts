@@ -114,7 +114,7 @@ export async function agySignInCheck(run: CliRunner = runCli, command: string = 
  * this note is shown only when that poller is not running for agy lanes (poller.ts agyPollerActive).
  */
 export const AGY_NO_REPLY_PATH =
-  "reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, remote access and AGENT_HUB_COMMS=1, and AGENT_HUB_CLOUD_POLL not 0)";
+  "reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, cloud set up (node dist/setup.js cloud), and AGENT_HUB_CLOUD_POLL not 0)";
 
 export function antigravityRemote(run: CliRunner = runCli, command: string | (() => string) = agyCommand, pty: CliRunner = runInPty, send?: AgySendOptions): CloudProvider {
   const cmd = () => (typeof command === "function" ? command() : command);

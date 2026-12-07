@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-export async function dumpTools(root) {
+export async function dumpTools(root, setup = {}, extraEnv = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-dump-")));
   const config = path.join(dir, "config.json");
   fs.writeFileSync(
@@ -20,10 +20,14 @@ export async function dumpTools(root) {
       updateCheck: false,
       selfUpdate: false,
       providers: { fake: { command: process.execPath, args: ["-e", ""] } },
+      ...setup,
     }),
   );
   const base = { ...process.env, USERPROFILE: dir, HOME: dir, AGENT_HUB_SELF_UPDATE: "0" };
   delete base.AGENT_HUB_COMMS;
+  delete base.AGENT_HUB_REMOTE;
+  delete base.AGENT_HUB_ADVANCED;
+  Object.assign(base, extraEnv);
   const list = async (env) => {
     const transport = new StdioClientTransport({
       command: process.execPath,

@@ -48,7 +48,7 @@ export function commsRequested(configComms: boolean | undefined): boolean {
 }
 
 const FALLBACK_OFF =
-  "agent-to-agent messaging needs the communication contract: start the daemon and the hub with AGENT_HUB_COMMS=1.";
+  "agent-to-agent messaging needs comms set up: run `node dist/setup.js comms`, then stop the session daemon so the next hub starts it with comms (docs/learn/02-two-agents-talking.md).";
 
 /** Throws a short, actionable error when the daemon is unreachable or runs without the contract. */
 /** A daemon that answered once with the contract on is not asked again for a while: a busy daemon is not an absent one. */

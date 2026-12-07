@@ -29,10 +29,12 @@ You are installing agent-hub, an MCP server, on this machine. Follow these steps
    - `node scripts/sync-cli-configs.mjs --claude-hooks --hooks --compact` again. Every target should now read `unchanged` (or `not_installed` or `no_setting`). Anything else means a change did not take.
    - `node dist/cloud/cli.js doctor --read-only`. With `--read-only` it starts no CLI and writes no file (without it, its `agy usage` check sets up agy's own files on first run, which the undo below would not remove), so the agy sign-in shows as not checked. It reports what cloud sessions still need (remote callers, `cloudflared`, a Codex environment, the agy sign in). Missing cloud items do not mean the local install failed; say which of them matter only for cloud sessions.
 
-6. **Explain the next steps and how to undo.** Tell me:
+6. **Offer the setup steps.** The hub starts with its simple tools only (agent_dispatch, agent_wait, agent_status, agent_stop, agent_ask, agent_send, agent_transcript, agent_models). Run `node dist/setup.js` and show me its three lines. Then ask me once, as a list I can pick from: "Set up any of these? comms (agents and sessions message each other), cloud (cloud sessions; sets up comms too), advanced (presets, resume, permission prompts, login, adapter updates, wake-ups)." For each one I pick, run `node dist/setup.js <step>` and show me its output. Each step only writes one key to `~/.agent-hub/config.json`; `node dist/setup.js off <step>` takes it back out. If I pick none, change nothing.
+
+7. **Explain the next steps and how to undo.** Tell me:
    - to restart each CLI (Claude Code, Codex, agy), because they read these files only when a session starts, and then to run `agent_status()` in it to see the hub connected;
    - that Codex asks once, in its terminal, to trust each new hook;
-   - that the hooks do nothing until the daemon and the hub run with `AGENT_HUB_COMMS=1`;
+   - that the hooks do nothing until comms is set up (`node dist/setup.js comms`) and the daemon has been restarted with it;
    - how to undo: `node scripts/sync-cli-configs.mjs --undo` shows what would be put back, and `node scripts/sync-cli-configs.mjs --undo --apply` restores every file of this install from its backup and deletes the files it created. The current files are backed up again before they are restored.
 
 Use plain words. Do not edit any CLI config file by hand, even if the script fails; show me the failure instead.

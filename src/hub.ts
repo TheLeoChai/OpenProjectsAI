@@ -37,6 +37,8 @@ import {
   sendByName,
   watchAgent,
 } from "./comms.js";
+import { modelWindow, windowVerdict } from "./model-window.js";
+import { ADVANCED_TOOLS, COMMS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, setupCommand, setupState } from "./setup-state.js";
 
 const config = loadConfig();
 let bus: EventBus | null = null;
@@ -49,8 +51,14 @@ let updateReport: UpdateReport | null = null;
 /** What startup orphan recovery did, for agent_status. Null until it has run. */
 let orphanRecovery: RecoveryOutcome | null = null;
 const registry = new AgentRegistry(config);
-/** The communication contract's tools (agent_send `to`, agent_notify) exist only behind the switch. */
+/** The communication contract's tools (agent_send `to`, agent_notify) exist only once comms is set up. */
 const commsOn = commsRequested(config.comms);
+/**
+ * example's example 3: the simple tools are always there; the rest appear once their setup step is recorded in the config
+ * file (src/setup-state.ts). The env vars still override the file.
+ */
+const setup = setupState();
+const advancedOn = setup.advanced.on;
 let hubInbox: HubInbox | null = null;
 
 const HUB_INSTRUCTIONS = [
@@ -67,9 +75,30 @@ const HUB_INSTRUCTIONS = [
   "A busy agent refuses agent_ask and agent_send(mode 'turn'). agent_wait for it, or steer it.",
   "Advanced options (agent_type presets, output_schema, orchestration, tool allowlists, pinned sends, wake-ups, session_* messaging) are in the README, section 'Tool reference'.",
   ...(commsOn ? [COMMS_INSTRUCTIONS] : []),
+  ...(SETUP_STEPS.some((step) => !setup[step].on)
+    ? [
+        `Not set up yet: ${SETUP_STEPS.filter((step) => !setup[step].on).join(", ")}. Their tools appear after a setup step (${setupCommand("comms").replace(/ comms$/, " <step>")}) and a restart of this CLI; agent_status says what each one gives.`,
+      ]
+    : []),
 ].join(String.fromCharCode(10));
 
 const server = new McpServer({ name: "mcp-agent-hub", version: HUB_VERSION }, { instructions: HUB_INSTRUCTIONS });
+
+{
+  // Every tool belongs to one tier, and a tier that is not set up is not registered. A tool in no tier is a bug: stop
+  // at startup rather than expose it to everyone or hide it from everyone by accident.
+  const tierOf = new Map<string, boolean>([
+    ...SIMPLE_TOOLS.map((n) => [n, true] as const),
+    ...COMMS_TOOLS.map((n) => [n, commsOn] as const),
+    ...ADVANCED_TOOLS.map((n) => [n, advancedOn] as const),
+  ]);
+  const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
+  (server as unknown as { registerTool: (...a: unknown[]) => unknown }).registerTool = (name: unknown, ...rest: unknown[]) => {
+    const on = tierOf.get(String(name));
+    if (on === undefined) throw new Error(`tool ${String(name)} is in no setup tier (src/setup-state.ts)`);
+    return on ? register(name, ...rest) : undefined;
+  };
+}
 
 /** MCP tool results are text; hand the orchestrator parseable JSON. */
 function json(value: unknown) {
@@ -92,12 +121,57 @@ function healthFields(run: AgentRun, withStderr: boolean) {
   };
 }
 
+/** Context-window warnings, one per provider and model per hub process (example's example 4), shown on the agent that drew it. */
+const windowWarned = new Set<string>();
+const windowWarnings = new Map<string, string>();
+
+type SpawnOptions = Parameters<typeof registry.spawn>[0];
+
+/**
+ * registry.spawn with the checks that belong to the hub's setup: permission_mode "ask" needs agent_permission (the
+ * advanced step), and a model under a 1M window is refused with hub memory on and warned about once otherwise. The
+ * window is checked before the start when the model is named, and after it when the adapter picked its default.
+ */
+async function spawnAgent(opts: SpawnOptions): Promise<AgentRun> {
+  const mode = opts.permissionMode ?? config.permissionMode;
+  if (mode === "ask" && !opts.ephemeral && !advancedOn) {
+    throw new Error(
+      `permission_mode "ask" parks tool requests for agent_permission, which is a tool of the advanced setup step. ` +
+        `Set it up with: ${setupCommand("advanced")} (then restart this CLI), or dispatch with permission_mode "auto" or "deny".`,
+    );
+  }
+  const key = opts.provider ?? config.defaultProvider;
+  const cfg = config.providers[key];
+  if (cfg && opts.model) {
+    const verdict = windowVerdict(key, opts.model, modelWindow(key, cfg, opts.model), config.memory === true);
+    if (verdict && "refuse" in verdict) throw new Error(verdict.refuse);
+  }
+  const run = await registry.spawn(opts);
+  if (!cfg || opts.ephemeral) return run;
+  const model = run.model ?? opts.model;
+  const verdict = windowVerdict(key, model, modelWindow(key, cfg, model), config.memory === true);
+  if (verdict && "refuse" in verdict) {
+    await registry.remove(run.id).catch(() => undefined);
+    throw new Error(verdict.refuse);
+  }
+  if (verdict && "warn" in verdict) {
+    const once = `${key}:${model ?? ""}`;
+    if (!windowWarned.has(once)) {
+      windowWarned.add(once);
+      windowWarnings.set(run.id, verdict.warn);
+      console.error(`[agent-hub] ${verdict.warn}`);
+    }
+  }
+  return run;
+}
+
 function summary(run: AgentRun) {
   const last = run.turns[run.turns.length - 1];
   // Only worth showing when it blocks new turns: one that is merely this agent's running turn is not news.
   const pending = run.sessionId ? run.gate?.pending(run.sessionId) : null;
   const claim = pending && !(pending.status === "in_flight" && !run.settled) ? pending : null;
   return {
+    ...(windowWarnings.has(run.id) ? { context_window_warning: windowWarnings.get(run.id) } : {}),
     agent_id: run.id,
     name: run.name,
     ...(run.runId ? { run_id: run.runId } : {}),
@@ -572,7 +646,7 @@ server.registerTool(
       seed = readContext(args.context, args.cwd);
       def = definitionFor(args.agent_type, args.cwd);
       const chat = args.chat_mode ?? def?.chat_mode;
-      run = await registry.spawn({
+      run = await spawnAgent({
         provider: args.provider ?? def?.provider,
         model: args.model ?? def?.model,
         cwd: args.cwd,
@@ -728,7 +802,7 @@ server.registerTool(
         const allowTools =
           args.allow_tools ?? def?.allow_tools ?? (def?.permission_mode ? def.permission_mode !== "deny" : undefined);
         const tools = Boolean(allowTools || orchestration || kinds?.length);
-        run = await registry.spawn({
+        run = await spawnAgent({
           provider: args.provider ?? def?.provider,
           model: args.model ?? def?.model,
           cwd: args.cwd,
@@ -1151,6 +1225,7 @@ server.registerTool(
         state_dir: config.stateDir,
         default_provider: config.defaultProvider,
         providers: Object.keys(config.providers),
+        setup: describeSetup(setup),
         event_bus: bus ? bus.address : null,
         orchestration: describeOrchestrationPolicy(),
         build: await describeBuild(),
@@ -1634,7 +1709,7 @@ server.registerTool(
           ...(args.provider ? { provider: args.provider } : {}),
         });
       } else if (args.session_id) {
-        run = await registry.spawn({
+        run = await spawnAgent({
           provider: args.provider,
           cwd: args.cwd,
           name: args.name ?? args.agent,
@@ -2199,7 +2274,7 @@ async function main() {
         await hubInbox.start();
         registry.setInbox(hubInbox);
       } else {
-        console.error("[agent-hub] comms is on here but the daemon runs without AGENT_HUB_COMMS=1; agent messaging stays off");
+        console.error("[agent-hub] comms is set up here but the running daemon started without it; stop the daemon so the next hub starts it with comms. Agent messaging stays off until then");
       }
     } catch (e) {
       console.error("[agent-hub] agent inbox unavailable:", e instanceof Error ? e.message : String(e));
