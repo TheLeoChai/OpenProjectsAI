@@ -85,7 +85,9 @@ export interface RateLimitInfo {
   /** When the provider says it resets (ISO), if it says. */
   resetsAt?: string;
   /** Whether the adapter's structured error data said so, or only the error text reads that way. */
-  source: "structured" | "text";
+  source: "structured" | "provider_check" | "text";
+  /** For `provider_check`: what the provider itself said (agy: `agy usage` showed the model group at 0%). */
+  check?: string;
   /** The provider's own message, redacted. */
   message: string;
 }

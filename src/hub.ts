@@ -134,7 +134,7 @@ function healthFields(run: AgentRun, withStderr: boolean) {
             automatic_retries: h.rateLimit.retries,
             source: h.rateLimit.source,
             how_to_continue:
-              h.rateLimit.source === "structured"
+              h.rateLimit.source !== "text"
                 ? "The session is intact and holds no pending claim: agent_send (or agent_ask) to this agent after the reset continues it."
                 : "The session is intact, but only the error text says this was a limit, so the turn's claim is kept (pending_claim): " +
                   "check what the provider did, release it with agent_release_claim, then agent_send to this agent.",
@@ -142,6 +142,9 @@ function healthFields(run: AgentRun, withStderr: boolean) {
         }
       : {}),
     ...(h.adapterStderr ? { adapter_stderr: h.adapterStderr } : {}),
+    // Messages agent_send accepted into the queue: still waiting, and those it could not deliver (the sender was told).
+    ...(run.queuedSends.length ? { queued_sends: run.queuedSends } : {}),
+    ...(run.undeliveredSends.length ? { undelivered_sends: [...run.undeliveredSends] } : {}),
   };
 }
 
@@ -1025,7 +1028,10 @@ server.registerTool(
       "cancels the current turn first and then sends the message; mode='turn' requires the agent to " +
       "be idle (or rate_limited) and starts a fresh turn. If the agent is in a turn no orchestrator asked for (the " +
       "adapter's own turn after a background job ended, or a hub wake, follow-up or retry), mode='turn' waits for it " +
-      "(up to timeout_s) instead of refusing as busy: outcome 'startedAfterAgentTurn', or 'queued' without wait. " +
+      "(up to timeout_s) instead of refusing as busy: outcome 'startedAfterAgentTurn', or 'queued' without wait. Queued " +
+      "messages are sent in order, one turn each; agent_wait returns the reply to the last one. One that cannot be sent " +
+      "(still queued after timeout_s, the turn it waited for failed, a pinned send no longer matches) is listed under " +
+      "undelivered_sends in agent_status and agent_wait, and you are sent a failed notice. " +
       "Use agent_ask instead for a plain back-and-forth. With " +
       "mode='turn', expected_session_id and expected_completed_turns pin the send: it is refused " +
       "unless the agent is on that session with exactly that many turns taken, checked and reserved " +
@@ -1149,6 +1155,9 @@ server.registerTool(
     const sourceReport: Record<string, unknown> = body.source ? { prompt_source: body.source } : {};
 
     let outcome = "startedNewTurn";
+    // The whole call blocks for at most timeout_s: time spent queued counts against the wait for the reply.
+    const callStart = Date.now();
+    const blockMs = (args.timeout_s ?? 300) * 1000;
     try {
       const structured = outputRequest(args.output_schema);
       if (structured && args.mode === "steer" && run.state === "running") {
@@ -1158,27 +1167,37 @@ server.registerTool(
         );
       }
       let turn: Turn;
-      const own = run.ownTurnInFlight;
-      if ((args.mode === "turn" || structured) && args.mode !== "interrupt" && own) {
+      if ((args.mode === "turn" || structured) && args.mode !== "interrupt" && run.mustQueue) {
         // The agent is in a turn nobody asked for (Claude's own turn after a background job ended, a wake, a
-        // follow-up, a retry): the message goes in after it rather than being refused as busy.
+        // follow-up, a retry), or sends are already queued: this one joins the queue (first in, first out) instead of
+        // being refused as busy. Each queued send is delivered in order, or its sender is told it was not.
+        const own = run.ownTurnInFlight;
         const expect = { sessionId: args.expected_session_id, completedTurns: args.expected_completed_turns };
-        const maxWaitMs = (args.timeout_s ?? 300) * 1000;
+        const tagSource = (t: Turn) => {
+          if (body.source) t.promptSource = body.source;
+        };
         if (!args.wait) {
-          run.queueTurnAfterOwnTurns(body.text, maxWaitMs, structured, expect, (t) => {
-            if (body.source) t.promptSource = body.source;
-          });
+          const q = run.enqueueSend(body.text, { timeoutMs: blockMs, structured, expect, onStart: tagSource });
+          q.started.catch(() => undefined); // reported through undelivered_sends and the sender's notice
           return json({
             ...summary(run),
             outcome: "queued",
-            queued_behind_turn: own.index,
+            send_id: q.id,
+            queue_position: q.position,
+            ...(q.behindTurn !== undefined ? { queued_behind_turn: q.behindTurn } : {}),
             note:
-              `The agent is in turn ${own.index}, which ${own.selfStarted ? "it started by itself" : "the hub started"}. Your message starts ` +
-              "the next turn as soon as that ends (up to timeout_s); the transcript records queued_send_started or queued_send_failed.",
+              (own
+                ? `The agent is in turn ${own.index}, which ${own.selfStarted ? "it started by itself" : "the hub started"}. `
+                : "Earlier messages are queued or running. ") +
+              `Your message is number ${q.position} in the queue and starts its own turn when the ones before it have ended (within timeout_s). ` +
+              "agent_wait waits through those turns and returns the reply to the last queued message. If it cannot be sent, " +
+              "agent_status and agent_wait list it under undelivered_sends and you are sent a failed notice.",
             ...sourceReport,
           });
         }
-        const started = await run.startTurnAfterOwnTurns(body.text, maxWaitMs, structured, expect);
+        // The caller waits: its whole call is bounded by timeout_s, and a caller that gives up takes the message back.
+        const q = run.enqueueSend(body.text, { timeoutMs: blockMs, structured, expect, signal: (extra as { signal?: AbortSignal }).signal, reportFailure: false, onStart: tagSource });
+        const started = await q.started;
         turn = started.turn;
         outcome = "startedAfterAgentTurn";
         sourceReport.waited_for_turns = started.waitedFor;
@@ -1193,7 +1212,7 @@ server.registerTool(
         ({ outcome, turn } = await run.steer(body.text));
       }
       // A steer spliced into a running turn is not that turn's prompt, so only a turn it began is tagged.
-      if (body.source && (outcome === "startedNewTurn" || outcome === "startedAfterAgentTurn")) turn.promptSource = body.source;
+      if (body.source && outcome === "startedNewTurn") turn.promptSource = body.source;
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
@@ -1202,7 +1221,7 @@ server.registerTool(
 
     const stop = heartbeat(extra as never, () => `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}`);
     try {
-      const result = await run.wait((args.timeout_s ?? 300) * 1000);
+      const result = await run.wait(Math.max(0, blockMs - (Date.now() - callStart)));
       return json({
         ...summary(run),
         outcome,
@@ -1424,7 +1443,7 @@ server.registerTool(
       }
       const stop = heartbeat(extra as never, () => runProgress(run));
       try {
-        return json(waitResult(run, await run.wait(args.timeout_s * 1000, cancelled), opts));
+        return json(waitResult(run, await run.waitForReply(args.timeout_s * 1000, cancelled), opts));
       } finally {
         stop();
       }
@@ -1451,7 +1470,7 @@ server.registerTool(
       if (args.mode === "all") {
         const results = await Promise.all(
           runs.map(async (run) => {
-            const r = await run.wait(timeoutMs, cancelled);
+            const r = await run.waitForReply(timeoutMs, cancelled);
             if (r) done += 1;
             return waitResult(run, r, opts);
           }),
@@ -1464,7 +1483,7 @@ server.registerTool(
       let cancelDeadline: (() => void) | undefined;
       // A wait that times out must not win the race; only the shared deadline ends it empty.
       const finishers = runs.map((run) =>
-        run.wait(timeoutMs, abort.signal).then((r) => (r ? { run, r } : new Promise<Finisher>(() => undefined))),
+        run.waitForReply(timeoutMs, abort.signal).then((r) => (r ? { run, r } : new Promise<Finisher>(() => undefined))),
       );
       // Wall clock, so a suspended machine cannot stretch the wait (see wallClockTimeout).
       const deadline = new Promise<Finisher>((resolve) => {
@@ -1785,7 +1804,7 @@ server.registerTool(
       if (live) {
         const note =
           live.state === "rate_limited"
-            ? live.rateLimit?.source === "structured"
+            ? live.rateLimit?.source !== "text"
               ? "Already live and held by a usage limit, on the same session with no pending claim. agent_send to it " +
                 "(after the reset, if one is shown) continues the conversation; there is nothing to resume."
               : "Already live and held by what its error text calls a usage limit, on the same session. Its claim is kept " +

@@ -18,6 +18,7 @@ import {
 } from "./worktree.js";
 import type { HubInbox } from "./comms.js";
 import { accountOfConfigDir } from "./channels/claude-cli.js";
+import { confirmAgyRateLimit } from "./channels/antigravity.js";
 import { claudeConfigDir, isAgyProvider, isClaudeProvider, isCodexProvider } from "./profile-mcp.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 import type { ToolKind } from "./tool-kinds.js";
@@ -360,6 +361,10 @@ export class AgentRegistry {
       profileDir: path.join(this.config.stateDir, "profiles"),
       // Throwaway sessions (model listing, auth) take no turns worth following up or retrying.
       ...(opts.ephemeral ? {} : { backgroundJobsFollowUp: this.config.backgroundJobsFollowUp, rateLimitRetry: this.config.rateLimitRetry }),
+      // agy reports a limit as text only; `agy usage` (read-only, in the provider's own home) confirms it (review of PR #11).
+      ...(!opts.ephemeral && isAgyProvider(key, cfg)
+        ? { confirmRateLimit: (model: string | undefined) => confirmAgyRateLimit(model, { launch: { command: cfg.command, args: [] }, env: cfg.env }) }
+        : {}),
     };
 
     const run = new AgentRun(start);
@@ -407,7 +412,7 @@ export class AgentRegistry {
         ? {
             ...(rateLimit.resetsAt ? { resets_at: rateLimit.resetsAt } : {}),
             ...(run.rateLimit?.retryAt ? { retry_at: run.rateLimit.retryAt } : {}),
-            claim_released: rateLimit.source === "structured",
+            claim_released: rateLimit.source !== "text",
           }
         : undefined;
       const meta = {
@@ -458,6 +463,23 @@ export class AgentRegistry {
       run.onTurnStart = () => this.reportTurnStart(run);
       run.onLifecycle = (e) => this.reportLifecycle(run, e.event, e.detail);
     }
+    // A message agent_send queued and the hub could not deliver: its sender was told "queued", so it is told this too.
+    run.onSendUndelivered = (u) => {
+      this.bus?.publish({ type: "queued_send_failed", agent_id: run.id, name: run.name, ...u });
+      if (this.sessionClient && this.parentSessionId) {
+        void this.sessionClient
+          .sendMessage({
+            msg_id: `undelivered-${u.send_id}`,
+            from_session_id: run.id,
+            to_session_id: this.parentSessionId,
+            kind: "blocker",
+            body:
+              `Your message to agent ${run.name ?? run.id} (send ${u.send_id}, queued ${u.queued_at}) was not delivered: ${u.reason}. ` +
+              `Nothing of it was sent to the agent. It began: "${u.message_preview.slice(0, 120)}"`,
+          })
+          .catch(() => undefined);
+      }
+    };
 
     // A run still starting (waiting for another hub's mirror, or for its adapter) is stopped by shutdown too.
     this.starting.add(run);

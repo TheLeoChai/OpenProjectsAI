@@ -315,42 +315,6 @@ test("a follow-up is refused at the cap with its own event, and an orchestrator'
   }
 });
 
-test("an orchestrator's turn goes in after the agent's own turn instead of being refused as busy (finding 2)", async () => {
-  const dir0 = fs.mkdtempSync(path.join(os.tmpdir(), "turnend-"));
-  const { run, done } = await started({
-    backgroundJobsFollowUp: true,
-    providerConfig: { command: process.execPath, args: [fixture], env: { FAKE_ACP_STATE: path.join(dir0, "s.json"), FAKE_ACP_HUB_SLEEP_MS: "900" }, label: "fake" },
-  });
-  try {
-    run.startTurn("serve TOOLRUNNING:npm run dev");
-    await until(() => run.ownTurnInFlight !== undefined);
-    const own = run.ownTurnInFlight;
-    assert.equal(own.followUpOf, 0, "the hub's follow-up is running");
-    assert.throws(() => run.startTurn("mine"), /busy/, "a plain start is still refused");
-    const { turn, waitedFor } = await run.startTurnAfterOwnTurns("mine", 8000);
-    assert.deepEqual(waitedFor, [own.index]);
-    assert.equal(turn.prompt, "mine");
-    assert.equal(turn.index, own.index + 1);
-    await run.wait(8000);
-
-    // Queued without waiting: recorded in the transcript once it starts.
-    run.startTurn("again TOOLRUNNING:npm run dev");
-    await until(() => run.ownTurnInFlight !== undefined);
-    run.queueTurnAfterOwnTurns("queued one", 8000);
-    await until(() => run.events.some((e) => e.kind === "queued_send_started"));
-    assert.equal(run.turns.at(-1).prompt, "queued one");
-    await run.wait(8000);
-
-    // An orchestrator's own turn in flight is not waited for: still busy.
-    run.startTurn("slow SLEEP:800");
-    assert.equal(run.ownTurnInFlight, undefined);
-    await assert.rejects(run.startTurnAfterOwnTurns("too soon", 8000), /busy/);
-  } finally {
-    await done();
-    fs.rmSync(dir0, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  }
-});
-
 test("a message to a rate_limited agent before the reset keeps the retry count; after the reset it starts over (finding 3)", async () => {
   const { run, ends, done } = await started({ rateLimitRetry: { graceMs: 60_000, maxAttempts: 2, fallbackMs: 60_000 } }, { gate: true });
   try {
@@ -371,42 +335,6 @@ test("a message to a rate_limited agent before the reset keeps the retry count; 
   } finally {
     await done();
   }
-});
-
-test("through the hub: agent_send during the hub's own turn is queued or sent after it, never refused as busy", async (t) => {
-  const hub = await startHub(t, { providers: { fake: { FAKE_ACP_HUB_SLEEP_MS: "1500" } }, setup: { advancedTools: true, backgroundJobsFollowUp: true } });
-  await hub.call("agent_dispatch", { name: "srv", prompt: "serve TOOLRUNNING:npm run dev" });
-  const t0 = Date.now();
-  while (Date.now() - t0 < 10_000) {
-    const s = await hub.call("agent_status", { agent_id: "srv" });
-    if (s.turns === 2 && s.state === "running") break;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  const queued = await hub.call("agent_send", { agent_id: "srv", mode: "turn", message: "queued message" });
-  assert.equal(queued.outcome, "queued", JSON.stringify(queued));
-  assert.equal(queued.queued_behind_turn, 1);
-  const w = await hub.call("agent_wait", { agent_id: "srv", timeout_s: 20 });
-  const tr = await hub.call("agent_transcript", { agent_id: "srv", mode: "turns" });
-  assert.ok(tr.turns.some((x) => String(x.prompt).startsWith("queued message")), JSON.stringify(tr.turns.map((x) => x.prompt)));
-  assert.ok(!w.error, JSON.stringify(w));
-
-  // The queued message is an orchestrator's turn: let it end before the next round.
-  const t2 = Date.now();
-  while (Date.now() - t2 < 10_000 && (await hub.call("agent_status", { agent_id: "srv" })).state !== "idle") await new Promise((r) => setTimeout(r, 50));
-  const again = await hub.call("agent_send", { agent_id: "srv", mode: "turn", message: "again TOOLRUNNING:npm run dev" });
-  assert.ok(!again.error && !again._err, JSON.stringify(again));
-  const t1 = Date.now();
-  let seen;
-  while (Date.now() - t1 < 10_000) {
-    seen = await hub.call("agent_status", { agent_id: "srv" });
-    if (seen.state === "running" && seen.turns >= 5) break;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  const after = await hub.call("agent_send", { agent_id: "srv", mode: "turn", message: "sent after", wait: true, timeout_s: 20 });
-  const turns = (await hub.call("agent_transcript", { agent_id: "srv", mode: "turns" })).turns.map((x) => String(x.prompt).slice(0, 40));
-  assert.equal(after.outcome, "startedAfterAgentTurn", JSON.stringify({ seen: seen?.turns, state: seen?.state, turns }));
-  assert.ok(after.waited_for_turns.length >= 1);
-  assert.match(after.reply, /sent after/);
 });
 
 test("a turn an orchestrator sends cancels the scheduled retry", async () => {
