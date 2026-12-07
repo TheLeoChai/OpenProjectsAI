@@ -83,7 +83,7 @@ export const HUB_OWNED_ENV = "AGENT_HUB_OWNED_SESSION";
  */
 export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: string): Record<string, unknown> | undefined {
   if (!isClaudeProvider(provider, cfg)) return undefined;
-  const profile = cwd ? claudeProfileMcpServers(claudeConfigDir(cfg), cwd).servers : {};
+  const profile = claudeProfileMcpServers(claudeConfigDir(cfg), cwd).servers;
   const options: Record<string, unknown> = { strictMcpConfig: true };
   if (Object.keys(profile).length) options.mcpServers = profile;
   return { claudeCode: { options } };
@@ -279,7 +279,7 @@ export class AgentRun {
     // cmd.exe would otherwise expand `%VAR%` in a provider's args and eat a trailing
     // backslash. See src/win-cmd.ts.
     // The profile's MCP servers reach the worker, but never a second agent-hub (example's example 2, src/profile-mcp.ts).
-    const launch = workerLaunchConfig(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`));
+    const launch = workerLaunchConfig(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? []);
     const viaCmd = needsCmd(launch.command);
     const invocation = viaCmd
       ? cmdInvocation(cmdLine(launch.command, launch.args))

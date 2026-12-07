@@ -395,7 +395,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${sid.replace(/[^\w.-]/g, "_")}.json`);
     const { name, ...server } = req.uplink;
-    const profile = req.session.cwd ? claudeProfileMcpServers(configDir ?? undefined, req.session.cwd, home).servers : {};
+    const profile = claudeProfileMcpServers(configDir ?? undefined, req.session.cwd ?? undefined, home).servers;
     const servers = { ...profile, [name]: { type: "stdio", ...server } };
     fs.writeFileSync(file, JSON.stringify({ mcpServers: servers }, null, 2), { mode: 0o600 });
     return ["--strict-mcp-config", "--mcp-config", file];

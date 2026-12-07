@@ -36,6 +36,7 @@ test("an agent-hub entry is recognised by its name, by a path to an agent-hub bu
   assert.ok(isAgentHubServer("hub2", { command: "node", args: ["example\\mcp-agent-hub\\dist\\index.js"] }));
   assert.ok(isAgentHubServer("hub3", { command: "node", args: ["/home/u/agent-hub-dev/dist/hub.js"] }));
   assert.ok(isAgentHubServer("hub4", { command: "npx", args: ["-y", "mcp-agent-hub"] }));
+  assert.ok(isAgentHubServer("hub5", { command: "C:\\Users\\me\\AppData\\Roaming\\npm\\mcp-agent-hub.cmd" }));
   // A checkout in a folder with another name: the package.json beside dist/ says what it is.
   const dir = tmp(t, "profile-mcp-pkg-");
   fs.mkdirSync(path.join(dir, "dist"));
@@ -77,6 +78,8 @@ test("Claude: user and local-scope servers of the profile, the local one winning
   assert.deepEqual(got.dropped.sort(), ["agent-hub", "sneaky"]);
   // No CLAUDE_CONFIG_DIR: ~/.claude.json, from the home given.
   assert.deepEqual(claudeProfileMcpServers(undefined, cwd, profile).servers, got.servers);
+  // No folder known: the user scope still applies.
+  assert.deepEqual(Object.keys(claudeProfileMcpServers(profile, undefined).servers).sort(), ["off", "probe", "shared"]);
   // No file: nothing, and no error.
   assert.deepEqual(claudeProfileMcpServers(path.join(profile, "none"), cwd), { servers: {}, dropped: [] });
 });
@@ -137,6 +140,24 @@ test("Codex: each agent-hub table of config.toml is turned off for the launch th
     'args = ["server.py"]',
   ].join("\n");
   assert.deepEqual(codexAgentHubNames(toml), ["agent-hub", "second hub"]);
+  // The other ways TOML can say the same thing: an inline table, dotted keys, an array over several lines, comments.
+  const other = [
+    "[mcp_servers]",
+    'inline = { command = "node", args = ["C:/x/mcp-agent-hub/dist/index.js"] }',
+    'plain = { command = "python", args = ["server.py"] }',
+    "",
+    "[tui]",
+    'mcp_servers.dotted.command = "node" # not a server: this is tui.mcp_servers',
+    "",
+    "[mcp_servers.multi]",
+    'command = "node"',
+    "args = [",
+    '  "--flag", # a comment inside the array',
+    '  "/srv/agent-hub/dist/index.js",',
+    "]",
+  ].join("\n");
+  assert.deepEqual(codexAgentHubNames(other), ["inline", "multi"]);
+  assert.deepEqual(codexAgentHubNames('mcp_servers.top.command = "node"\nmcp_servers.top.args = ["agent-hub-dev/dist/index.js"]\n'), ["top"]);
 
   const home = tmp(t, "profile-mcp-codex-");
   fs.writeFileSync(path.join(home, "config.toml"), toml);
@@ -151,6 +172,13 @@ test("Codex: each agent-hub table of config.toml is turned off for the launch th
   assert.equal(launch.env.CODEX_HOME, home);
   assert.deepEqual(JSON.parse(launch.env.CODEX_CONFIG).mcp_servers["agent-hub"], { enabled: false });
   assert.deepEqual(cfg.env, { CODEX_HOME: home }, "the provider config itself is not changed");
+
+  // An orchestrator worker: the hub passes its own `agent-hub` server, which codex-acp would drop as a duplicate of the
+  // profile's entry. That entry becomes the hub's server instead of being turned off.
+  const nested = { name: "agent-hub", command: "node", args: ["hub/dist/index.js"], env: [{ name: "AGENT_HUB_DEPTH", value: "1" }] };
+  const orch = JSON.parse(workerLaunchConfig("codex", cfg, undefined, [nested, { name: "agent-hub-uplink", command: "node", args: [] }]).env.CODEX_CONFIG);
+  assert.deepEqual(orch.mcp_servers["agent-hub"], { enabled: true, command: "node", args: ["hub/dist/index.js"], env: { AGENT_HUB_DEPTH: "1" } });
+  assert.deepEqual(orch.mcp_servers["second hub"], { enabled: false });
 
   fs.writeFileSync(path.join(home, "config.toml"), '[mcp_servers.linear]\nurl = "https://mcp.linear.app/mcp"\n');
   assert.equal(workerLaunchConfig("codex", cfg), cfg, "no agent-hub, no override");
@@ -190,6 +218,12 @@ test("agy: a mirror of ~/.gemini whose mcp_config.json leaves agent-hub out, eve
   assert.equal(fs.readFileSync(path.join(alt, "antigravity-cli", "conversations", "c1.db"), "utf8"), "conversation");
   assert.equal(fs.readFileSync(path.join(alt, "config", "hooks.json"), "utf8"), '{"hooks":{}}');
   assert.equal(fs.readFileSync(path.join(alt, "projects.json"), "utf8"), "{}");
+  // A launch while the mirror is in use leaves the entries that are already right alone (same file, same link).
+  const ino = (f) => fs.statSync(f, { bigint: true }).ino;
+  const before = [ino(path.join(alt, "projects.json")), fs.readlinkSync(path.join(alt, "antigravity-cli"))];
+  assert.equal(agyGeminiDir(real, hubHome), alt);
+  assert.deepEqual([ino(path.join(alt, "projects.json")), fs.readlinkSync(path.join(alt, "antigravity-cli"))], before);
+  assert.equal(ino(path.join(alt, "projects.json")), ino(path.join(real, "projects.json")), "a hard link to the real file");
   // Rebuilt at the next launch without touching the real folder.
   fs.writeFileSync(path.join(real, "config", "hooks.json"), '{"hooks":{"Stop":[]}}');
   assert.equal(agyGeminiDir(real, hubHome), alt);

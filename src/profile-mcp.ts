@@ -33,8 +33,9 @@ function pointsAtHub(arg: string): boolean {
   const a = arg.replace(/\\/g, "/");
   // A checkout or install whose folder says so: .../mcp-agent-hub/dist/index.js, .../agent-hub-dev/dist/hub.js.
   if (/(^|\/)(mcp-)?agent-hub[^/]*\/dist\/(index|hub)\.js$/i.test(a)) return true;
-  // The npm package run through npx.
+  // The npm package run through npx, or its global bin shim (`.../npm/mcp-agent-hub.cmd`).
   if (/^(@[^/]+\/)?(mcp-)?agent-hub(@[^/]*)?$/i.test(a)) return true;
+  if (/(^|\/)mcp-agent-hub(\.cmd|\.ps1|\.exe)?$/i.test(a)) return true;
   // Any other dist/index.js whose package is this one (a checkout in a folder with another name).
   if (/\/dist\/index\.js$/i.test(a)) {
     try {
@@ -79,11 +80,11 @@ export function claudeConfigDir(cfg: ProviderConfig): string | undefined {
  * (`projects[<cwd>].mcpServers`), which wins on a shared name, without the ones `/mcp` disabled for that project and
  * without any agent-hub. Project `.mcp.json` files and plugin servers are not read (docs/reference.md).
  */
-export function claudeProfileMcpServers(configDir: string | undefined, cwd: string, home = os.homedir()): ProfileServers {
+export function claudeProfileMcpServers(configDir: string | undefined, cwd: string | undefined, home = os.homedir()): ProfileServers {
   const file = configDir ? path.join(configDir, ".claude.json") : path.join(home, ".claude.json");
   const data = readJson(file);
   if (!data) return { servers: {}, dropped: [] };
-  const project = Object.entries((data.projects ?? {}) as Record<string, any>).find(([dir]) => sameDir(dir, cwd))?.[1] ?? {};
+  const project = cwd ? (Object.entries((data.projects ?? {}) as Record<string, any>).find(([dir]) => sameDir(dir, cwd))?.[1] ?? {}) : {};
   const disabled = new Set<string>(Array.isArray(project.disabledMcpServers) ? project.disabledMcpServers : []);
   const merged: Record<string, unknown> = { ...(data.mcpServers ?? {}), ...(project.mcpServers ?? {}) };
   const servers: Record<string, unknown> = {};
@@ -96,42 +97,94 @@ export function claudeProfileMcpServers(configDir: string | undefined, cwd: stri
   return { servers, dropped };
 }
 
-/**
- * The names of the agent-hub entries in a Codex config.toml (`[mcp_servers.<name>]` tables). Read with a line scan rather
- * than a TOML parser: only the table names and their `command` and `args` lines matter here.
- */
-export function codexAgentHubNames(configToml: string): string[] {
-  const names: string[] = [];
-  let current: { name: string; command?: string; args: string[] } | null = null;
-  const flush = () => {
-    if (current && isAgentHubServer(current.name, { command: current.command, args: current.args })) names.push(current.name);
-  };
-  for (const line of configToml.split(/\r?\n/)) {
-    const table = /^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]\s*(#.*)?$/.exec(line);
-    if (table) {
-      flush();
-      current = { name: table[1] ?? table[2] ?? table[3], args: [] };
-      continue;
-    }
-    if (/^\s*\[/.test(line)) {
-      flush();
-      current = null;
-      continue;
-    }
-    if (!current) continue;
-    const cmd = /^\s*command\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
-    if (cmd) current.command = cmd[1] !== undefined ? cmd[1].replace(/\\\\/g, "\\") : cmd[2];
-    const args = /^\s*args\s*=\s*\[(.*)\]/.exec(line);
-    if (args) {
-      for (const m of args[1].matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)) current.args.push(m[1] !== undefined ? m[1].replace(/\\\\/g, "\\") : m[2]);
-    }
+/** Split a TOML key path (`mcp_servers."my hub".command`) into its parts. */
+function keyPath(text: string): string[] {
+  const parts: string[] = [];
+  for (const m of text.matchAll(/\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*(?:\.|$)/g)) {
+    if (m[0] === "") break;
+    parts.push(m[1] ?? m[2] ?? m[3]);
   }
-  flush();
-  return names;
+  return parts;
 }
 
-/** codex-acp's CODEX_CONFIG with every agent-hub entry of the Codex home turned off, or undefined when there is none. */
-export function codexConfigOverride(codexHome: string, existing?: string): string | undefined {
+/** Every string literal in a TOML value (a string, an array, an inline table), unescaped. */
+function tomlStrings(value: string): string[] {
+  return [...value.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((m) => (m[1] !== undefined ? m[1].replace(/\\\\/g, "\\").replace(/\\"/g, '"') : m[2]));
+}
+
+/**
+ * The names of the agent-hub entries in a Codex config.toml. A small reader rather than a TOML parser: it follows table
+ * headers (`[mcp_servers.x]`), dotted keys (`mcp_servers.x.command = ...`), inline tables (`x = { command = ... }` under
+ * `[mcp_servers]`) and values spread over several lines, and collects every string each server's entry holds.
+ */
+export function codexAgentHubNames(configToml: string): string[] {
+  // Join a value that spans lines (an open array or inline table) into one logical line, and drop comments.
+  const logical: string[] = [];
+  let pending = "";
+  let depth = 0;
+  for (const raw of configToml.split(/\r?\n/)) {
+    let line = "";
+    let quote: string | null = null;
+    for (let i = 0; i < raw.length; i++) {
+      const c = raw[i];
+      if (quote) {
+        line += c;
+        if (c === "\\" && quote === '"') line += raw[++i] ?? "";
+        else if (c === quote) quote = null;
+      } else if (c === "#") break;
+      else {
+        if (c === '"' || c === "'") quote = c;
+        if (c === "[" || c === "{") depth++;
+        if (c === "]" || c === "}") depth--;
+        line += c;
+      }
+    }
+    pending += (pending ? " " : "") + line;
+    // A table header opens and closes on its own line, so depth is back to 0 after it.
+    if (depth <= 0) {
+      depth = 0;
+      if (pending.trim()) logical.push(pending.trim());
+      pending = "";
+    }
+  }
+  if (pending.trim()) logical.push(pending.trim());
+
+  const entries = new Map<string, string[]>();
+  const add = (name: string, strings: string[]) => entries.set(name, [...(entries.get(name) ?? []), ...strings]);
+  let table: string[] = [];
+  for (const line of logical) {
+    const header = /^\[\[?\s*(.+?)\s*\]\]?$/.exec(line);
+    if (header && !line.includes("=")) {
+      table = keyPath(header[1]);
+      if (table[0] === "mcp_servers" && table[1] !== undefined) add(table[1], []);
+      continue;
+    }
+    const kv = /^((?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_.\s-])+?)\s*=\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    const full = [...table, ...keyPath(kv[1])];
+    if (full[0] !== "mcp_servers" || full[1] === undefined) continue;
+    add(full[1], tomlStrings(kv[2]));
+  }
+  // The command and args are among the strings; isAgentHubServer looks at each of them.
+  return [...entries].filter(([name, strings]) => isAgentHubServer(name, { args: strings })).map(([name]) => name);
+}
+
+/** An ACP stdio server as the hub passes it (`env` as a name/value list). */
+interface AcpStdioServer {
+  name: string;
+  command: string;
+  args?: string[];
+  env?: { name: string; value: string }[];
+}
+
+/**
+ * codex-acp's CODEX_CONFIG with every agent-hub entry of the Codex home turned off, or undefined when there is none.
+ *
+ * codex-acp drops an ACP server whose name the Codex config already has, and the hub's own orchestration server is called
+ * `agent-hub`, the name the installer gives the profile's entry. So when the hub passes a server of the same name (an
+ * orchestrator worker), that entry is replaced by the hub's server rather than turned off: the worker keeps its nested hub.
+ */
+export function codexConfigOverride(codexHome: string, existing?: string, passed: readonly unknown[] = []): string | undefined {
   let toml: string;
   try {
     toml = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
@@ -148,9 +201,25 @@ export function codexConfigOverride(codexHome: string, existing?: string): strin
       return undefined; // Not ours to rewrite: a malformed override the person set stays as it is.
     }
   }
+  const own = new Map(
+    (passed as AcpStdioServer[])
+      .filter((x) => x && typeof x === "object" && typeof x.name === "string" && typeof x.command === "string")
+      .map((x) => [x.name, x]),
+  );
   // A nested table merges into config.toml (checked with `codex -c 'mcp_servers={x={enabled=false}}' mcp list`).
   const servers = { ...(base.mcp_servers ?? {}) } as Record<string, any>;
-  for (const n of names) servers[n] = { ...(servers[n] ?? {}), enabled: false };
+  for (const n of names) {
+    const mine = own.get(n);
+    servers[n] = mine
+      ? {
+          ...(servers[n] ?? {}),
+          enabled: true,
+          command: mine.command,
+          args: mine.args ?? [],
+          env: Object.fromEntries((mine.env ?? []).map((e) => [e.name, e.value])),
+        }
+      : { ...(servers[n] ?? {}), enabled: false };
+  }
   return JSON.stringify({ ...base, mcp_servers: servers });
 }
 
@@ -181,7 +250,22 @@ function parseJsonc(text: string): Record<string, any> | null {
   }
 }
 
-/** Link `src` at `dst`: a junction (Windows) or symlink for a folder, a hard link (else a copy) for a file. */
+function sameFile(a: string, b: string): boolean {
+  try {
+    const x = fs.statSync(a, { bigint: true });
+    const y = fs.statSync(b, { bigint: true });
+    return x.ino === y.ino && x.dev === y.dev;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Link `src` at `dst`: a junction (Windows) or symlink for a folder, a hard link (else a copy) for a file. An entry that
+ * is already right is left alone, so a running agy that holds a file open is not disturbed by the next launch. A new
+ * entry is made under a temporary name and renamed into place, so two hubs launching at once never write through each
+ * other's link (a copy onto a hard link would write into the real file).
+ */
 function mirror(src: string, dst: string): void {
   const stat = fs.statSync(src);
   let link: string | null = null;
@@ -191,23 +275,32 @@ function mirror(src: string, dst: string): void {
   } catch (e) {
     exists = (e as NodeJS.ErrnoException).code !== "ENOENT";
   }
-  // A link is removed as a link (never followed: its target is the person's real folder). Anything else in its place
-  // was made inside the mirror itself and may go.
-  const clear = () => {
-    if (link !== null) fs.unlinkSync(dst);
-    else if (exists) fs.rmSync(dst, { recursive: true, force: true });
-  };
   if (stat.isDirectory()) {
     if (link !== null && sameDir(link, src)) return;
-    clear();
-    fs.symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
+    // A link is removed as a link (never followed: its target may be the person's real folder). Anything else in its
+    // place was made inside the mirror itself and may go.
+    if (link !== null) fs.unlinkSync(dst);
+    else if (exists) fs.rmSync(dst, { recursive: true, force: true });
+    try {
+      fs.symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; // Another hub made it at the same moment.
+    }
     return;
   }
-  clear();
+  if (exists && link === null && sameFile(src, dst)) return;
+  const tmp = `${dst}.${process.pid}.${Date.now()}.tmp`;
   try {
-    fs.linkSync(src, dst);
+    fs.linkSync(src, tmp);
   } catch {
-    fs.copyFileSync(src, dst);
+    fs.copyFileSync(src, tmp, fs.constants.COPYFILE_EXCL);
+  }
+  try {
+    fs.renameSync(tmp, dst);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    // An entry agy holds open stays as it is; the launch goes on with it.
+    if (!exists) throw e;
   }
 }
 
@@ -233,17 +326,36 @@ export function agyGeminiDir(realDir = path.join(os.homedir(), ".gemini"), hubHo
   const id = createHash("sha256").update(path.resolve(realDir)).digest("hex").slice(0, 12);
   const alt = path.join(hubHome, "agy-profile", id);
   fs.mkdirSync(path.join(alt, "config"), { recursive: true });
+  // Only the filtered mcp_config.json must be right for the launch to use the mirror. An entry that cannot be linked
+  // (a file another agy holds open, say) is skipped rather than sending the worker back to the unfiltered profile.
+  const each = (from: string, to: string) => {
+    try {
+      mirror(from, to);
+    } catch {
+      // Left as it was.
+    }
+  };
   for (const entry of fs.readdirSync(realDir)) {
     if (entry === "config") continue;
-    mirror(path.join(realDir, entry), path.join(alt, entry));
+    each(path.join(realDir, entry), path.join(alt, entry));
   }
   for (const entry of fs.readdirSync(path.join(realDir, "config"))) {
     if (entry === "mcp_config.json") continue;
-    mirror(path.join(realDir, "config", entry), path.join(alt, "config", entry));
+    each(path.join(realDir, "config", entry), path.join(alt, "config", entry));
   }
-  const tmp = path.join(alt, "config", `mcp_config.json.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify({ ...parsed, mcpServers: kept }, null, 2) + "\n");
-  fs.renameSync(tmp, path.join(alt, "config", "mcp_config.json"));
+  const target = path.join(alt, "config", "mcp_config.json");
+  const body = JSON.stringify({ ...parsed, mcpServers: kept }, null, 2) + "\n";
+  let current: string | null = null;
+  try {
+    current = fs.readFileSync(target, "utf8");
+  } catch {
+    // First launch.
+  }
+  if (current !== body) {
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, body);
+    fs.renameSync(tmp, target);
+  }
   return alt;
 }
 
@@ -267,11 +379,16 @@ function isAgyProvider(provider: string, cfg: ProviderConfig): boolean {
  * The provider config to launch a worker with: unchanged, except that Codex gets a CODEX_CONFIG that turns off the
  * profile's agent-hub, and `agy acp` gets a `--gemini-dir` without it. Claude is handled in the session's `_meta`.
  */
-export function workerLaunchConfig(provider: string, cfg: ProviderConfig, log: (m: string) => void = () => undefined): ProviderConfig {
+export function workerLaunchConfig(
+  provider: string,
+  cfg: ProviderConfig,
+  log: (m: string) => void = () => undefined,
+  mcpServers: readonly unknown[] = [],
+): ProviderConfig {
   try {
     if (isCodexProvider(provider, cfg)) {
       const codexHome = cfg.env?.CODEX_HOME ?? process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex");
-      const override = codexConfigOverride(codexHome, cfg.env?.CODEX_CONFIG ?? process.env.CODEX_CONFIG);
+      const override = codexConfigOverride(codexHome, cfg.env?.CODEX_CONFIG ?? process.env.CODEX_CONFIG, mcpServers);
       return override ? { ...cfg, env: { ...(cfg.env ?? {}), CODEX_CONFIG: override } } : cfg;
     }
     if (isAgyProvider(provider, cfg) && (cfg.args ?? [])[0] === "acp" && !(cfg.args ?? []).some((a) => /^--gemini[-_]dir/.test(a))) {
