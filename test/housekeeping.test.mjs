@@ -10,8 +10,9 @@ import { fileURLToPath } from "node:url";
 import { AgentRegistry } from "../dist/registry.js";
 import { AgentStore } from "../dist/store.js";
 import { AdapterOwners } from "../dist/adapter-owners.js";
-import { createWorktree } from "../dist/worktree.js";
-import { removeTreeNoFollow, runCleanup } from "../dist/housekeeping.js";
+import { createWorktree, holdWorktree, releaseWorktree, tryWorktreeLock } from "../dist/worktree.js";
+import { hubHomeFor, removeTreeNoFollow, runCleanup } from "../dist/housekeeping.js";
+import { listProcesses } from "../dist/process-table.js";
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 
@@ -71,6 +72,12 @@ async function gone(pid, ms = 10_000) {
   return !alive(pid);
 }
 
+/** The hub records each adapter's process tree right after spawn; the tests wait for it before a reap pass. */
+async function reapNow(reg, opts) {
+  for (const run of reg.list()) await run.recordProcessBaseline();
+  return reg.reapIdle(opts);
+}
+
 /** A reap pass that sees every agent as idle for an hour. */
 const later = () => ({ now: Date.now() + 60 * 60_000 });
 
@@ -86,9 +93,15 @@ describe("idle reaper", () => {
     const pid = run.adapterPid;
     assert.ok(pid);
 
-    const report = await reg.reapIdle(later());
+    const report = await reapNow(reg, later());
     assert.deepEqual(report.reaped.map((e) => e.name), ["worker"]);
-    assert.ok(await gone(pid), "the adapter process is gone");
+    // Review F7: while the adapter lives, its ownership record stays for the sweep; once it exits, the record goes.
+    const recordFile = path.join(dir, "runs", "adapters", `${run.id}.${pid}.json`);
+    if (alive(pid)) assert.ok(fs.existsSync(recordFile), "an adapter still alive after the stop keeps its record");
+    assert.ok(await gone(pid, 60_000), "the adapter process is gone");
+    const end = Date.now() + 10_000;
+    while (fs.existsSync(recordFile) && Date.now() < end) await sleep(50);
+    assert.ok(!fs.existsSync(recordFile), "its record goes once it has exited");
     assert.equal(reg.list().length, 0);
     const record = reg.store.find("worker");
     assert.ok(record.reaped_at, "reaped_at is recorded");
@@ -109,7 +122,7 @@ describe("idle reaper", () => {
     t.after(() => reg.shutdown());
     const run = await reg.spawn({ name: "inboxed" });
     await ask(run, "one");
-    await reg.reapIdle(later());
+    await reapNow(reg, later());
     assert.equal(reg.held(run.id), undefined);
     const revived = await reg.heldOrRevive(run.id);
     assert.equal(revived?.id, run.id);
@@ -122,7 +135,7 @@ describe("idle reaper", () => {
     t.after(() => reg.shutdown());
     const run = await reg.spawn({ name: "dry" });
     await ask(run, "x");
-    const report = await reg.reapIdle({ ...later(), dryRun: true });
+    const report = await reapNow(reg, { ...later(), dryRun: true });
     assert.deepEqual(report.reaped.map((e) => e.name), ["dry"]);
     assert.equal(reg.held(run.id), run);
     assert.ok(alive(run.adapterPid));
@@ -135,7 +148,7 @@ describe("idle reaper", () => {
     t.after(() => reg.shutdown());
     const run = await reg.spawn({ name: "young" });
     await ask(run, "x");
-    const report = await reg.reapIdle();
+    const report = await reapNow(reg, );
     assert.deepEqual(report.reaped, []);
     assert.equal(reg.held(run.id), run);
   });
@@ -146,7 +159,7 @@ describe("idle reaper", () => {
     t.after(() => reg.shutdown());
     const run = await reg.spawn({ name: "busy" });
     run.startTurn("SLEEP:3000 working");
-    const report = await reg.reapIdle(later());
+    const report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
     assert.match(report.kept[0].reason, /it is running|a turn is running/);
     assert.equal(reg.held(run.id), run);
@@ -162,7 +175,7 @@ describe("idle reaper", () => {
     const end = Date.now() + 10_000;
     while (run.state !== "awaiting_permission" && Date.now() < end) await sleep(20);
     assert.equal(run.state, "awaiting_permission");
-    const report = await reg.reapIdle(later());
+    const report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
     assert.match(report.kept[0].reason, /awaiting_permission|permission/);
     assert.equal(reg.held(run.id), run);
@@ -177,14 +190,14 @@ describe("idle reaper", () => {
     await ask(a, "x");
     await ask(b, "y");
     assert.equal(reg.setKeepAlive(b.id, true), true);
-    const report = await reg.reapIdle(later());
+    const report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
     assert.deepEqual(report.kept.map((k) => k.reason), ["keep_alive is set", "keep_alive is set"]);
     assert.equal(reg.store.find("pinned").keep_alive, true);
 
     // Cleared, it is reaped; brought back, the record no longer has it, so it can be reaped again.
     reg.setKeepAlive(b.id, false);
-    assert.deepEqual((await reg.reapIdle(later())).reaped.map((e) => e.name), ["later"]);
+    assert.deepEqual((await reapNow(reg, later())).reaped.map((e) => e.name), ["later"]);
     // keep_alive survives a hub restart and resume.
     await reg.shutdown();
     const reg2 = new AgentRegistry(hubConfig(dir));
@@ -192,7 +205,7 @@ describe("idle reaper", () => {
     const back = await reg2.resolve("pinned");
     await ask(back, "z");
     assert.equal(reg2.store.find("pinned").keep_alive, true);
-    assert.deepEqual((await reg2.reapIdle(later())).reaped, []);
+    assert.deepEqual((await reapNow(reg2, later())).reaped, []);
   });
 
   test("never reaped: keep_alive set by another process (the CLI) is seen at the next pass", async (t) => {
@@ -207,7 +220,7 @@ describe("idle reaper", () => {
       env: { ...process.env, AGENT_HUB_STATE_DIR: path.join(dir, "runs"), AGENT_HUB_CONFIG: path.join(dir, "none.json"), AGENT_HUB_HOME: path.join(dir, "home") },
     });
     assert.match(out, /keep_alive on/);
-    const report = await reg.reapIdle(later());
+    const report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
     assert.equal(report.kept[0].reason, "keep_alive is set");
     assert.equal(reg.held(run.id), run);
@@ -221,17 +234,17 @@ describe("idle reaper", () => {
     reg.setSessionContext({ url: "http://127.0.0.1:1", authToken: "x", replyWaits: async () => answer(), notify: async () => ({}) }, null);
     const run = await reg.spawn({ name: "waited" });
     await ask(run, "x");
-    let report = await reg.reapIdle(later());
+    let report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
     assert.match(report.kept[0].reason, /wait_for_reply/);
     answer = () => {
       throw new Error("daemon down");
     };
-    report = await reg.reapIdle(later());
+    report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
     assert.match(report.kept[0].reason, /could not be asked/);
     answer = () => 0;
-    report = await reg.reapIdle(later());
+    report = await reapNow(reg, later());
     assert.deepEqual(report.reaped.map((e) => e.name), ["waited"]);
   });
 
@@ -240,7 +253,7 @@ describe("idle reaper", () => {
     const reg = new AgentRegistry(hubConfig(dir));
     t.after(() => reg.shutdown());
     const run = await reg.spawn({ ephemeral: true });
-    const report = await reg.reapIdle(later());
+    const report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
     assert.match(report.kept[0].reason, /no resumable record/);
     assert.equal(reg.held(run.id), run);
@@ -252,7 +265,7 @@ describe("idle reaper", () => {
     t.after(() => reg.shutdown());
     const run = await reg.spawn({ name: "x" });
     await ask(run, "x");
-    assert.deepEqual((await reg.reapIdle(later())).reaped, []);
+    assert.deepEqual((await reapNow(reg, later())).reaped, []);
   });
 
   test("with comms on, one reaped notice goes to the daemon", async (t) => {
@@ -264,7 +277,7 @@ describe("idle reaper", () => {
     reg.setInbox({ endpoint: { url: "http://127.0.0.1:1/deliver", token: "t" } });
     const run = await reg.spawn({ name: "told" });
     await ask(run, "x");
-    await reg.reapIdle(later());
+    await reapNow(reg, later());
     const reaped = notices.filter((n) => n.event === "reaped");
     assert.equal(reaped.length, 1);
     assert.equal(reaped[0].agent_id, run.id);
@@ -317,7 +330,8 @@ describe("stale adapter sweep", () => {
     const owners = new AdapterOwners(stateDir);
     owners.record(agentId, child.pid, "node -e sleep");
     const file = path.join(stateDir, "adapters", `${agentId}.${child.pid}.json`);
-    const end = Date.now() + 30_000;
+    // Up to 90 s, as the orphan recovery tests allow: the process table query queues behind a loaded machine.
+    const end = Date.now() + 90_000;
     while (JSON.parse(fs.readFileSync(file, "utf8")).adapter_identity === null && Date.now() < end) await sleep(100);
     assert.notEqual(JSON.parse(fs.readFileSync(file, "utf8")).adapter_identity, null, "identity captured");
     return { owners, pid: child.pid, file };
@@ -483,7 +497,7 @@ function link(target, at) {
 }
 
 describe("removal never follows links", () => {
-  test("a junction inside the tree is unlinked; what it points at is untouched", (t) => {
+  test("a junction inside the tree is unlinked; what it points at is untouched", async (t) => {
     const dir = tmp(t, "nofollow");
     const precious = path.join(dir, "precious");
     fs.mkdirSync(precious);
@@ -492,21 +506,21 @@ describe("removal never follows links", () => {
     const target = path.join(root, "victim");
     fs.mkdirSync(path.join(target, "sub"), { recursive: true });
     link(precious, path.join(target, "sub", "link"));
-    removeTreeNoFollow(target, root);
+    await removeTreeNoFollow(target, root);
     assert.ok(!fs.existsSync(target));
     assert.equal(fs.readFileSync(path.join(precious, "keep.txt"), "utf8"), "keep");
   });
 
-  test("refuses a target outside its root, and one reached through a junction out of the root", (t) => {
+  test("refuses a target outside its root, and one reached through a junction out of the root", async (t) => {
     const dir = tmp(t, "refuse");
     const root = path.join(dir, "root");
     const outside = path.join(dir, "outside");
     fs.mkdirSync(root);
     fs.mkdirSync(path.join(outside, "child"), { recursive: true });
-    assert.throws(() => removeTreeNoFollow(outside, root), /not inside/);
-    assert.throws(() => removeTreeNoFollow(root, root), /not inside/);
+    await assert.rejects(removeTreeNoFollow(outside, root), /not inside/);
+    await assert.rejects(removeTreeNoFollow(root, root), /not inside/);
     link(outside, path.join(root, "hop"));
-    assert.throws(() => removeTreeNoFollow(path.join(root, "hop", "child"), root), /resolves outside/);
+    await assert.rejects(removeTreeNoFollow(path.join(root, "hop", "child"), root), /resolves outside/);
     assert.ok(fs.existsSync(path.join(outside, "child")));
   });
 });
@@ -621,11 +635,19 @@ describe("turn logs and temp files", () => {
     const live = file(path.join(tmpDir, `agent-hub-no-profile-hub-${process.ppid}-1-abc123.json`));
     const young = file(path.join(tmpDir, "agent-hub-no-profile-hub-999998-1-abc123.json"), new Date());
     const other = file(path.join(tmpDir, "someone-elses.json"));
+    const ptyDead = path.join(tmpDir, "agent-hub-pty-999997-abc123");
+    const ptyLive = path.join(tmpDir, `agent-hub-pty-${process.ppid}-abc123`);
+    const ptyOld = path.join(tmpDir, "agent-hub-pty-abc123");
+    for (const d of [ptyDead, ptyLive, ptyOld]) {
+      fs.mkdirSync(d);
+      fs.utimesSync(d, old, old);
+    }
     const resume = file(path.join(hubHome, "resume-mcp", "sid.json"));
     const spill = file(path.join(hubHome, "messages", `${"a".repeat(32)}.txt`));
     const report = await runCleanup({ stateDir, tmpDir, hubHome });
-    for (const p of [dead, resume, spill]) assert.ok(!fs.existsSync(p), p);
-    for (const p of [live, young, other]) assert.ok(fs.existsSync(p), p);
+    for (const p of [dead, resume, spill, ptyDead]) assert.ok(!fs.existsSync(p), p);
+    // Review F9: a pty folder whose process still runs, and one of the old unnamed form, are never removed.
+    for (const p of [live, young, other, ptyLive, ptyOld]) assert.ok(fs.existsSync(p), p);
     assert.match(report.kept.find((i) => i.path === live).reason, /still running/);
   });
 
@@ -645,5 +667,282 @@ describe("turn logs and temp files", () => {
     assert.match(out, /^dry run: 1 would remove/m);
     assert.match(out, /would remove turn_log .*dddddddd-0001/);
     assert.ok(fs.existsSync(path.join(stateDir, "dddddddd-0001")));
+  });
+});
+
+// ---------------------------------------------------------------------------- review of PR #12
+
+/** A worktree agent recorded as stopped, in a repo with `.gitignore` ignoring node_modules. */
+async function stoppedTree(t, prefix, setup) {
+  const dir = tmp(t, prefix);
+  const repo = makeRepo(dir);
+  fs.writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-q", "-m", "ignore");
+  const stateDir = path.join(dir, "runs");
+  const store = new AgentStore(path.join(stateDir, "agents.json"));
+  const a = await worktreeAgent(stateDir, repo, store);
+  await setup?.({ dir, repo, info: a.info });
+  return { dir, repo, stateDir, store, ...a };
+}
+
+describe("review F1: a link in a worktree is never followed", () => {
+  test("cleanup removes a tree whose ignored node_modules is a junction out of it; the target keeps its files", async (t) => {
+    let outside;
+    const s = await stoppedTree(t, "f1", ({ dir, info }) => {
+      outside = path.join(dir, "OUTSIDE");
+      fs.mkdirSync(path.join(outside, "pkg"), { recursive: true });
+      fs.writeFileSync(path.join(outside, "SENTINEL.txt"), "keep");
+      fs.writeFileSync(path.join(outside, "pkg", "index.js"), "keep");
+      link(outside, path.join(info.path, "node_modules"));
+    });
+    assert.equal(git(s.info.path, "status", "--porcelain", "--untracked-files=all"), "", "the junction sits in an ignored folder, so git calls the tree clean");
+    const report = await runCleanup({ stateDir: s.stateDir });
+    assert.deepEqual(report.removed.filter((i) => i.kind === "worktree").map((i) => i.agent_id), [s.id]);
+    assert.ok(!fs.existsSync(s.info.path));
+    assert.equal(fs.readFileSync(path.join(outside, "SENTINEL.txt"), "utf8"), "keep");
+    assert.equal(fs.readFileSync(path.join(outside, "pkg", "index.js"), "utf8"), "keep");
+  });
+
+  test("agent_stop's release does the same", async (t) => {
+    let outside;
+    const s = await stoppedTree(t, "f1stop", ({ dir, info }) => {
+      outside = path.join(dir, "OUT2");
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, "S.txt"), "keep");
+      fs.mkdirSync(path.join(info.path, "node_modules", ".cache"), { recursive: true });
+      link(outside, path.join(info.path, "node_modules", ".cache", "deep"));
+    });
+    const out = await releaseWorktree(s.info);
+    assert.equal(out.removed, true, JSON.stringify(out));
+    assert.equal(fs.readFileSync(path.join(outside, "S.txt"), "utf8"), "keep");
+  });
+});
+
+describe("review F2: commits off the recorded branch keep the tree", () => {
+  test("a commit on the branch, then HEAD detached at the base: kept, branch and commit intact", async (t) => {
+    const s = await stoppedTree(t, "f2", ({ info }) => {
+      fs.writeFileSync(path.join(info.path, "a.txt"), "work\n");
+      git(info.path, "commit", "-q", "-am", "agent work");
+      git(info.path, "checkout", "-q", "--detach", info.base);
+    });
+    const tip = git(s.repo, "rev-parse", s.info.branch);
+    const report = await runCleanup({ stateDir: s.stateDir });
+    assert.match(report.kept.find((i) => i.agent_id === s.id).reason, /not on any remote/);
+    assert.ok(fs.existsSync(s.info.path));
+    assert.equal(git(s.repo, "rev-parse", s.info.branch), tip);
+  });
+
+  test("a commit made on a detached HEAD, then HEAD moved back to the empty branch: kept (the commit is only in the reflog)", async (t) => {
+    const s = await stoppedTree(t, "f2b", ({ info }) => {
+      git(info.path, "checkout", "-q", "--detach");
+      fs.writeFileSync(path.join(info.path, "a.txt"), "detached work\n");
+      git(info.path, "commit", "-q", "-am", "detached");
+      git(info.path, "checkout", "-q", info.branch);
+    });
+    const report = await runCleanup({ stateDir: s.stateDir });
+    assert.match(report.kept.find((i) => i.agent_id === s.id).reason, /not on any remote/);
+  });
+
+  test("a branch the agent made and committed on: kept; agent_stop never force-deletes a branch with commits", async (t) => {
+    const s = await stoppedTree(t, "f2c", ({ info }) => {
+      git(info.path, "checkout", "-q", "-b", "feature/x");
+      fs.writeFileSync(path.join(info.path, "a.txt"), "x\n");
+      git(info.path, "commit", "-q", "-am", "x");
+      git(info.path, "checkout", "-q", info.branch);
+    });
+    const report = await runCleanup({ stateDir: s.stateDir });
+    assert.match(report.kept.find((i) => i.agent_id === s.id).reason, /not on any remote/);
+    const out = await releaseWorktree(s.info);
+    assert.equal(out.removed, false);
+    assert.ok(branchExists(s.repo, "feature/x"));
+  });
+
+  test("pushed commits on the branch with HEAD detached: the folder goes, the branch stays", async (t) => {
+    const s = await stoppedTree(t, "f2d", ({ dir, repo, info }) => {
+      const remote = path.join(dir, "remote.git");
+      execFileSync("git", ["init", "-q", "--bare", remote], { windowsHide: true });
+      git(repo, "remote", "add", "origin", remote);
+      fs.writeFileSync(path.join(info.path, "a.txt"), "pushed\n");
+      git(info.path, "commit", "-q", "-am", "pushed");
+      git(info.path, "push", "-q", "origin", info.branch);
+      git(info.path, "checkout", "-q", "--detach", info.base);
+    });
+    const report = await runCleanup({ stateDir: s.stateDir });
+    assert.deepEqual(report.removed.filter((i) => i.kind === "worktree").map((i) => i.agent_id), [s.id]);
+    assert.ok(branchExists(s.repo, s.info.branch), "a branch with commits is never deleted");
+  });
+});
+
+describe("review F5: hidden untracked files", () => {
+  test("status.showUntrackedFiles=no does not hide an untracked file: kept", async (t) => {
+    const s = await stoppedTree(t, "f5", ({ repo, info }) => {
+      git(repo, "config", "status.showUntrackedFiles", "no");
+      fs.mkdirSync(path.join(info.path, "docs"));
+      fs.writeFileSync(path.join(info.path, "docs", "untracked-notes.md"), "notes\n");
+    });
+    const report = await runCleanup({ stateDir: s.stateDir });
+    assert.match(report.kept.find((i) => i.agent_id === s.id).reason, /uncommitted changes/);
+    assert.ok(fs.existsSync(path.join(s.info.path, "docs", "untracked-notes.md")));
+  });
+});
+
+describe("review F6: cleanup and a resume never act on the same tree at once", () => {
+  test("a tree a hub holds is kept even when its record says stopped", async (t) => {
+    const s = await stoppedTree(t, "f6");
+    const release = await holdWorktree(s.info);
+    t.after(release);
+    const report = await runCleanup({ stateDir: s.stateDir });
+    assert.match(report.kept.find((i) => i.agent_id === s.id).reason, /a hub runs an agent in it/);
+    assert.ok(fs.existsSync(s.info.path));
+  });
+
+  test("a hub that wants the tree waits while a cleanup pass holds it", async (t) => {
+    const s = await stoppedTree(t, "f6b");
+    const lock = tryWorktreeLock(s.info, "cleanup");
+    assert.ok("release" in lock);
+    let got = false;
+    const waiting = holdWorktree(s.info).then((r) => ((got = true), r));
+    await sleep(500);
+    assert.equal(got, false, "the hub waits");
+    lock.release();
+    const release = await waiting;
+    assert.equal(got, true);
+    release();
+  });
+
+  test("a resume through the registry holds the tree while its agent runs, and lets go at agent_stop", async (t) => {
+    const dir = tmp(t, "f6reg");
+    const repo = makeRepo(dir);
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const run = await reg.spawn({ name: "iso", cwd: repo, isolation: "worktree" });
+    fs.writeFileSync(path.join(run.worktree.path, "wip.txt"), "wip\n");
+    const held = tryWorktreeLock(run.worktree, "cleanup");
+    assert.ok(!("release" in held) && held.heldBy.kind === "hub");
+    await reg.remove(run.id);
+    const free = tryWorktreeLock(run.worktree, "cleanup");
+    assert.ok("release" in free, "released at agent_stop");
+    free.release();
+  });
+});
+
+describe("review F3 and F4: background work and a sub-orchestrator's children keep an agent", () => {
+  test("a background task still running keeps the agent (task reports on)", async (t) => {
+    const dir = tmp(t, "f3task");
+    const was = process.env.AGENT_HUB_COMMS;
+    process.env.AGENT_HUB_COMMS = "1";
+    const reg = new AgentRegistry(hubConfig(dir));
+    let run;
+    try {
+      run = await reg.spawn({ name: "bg" });
+    } finally {
+      if (was === undefined) delete process.env.AGENT_HUB_COMMS;
+      else process.env.AGENT_HUB_COMMS = was;
+    }
+    t.after(() => reg.shutdown());
+    await ask(run, "BGTASK:20000:long build");
+    const report = await reapNow(reg, later());
+    assert.deepEqual(report.reaped, []);
+    assert.match(report.kept[0].reason, /background task\(s\) it started are still running/);
+  });
+
+  test("background work started with task reports off keeps the agent: the hub cannot see its end", async (t) => {
+    const dir = tmp(t, "f3off");
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const run = await reg.spawn({ name: "bgoff" });
+    await ask(run, "x");
+    run["handleSessionUpdate"]({ sessionId: run.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "b1", title: "Bash", kind: "execute", rawInput: { command: "npm test", run_in_background: true } } });
+    const report = await reapNow(reg, later());
+    assert.deepEqual(report.reaped, []);
+    assert.match(report.kept[0].reason, /cannot see with comms off/);
+  });
+
+  test("a shell left running under the adapter keeps it; one from its start, or a non-shell, does not", async (t) => {
+    const dir = tmp(t, "f3proc");
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const run = await reg.spawn({ name: "proc" });
+    await ask(run, "x");
+    const table = await listProcesses();
+    assert.ok(table);
+    await run.recordProcessBaseline(table);
+    assert.deepEqual(run.backgroundProcesses(table), []);
+    const fake = new Map(table);
+    fake.set(900001, { pid: 900001, ppid: run.adapterPid, identity: "x1", startedAt: null, command: "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c \"npm run build\"" });
+    fake.set(900002, { pid: 900002, ppid: 900001, identity: "x2", startedAt: null, command: "node build.js" });
+    assert.deepEqual(run.backgroundProcesses(fake).map((x) => x.split(" ")[0]).sort(), ["900001", "900002"]);
+    const quiet = new Map(table);
+    quiet.set(900003, { pid: 900003, ppid: run.adapterPid, identity: "x3", startedAt: null, command: "node mcp-server.js" });
+    assert.deepEqual(run.backgroundProcesses(quiet), []);
+    await run.recordProcessBaseline(fake);
+    assert.deepEqual(run.backgroundProcesses(fake), [], "a shell already there at start is not work");
+  });
+
+  test("an agent whose process tree was never recorded is kept: the hub cannot tell", async (t) => {
+    const dir = tmp(t, "f3nobase");
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const run = await reg.spawn({ name: "nobase" });
+    await ask(run, "x");
+    // The spawn records it in the background; wait for that, then take it away.
+    for (const end = Date.now() + 60_000; !run["processBaseline"] && Date.now() < end; ) await sleep(50);
+    run["processBaseline"] = null;
+    const report = await reg.reapIdle(later());
+    assert.deepEqual(report.reaped, []);
+    assert.match(report.kept[0].reason, /not been recorded yet/);
+  });
+
+  test("a sub-orchestrator with a live agent in its child hub is kept; without one it is reaped", async (t) => {
+    const dir = tmp(t, "f4");
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const run = await reg.spawn({ name: "lead" });
+    await ask(run, "x");
+    run.orchestration = true;
+    const adapters = path.join(dir, "runs", "nested", run.id, "adapters");
+    fs.mkdirSync(adapters, { recursive: true });
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore", windowsHide: true });
+    t.after(() => child.kill());
+    fs.writeFileSync(path.join(adapters, `worker.${child.pid}.json`), "{}");
+    let report = await reapNow(reg, later());
+    assert.deepEqual(report.reaped, []);
+    assert.match(report.kept[0].reason, /sub-orchestrator with 1 live agent/);
+    child.kill();
+    await gone(child.pid);
+    report = await reapNow(reg, later());
+    assert.deepEqual(report.reaped.map((e) => e.name), ["lead"]);
+  });
+});
+
+describe("review F9 and F10", () => {
+  test("a cleanup of a state dir of its own never touches the real hub home", () => {
+    const was = process.env.AGENT_HUB_HOME;
+    delete process.env.AGENT_HUB_HOME;
+    try {
+      assert.equal(hubHomeFor(path.join(os.tmpdir(), "sandbox", "runs")), undefined);
+      assert.equal(hubHomeFor(path.join(os.homedir(), ".agent-hub", "runs")), path.join(os.homedir(), ".agent-hub"));
+      process.env.AGENT_HUB_HOME = path.join(os.tmpdir(), "own-home");
+      assert.equal(hubHomeFor(path.join(os.tmpdir(), "sandbox", "runs")), path.join(os.tmpdir(), "own-home"));
+    } finally {
+      if (was === undefined) delete process.env.AGENT_HUB_HOME;
+      else process.env.AGENT_HUB_HOME = was;
+    }
+  });
+
+  test("after a hub restart, the inbox still resumes an agent an earlier process reaped", async (t) => {
+    const dir = tmp(t, "f10");
+    const reg = new AgentRegistry(hubConfig(dir));
+    const run = await reg.spawn({ name: "earlier" });
+    await ask(run, "remember gamma");
+    assert.deepEqual((await reapNow(reg, later())).reaped.map((e) => e.name), ["earlier"]);
+    await reg.shutdown();
+    const reg2 = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg2.shutdown());
+    const back = await reg2.heldOrRevive(run.id);
+    assert.equal(back?.id, run.id);
+    const turn = await ask(back, "and delta");
+    assert.match(turn.text, /remember gamma \| and delta/);
   });
 });

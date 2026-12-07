@@ -9,9 +9,13 @@ import type { SessionClient } from "./session-client.js";
 import { AgentStore, type AgentRecord } from "./store.js";
 import { ClaimStore, TurnGate } from "./claims.js";
 import { AdapterOwners, type RecoveryOutcome } from "./adapter-owners.js";
+import fs from "node:fs";
+import { listProcesses, type ProcessTable } from "./process-table.js";
+import { nestedStateDir } from "./nesting.js";
 import {
   createWorktree,
   ensureWorktree,
+  holdWorktree,
   releaseWorktree,
   type WorktreeInfo,
   type WorktreeRelease,
@@ -127,6 +131,8 @@ export class AgentRegistry {
   private reapTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
   private reapPass: Promise<ReapReport> | null = null;
+  /** The worktree lock each live agent holds (review F6): released when its adapter is stopped or reaped. */
+  private readonly worktreeLocks = new Map<string, () => void>();
   /** What the last stale adapter sweep did, for agent_status. */
   lastAdapterSweep: { at: string; outcome: RecoveryOutcome } | null = null;
 
@@ -361,12 +367,22 @@ export class AgentRegistry {
 
     let cwd = opts.cwd ?? process.cwd();
     let worktree = opts.worktree;
+    // Held from before the tree is checked until the adapter is stopped: a cleanup pass that is removing the tree is
+    // waited for, and none starts while the agent runs in it (review F6).
+    let releaseLock: (() => void) | undefined;
     if (worktree) {
-      await ensureWorktree(worktree);
+      releaseLock = await holdWorktree(worktree);
+      try {
+        await ensureWorktree(worktree);
+      } catch (e) {
+        releaseLock();
+        throw e;
+      }
     } else if (opts.isolation === "worktree") {
       const made = await createWorktree(cwd, this.config.stateDir, id, opts.name);
       worktree = made.info;
       cwd = made.cwd;
+      releaseLock = await holdWorktree(worktree);
     }
 
     const start: StartOptions = {
@@ -474,6 +490,7 @@ export class AgentRegistry {
       if (this.shuttingDown) throw new Error("the hub is shutting down");
     } catch (e) {
       await run.stop().catch(() => undefined);
+      releaseLock?.();
       // A tree made for an agent that never started holds nothing worth keeping.
       if (worktree && !opts.worktree) await releaseWorktree(worktree).catch(() => undefined);
       const detail = run.error ?? (e instanceof Error ? e.message : String(e));
@@ -484,7 +501,13 @@ export class AgentRegistry {
 
     this.agents.set(run.id, run);
     this.reaped.delete(run.id);
+    if (releaseLock) {
+      this.worktreeLocks.get(run.id)?.();
+      this.worktreeLocks.set(run.id, releaseLock);
+    }
     persist();
+    // What the adapter runs before any work (its CLI, its MCP servers), so the reaper can tell later work apart.
+    if (!opts.ephemeral) void run.recordProcessBaseline().catch(() => undefined);
     // A Claude worker runs in its provider's CLAUDE_CONFIG_DIR, else the one this hub's own process has (a hub started by
     // a second-account Claude Code passes its dir on). Recorded as it is, so the account label is the real one and a
     // resume after the hub is gone runs in the same profile (R18-2).
@@ -546,10 +569,12 @@ export class AgentRegistry {
    */
   async remove(ref: string): Promise<{ worktree?: WorktreeRelease }> {
     const run = this.get(ref);
-    await run.stop();
+    // A worktree agent's adapter runs in the tree it is about to be removed from: give it time to be gone.
+    await run.stop(run.worktree ? { waitMs: 5_000 } : {});
     // Stopped on purpose: whoever watches it is told it is done, before the session row says stopped.
     if (this.comms) await this.reportLifecycle(run, "completed", "stopped");
     this.agents.delete(run.id);
+    this.releaseWorktreeLock(run.id);
     this.store.markStopped(run.id);
     if (this.sessionClient) {
       void this.sessionClient.updateSession(run.id, { status: "stopped" }).catch(() => undefined);
@@ -581,6 +606,7 @@ export class AgentRegistry {
     // A run still starting is stopped too: its start sees the stop and spawns no adapter (src/agent-run.ts).
     await Promise.allSettled([...this.list().map((a) => a.stop()), ...[...this.starting].map((r) => r.stop()), ...told]);
     this.agents.clear();
+    for (const id of [...this.worktreeLocks.keys()]) this.releaseWorktreeLock(id);
   }
 
   /** The live agent this hub holds under exactly this id, if any. */
@@ -595,9 +621,11 @@ export class AgentRegistry {
   async heldOrRevive(id: string): Promise<AgentRun | undefined> {
     const live = this.agents.get(id);
     if (live) return live;
-    if (!this.reaped.has(id)) return undefined;
+    // Reaped here, or by an earlier process of this hub (review F10): the record says so, and nothing holds it.
+    this.store.reload();
     const record = this.store.find(id);
     if (!record || record.agent_id !== id) return undefined;
+    if (!this.reaped.has(id) && !(record.reaped_at && !record.stopped_at)) return undefined;
     try {
       return await this.resume(record);
     } catch (e) {
@@ -657,6 +685,7 @@ export class AgentRegistry {
     if (limitMs <= 0) return report;
     // keep_alive may have been set by another process (the CLI, a sibling hub).
     this.store.reload();
+    let table: ProcessTable | null | undefined;
     for (const run of this.list()) {
       if (run.state === "stopped") continue;
       const now = opts.now ?? Date.now();
@@ -682,6 +711,12 @@ export class AgentRegistry {
         kept(blocker);
         continue;
       }
+      // Review F4: a sub-orchestrator's child hub and its workers are processes under its adapter; a stop would end them.
+      const children = run.orchestration ? this.liveChildren(run.id) : 0;
+      if (children !== 0) {
+        kept(children === null ? "it is a sub-orchestrator and its child hub's agents could not be read" : `it is a sub-orchestrator with ${children} live agent(s) of its own`);
+        continue;
+      }
       const waits = await this.replyWaits(run.id);
       if (waits === null) {
         kept("the daemon could not be asked whether a reply is awaited (wait_for_reply)");
@@ -689,6 +724,18 @@ export class AgentRegistry {
       }
       if (waits > 0) {
         kept(`${waits} wait_for_reply call(s) are waiting on a reply to or from it`);
+        continue;
+      }
+      // Review F3: work a shell left running under the adapter (a background build, a Codex background terminal), which
+      // the hub sees in no other way. Read once per pass; unreadable means the hub cannot tell, so it keeps the agent.
+      if (table === undefined) table = await listProcesses(3);
+      const bg = table ? run.backgroundProcesses(table) : null;
+      if (bg === null) {
+        kept(table ? "its process tree has not been recorded yet, so background work cannot be ruled out" : "the process table could not be read, so background work cannot be ruled out");
+        continue;
+      }
+      if (bg.length) {
+        kept(`background work is still running under it: ${bg.slice(0, 3).join(", ")}${bg.length > 3 ? ` and ${bg.length - 3} more` : ""}`);
         continue;
       }
       if (opts.dryRun) {
@@ -716,9 +763,11 @@ export class AgentRegistry {
     // Out of the live table first, so no tool picks the dying run; a resume meanwhile waits on reapingNow.
     this.agents.delete(run.id);
     this.reaped.add(run.id);
+    this.releaseWorktreeLock(run.id);
     const done = (async () => {
       this.store.markReaped(run.id, reason);
-      await run.stop().catch(() => undefined);
+      // Nobody is waiting on a reap, so the adapter gets longer to go than a tool call's stop allows.
+      await run.stop({ waitMs: 5_000 }).catch(() => undefined);
     })();
     this.reapingNow.set(run.id, done);
     try {
@@ -727,6 +776,8 @@ export class AgentRegistry {
       this.reapingNow.delete(run.id);
     }
     console.error(`[agent-hub] reaped ${run.name ?? run.id}: ${reason}. A message or agent_resume brings it back with its history.`);
+    // Review F7: an adapter that outlived the stop keeps its ownership record; the sweep ends it.
+    if (!run.exited) setTimeout(() => void this.sweepStaleAdapters().catch(() => undefined), 15_000).unref();
     this.bus?.publish({ type: "agent_reaped", agent_id: run.id, name: run.name, idle_minutes: minutes, reason });
     // One notice to the agent's owner: with comms on, the daemon queues it to the session that dispatched the agent.
     if (this.comms) {
@@ -754,6 +805,38 @@ export class AgentRegistry {
     if (this.reapTimer) clearInterval(this.reapTimer);
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.reapTimer = this.sweepTimer = null;
+  }
+
+  private releaseWorktreeLock(agentId: string): void {
+    const release = this.worktreeLocks.get(agentId);
+    this.worktreeLocks.delete(agentId);
+    release?.();
+  }
+
+  /**
+   * How many agents a sub-orchestrator's child hub has running, from that hub's adapter records (`<stateDir>/nested/
+   * <agent_id>/adapters`): a record whose adapter pid is alive counts. Null when the folder exists but cannot be read.
+   */
+  private liveChildren(agentId: string): number | null {
+    const dir = path.join(nestedStateDir(this.config, agentId), "adapters");
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "ENOENT" ? 0 : null;
+    }
+    let n = 0;
+    for (const name of names) {
+      const pid = Number(/\.(\d+)\.json$/.exec(name)?.[1]);
+      if (!(pid > 0)) continue;
+      try {
+        process.kill(pid, 0);
+        n++;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "EPERM") n++;
+      }
+    }
+    return n;
   }
 
   /** keep_alive on a recorded agent (live or not). False when there is no such record. */

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { migrateRuns } from "../scripts/migrate-runs.mjs";
+import { firstLinkIn, migrateRuns } from "../scripts/migrate-runs.mjs";
 
 function git(cwd, args) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", windowsHide: true }).trim();
@@ -21,7 +21,7 @@ function initRepo(dir) {
   return git(dir, ["rev-parse", "HEAD"]);
 }
 
-test("migrateRuns protects live adapters, prunes old clean worktrees, moves dirty worktrees, and archives old runs", (t) => {
+test("migrateRuns protects live adapters, never deletes a worktree (archives clean and dirty alike), and archives old runs", (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-migrate-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
@@ -34,7 +34,7 @@ test("migrateRuns protects live adapters, prunes old clean worktrees, moves dirt
   fs.mkdirSync(wtRoot, { recursive: true });
   fs.mkdirSync(path.join(stateDir, "adapters"), { recursive: true });
 
-  // 1. Clean old worktree (>30d, 0 commits, clean) -> should be pruned
+  // 1. Clean old worktree (>30d, 0 commits, clean) -> archived, never deleted: deleting is the daemon cleanup's job
   const cleanWt = path.join(wtRoot, "aaaa1111");
   git(repo, ["worktree", "add", "-b", "agent-hub/clean-aaaa1111", cleanWt, base]);
 
@@ -117,8 +117,9 @@ test("migrateRuns protects live adapters, prunes old clean worktrees, moves dirt
 
   // Dry run first: mutates nothing
   const dry = migrateRuns({ stateDir, archiveDir, apply: false, pruneCleanWorktrees: true });
-  assert.equal(dry.worktrees.pruned.length, 1);
-  assert.equal(dry.worktrees.moved.length, 1);
+  assert.equal(dry.worktrees.pruned.length, 0);
+  assert.equal(dry.worktrees.moved.length, 2);
+  assert.match(dry.note, /retired/);
   assert.equal(dry.worktrees.skipped.length, 1);
   assert.equal(dry.scratch.moved.length, 1);
   assert.equal(dry.runs.archived.length, 2);
@@ -128,15 +129,16 @@ test("migrateRuns protects live adapters, prunes old clean worktrees, moves dirt
   // Apply
   const res = migrateRuns({ stateDir, archiveDir, apply: true, pruneCleanWorktrees: true });
   assert.equal(res.worktrees.errors.length, 0, JSON.stringify(res.worktrees.errors));
-  assert.equal(res.worktrees.pruned.length, 1);
-  assert.equal(res.worktrees.moved.length, 1);
+  assert.equal(res.worktrees.pruned.length, 0);
+  assert.equal(res.worktrees.moved.length, 2);
   assert.equal(res.worktrees.skipped.length, 1);
   assert.equal(res.scratch.moved.length, 1);
   assert.equal(res.runs.archived.length, 2);
   assert.equal(res.agentsJsonUpdated, true);
 
   // Verify on disk
-  assert.ok(!fs.existsSync(cleanWt), "clean old worktree pruned");
+  assert.ok(!fs.existsSync(cleanWt), "clean old worktree moved to the archive");
+  assert.ok(fs.existsSync(path.join(archiveDir, "worktrees", "aaaa1111", "README.md")) || fs.existsSync(path.join(archiveDir, "worktrees", "aaaa1111")), "and kept there");
   assert.ok(!fs.existsSync(dirtyWt), "dirty old worktree moved out of C:");
   const movedDirty = path.join(archiveDir, "worktrees", "bbbb2222");
   assert.ok(fs.existsSync(path.join(movedDirty, "notes.txt")), "dirty file preserved in archive");
@@ -153,4 +155,47 @@ test("migrateRuns protects live adapters, prunes old clean worktrees, moves dirt
 
   // Verify moved git worktree is still valid git
   assert.match(git(movedDirty, ["status", "--porcelain"]), /notes\.txt/);
+});
+
+test("a reaped agent is resumable: migrateRuns leaves its worktree and turn files where they are", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-migrate-reaped-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const repo = path.join(tmp, "repo");
+  const base = initRepo(repo);
+  const stateDir = path.join(tmp, "runs");
+  const wt = path.join(stateDir, "worktrees", "dddd4444");
+  fs.mkdirSync(path.dirname(wt), { recursive: true });
+  git(repo, ["worktree", "add", "-b", "agent-hub/reaped-dddd4444", wt, base]);
+  const id = "44444444-4444-4444-8444-444444444444";
+  fs.mkdirSync(path.join(stateDir, id));
+  fs.writeFileSync(path.join(stateDir, id, "latest.json"), "{}");
+  const old = new Date(Date.now() - 40 * 86_400_000).toISOString();
+  fs.writeFileSync(path.join(stateDir, "agents.json"), JSON.stringify({ agents: [{ agent_id: id, provider: "fake", session_id: "s", cwd: wt, permission_mode: "auto", worktree: { path: wt, branch: "agent-hub/reaped-dddd4444", base, repo }, created_at: old, updated_at: old, reaped_at: old, reap_reason: "idle" }] }));
+  const t0 = new Date(Date.now() - 40 * 86_400_000);
+  fs.utimesSync(wt, t0, t0);
+  fs.utimesSync(path.join(stateDir, id), t0, t0);
+  const res = migrateRuns({ stateDir, archiveDir: path.join(tmp, "archive"), apply: true, pruneCleanWorktrees: true });
+  assert.ok(res.liveProtectedAgents.includes(id));
+  assert.ok(fs.existsSync(wt), "worktree kept");
+  assert.ok(fs.existsSync(path.join(stateDir, id, "latest.json")), "turn files kept");
+  const rec = JSON.parse(fs.readFileSync(path.join(stateDir, "agents.json"), "utf8")).agents[0];
+  assert.equal(rec.stopped_at, undefined, "never marked stopped");
+  assert.equal(rec.worktree.path, wt);
+});
+
+test("a tree holding a junction or symlink is found before any cross-volume copy", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-migrate-link-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const outside = path.join(tmp, "outside");
+  fs.mkdirSync(outside);
+  const tree = path.join(tmp, "tree", "node_modules");
+  fs.mkdirSync(path.dirname(tree), { recursive: true });
+  fs.symlinkSync(outside, tree, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(firstLinkIn(path.join(tmp, "tree")), tree);
+  try {
+    fs.unlinkSync(tree);
+  } catch {
+    fs.rmdirSync(tree);
+  }
+  assert.equal(firstLinkIn(path.join(tmp, "tree")), null);
 });

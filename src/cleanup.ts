@@ -11,7 +11,7 @@
  */
 import path from "node:path";
 import { loadConfig } from "./config.js";
-import { defaultHubHome, describeCleanup, runCleanup } from "./housekeeping.js";
+import { describeCleanup, hubHomeFor, runCleanup } from "./housekeeping.js";
 import { AgentStore } from "./store.js";
 
 const USAGE = "usage: node dist/cleanup.js [--dry-run] [--json] [--retention-days N]\n       node dist/cleanup.js --keep-alive <agent name or id> [--off]";
@@ -54,7 +54,7 @@ const report = await runCleanup({
   stateDir: config.stateDir,
   dryRun: argv.includes("--dry-run"),
   retentionDays: retention ?? config.fileRetentionDays,
-  hubHome: defaultHubHome(),
+  hubHome: hubHomeFor(config.stateDir),
   spillDir: process.env.AGENT_HUB_SPILL_DIR,
 });
 if (argv.includes("--json")) console.log(JSON.stringify(report, null, 2));

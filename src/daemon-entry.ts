@@ -11,7 +11,7 @@ import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./s
 import { loadChannels } from "./delivery/channels.js";
 import { processIdentity } from "./process-table.js";
 import { sweepAgyResumeHomes } from "./profile-mcp.js";
-import { defaultHubHome, describeCleanup, runCleanup } from "./housekeeping.js";
+import { describeCleanup, hubHomeFor, runCleanup } from "./housekeeping.js";
 import { DEFAULT_CLEANUP_INTERVAL_MS, DEFAULT_FILE_RETENTION_DAYS, loadConfig } from "./config.js";
 
 const baseDir = path.join(os.homedir(), ".agent-hub");
@@ -123,7 +123,7 @@ async function cleanupPass(): Promise<void> {
   if (cleanupRunning) return;
   cleanupRunning = true;
   try {
-    const report = await runCleanup({ stateDir, retentionDays: housekeeping.retention, hubHome: defaultHubHome(), spillDir: process.env.AGENT_HUB_SPILL_DIR });
+    const report = await runCleanup({ stateDir, retentionDays: housekeeping.retention, hubHome: hubHomeFor(stateDir), spillDir: process.env.AGENT_HUB_SPILL_DIR });
     const lines = describeCleanup(report);
     // The summary always; each removal and failure too. What was kept is for the dry run, not the log.
     note(`cleanup: ${lines[0]}`);

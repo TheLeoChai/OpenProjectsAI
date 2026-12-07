@@ -5,9 +5,11 @@
  *
  * Safety invariants:
  *   1. Never touches any agent_id currently listed in <stateDir>/adapters/*.json whose
- *      hub_pid or adapter_pid is alive.
- *   2. Never deletes a worktree unless git confirms 0 commits beyond base AND a completely
- *      clean working tree (no modified or untracked files).
+ *      hub_pid or adapter_pid is alive, nor an agent the idle reaper stopped (reaped_at without
+ *      stopped_at), which is resumable.
+ *   2. Never deletes a worktree. Removing old worktrees is the session daemon's cleanup
+ *      (src/housekeeping.ts); this script only moves them to the archive, and never copies a tree
+ *      that holds a symlink or junction across volumes.
  *   3. Cross-drive worktree moves use `git worktree move` (or robocopy /MOVE + `git worktree repair`)
  *      so git back-pointers remain valid, and atomically rewrite `agents.json`.
  */
@@ -49,7 +51,25 @@ function replaceFileSync(file, data) {
   }
 }
 
-/** Cross-volume directory move (falls back to robocopy on Windows or cp+rm on POSIX). */
+/** The first symlink or junction under `dir`, found with lstat (never followed), or null. */
+export function firstLinkIn(dir) {
+  for (const name of fs.readdirSync(dir)) {
+    const p = path.join(dir, name);
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink()) return p;
+    if (st.isDirectory()) {
+      const inner = firstLinkIn(p);
+      if (inner) return inner;
+    }
+  }
+  return null;
+}
+
+/**
+ * Cross-volume directory move (falls back to robocopy on Windows or cp+rm on POSIX). A rename moves links as links; a
+ * copy does not (robocopy /MOVE follows a junction and deletes what it points at), so a tree holding a symlink or
+ * junction is refused rather than copied (review of PR #12, F1 and F8).
+ */
 function moveDirCrossVolume(src, dst) {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   try {
@@ -58,12 +78,14 @@ function moveDirCrossVolume(src, dst) {
   } catch (e) {
     if (e?.code !== "EXDEV" && e?.code !== "EPERM") throw e;
   }
+  const link = firstLinkIn(src);
+  if (link) throw new Error(`not moved: ${link} is a symlink or junction, and a copy across volumes would follow it`);
   if (process.platform === "win32") {
     fs.mkdirSync(dst, { recursive: true });
     try {
       execFileSync(
         "robocopy",
-        [src, dst, "/E", "/MOVE", "/MT:16", "/R:2", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"],
+        [src, dst, "/E", "/MOVE", "/XJ", "/MT:16", "/R:2", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"],
         { windowsHide: true, stdio: "ignore" },
       );
     } catch (e) {
@@ -132,9 +154,7 @@ export function migrateRuns(opts = {}) {
   const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
   const archiveDir = opts.archiveDir ?? "example\example";
   const apply = Boolean(opts.apply);
-  const pruneCleanWorktrees = Boolean(opts.pruneCleanWorktrees);
   const worktreeAgeHours = opts.worktreeAgeHours ?? 24;
-  const cleanWorktreeAgeDays = opts.cleanWorktreeAgeDays ?? 30;
   const runAgeDays = opts.runAgeDays ?? 7;
   const onlyAgent = opts.onlyAgent ?? null;
   const now = opts.now ?? Date.now();
@@ -144,7 +164,10 @@ export function migrateRuns(opts = {}) {
     stateDir,
     archiveDir,
     liveProtectedAgents: [],
+    // Deleting worktrees belongs to the daemon's cleanup (src/housekeeping.ts), which alone has the full rule set:
+    // stopped agents only, untracked and unpushed work counted, links never followed. This script only archives.
     worktrees: { pruned: [], moved: [], skipped: [], errors: [] },
+    ...(opts.pruneCleanWorktrees ? { note: "--prune-clean-worktrees is retired: the session daemon's cleanup removes old worktrees (node dist/cleanup.js --dry-run lists them)" } : {}),
     scratch: { moved: [], skipped: [], errors: [] },
     runs: { archived: [], skipped: [], errors: [] },
     agentsJsonUpdated: false,
@@ -169,6 +192,12 @@ export function migrateRuns(opts = {}) {
       byWorktreeBase.set(path.basename(a.worktree.path), a);
     }
   }
+
+  // An agent the idle reaper stopped is resumable, not finished: its tree and turn files stay where the hub expects them.
+  for (const a of agents) {
+    if (a?.agent_id && a.reaped_at && !a.stopped_at) liveSet.add(a.agent_id);
+  }
+  report.liveProtectedAgents = [...liveSet];
 
   let agentsDirty = false;
   const liveWorktreeDirs = new Set();
@@ -206,32 +235,6 @@ export function migrateRuns(opts = {}) {
       const base = record?.worktree?.base ?? null;
       const branch = record?.worktree?.branch ?? null;
       const inspected = inspectWorktreeGit(wtPath, base);
-
-      const isOldEnoughToPrune = Boolean(onlyAgent || record?.stopped_at || ageDays >= cleanWorktreeAgeDays);
-      if (pruneCleanWorktrees && isOldEnoughToPrune && inspected.ok && inspected.commits === 0 && !inspected.dirty && repo && fs.existsSync(repo)) {
-        if (apply) {
-          try {
-            git(repo, ["worktree", "remove", "--force", wtPath]);
-            if (branch) {
-              try {
-                git(repo, ["branch", "-D", branch]);
-              } catch {
-                // Branch may already be gone or checked out elsewhere.
-              }
-            }
-            if (record && !record.stopped_at) {
-              record.stopped_at = new Date(now).toISOString();
-              agentsDirty = true;
-            }
-            report.worktrees.pruned.push({ shortId, repo, branch, agent_id: record?.agent_id ?? null });
-          } catch (e) {
-            report.worktrees.errors.push({ shortId, action: "prune", error: e instanceof Error ? e.message : String(e) });
-          }
-        } else {
-          report.worktrees.pruned.push({ shortId, repo, branch, agent_id: record?.agent_id ?? null });
-        }
-        continue;
-      }
 
       // Preserve by migrating to archiveDir/worktrees/<shortId>
       const dst = path.join(archiveDir, "worktrees", record ? shortId : path.join("orphaned", shortId));
@@ -380,11 +383,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   const apply = flag("--apply") && !flag("--dry-run");
   const result = migrateRuns({
     apply,
-    pruneCleanWorktrees: flag("--prune-clean-worktrees"),
+    pruneCleanWorktrees: flag("--prune-clean-worktrees"), // retired: reported, nothing pruned
     stateDir: opt("--state-dir", undefined),
     archiveDir: opt("--archive-dir", "example\example"),
     worktreeAgeHours: Number(opt("--worktree-age-hours", "24")),
-    cleanWorktreeAgeDays: Number(opt("--clean-worktree-age-days", "30")),
     runAgeDays: Number(opt("--run-age-days", "7")),
     onlyAgent: opt("--only-agent", null),
   });

@@ -1068,7 +1068,16 @@ from its record without resuming it. Never reaped:
 
 - a turn running, the orchestrator's or one the adapter started itself;
 - a permission request parked for `agent_permission`;
-- a caller blocked in `agent_wait`, a steer in progress, a background task the hub will wake it for;
+- a caller blocked in `agent_wait`, a steer in progress;
+- a background task it started that is still running, or one that finished and will wake it (with comms on the
+  adapter reports its tasks);
+- a tool call that started background work (`run_in_background`) while those reports are off: the hub cannot see
+  its end, so the agent is kept until `agent_stop`;
+- a shell under its adapter that was not there when the adapter started (a background build, a Codex background
+  terminal) or anything running under such a shell. The hub records the adapter's process tree right after the
+  start; until then, or when the process table cannot be read, the agent is kept;
+- a sub-orchestrator (`orchestration: true`) whose child hub still has a live agent: its child hub and workers run
+  under its adapter;
 - a `wait_for_reply` the daemon holds on a message to or from it (if the daemon cannot be asked, the agent is kept);
 - `keep_alive`, set with `hub_housekeeping(action: "keep_alive", agent, on)` or
   `node dist/cleanup.js --keep-alive <agent> [--off]`; it survives a resume;
@@ -1076,7 +1085,9 @@ from its record without resuming it. Never reaped:
 
 The owner is told once: with comms on, the daemon queues one message (`notice: "reaped"`) to the session that
 dispatched the agent; always, the bus publishes `agent_reaped`. `hub_housekeeping(action: "reap", dry_run: true)` lists
-who would be stopped and why the others are kept.
+who would be stopped and why the others are kept. A message the daemon delivers through the hub's inbox resumes a reaped
+agent also after a hub restart, from its record. The reaper waits up to 5 s for the adapter to exit; one that outlives
+that keeps its ownership record, and the stale adapter sweep ends it 15 s later.
 
 **Stale adapters** (`sweepStale` in `src/adapter-owners.ts`). Every ten minutes, and on `hub_housekeeping(action:
 "reap", dry_run: false)`, the hub reads the adapter ownership records and ends an adapter it started whose agent it no
@@ -1087,15 +1098,24 @@ matches, so a pid reused by another program is never touched; a record without o
 **File cleanup** (`src/housekeeping.ts`). The session daemon runs it at start and every `cleanupIntervalMs` (default 6
 hours); a top-level hub with no daemon runs it once at start. By hand: `node dist/cleanup.js [--dry-run] [--json]
 [--retention-days N]` or `hub_housekeeping(action: "cleanup", dry_run)`. Each item is listed as removed or kept with
-its reason. Only what the hub made and recorded is removed:
+its reason. Only what the hub made and recorded is removed. The hub home (`resume-mcp`, `messages`) is cleaned only
+when it belongs to the state dir being cleaned: `AGENT_HUB_HOME` when set, else `~/.agent-hub` only for its own `runs`
+folder, so a sandbox or test state dir never touches the real home.
 
 | What | Removed when | Kept when |
 |---|---|---|
-| Worktree recorded in `agents.json`, under `<stateDir>/worktrees` | its agent is stopped, `git status` is clean, and no commit since the base is missing from every remote. With no commits the branch goes too; with pushed commits the branch stays | the agent is live or reaped, there are uncommitted or untracked changes, a commit is on no remote, git cannot inspect it, or the path is outside `<stateDir>/worktrees`. A folder there that no record names is listed only |
+| Worktree recorded in `agents.json`, under `<stateDir>/worktrees` | its agent is stopped, `git status --untracked-files=all` is clean (whatever `status.showUntrackedFiles` says), and no commit since the base is missing from every remote, counting the recorded branch, HEAD, every commit in the worktree's HEAD reflog (a commit made on a detached HEAD) and every local branch that reflog shows checked out. A branch is deleted only when it holds no commit the base lacks | the agent is live or reaped, a hub holds the tree's lock (an agent runs in it), there are uncommitted or untracked changes, a commit is on no remote, the tree is locked with `git worktree lock`, git cannot inspect it, or the path is outside `<stateDir>/worktrees`. A folder there that no record names is listed only |
 | Turn logs `<stateDir>/<agent_id>/` | the agent was stopped more than `fileRetentionDays` (14) ago and the folder holds only `turn-N.json` and `latest.json` | anything else is in the folder |
 | Codex and agy profile mirrors `<stateDir>/profiles/{codex,agy}/<id>` | not launched from for `fileRetentionDays` | a live hub holds a lease on it (the auth.json lease), its lock is held, a running adapter's command names it, a sign-in file in it is not a hard link to the real home's, or it holds a `.mirror-only-*` entry the CLI wrote |
-| Temp files `agent-hub-no-profile-hub-*.json`, `agent-hub-pty-*` | older than a day and, for the marker, the process that wrote it has exited | younger, or the process still runs |
+| Temp files `agent-hub-no-profile-hub-<pid>-*.json`, `agent-hub-pty-<pid>-*` | older than a day and the process named in the name has exited | younger, the process still runs, or a pty folder of the older form without a pid |
 | `<hub home>/resume-mcp/*.json`, `<hub home>/messages/*.txt` | older than the retention (messages: 7 days) | younger |
+
+A worktree is never handed to `git worktree remove`, which follows a junction and empties its target (seen with git
+2.52.0.windows.1). The cleanup and `agent_stop` both remove it the same way: every symlink and junction in the tree,
+ignored folders included, is unlinked as a link first; then the tree is removed entry by entry with `lstat`; then git
+only prunes the registration. The whole check and removal runs under the tree's lock file (`<tree>.lock`, beside it):
+a hub takes it before it resumes or starts an agent in the tree and holds it until the adapter stops, waiting while a
+cleanup pass holds it, and the cleanup reads the agent's record again once it has the lock.
 
 A mirror is renamed aside under its lock before removal, and the leases are checked again on the moved folder, so a hub
 launching at that moment builds a fresh one. Every removal walks with `lstat` and unlinks a symlink or junction as a
@@ -1874,7 +1894,7 @@ Three scripts in `scripts/`. None run automatically except where stated.
 | Script | What it does |
 |---|---|
 | `node scripts/sync-cli-configs.mjs [--apply]` | Dry run by default. Edits the MCP config of Claude Code, Codex, Antigravity, Cursor and OpenCode (and `~/.agent-hub/config.json`) so each sets `AGENT_HUB_CLIENT_CLI` and points at this checkout's `dist/index.js`. Writes a timestamped `.bak-` copy of every file it changes. A dry run lists each change with its `diff`. `--compact` also sets automatic compaction at 70% in every Claude profile and in Codex (`--codex-context-window <tokens>` when Codex does not name the window). An applying run records its files in `~/.agent-hub/install-backups/`, and `--undo --apply` puts the newest run back. Every change, with its vendor source, is in [install/cli-settings.md](install/cli-settings.md). |
-| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive drive. Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--clean-worktree-age-days` (30), `--run-age-days` (7), `--prune-clean-worktrees`, `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, and only deletes a worktree with no commits beyond its base and a clean tree. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
+| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive drive. Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--run-age-days` (7), `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, nor a reaped agent (resumable). It never deletes a worktree: removal is the daemon's cleanup, and `--prune-clean-worktrees` is retired (reported, nothing pruned). A tree holding a symlink or junction is not copied across volumes. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
 | `node dist/cleanup.js [--dry-run] [--json] [--retention-days N]` | The file cleanup the daemon runs at start and on its timer ([Idle agents and cleanup](#idle-agents-and-cleanup)). `--dry-run` lists each item it would remove and each it keeps, with the reason. `--keep-alive <agent> [--off]` sets or clears keep_alive on an agent. |
 | `pwsh scripts/register-nightly-task.ps1` | Windows only. Registers a daily Task Scheduler job (`AgentHub-Nightly-Archive`, 03:30, parameters `-Time`, `-ArchiveDir`) that runs `migrate-runs.mjs --apply`. |
 

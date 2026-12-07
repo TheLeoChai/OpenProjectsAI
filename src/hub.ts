@@ -41,7 +41,7 @@ import {
 import { modelWindow, windowVerdict } from "./model-window.js";
 import { ADVANCED_TOOLS, COMMS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarning } from "./setup-state.js";
 import { sweepAgyResumeHomes, sweepCodexMirrorAuth } from "./profile-mcp.js";
-import { defaultHubHome, describeCleanup, runCleanup } from "./housekeeping.js";
+import { describeCleanup, hubHomeFor, runCleanup } from "./housekeeping.js";
 
 const config = loadConfig();
 // Audit round 16, R16-6: no Codex mirror keeps a link to the sign-in while no worker runs on it.
@@ -1807,7 +1807,7 @@ server.registerTool(
         stateDir: config.stateDir,
         dryRun: args.dry_run,
         retentionDays: config.fileRetentionDays,
-        hubHome: defaultHubHome(),
+        hubHome: hubHomeFor(config.stateDir),
         spillDir: process.env.AGENT_HUB_SPILL_DIR,
       });
       return json({ ...report, summary: describeCleanup(report)[0] });
@@ -2358,7 +2358,7 @@ async function main() {
   registry.startHousekeeping();
   // File cleanup normally runs in the shared daemon; a top-level hub without one runs it once itself.
   if (!sessionClient && config.hubDepth === 0) {
-    void runCleanup({ stateDir: config.stateDir, retentionDays: config.fileRetentionDays, hubHome: defaultHubHome(), spillDir: process.env.AGENT_HUB_SPILL_DIR })
+    void runCleanup({ stateDir: config.stateDir, retentionDays: config.fileRetentionDays, hubHome: hubHomeFor(config.stateDir), spillDir: process.env.AGENT_HUB_SPILL_DIR })
       .then((r) => console.error(`[agent-hub] cleanup: ${describeCleanup(r)[0]}`))
       .catch((e) => console.error("[agent-hub] cleanup failed:", e));
   }

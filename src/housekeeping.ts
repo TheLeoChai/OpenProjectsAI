@@ -1,14 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { AgentStore, type AgentRecord } from "./store.js";
-import { releaseWorktree, removeWorktreeDir, type WorktreeInfo } from "./worktree.js";
+import { inspectWorktree, releaseWorktree, tryWorktreeLock } from "./worktree.js";
+import { removeTreeNoFollow } from "./safe-remove.js";
 import { listProfileMirrors, takeUnusedMirror } from "./profile-mcp.js";
 import { SPILL_MAX_AGE_MS } from "./channels/claude-socket.js";
-
-const execFileP = promisify(execFile);
 
 /**
  * File cleanup (example's example of 7 Dec: "a mechanism to reliably delete old WTs and files that are no longer used").
@@ -46,7 +43,7 @@ export interface CleanupOptions {
   /** Days a file is kept after its last use. Default 14. */
   retentionDays?: number;
   now?: number;
-  /** `~/.agent-hub` (AGENT_HUB_HOME): where spilled messages and resume configs live. Unset skips both. */
+  /** `~/.agent-hub` (AGENT_HUB_HOME): where spilled messages and resume configs live. Unset skips both; see hubHomeFor. */
   hubHome?: string;
   /** The spill folder, when AGENT_HUB_SPILL_DIR moves it. Default `<hubHome>/messages`. */
   spillDir?: string;
@@ -58,75 +55,11 @@ const DAY = 86_400_000;
 /** A temp file or a half-removed mirror younger than this may still be in use by a process starting right now. */
 const TEMP_MIN_AGE_MS = DAY;
 
+export { removeTreeNoFollow };
+
 function sameOrInside(child: string, parent: string): boolean {
   const rel = path.relative(parent, child);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function realOrNull(p: string): string | null {
-  try {
-    return fs.realpathSync.native(p);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Remove `target` and everything under it without following links: a symlink or junction is unlinked as a link, so
- * what it points at is never touched. Refuses unless `target` is strictly inside `within` both as written and once the
- * folders above it are resolved, so a junction planted higher up cannot redirect the removal.
- */
-export function removeTreeNoFollow(target: string, within: string): void {
-  const abs = path.resolve(target);
-  const root = path.resolve(within);
-  if (abs === root || !sameOrInside(abs, root)) throw new Error(`refusing to remove ${abs}: it is not inside ${root}`);
-  const realRoot = realOrNull(root);
-  const realParent = realOrNull(path.dirname(abs));
-  if (!realRoot || !realParent || !sameOrInside(realParent, realRoot)) {
-    throw new Error(`refusing to remove ${abs}: the folder above it resolves outside ${root}`);
-  }
-  removeEntry(abs);
-}
-
-function removeEntry(p: string): void {
-  let st: fs.Stats;
-  try {
-    st = fs.lstatSync(p);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw e;
-  }
-  if (st.isSymbolicLink()) {
-    // A junction or a directory symlink on Windows is removed with rmdir; unlink covers the rest. Neither follows it.
-    try {
-      fs.unlinkSync(p);
-    } catch {
-      fs.rmdirSync(p);
-    }
-    return;
-  }
-  if (st.isDirectory()) {
-    for (const name of fs.readdirSync(p)) removeEntry(path.join(p, name));
-    // Windows may hold an emptied folder for a moment (an indexer, a scanner): a few short retries, never recursive.
-    for (let attempt = 1; ; attempt++) {
-      try {
-        fs.rmdirSync(p);
-        return;
-      } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code;
-        if (code === "ENOENT") return;
-        if (attempt >= 5 || !(code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")) throw e;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * attempt);
-      }
-    }
-  }
-  // A hard link (a mirror's linked files) loses only this name; the other name keeps the data.
-  fs.unlinkSync(p);
-}
-
-async function git(cwd: string, ...args: string[]): Promise<string> {
-  const { stdout } = await execFileP("git", ["-C", cwd, ...args], { windowsHide: true, timeout: 60_000 });
-  return stdout.trim();
 }
 
 function errText(e: unknown): string {
@@ -134,24 +67,13 @@ function errText(e: unknown): string {
   return (err?.stderr || err?.message || String(e)).trim().split("\n")[0];
 }
 
-/**
- * What a worktree holds that removing it would lose. Untracked files count as changes; files the repo ignores (build
- * output, node_modules) do not, as `git status` itself treats them. Commits count as unpushed unless every commit since
- * the base is on some remote branch.
- */
-async function worktreeState(info: WorktreeInfo): Promise<{ dirty: boolean; commits: number; unpushed: number }> {
-  const dirty = (await git(info.path, "status", "--porcelain")).length > 0;
-  const commits = Number(await git(info.path, "rev-list", "--count", `${info.base}..HEAD`));
-  const unpushed = commits === 0 ? 0 : Number(await git(info.path, "rev-list", "--count", `${info.base}..HEAD`, "--not", "--remotes"));
-  return { dirty, commits, unpushed };
-}
-
-async function cleanWorktrees(store: AgentStore, opts: Required<Pick<CleanupOptions, "stateDir">> & CleanupOptions, report: CleanupReport): Promise<void> {
+async function cleanWorktrees(opts: CleanupOptions, report: CleanupReport): Promise<void> {
   const root = path.join(opts.stateDir, "worktrees");
-  const recorded = new Map<string, AgentRecord>();
-  for (const r of store.list()) if (r.worktree) recorded.set(path.resolve(r.worktree.path).toLowerCase(), r);
+  const storeFile = path.join(opts.stateDir, "agents.json");
+  const records = new AgentStore(storeFile).list();
+  const recorded = new Set(records.filter((r) => r.worktree).map((r) => path.resolve(r.worktree!.path).toLowerCase()));
 
-  for (const r of store.list()) {
+  for (const r of records) {
     const info = r.worktree;
     if (!info) continue;
     const item = (reason: string): CleanupItem => ({ kind: "worktree", path: info.path, agent_id: r.agent_id, reason });
@@ -160,57 +82,53 @@ async function cleanWorktrees(store: AgentStore, opts: Required<Pick<CleanupOpti
       report.kept.push(item(`not under the hub's worktrees folder ${root}`));
       continue;
     }
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(info.path);
-    } catch {
-      continue;
-    }
+    const st = fs.lstatSync(info.path, { throwIfNoEntry: false });
+    if (!st) continue;
     if (st.isSymbolicLink() || !st.isDirectory()) {
       report.kept.push(item("it is a link, not a folder the hub made"));
       continue;
     }
-    // Read again just before acting: an agent_resume in another hub clears stopped_at.
-    const current = new AgentStore(path.join(opts.stateDir, "agents.json")).list().find((x) => x.agent_id === r.agent_id);
-    if (!current?.stopped_at) {
-      report.kept.push(item(current?.reaped_at ? "its agent was reaped for idleness and is still resumable" : "its agent is not stopped"));
+    if (!r.stopped_at) {
+      report.kept.push(item(r.reaped_at ? "its agent was reaped for idleness and is still resumable" : "its agent is not stopped"));
       continue;
     }
-    let state: { dirty: boolean; commits: number; unpushed: number };
-    try {
-      state = await worktreeState(info);
-    } catch (e) {
-      report.kept.push(item(`could not be inspected, so it was kept: ${errText(e)}`));
-      continue;
-    }
-    if (state.dirty) {
-      report.kept.push(item("it has uncommitted changes"));
-      continue;
-    }
-    if (state.unpushed > 0) {
-      report.kept.push(item(`${state.unpushed} commit(s) on ${info.branch} are not on any remote`));
-      continue;
-    }
-    const why = state.commits === 0 ? "agent stopped, no changes, no commits" : `agent stopped, clean, its ${state.commits} commit(s) are on a remote`;
-    if (opts.dryRun) {
-      report.removed.push(item(`would remove: ${why}`));
+    // Review F6: a hub that resumes or starts an agent in this tree holds its lock for as long as the agent runs, and
+    // waits for this pass while it holds it. Everything below runs under the lock, and the record is read again here.
+    const lock = tryWorktreeLock(info, "cleanup");
+    if (!("release" in lock)) {
+      const h = lock.heldBy;
+      report.kept.push(item(h ? `in use: ${h.kind === "hub" ? "a hub runs an agent in it" : "another cleanup pass is on it"} (pid ${h.pid})` : "its lock could not be taken"));
       continue;
     }
     try {
-      if (state.commits === 0) {
-        // The same path agent_stop takes: the folder and its empty branch both go.
-        const out = await releaseWorktree(info);
-        if (!out.removed) {
-          report.kept.push(item(out.note ?? "kept by the release check"));
-          continue;
-        }
-      } else {
-        // Pushed work: the folder goes, the local branch stays as a pointer to it.
-        await removeWorktreeDir(info);
+      const current = new AgentStore(storeFile).list().find((x) => x.agent_id === r.agent_id);
+      if (!current?.stopped_at || current.worktree?.path !== info.path) {
+        report.kept.push(item("its agent was resumed meanwhile"));
+        continue;
       }
-      report.removed.push(item(why));
-    } catch (e) {
-      report.errors.push(item(`removal failed: ${errText(e)}`));
+      if (opts.dryRun) {
+        try {
+          const st2 = await inspectWorktree(info);
+          const why = keepReason(st2);
+          if (why) report.kept.push(item(why));
+          else report.removed.push(item(`would remove: ${st2.commits === 0 ? "agent stopped, no changes, no commits" : `agent stopped, clean, its ${st2.commits} commit(s) are on a remote`}`));
+        } catch (e) {
+          report.kept.push(item(`could not be inspected, so it was kept: ${errText(e)}`));
+        }
+        continue;
+      }
+      // The same check and removal agent_stop uses (src/worktree.ts): links unlinked first, never followed; a branch
+      // deleted only when it holds no commit of its own.
+      const out = await releaseWorktree(info, { allowPushed: true });
+      if (out.removed) {
+        report.removed.push(item(out.commits ? `agent stopped, clean, its ${out.commits} commit(s) are on a remote; branch kept` : "agent stopped, no changes, no commits"));
+      } else if (out.note?.startsWith("cleanup failed")) {
+        report.errors.push(item(out.note));
+      } else {
+        report.kept.push(item(keepReason({ dirty: Boolean(out.uncommitted_changes), unpushed: out.unpushed_commits ?? 0 }) ?? out.note ?? "kept by the release check"));
+      }
+    } finally {
+      lock.release();
     }
   }
 
@@ -222,6 +140,7 @@ async function cleanWorktrees(store: AgentStore, opts: Required<Pick<CleanupOpti
     return;
   }
   for (const name of names) {
+    if (/\.lock(\.stale-.*)?$/.test(name)) continue;
     const p = path.join(root, name);
     if (!recorded.has(path.resolve(p).toLowerCase())) {
       report.kept.push({ kind: "worktree", path: p, reason: "no agent record names this folder, so it is not proven to be the hub's; remove it by hand if it is not needed" });
@@ -229,8 +148,15 @@ async function cleanWorktrees(store: AgentStore, opts: Required<Pick<CleanupOpti
   }
 }
 
+function keepReason(st: { dirty: boolean; unpushed: number; locked?: boolean }): string | null {
+  if (st.locked) return "the worktree is locked (git worktree lock)";
+  if (st.dirty) return "it has uncommitted changes";
+  if (st.unpushed > 0) return `${st.unpushed} commit(s) on its branch, HEAD or a branch it checked out are not on any remote`;
+  return null;
+}
+
 /** `<stateDir>/<agent_id>/` turn files of agents stopped longer than the retention. */
-function cleanTurnLogs(store: AgentStore, opts: CleanupOptions, retentionMs: number, now: number, report: CleanupReport): void {
+async function cleanTurnLogs(store: AgentStore, opts: CleanupOptions, retentionMs: number, now: number, report: CleanupReport): Promise<void> {
   for (const r of store.list()) {
     const dir = path.join(opts.stateDir, r.agent_id);
     if (!/^[0-9a-f-]{8,}$/i.test(r.agent_id) || !fs.existsSync(dir)) continue;
@@ -260,7 +186,7 @@ function cleanTurnLogs(store: AgentStore, opts: CleanupOptions, retentionMs: num
       continue;
     }
     try {
-      removeTreeNoFollow(dir, opts.stateDir);
+      await removeTreeNoFollow(dir, opts.stateDir);
       report.removed.push(item(why));
     } catch (e) {
       report.errors.push(item(`removal failed: ${errText(e)}`));
@@ -296,7 +222,7 @@ function runningAdapterCommands(stateDir: string): string[] {
   return out;
 }
 
-function cleanMirrors(opts: CleanupOptions, retentionMs: number, now: number, report: CleanupReport): void {
+async function cleanMirrors(opts: CleanupOptions, retentionMs: number, now: number, report: CleanupReport): Promise<void> {
   const profileDir = path.join(opts.stateDir, "profiles");
   const commands = runningAdapterCommands(opts.stateDir);
   const inUse = (alt: string) => commands.some((c) => c.includes(path.resolve(alt).toLowerCase()));
@@ -307,7 +233,7 @@ function cleanMirrors(opts: CleanupOptions, retentionMs: number, now: number, re
       continue;
     }
     try {
-      removeTreeNoFollow(out.trash!, profileDir);
+      await removeTreeNoFollow(out.trash!, profileDir);
       report.removed.push({ kind: "mirror", path: dir, reason: out.reason });
     } catch (e) {
       report.errors.push({ kind: "mirror", path: out.trash!, reason: `moved aside, then removal failed (retried next time): ${errText(e)}` });
@@ -335,7 +261,7 @@ function cleanMirrors(opts: CleanupOptions, retentionMs: number, now: number, re
         continue;
       }
       try {
-        removeTreeNoFollow(p, profileDir);
+        await removeTreeNoFollow(p, profileDir);
         report.removed.push({ kind: "mirror_trash", path: p, reason: "a mirror an earlier cleanup moved aside" });
       } catch (e) {
         report.errors.push({ kind: "mirror_trash", path: p, reason: `removal failed: ${errText(e)}` });
@@ -345,7 +271,7 @@ function cleanMirrors(opts: CleanupOptions, retentionMs: number, now: number, re
 }
 
 /** Files directly in `dir` matching `pattern`, older than `maxAgeMs`, that `extra` (if given) also allows. */
-function cleanFiles(
+async function cleanFiles(
   kind: CleanupKind,
   dir: string,
   pattern: RegExp,
@@ -354,7 +280,7 @@ function cleanFiles(
   opts: CleanupOptions,
   report: CleanupReport,
   extra?: (name: string) => string | null,
-): void {
+): Promise<void> {
   let names: string[];
   try {
     names = fs.readdirSync(dir);
@@ -383,7 +309,7 @@ function cleanFiles(
       continue;
     }
     try {
-      removeTreeNoFollow(p, dir);
+      await removeTreeNoFollow(p, dir);
       report.removed.push({ kind, path: p, reason: why });
     } catch (e) {
       report.errors.push({ kind, path: p, reason: `removal failed: ${errText(e)}` });
@@ -406,6 +332,17 @@ export function defaultHubHome(): string {
 }
 
 /**
+ * The hub home a cleanup of `stateDir` may touch (review F9): AGENT_HUB_HOME when it is set, else `~/.agent-hub` only
+ * when `stateDir` is that home's own `runs` folder. A hub or daemon on a state dir of its own (a sandbox, a test) leaves
+ * the real home alone.
+ */
+export function hubHomeFor(stateDir: string): string | undefined {
+  if (process.env.AGENT_HUB_HOME) return process.env.AGENT_HUB_HOME;
+  const home = path.join(os.homedir(), ".agent-hub");
+  return path.resolve(stateDir).toLowerCase() === path.resolve(home, "runs").toLowerCase() ? home : undefined;
+}
+
+/**
  * One cleanup pass. Safe to run from several processes at once: every removal re-checks what it depends on, mirrors are
  * taken under their lock, and a file that is already gone is simply skipped.
  */
@@ -416,24 +353,29 @@ export async function runCleanup(opts: CleanupOptions): Promise<CleanupReport> {
   const report: CleanupReport = { dry_run: Boolean(opts.dryRun), started_at: new Date(now).toISOString(), retention_days: retentionDays, removed: [], kept: [], errors: [] };
   const store = new AgentStore(path.join(opts.stateDir, "agents.json"));
 
-  await cleanWorktrees(store, opts, report);
-  cleanTurnLogs(store, opts, retentionMs, now, report);
-  cleanMirrors(opts, retentionMs, now, report);
+  await cleanWorktrees(opts, report);
+  await cleanTurnLogs(store, opts, retentionMs, now, report);
+  await cleanMirrors(opts, retentionMs, now, report);
 
   const tmp = opts.tmpDir ?? os.tmpdir();
   // The marker an agy resume writes for its own profile agent-hub (noProfileHubMarker): its resume removes it on exit.
-  cleanFiles("temp", tmp, /^agent-hub-no-profile-hub-\d+-\d+-[a-z0-9]+\.json$/, TEMP_MIN_AGE_MS, now, opts, report, (name) => {
+  await cleanFiles("temp", tmp, /^agent-hub-no-profile-hub-\d+-\d+-[a-z0-9]+\.json$/, TEMP_MIN_AGE_MS, now, opts, report, (name) => {
     const pid = Number(/^agent-hub-no-profile-hub-(\d+)-/.exec(name)?.[1]);
     return pid > 0 && pidAlive(pid) && pid !== process.pid ? `process ${pid} that wrote it is still running` : null;
   });
-  // The folder a pty run uses (src/cloud/exec.ts), left only when its process was killed before its finally ran.
-  cleanFiles("temp", tmp, /^agent-hub-pty-[A-Za-z0-9]{6}$/, TEMP_MIN_AGE_MS, now, opts, report);
+  // The folder a pty run uses (src/cloud/exec.ts), named with the pid of the process that made it: removed only once
+  // that process has exited (review F9: a run can outlast a day, and the folder's time does not move while it runs).
+  // Folders of the older unnamed form are left alone: nothing proves they are not in use.
+  await cleanFiles("temp", tmp, /^agent-hub-pty-\d+-[A-Za-z0-9]{6}$/, TEMP_MIN_AGE_MS, now, opts, report, (name) => {
+    const pid = Number(/^agent-hub-pty-(\d+)-/.exec(name)?.[1]);
+    return pid > 0 && pidAlive(pid) ? `process ${pid} that made it is still running` : null;
+  });
 
   if (opts.hubHome) {
     // A Claude resume's MCP config (one per session, holding that session's credential), rewritten on every resume.
-    cleanFiles("resume_config", path.join(opts.hubHome, "resume-mcp"), /^[\w.-]+\.json$/, retentionMs, now, opts, report);
+    await cleanFiles("resume_config", path.join(opts.hubHome, "resume-mcp"), /^[\w.-]+\.json$/, retentionMs, now, opts, report);
     // Messages too long for one envelope; the same age as their own prune (claude-socket.ts).
-    cleanFiles("spill", opts.spillDir ?? path.join(opts.hubHome, "messages"), /^[0-9a-f]{32}\.txt$/, SPILL_MAX_AGE_MS, now, opts, report);
+    await cleanFiles("spill", opts.spillDir ?? path.join(opts.hubHome, "messages"), /^[0-9a-f]{32}\.txt$/, SPILL_MAX_AGE_MS, now, opts, report);
   }
   return report;
 }
