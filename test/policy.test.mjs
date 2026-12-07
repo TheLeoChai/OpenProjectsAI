@@ -81,13 +81,75 @@ const SPELLINGS = [
   [...BASH("cd ~ && cat .azure/msal_token_cache.json"), "secrets"],
   [...BASH("cat $CODEX_HOME/auth.json"), "secrets"],
   [...BASH("ls ~/.codex"), "secrets"],
-  [...BASH("az.cmd account get-access-token"), "secrets"],
-  [...BASH("pwsh -c 'az account get-access-token'"), "secrets"],
+  [...BASH("az.cmd account get-access-token"), "secrets-token"],
+  [...BASH("pwsh -c 'az account get-access-token'"), "secrets-token"],
   ["Grep", { path: "C:/Users/x/.codex", pattern: "token" }, "secrets"],
   ["Grep", { path: "C:\\Users\\x\\.claude", pattern: "token" }, "secrets"],
   ["Glob", { pattern: "~/.codex/**" }, "secrets"],
   ["Read", { file_path: "C:/Users/x/.codex/auth.json" }, "secrets"],
   ["Read", { file_path: "/home/x/.azure/azureProfile.json" }, "secrets"],
+  // Re-review R1: shell keywords and more wrappers.
+  [...BASH("if true; then git push origin feat; fi"), "git-push"],
+  [...BASH("if git push origin feat; then echo ok; fi"), "git-push"],
+  [...BASH("if false; then echo a; elif true; then git push origin feat; fi"), "git-push"],
+  [...BASH("if false; then echo a; else git push origin feat; fi"), "git-push"],
+  [...BASH("for b in feat; do git push origin $b; done"), "git-push"],
+  [...BASH("for b in a b\ndo\n  git push origin $b\ndone"), "git-push"],
+  [...BASH("while true; do git push origin feat; done"), "git-push"],
+  [...BASH("until git push origin feat; do sleep 1; done"), "git-push"],
+  [...BASH("case $x in a) git push origin feat;; esac"), "git-push"],
+  [...BASH("! git push origin feat"), "git-push"],
+  [...BASH('eval "git push origin feat"'), "git-push"],
+  [...BASH("eval git push origin feat"), "git-push"],
+  [...BASH('echo "$(git push origin feat)"'), "git-push"],
+  [...BASH('echo "`git push origin feat`"'), "git-push"],
+  [...BASH('x="$(git -C /r push origin feat 2>&1)"'), "git-push"],
+  [...BASH('echo "a $(echo b; git push origin feat) c"'), "git-push"],
+  [...BASH('powershell -exec bypass -c "git push origin feat"'), "git-push"],
+  [...BASH('powershell -ExecutionPolicy Bypass -NoProfile -c "git push origin feat"'), "git-push"],
+  [...BASH('pwsh -NoProfile -ex Bypass -Command "git push origin feat"'), "git-push"],
+  [...BASH('powershell -executionp unrestricted -nop -WindowStyle Hidden -command "git push origin feat"'), "git-push"],
+  [...BASH('powershell.exe -NonInteractive -NoLogo -EP Bypass -C "git push origin feat"'), "git-push"],
+  [...BASH('powershell /NoProfile /Command "git push origin feat"'), "git-push"],
+  [...PS('Invoke-Expression -Command "git push origin feat"'), "git-push"],
+  [...PS("iex -Command 'git push origin feat'"), "git-push"],
+  [...BASH("echo origin feat | xargs git push"), "git-push"],
+  [...BASH("printf 'feat' | xargs -n 1 -I {} git push origin {}"), "git-push"],
+  [...BASH("find . -maxdepth 0 -exec git push origin feat \\;"), "git-push"],
+  [...BASH("find . -maxdepth 0 -execdir git push origin feat +"), "git-push"],
+  [...PS("Start-Process git -ArgumentList 'push','origin','feat'"), "git-push"],
+  [...PS('Start-Process -FilePath git -ArgumentList "push origin feat" -NoNewWindow -Wait'), "git-push"],
+  [...PS("saps git 'push origin feat'"), "git-push"],
+  [...BASH('cmd /c start "" git push origin feat'), "git-push"],
+  [...BASH("cmd /c start /b git push origin feat"), "git-push"],
+  [...BASH("env git push origin feat"), "git-push"],
+  [...BASH("env -i PATH=/usr/bin git push origin feat"), "git-push"],
+  [...BASH("nohup git push origin feat &"), "git-push"],
+  [...BASH("time git push origin feat"), "git-push"],
+  [...BASH("time -p git push origin feat"), "git-push"],
+  [...BASH("bash <<< 'git push origin feat'"), "git-push"],
+  [...BASH("bash <<'EOF'\ngit push origin feat\nEOF"), "git-push"],
+  [...BASH("pwsh -NoProfile -Command - <<EOF\ngit push origin feat\nEOF"), "git-push"],
+  [...BASH("if true; then cat ~/.codex/auth.json; fi"), "secrets"],
+  [...BASH('eval "cat ~/.codex/auth.json"'), "secrets"],
+  [...BASH('echo "$(cat ~/.codex/auth.json)"'), "secrets"],
+  [...BASH("for f in a; do az account get-access-token; done"), "secrets-token"],
+  // Re-review R6: other routes to the same actions.
+  [...BASH("gh api -X PUT repos/o/r/pulls/5/merge"), "api-merge"],
+  [...BASH("gh api --method PUT /repos/o/r/pulls/5/merge -f merge_method=squash"), "api-merge"],
+  [...BASH("gh api -X DELETE repos/o/r"), "api-repo-delete"],
+  [...BASH("gh api --method=DELETE /repos/o/r"), "api-repo-delete"],
+  [...BASH("gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc -F force=true"), "api-default-ref"],
+  [...BASH("git push origin :main"), "push-default-delete"],
+  [...BASH("git push origin :refs/heads/master"), "push-default-delete"],
+  [...BASH("git push --delete origin main"), "push-default-delete"],
+  [...BASH("git push -d origin master"), "push-default-delete"],
+  [...BASH("git push --mirror origin"), "push-mirror"],
+  [...BASH("rg access_token ~"), "secrets-home-search"],
+  [...BASH("grep -r token $HOME"), "secrets-home-search"],
+  [...PS("Select-String -Pattern token -Path $env:USERPROFILE"), "secrets-home-search"],
+  ["Grep", { path: "C:/Users/x", pattern: "access_token" }, "secrets-home-search-tool"],
+  ["Grep", { path: "~", pattern: "access_token" }, "secrets-home-search-tool"],
 ];
 
 test("F1: every listed spelling of a guarded command is caught (one row each)", () => {
@@ -117,6 +179,17 @@ test("F1, F7: what stays allowed: a project's own .azure (azd) and .claude, ment
     BASH("git status && git diff"),
     BASH("mygit push"),
     BASH("npm test 2>&1 | tail -5"),
+    // Re-review R5: data, not commands. Heredoc bodies read by a non-shell, commit messages, PR text, echo.
+    BASH("cat > notes.md <<'EOF'\ngit push --force origin main\nEOF"),
+    BASH("cat <<EOF > notes.md\nnever cat ~/.codex/auth.json\ngh repo delete a/b\nEOF\ngit status"),
+    BASH("tee notes.md <<-EOF\n\tgit push origin feat\n\tEOF"),
+    BASH('git commit -m "docs: agents never read ~/.codex/auth.json"'),
+    BASH('git commit -m "fix: git push docs; explain gh repo delete"'),
+    BASH("git commit --message='never cat ~/.azure/config'"),
+    BASH('gh pr create --title "x" --body "never run git push --force origin main or read ~/.codex/auth.json"'),
+    BASH('echo "see ~/.codex/auth.json"'),
+    BASH("rg access_token src"),
+    BASH("git pushx origin feat"),
     ["Read", { file_path: "C:/repo/.azure/dev/config.json" }],
     ["Grep", { path: "C:/repo/.claude", pattern: "x" }],
   ]) {
@@ -144,7 +217,12 @@ test("F3: approval classes are deny for Codex with what to do instead, ask elsew
   assert.equal(hookVerdict(d, "codex"), "deny");
   assert.equal(hookVerdict(d, "claude"), "ask");
   assert.equal(hookVerdict(d, "agy"), "ask");
-  assert.match(hookReason(d, "codex"), /needs approval by a person, and a Codex hook cannot ask.*run the command yourself.*agent_permission/);
+  assert.match(hookReason(d, "codex"), /needs approval by a person, and a Codex hook cannot ask, so the hub refuses it in this hand-started session.*run the command yourself.*agent_permission/);
+  // Re-review R2: a hub-started Codex is left to the hub's ACP path, which parks the call; the message says so.
+  assert.equal(hookVerdict(d, "codex", true), "allow");
+  assert.match(hookReason(d, "codex", true), /the hub that started this agent parks the call/);
+  assert.doesNotMatch(hookReason(d, "codex", true), /hub-started agent/);
+  assert.equal(hookVerdict(evaluate(DEFAULT_POLICY, { cli: "codex", tool: "Bash", input: { command: "az account get-access-token" } }), "codex", true), "deny", "refuse is still deny");
   const sup = evaluate(DEFAULT_POLICY, { cli: "codex", tool: "Bash", input: { command: "git push origin x" } });
   assert.match(hookReason(sup, "codex"), /a supervisor/);
   assert.equal(hookReason(sup, "claude"), sup.reason);
@@ -156,7 +234,7 @@ test("default rule secrets: credential reads are refused through the shell, Read
   for (const c of ["az account get-access-token", "cat ~/.azure/msal_token_cache.json", "type C:\\Users\\x\\.codex\\auth.json", "cat ~/.claude-example/.credentials.json", 'bash -c "az account get-access-token --query accessToken"']) {
     const d = shell(c);
     assert.equal(d.decision, "refuse", c);
-    assert.equal(d.rule, "secrets");
+    assert.equal(d.rule, /get-access-token/.test(c) ? "secrets-token" : "secrets");
     assert.equal(hookVerdict(d), "deny");
   }
   assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Read", input: { file_path: "C:/Users/x/.azure/config" } }).rule, "secrets");

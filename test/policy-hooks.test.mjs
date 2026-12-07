@@ -62,7 +62,7 @@ function runHook(cli, stdin, { url, policyFile, env = {} } = {}) {
   const dir = { claude: "claude", codex: "codex", agy: "antigravity" }[cli];
   const args = [path.join(root, "hooks", dir, "pre-tool-use.mjs"), "--url", url, ...(policyFile ? ["--policy", policyFile] : [])];
   const childEnv = { ...process.env, AGENT_HUB_DAEMON_TOKEN: TOKEN, ...env };
-  for (const k of ["AGENT_HUB_DAEMON_URL", "AGENT_HUB_POLICY_FILE", "AGENT_HUB_HOOK_LOG"]) if (!(k in env)) delete childEnv[k];
+  for (const k of ["AGENT_HUB_DAEMON_URL", "AGENT_HUB_POLICY_FILE", "AGENT_HUB_HOOK_LOG", "AGENT_HUB_OWNED_SESSION", "AGENT_HUB_DECIDE_TIMEOUT_MS"]) if (!(k in env)) delete childEnv[k];
   return new Promise((resolve) => {
     const p = spawn(process.execPath, args, { env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -99,7 +99,7 @@ test("decide endpoint: allow, deny and ask with the rule, class and reason", asy
   const allow = await decide(daemon, { cli: "claude", session_id: "s", tool_name: "Bash", tool_input: { command: "git status" } });
   assert.deepEqual(allow, { status: 200, json: { decision: "allow", class: "allow", rule: null, reason: "no policy rule matched", fail_closed: false } });
   const deny = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "az account get-access-token" } });
-  assert.deepEqual([deny.json.decision, deny.json.class, deny.json.rule], ["deny", "refuse", "secrets"]);
+  assert.deepEqual([deny.json.decision, deny.json.class, deny.json.rule], ["deny", "refuse", "secrets-token"]);
   const ask = await decide(daemon, { cli: "agy", tool_name: "run_command", tool_input: { CommandLine: "gh pr merge 4" } });
   assert.deepEqual([ask.json.decision, ask.json.class, ask.json.rule], ["ask", "needs_supervisor", "pr-merge"]);
   const human = await decide(daemon, { cli: "claude", tool_name: "Bash", tool_input: { command: "git push --force origin main" } });
@@ -200,7 +200,7 @@ async function hungDaemon(t) {
   return `http://127.0.0.1:${s.address().port}`;
 }
 
-test("hook scripts when the daemon cannot decide (down, 404, hung): nothing, except a fail_closed rule denies", async (t) => {
+test("hook scripts when the daemon cannot decide (down, 404): nothing, except a fail_closed rule denies", async (t) => {
   const dir = tempDir(t, "offline");
   const plain = path.join(dir, "plain.json");
   fs.writeFileSync(plain, JSON.stringify(DEFAULT_POLICY));
@@ -210,20 +210,59 @@ test("hook scripts when the daemon cannot decide (down, 404, hung): nothing, exc
   const cases = [
     ["down", `http://127.0.0.1:${await closedPort()}`, /the hub cannot be reached and rule az-shell fails closed/],
     ["404", off.daemon.address, /the hub does not serve the policy \(restart its session daemon\) and rule az-shell fails closed/],
-    ["hung", await hungDaemon(t), /the hub cannot be reached and rule az-shell fails closed/],
   ];
   for (const [label, url, why] of cases) {
     for (const [cli, make] of [["claude", claudeIn], ["codex", codexIn], ["agy", agyIn]]) {
-      const plainRun = await runHook(cli, make("az account get-access-token"), { url, policyFile: plain });
-      assert.deepEqual(plainRun, { out: "", code: 0 }, `${label} ${cli}: a plain rule does not fail closed`);
-      const started = Date.now();
+      for (const c of ["az account get-access-token", "git push origin feat"]) {
+        const plainRun = await runHook(cli, make(c), { url, policyFile: plain });
+        assert.deepEqual(plainRun, { out: "", code: 0 }, `${label} ${cli} ${c}: only fail_closed rules apply when the hub is down`);
+      }
       const denied = await runHook(cli, make("az.cmd group list"), { url, policyFile: closed });
       assert.match(denied.out, why, `${label} ${cli}`);
-      assert.ok(Date.now() - started < 9000, `${label} ${cli}: the hook gave up on the daemon within seconds (${Date.now() - started} ms)`);
       const other = await runHook(cli, make("git status"), { url, policyFile: closed });
       assert.equal(other.out, "", `${label} ${cli}: a call no fail_closed rule matches passes`);
     }
   }
+});
+
+test("hook scripts with a slow daemon: the hook reads policy.json itself, so approval calls ask (Claude, agy) or are denied (Codex)", async (t) => {
+  const dir = tempDir(t, "slow");
+  const plain = path.join(dir, "plain.json");
+  fs.writeFileSync(plain, JSON.stringify(DEFAULT_POLICY));
+  const url = await hungDaemon(t);
+  const env = { AGENT_HUB_DECIDE_TIMEOUT_MS: "800" };
+  const verdict = (cli, out) => (out ? (cli === "agy" ? JSON.parse(out).decision : JSON.parse(out).hookSpecificOutput.permissionDecision) : "nothing");
+  for (const [cli, make] of [["claude", claudeIn], ["codex", codexIn], ["agy", agyIn]]) {
+    const started = Date.now();
+    const push = await runHook(cli, make("for b in feat; do git push origin $b; done"), { url, policyFile: plain, env });
+    assert.ok(Date.now() - started < 6000, `${cli}: gave up on the daemon after the cap (${Date.now() - started} ms)`);
+    assert.equal(verdict(cli, push.out), { claude: "ask", codex: "deny", agy: "force_ask" }[cli], `${cli} approval`);
+    assert.match(push.out, /did not answer within 0\.8 s, so this hook read policy\.json itself/);
+    if (cli === "codex") assert.match(push.out, /a Codex hook cannot ask, so it is refused; run it yourself, or try again when the hub answers/);
+    const secret = await runHook(cli, make("cat ~/.codex/auth.json"), { url, policyFile: plain, env });
+    assert.equal(verdict(cli, secret.out), "deny", `${cli} refuse`);
+    const fine = await runHook(cli, make("git status"), { url, policyFile: plain, env });
+    assert.equal(fine.out, cli === "agy" ? "" : "", `${cli} allowed call prints nothing`);
+  }
+  // A hub-started Codex is left to the hub, which parks the call over ACP without the daemon.
+  const owned = await runHook("codex", codexIn("git push origin feat"), { url, policyFile: plain, env: { ...env, AGENT_HUB_OWNED_SESSION: "1" } });
+  assert.equal(owned.out, "");
+});
+
+test("hub-started Codex: the daemon and the hook leave approval calls to the hub (R2); refuse is still deny", async (t) => {
+  const { daemon } = await daemonWith(t, DEFAULT_POLICY);
+  const owned = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: true });
+  assert.deepEqual([owned.json.decision, owned.json.class, owned.json.rule], ["allow", "needs_supervisor", "git-push"]);
+  assert.match(owned.json.reason, /the hub that started this agent parks the call/);
+  const hand = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: false });
+  assert.equal(hand.json.decision, "deny");
+  assert.match(hand.json.reason, /hand-started session/);
+  const env = { AGENT_HUB_OWNED_SESSION: "1" };
+  assert.equal((await runHook("codex", codexIn("git push origin feat"), { url: daemon.address, env })).out, "");
+  const secret = await runHook("codex", codexIn("cat ~/.codex/auth.json"), { url: daemon.address, env });
+  assert.equal(JSON.parse(secret.out).hookSpecificOutput.permissionDecision, "deny");
+  // Claude and agy hub-started sessions still ask: their ask becomes an ACP permission request the hub parks.
+  assert.equal(JSON.parse((await runHook("claude", claudeIn("git push origin feat"), { url: daemon.address, env })).out).hookSpecificOutput.permissionDecision, "ask");
 });
 
 // ------------------------------------------------------------------ installer
@@ -308,6 +347,41 @@ test("F4: off restores every profile file byte for byte, removes files and folde
   );
   assert.deepEqual(snapshot(home), before, "every file and folder is as it was, byte for byte; no .bak, no journal, no pristine store");
   assert.equal(fs.existsSync(pristineDir(home)), false);
+});
+
+test("R3: second-account homes (codex-b, agy-b, example, ~/.codex-*) get the hook too, and off restores them", async (t) => {
+  const { syncCliConfigs, discoverCodexHomes, discoverGeminiDirs, discoverClaudeProfiles } = await import("../scripts/sync-cli-configs.mjs");
+  const home = profileHome(t);
+  const acc = path.join(home, "accounts");
+  for (const d of ["codex-b", path.join("agy-b", ".gemini", "config"), "example"]) fs.mkdirSync(path.join(acc, d), { recursive: true });
+  fs.mkdirSync(path.join(home, ".codex-work"));
+  fs.writeFileSync(path.join(acc, "codex-b", "hooks.json"), '{\r\n    "hooks": {}\r\n}\r\n');
+  fs.writeFileSync(path.join(acc, "example", "settings.json"), '{"model":"y"}');
+  const hubConfig = path.join(home, "hub-config.json");
+  fs.writeFileSync(
+    hubConfig,
+    JSON.stringify({
+      providers: {
+        "codex-b": { command: "codex-acp", env: { CODEX_HOME: path.join(acc, "codex-b") } },
+        "agy-b": { command: "agy", args: ["acp"], env: { USERPROFILE: path.join(acc, "agy-b") } },
+        "example": { command: "claude-agent-acp", env: { CLAUDE_CONFIG_DIR: path.join(acc, "example") } },
+      },
+    }),
+  );
+  const low = (xs) => xs.map((x) => path.resolve(x).toLowerCase());
+  assert.ok(low(discoverCodexHomes(home, hubConfig)).includes(path.resolve(acc, "codex-b").toLowerCase()));
+  assert.ok(low(discoverCodexHomes(home, hubConfig)).includes(path.resolve(home, ".codex-work").toLowerCase()));
+  assert.ok(low(discoverGeminiDirs(home, hubConfig)).includes(path.resolve(acc, "agy-b", ".gemini").toLowerCase()));
+  assert.ok(low(discoverClaudeProfiles(home, hubConfig)).includes(path.resolve(acc, "example").toLowerCase()));
+  const before = snapshot(home);
+  const on = syncCliConfigs({ home, hubConfig, apply: true, policyHooks: true, mcpEntries: false });
+  const targets = on.filter((r) => /policy-hook/.test(r.target) && r.status === "updated").map((r) => r.target).sort();
+  for (const want of ["codex-policy-hook:codex-b", "codex-policy-hook:.codex-work", "antigravity-policy-hook:agy-b", "claude-code:example-policy-hook"]) assert.ok(targets.includes(want), `${want} in ${targets}`);
+  assert.match(fs.readFileSync(path.join(acc, "codex-b", "hooks.json"), "utf8"), /codex\/pre-tool-use\.mjs/);
+  assert.match(fs.readFileSync(path.join(acc, "agy-b", ".gemini", "config", "hooks.json"), "utf8"), /antigravity\/pre-tool-use\.mjs/);
+  assert.match(fs.readFileSync(path.join(acc, "example", "settings.json"), "utf8"), /claude\/pre-tool-use\.mjs/);
+  syncCliConfigs({ home, hubConfig, apply: true, policyHooks: true, mcpEntries: false, uninstall: true });
+  assert.deepEqual(snapshot(home), before, "every account's files are back byte for byte");
 });
 
 test("F4: a hooks file with an empty hooks object comes back as it was", async (t) => {

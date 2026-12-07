@@ -90,6 +90,7 @@ if (args.length === 0 || args[0] === "status") {
       daemonUrl: one("--daemon-url"),
       tokenFile: one("--token-file") ?? (hubDir ? path.join(hubDir, "daemon.token") : null),
       ...(hubDir ? { policyFile: path.join(hubDir, "policy.json") } : {}),
+      hubConfig: file,
       dryRun,
     });
     for (const line of r.lines) console.log(`- ${line}`);

@@ -28,7 +28,7 @@ export interface PolicyRule {
   tools?: string[];
   /** A regular expression (case-insensitive) one of the call's shell commands must match. */
   command?: string;
-  /** A regular expression (case-insensitive) one of the call's paths, or its command, must match. */
+  /** A regular expression (case-insensitive) one of the call's paths must match: the arguments of its commands (not messages such as `git commit -m` or what `echo` prints) and the paths in its input. */
   path?: string;
   /** When the hub cannot be reached, a hook denies a call this rule matches instead of letting the CLI decide. */
   fail_closed?: boolean;
@@ -84,8 +84,7 @@ const END = String.raw`(?:[\\/]|$|[\s"'])`;
  * search or listing of the folder reads the login file with everything else).
  */
 const SECRETS =
-  String.raw`(az\s+account\s+get-access-token` +
-  String.raw`|${HOME}[\\/]+\.azure${END}` +
+  String.raw`(${HOME}[\\/]+\.azure${END}` +
   String.raw`|(?:\.claude[^\\/\s"']*|CLAUDE_CONFIG_DIR\}?%?)[\\/]+\.credentials\.json` +
   String.raw`|(?:\.codex|CODEX_HOME\}?%?)[\\/]+auth\.json` +
   String.raw`|\.gemini[\\/]+oauth_creds\.json` +
@@ -105,6 +104,27 @@ export const DEFAULT_POLICY: PolicyFile = {
       tools: ["shell", "read", "edit"],
       path: SECRETS,
       reason: "reads a credential (an Azure token, ~/.azure, a CLI's login file); agents never read credentials",
+    },
+    {
+      id: "secrets-token",
+      decision: "refuse",
+      tools: ["shell"],
+      command: String.raw`^az\s+account\s+get-access-token\b`,
+      reason: "prints an Azure access token; agents never read credentials",
+    },
+    {
+      id: "secrets-home-search",
+      decision: "refuse",
+      tools: ["shell"],
+      command: String.raw`^(rg|grep|egrep|fgrep|ag|ack|findstr|select-string|sls)\b.*\s${HOME}[\\/]*(\s|$)`,
+      reason: "searches the whole home folder, login files included; search a narrower folder",
+    },
+    {
+      id: "secrets-home-search-tool",
+      decision: "refuse",
+      tools: ["read"],
+      path: String.raw`^${HOME}[\\/]*$`,
+      reason: "searches the whole home folder, login files included; search a narrower folder",
     },
     {
       id: "admin-merge",
@@ -132,6 +152,41 @@ export const DEFAULT_POLICY: PolicyFile = {
       decision: "needs_human",
       tools: ["mcp:*linear*/delete_*", "mcp:*Linear*/delete_*"],
       reason: "deleting a Linear comment or issue needs example",
+    },
+    {
+      id: "push-default-delete",
+      decision: "needs_human",
+      tools: ["shell"],
+      command: String.raw`^git\s+push\b(?:(?=.*\s(--delete|-d)(\s|$))(?=.*\s(refs/heads/)?(main|master)(\s|$))|.*\s\+?:(refs/heads/)?(main|master)(\s|$))`,
+      reason: "deleting a default branch needs example",
+    },
+    {
+      id: "push-mirror",
+      decision: "needs_human",
+      tools: ["shell"],
+      command: String.raw`^git\s+push\b.*\s--mirror\b`,
+      reason: "a mirror push rewrites every branch, the default one included, and needs example",
+    },
+    {
+      id: "api-repo-delete",
+      decision: "needs_human",
+      tools: ["shell"],
+      command: String.raw`^gh\s+api\b(?=.*(\s-X|\s--method)[\s=]*DELETE\b)(?=.*\s/?repos/[^\s/]+/[^\s/]+/?(\s|$))`,
+      reason: "deleting a repository needs example",
+    },
+    {
+      id: "api-default-ref",
+      decision: "needs_human",
+      tools: ["shell"],
+      command: String.raw`^gh\s+api\b(?=.*(\s-X|\s--method)[\s=]*(PATCH|PUT|DELETE)\b)(?=.*/git/refs/heads/(main|master)\b)`,
+      reason: "moving or deleting a default branch through the API needs example",
+    },
+    {
+      id: "api-merge",
+      decision: "needs_supervisor",
+      tools: ["shell"],
+      command: String.raw`^gh\s+api\b.*/pulls/\d+/merge\b`,
+      reason: "merging a pull request needs the orchestrator or the manager",
     },
     {
       id: "pr-merge",
@@ -320,7 +375,8 @@ function ruleMatches(rule: PolicyRule, a: NormalizedAction): boolean {
   }
   if (rule.path !== undefined) {
     const re = new RegExp(rule.path, "i");
-    if (![...a.paths, ...a.commands].some((p) => re.test(p))) return false;
+    // Paths only, not the command text: a commit message or a heredoc body that names a path is data.
+    if (!a.paths.some((p) => re.test(p))) return false;
   }
   return true;
 }
@@ -342,19 +398,23 @@ export function evaluate(policy: PolicyFile, action: ToolAction | NormalizedActi
  * PreToolUse hook cannot ask (an `ask` is ignored and the call runs), so for Codex they are `deny`, the stricter choice.
  */
 export type HookVerdict = "allow" | "deny" | "ask";
-export function hookVerdict(d: PolicyDecision, cli?: PolicyCli): HookVerdict {
+export function hookVerdict(d: PolicyDecision, cli?: PolicyCli, hubOwned = false): HookVerdict {
   if (d.decision === "allow") return "allow";
   if (d.decision === "refuse") return "deny";
-  return cli === "codex" ? "deny" : "ask";
+  // A Codex agent the hub started asks the hub over ACP (its asking mode), where the call is parked for a supervisor.
+  // Its own hook must not refuse what the hub is there to park, so it stays out of the way.
+  if (cli === "codex") return hubOwned ? "allow" : "deny";
+  return "ask";
 }
 
-/** The reason a hook shows. For a Codex call that needs approval, it also says what the person can do instead. */
-export function hookReason(d: PolicyDecision, cli?: PolicyCli): string {
+/** The reason a hook shows. For a Codex call that needs approval, it also says what happens or what to do instead. */
+export function hookReason(d: PolicyDecision, cli?: PolicyCli, hubOwned = false): string {
   if (cli !== "codex" || (d.decision !== "needs_supervisor" && d.decision !== "needs_human")) return d.reason;
   const who = d.decision === "needs_human" ? "a person" : "a supervisor (the orchestrator, the manager or a person)";
+  if (hubOwned) return `${d.reason}. This needs approval by ${who}; the hub that started this agent parks the call for it`;
   return (
-    `${d.reason}. This needs approval by ${who}, and a Codex hook cannot ask, so the hub refuses it here: ` +
-    "run the command yourself outside the agent, or have the work done by a hub-started agent, whose call the hub parks for approval (agent_permission)"
+    `${d.reason}. This needs approval by ${who}, and a Codex hook cannot ask, so the hub refuses it in this hand-started session: ` +
+    "run the command yourself outside the agent, or ask the hub to give the work to an agent it starts, whose calls it parks for approval (agent_permission)"
   );
 }
 

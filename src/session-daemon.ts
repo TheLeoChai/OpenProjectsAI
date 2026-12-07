@@ -501,8 +501,10 @@ export class SessionDaemon {
     }
     const cwd = typeof body.cwd === "string" && body.cwd ? body.cwd : undefined;
     const d = evaluate(policy, { cli, tool: body.tool_name, input: body.tool_input, ...(cwd ? { cwd } : {}) });
-    // Codex cannot ask, so a call that needs approval is denied there, with what to do instead (hookReason).
-    this.sendJson(res, 200, { decision: hookVerdict(d, cli), class: d.decision, rule: d.rule, reason: hookReason(d, cli), fail_closed: d.fail_closed });
+    // Codex cannot ask, so a call that needs approval is denied in a hand-started Codex session (hookReason says why).
+    // A hub-started session (hub_owned) has the hub's ACP permission path behind it, which parks what needs approval.
+    const hubOwned = body.hub_owned === true;
+    this.sendJson(res, 200, { decision: hookVerdict(d, cli, hubOwned), class: d.decision, rule: d.rule, reason: hookReason(d, cli, hubOwned), fail_closed: d.fail_closed });
   }
 
   private sendJson(res: http.ServerResponse, status: number, body: unknown): void {

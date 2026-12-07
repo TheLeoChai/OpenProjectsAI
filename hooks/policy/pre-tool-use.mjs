@@ -9,14 +9,15 @@
 //   ask    Claude: permissionDecision "ask"; agy: {"decision":"force_ask"} (a plain "ask" would let agy's "Always Allow"
 //          list skip the prompt). Codex has no ask in a PreToolUse hook (it ignores one and runs the call), so the daemon
 //          answers "deny" for Codex, and an "ask" that still reaches this hook is printed as a deny.
-// When the daemon cannot decide (unreachable, slower than DECIDE_TIMEOUT_MS, an error, or a 404 because it does not
-// serve the policy, for example a daemon started before setup): nothing, unless a rule marked fail_closed in policy.json
-// matches the call, which is denied. Unlike the registration hooks, this one runs in hub-owned sessions too.
+// A hub-started Codex (AGENT_HUB_OWNED_SESSION=1) gets "allow" for the approval classes: the hub parks those over ACP.
+// When the daemon cannot decide, see offlineVerdict: a slow daemon is replaced by reading policy.json here; an
+// unreachable one, or a 404 (it does not serve the policy), leaves the CLI to decide except for fail_closed rules.
+// Unlike the registration hooks, this one runs in hub-owned sessions too.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { arg, call, daemonTarget, readStdin, trace } from "../claude/lib.mjs";
+import { arg, daemonTarget, readStdin, trace } from "../claude/lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -59,25 +60,68 @@ function policyFile() {
 }
 
 /**
- * The daemon cannot answer: deny only what a fail_closed rule matches. The evaluator is the hub's own (dist/); when it
- * cannot be loaded and the file has fail_closed rules, every call is denied, which is what fail closed means.
+ * The daemon did not decide. `why` says how:
+ * - "slow": it took longer than DECIDE_TIMEOUT_MS. The whole policy is read here, with the hub's own evaluator, so a
+ *   call that needs approval does not pass silently on a loaded machine: Claude asks, agy force-asks, Codex (which
+ *   cannot ask) is denied. A hub-started Codex is left to the hub, which parks the call over ACP without the daemon.
+ * - "down" (unreachable or an error) and "404" (the daemon does not serve the policy): only a rule marked fail_closed
+ *   denies; everything else is left to the CLI, as with no hub.
+ * When the evaluator cannot be loaded and the file has fail_closed rules, every call is denied (that is fail closed).
  */
-export async function offlineVerdict(cli, call_, file = policyFile(), why = "the hub cannot be reached") {
+export async function offlineVerdict(cli, call_, file = policyFile(), why = "down", hubOwned = process.env.AGENT_HUB_OWNED_SESSION === "1") {
+  const say = {
+    down: "the hub cannot be reached",
+    "404": "the hub does not serve the policy (restart its session daemon)",
+    slow: `the hub did not answer within ${DECIDE_TIMEOUT_MS / 1000} s, so this hook read policy.json itself`,
+  }[why] ?? why;
   let policy;
   try {
-    policy = JSON.parse(fs.readFileSync(file, "utf8").replace(/^﻿/, ""));
+    policy = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }
-  if (!Array.isArray(policy?.rules) || !policy.rules.some((r) => r?.fail_closed === true)) return null;
+  const failClosed = Array.isArray(policy?.rules) && policy.rules.some((r) => r?.fail_closed === true);
+  if (why !== "slow" && !failClosed) return null;
+  let d;
   try {
     const mod = await import(pathToFileURL(path.resolve(here, "..", "..", "dist", "policy", "evaluate.js")).href);
-    const d = mod.evaluate(mod.validatePolicy(policy), { cli, tool: call_.tool_name ?? "", input: call_.tool_input, ...(call_.cwd ? { cwd: call_.cwd } : {}) });
-    if (d.fail_closed && d.decision !== "allow") return { verdict: "deny", reason: `${why} and rule ${d.rule} fails closed (${d.reason})` };
-    return null;
+    d = mod.evaluate(mod.validatePolicy(policy), { cli, tool: call_.tool_name ?? "", input: call_.tool_input, ...(call_.cwd ? { cwd: call_.cwd } : {}) });
   } catch (e) {
     trace("pre-tool-use", `offline evaluator unavailable: ${e instanceof Error ? e.message : String(e)}`);
-    return { verdict: "deny", reason: `${why}, its policy evaluator cannot be loaded, and policy.json has fail-closed rules` };
+    return failClosed ? { verdict: "deny", reason: `${say}, its policy evaluator cannot be loaded, and policy.json has fail-closed rules` } : null;
+  }
+  if (d.decision === "allow") return null;
+  if (d.fail_closed) return { verdict: "deny", reason: `${say} and rule ${d.rule} fails closed (${d.reason})` };
+  if (why !== "slow") return null;
+  if (d.decision === "refuse") return { verdict: "deny", reason: `${say}: ${d.reason}` };
+  if (cli === "codex") {
+    if (hubOwned) return null;
+    return { verdict: "deny", reason: `${say}: ${d.reason}. It needs approval, and a Codex hook cannot ask, so it is refused; run it yourself, or try again when the hub answers` };
+  }
+  return { verdict: "ask", reason: `${say}: ${d.reason}. It needs approval` };
+}
+
+/** POST /v1/hooks/decide: `{status, json}`, or `{failed: "slow" | "down"}`. A hung daemon is "slow", a refused one "down". */
+export async function postDecide(target, body, timeoutMs = DECIDE_TIMEOUT_MS) {
+  try {
+    const res = await fetch(`${target.url}/v1/hooks/decide`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${target.token}`, connection: "close" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    let json = null;
+    try {
+      json = await res.json();
+    } catch {
+      // No body.
+    }
+    trace("call", `POST /v1/hooks/decide -> ${res.status}`);
+    return { status: res.status, json };
+  } catch (e) {
+    const slow = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
+    trace("call", `POST /v1/hooks/decide failed (${slow ? "slow" : "down"}): ${e instanceof Error ? e.message : String(e)}`);
+    return { failed: slow ? "slow" : "down" };
   }
 }
 
@@ -85,24 +129,19 @@ export async function offlineVerdict(cli, call_, file = policyFile(), why = "the
 export async function decide(cli, input, target = daemonTarget()) {
   const c = parseInput(cli, input);
   if (!c.tool_name) return null;
-  const res = await call(
-    target,
-    "POST",
-    "/v1/hooks/decide",
-    {
-      cli,
-      session_id: c.session_id,
-      tool_name: c.tool_name,
-      tool_input: c.tool_input,
-      cwd: c.cwd,
-      hub_owned: process.env.AGENT_HUB_OWNED_SESSION === "1",
-      ...(cli === "claude" ? { attended: process.env.CLAUDE_CODE_SESSION_ATTENDED === "1" } : {}),
-    },
-    DECIDE_TIMEOUT_MS,
-  );
-  if (res?.status === 200 && res.json && typeof res.json.decision === "string") return { verdict: res.json.decision, reason: res.json.reason };
+  const hubOwned = process.env.AGENT_HUB_OWNED_SESSION === "1";
+  const res = await postDecide(target, {
+    cli,
+    session_id: c.session_id,
+    tool_name: c.tool_name,
+    tool_input: c.tool_input,
+    cwd: c.cwd,
+    hub_owned: hubOwned,
+    ...(cli === "claude" ? { attended: process.env.CLAUDE_CODE_SESSION_ATTENDED === "1" } : {}),
+  });
+  if (res.status === 200 && res.json && typeof res.json.decision === "string") return { verdict: res.json.decision, reason: res.json.reason };
   // Anything else, a 404 included (a daemon that does not serve the policy), is a daemon that cannot decide.
-  return offlineVerdict(cli, c, undefined, res?.status === 404 ? "the hub does not serve the policy (restart its session daemon)" : "the hub cannot be reached");
+  return offlineVerdict(cli, c, undefined, res.failed ?? (res.status === 404 ? "404" : "down"), hubOwned);
 }
 
 export async function run(cli) {

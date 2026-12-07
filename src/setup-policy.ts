@@ -17,6 +17,8 @@ export interface PolicySetupOptions {
   daemonUrl?: string | null;
   tokenFile?: string | null;
   policyFile?: string;
+  /** The hub config whose providers name second-account homes (codex-b, agy-b, example). */
+  hubConfig?: string;
   /** Show what would change, write nothing. */
   dryRun?: boolean;
 }
@@ -71,6 +73,7 @@ export async function setupPolicyHooks(on: boolean, opts: PolicySetupOptions = {
     apply: !opts.dryRun,
     policyHooks: true,
     policyFile,
+    hubConfig: opts.hubConfig ?? null,
     mcpEntries: false,
     uninstall: !on,
     claudeProfiles: opts.claudeProfiles ?? null,

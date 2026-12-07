@@ -359,17 +359,50 @@ export function withCodexNotify(text) {
 }
 
 /** The Claude Code profiles on this machine: ~/.claude, every CLAUDE_CONFIG_DIR a provider in ~/.agent-hub/config.json uses, and ~/.claude-* directories. */
-export function discoverClaudeProfiles(home) {
+/** The `env` of every provider in the hub config (`<home>/.agent-hub/config.json` unless named): where second accounts live. */
+function providerEnvs(home, hubConfig = null) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(hubConfig ?? path.join(home, ".agent-hub", "config.json"), "utf8").replace(/^\uFEFF/, ""));
+    return Object.values(cfg.providers ?? {}).map((p) => (p && typeof p.env === "object" && p.env) || {});
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The Codex homes on this machine: the default one (codexHomeFor), every provider's CODEX_HOME (`codex-b`), and
+ * `~/.codex-*` folders. Only folders that exist.
+ */
+export function discoverCodexHomes(home, hubConfig = null) {
+  const found = new Map();
+  const add = (dir) => fs.existsSync(dir) && found.set(path.resolve(dir).toLowerCase(), path.resolve(dir));
+  add(codexHomeFor(home));
+  for (const env of providerEnvs(home, hubConfig)) if (typeof env.CODEX_HOME === "string") add(env.CODEX_HOME);
+  try {
+    for (const name of fs.readdirSync(home)) if (/^\.codex-[\w.-]+$/.test(name) && fs.statSync(path.join(home, name)).isDirectory()) add(path.join(home, name));
+  } catch {
+    // Unreadable home.
+  }
+  return [...found.values()];
+}
+
+/** agy's `.gemini` folders: the home's, and the one in every provider's USERPROFILE or HOME (`agy-b`). Only existing ones. */
+export function discoverGeminiDirs(home, hubConfig = null) {
+  const found = new Map();
+  const add = (dir) => fs.existsSync(dir) && found.set(path.resolve(dir).toLowerCase(), path.resolve(dir));
+  add(path.join(home, ".gemini"));
+  for (const env of providerEnvs(home, hubConfig)) {
+    for (const k of ["USERPROFILE", "HOME"]) if (typeof env[k] === "string") add(path.join(env[k], ".gemini"));
+  }
+  return [...found.values()];
+}
+
+export function discoverClaudeProfiles(home, hubConfig = null) {
   const found = new Map();
   const add = (dir) => found.set(path.resolve(dir).toLowerCase(), path.resolve(dir));
   const main = path.join(home, ".claude");
   add(main);
-  try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(home, ".agent-hub", "config.json"), "utf8"));
-    for (const p of Object.values(cfg.providers ?? {})) if (p?.env?.CLAUDE_CONFIG_DIR) add(p.env.CLAUDE_CONFIG_DIR);
-  } catch {
-    // No config: the directories below still count.
-  }
+  for (const env of providerEnvs(home, hubConfig)) if (typeof env.CLAUDE_CONFIG_DIR === "string") add(env.CLAUDE_CONFIG_DIR);
   try {
     for (const name of fs.readdirSync(home)) {
       if (/^\.claude-[\w.-]+$/.test(name) && fs.statSync(path.join(home, name)).isDirectory()) add(path.join(home, name));
@@ -575,6 +608,8 @@ export function syncCliConfigs({
   policyHooks = false,
   /** With policyHooks: the policy file the hooks read when the hub is down (fail_closed rules). */
   policyFile = null,
+  /** The hub config whose providers name second-account homes; default `<home>/.agent-hub/config.json`. */
+  hubConfig = null,
   /** The hub config and the MCP entries (steps 1 to 4). Off for setup.js policy, which only touches hooks. */
   mcpEntries = true,
   /** With claudeHooks: remove the hub's hooks instead of installing them (only marked entries). */
@@ -592,7 +627,7 @@ export function syncCliConfigs({
   if (apply) {
     // A dry run reads and parses every config and merges every hook file without writing. A
     // malformed one throws here, before the first write, so no failure leaves a partial install.
-    syncCliConfigs({ home, apply: false, archiveDir, daemonPort, hooks, claudeProfiles, claudeHooks, policyHooks, policyFile, mcpEntries, uninstall, restoreBackup, daemonUrl, tokenFile, compact, codexContextWindowTokens });
+    syncCliConfigs({ home, apply: false, archiveDir, daemonPort, hooks, claudeProfiles, claudeHooks, policyHooks, policyFile, hubConfig, mcpEntries, uninstall, restoreBackup, daemonUrl, tokenFile, compact, codexContextWindowTokens });
   }
   const results = [];
   // Every file this run writes, with the backup taken first, so --undo can put the run back (journal) and a dry run can
@@ -847,7 +882,7 @@ export function syncCliConfigs({
       return { status: "updated" };
     };
     const mainDir = path.resolve(path.join(home, ".claude"));
-    for (const dir of (claudeProfiles ?? discoverClaudeProfiles(home)).map((d) => path.resolve(d))) {
+    for (const dir of (claudeProfiles ?? discoverClaudeProfiles(home, hubConfig)).map((d) => path.resolve(d))) {
       const target = dir === mainDir ? "claude-code-policy-hook" : `claude-code:${path.basename(dir).replace(/^\.claude-?/, "") || path.basename(dir)}-policy-hook`;
       const file = path.join(dir, "settings.json");
       if (!fs.existsSync(dir)) {
@@ -867,9 +902,26 @@ export function syncCliConfigs({
         push({ target, file, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
       }
     }
+    // Every Codex home and every agy home, second accounts included (codex-b's CODEX_HOME, agy-b's USERPROFILE).
+    const mainCodex = path.resolve(codexHomeFor(home)).toLowerCase();
+    const mainGemini = path.resolve(path.join(home, ".gemini")).toLowerCase();
+    const codexHomes = discoverCodexHomes(home, hubConfig);
+    const geminiDirs = discoverGeminiDirs(home, hubConfig);
     const others = [
-      ["codex-policy-hook", codexHomeFor(home), path.join(codexHomeFor(home), "hooks.json"), "codex", "Codex asks you to trust a new hook once, in the TUI (/hooks)"],
-      ["antigravity-policy-hook", path.join(home, ".gemini"), path.join(home, ".gemini", "config", "hooks.json"), "antigravity", undefined],
+      ...(codexHomes.length ? codexHomes : [codexHomeFor(home)]).map((dir) => [
+        path.resolve(dir).toLowerCase() === mainCodex ? "codex-policy-hook" : `codex-policy-hook:${path.basename(dir)}`,
+        dir,
+        path.join(dir, "hooks.json"),
+        "codex",
+        "Codex asks you to trust a new hook once, in the TUI (/hooks)",
+      ]),
+      ...(geminiDirs.length ? geminiDirs : [path.join(home, ".gemini")]).map((dir) => [
+        path.resolve(dir).toLowerCase() === mainGemini ? "antigravity-policy-hook" : `antigravity-policy-hook:${path.basename(path.dirname(dir))}`,
+        dir,
+        path.join(dir, "config", "hooks.json"),
+        "antigravity",
+        undefined,
+      ]),
     ];
     for (const [target, dir, file, provider, note] of others) {
       if (!fs.existsSync(dir)) {
