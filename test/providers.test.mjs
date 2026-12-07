@@ -20,6 +20,7 @@ import {
   validateDescriptor,
 } from "../dist/providers/index.js";
 import { claudeAccounts } from "../dist/providers/claude.js";
+import { stampSetup } from "../dist/setup-stamp.js";
 
 const ALL = [...Object.values(DESCRIPTORS), acpDescriptor];
 const providersWithClaudeB = {
@@ -282,7 +283,7 @@ function loadSwitch(env, configJson) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-caps-"));
   try {
     const cfg = path.join(dir, "config.json");
-    if (configJson !== undefined) fs.writeFileSync(cfg, JSON.stringify(configJson));
+    if (configJson !== undefined) fs.writeFileSync(cfg, JSON.stringify(stampSetup(configJson)));
     const out = execFileSync(
       process.execPath,
       ["--input-type=module", "-e", 'import { loadConfig } from "./dist/config.js"; console.log(String(loadConfig().comms));'],

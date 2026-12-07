@@ -16,6 +16,7 @@ import { cloudChannels } from "../dist/cloud/index.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
 import { ShapeError } from "../dist/cloud/claude-sessions-api.js";
 import { runCli } from "../dist/cloud/exec.js";
+import { stampSetup } from "../dist/setup-stamp.js";
 
 const TOKEN = "codex-poller-daemon-token-1234567";
 const FAKE = fileURLToPath(new URL("./fixtures/fake-codex-cloud.mjs", import.meta.url));
@@ -353,7 +354,7 @@ test("the poller reads codex lanes on every platform, and doctor's check follows
 test("doctor: the codex reply path, and that the poller has nothing to read until an environment id is set", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-codex-doctor-"));
   const cfg = path.join(dir, "config.json");
-  fs.writeFileSync(cfg, JSON.stringify({ remoteMcp: { enabled: true }, remote_callers: [] }));
+  fs.writeFileSync(cfg, JSON.stringify(stampSetup({ remoteMcp: { enabled: true }, remote_callers: [] })));
   const base = { AGENT_HUB_CONFIG: cfg, AGENT_HUB_REMOTE_OFF_FILE: path.join(dir, "off"), PATH: process.env.PATH };
   const agySignIn = async () => ({ ok: true, notFound: false, detail: "signed in" });
   const line = async (env, name) => (await cloudDoctor(env, { agySignIn, readOnly: true })).find((l) => l.name === name);

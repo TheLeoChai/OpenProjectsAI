@@ -38,7 +38,7 @@ import {
   watchAgent,
 } from "./comms.js";
 import { modelWindow, windowVerdict } from "./model-window.js";
-import { ADVANCED_TOOLS, COMMS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, setupCommand, setupState } from "./setup-state.js";
+import { ADVANCED_TOOLS, COMMS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarning } from "./setup-state.js";
 
 const config = loadConfig();
 let bus: EventBus | null = null;
@@ -57,7 +57,10 @@ const commsOn = commsRequested(config.comms);
  * example's example 3: the simple tools are always there; the rest appear once their setup step is recorded in the config
  * file (src/setup-state.ts). The env vars still override the file.
  */
-const setup = setupState();
+const setup = processSetup();
+/** Audit round 15, F2: steps the config file turns on that setup.js did not record, so they stay off. */
+const setupIgnored = setupWarning();
+if (setupIgnored) process.stderr.write(`agent-hub: setup ${setupIgnored}\n`);
 const advancedOn = setup.advanced.on;
 let hubInbox: HubInbox | null = null;
 
@@ -1225,7 +1228,7 @@ server.registerTool(
         state_dir: config.stateDir,
         default_provider: config.defaultProvider,
         providers: Object.keys(config.providers),
-        setup: describeSetup(setup),
+        setup: { ...describeSetup(setup), ...(setupIgnored ? { warning: setupIgnored } : {}) },
         event_bus: bus ? bus.address : null,
         orchestration: describeOrchestrationPolicy(),
         build: await describeBuild(),

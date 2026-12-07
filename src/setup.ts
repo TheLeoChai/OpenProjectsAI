@@ -8,7 +8,7 @@
  *   node dist/setup.js off <step>      take a step back out
  */
 import { defaultConfigPath } from "./remote/callers.js";
-import { SETUP_STEPS, describeSetup, setupState, writeSetup, type SetupStep } from "./setup-state.js";
+import { SETUP_STEPS, describeSetup, setupState, unstampedSteps, writeSetup, type SetupStep } from "./setup-state.js";
 
 const NEXT: Record<SetupStep, string[]> = {
   comms: [
@@ -41,7 +41,10 @@ if (args.length === 0 || args[0] === "status") {
   const step = (off ? args[1] : args[0]) as SetupStep;
   if (!SETUP_STEPS.includes(step) || args.length > (off ? 2 : 1)) usage();
   const file = defaultConfigPath();
+  // Audit round 15, F2: a step turned on in the file without setup.js is turned back off rather than stamped.
+  const cleared = unstampedSteps(file, {}).filter((s) => s !== step);
   writeSetup(step, !off, file);
+  if (cleared.length) console.log(`Note: the file turned on ${cleared.join(", ")} without setup.js. That is now off; run setup.js for each step you want.`);
   console.log(off ? `${step} is no longer set up (${file}).` : `${step} is set up (${file}).`);
   if (!off) for (const line of NEXT[step]) console.log(`- ${line}`);
   const env = { comms: "AGENT_HUB_COMMS", cloud: "AGENT_HUB_REMOTE", advanced: "AGENT_HUB_ADVANCED" }[step];

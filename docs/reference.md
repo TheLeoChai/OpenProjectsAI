@@ -106,7 +106,7 @@ separately distributed native binaries that speak ACP directly.
 ## Install
 
 ```bash
-git clone https://github.com/exampleGW/mcp-agent-hub.git
+git clone https://github.com/examplemcp-agent-hub.git
 cd mcp-agent-hub
 npm install
 npm run build
@@ -1477,6 +1477,27 @@ rest appear once their setup step is recorded in the config file, and a restart 
 environment variables `AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE` and `AGENT_HUB_ADVANCED` still work, as overrides of the
 file: `1` turns a step on, and any other value, an empty one included, turns it off (`AGENT_HUB_REMOTE` keeps its own rule: `1` on, `0` off, anything else defers to the file). The installer sets no step up by itself: after its consent page, the install prompt asks
 which steps you want and runs `setup.js` for them.
+
+**Who can turn a step on (audit round 15, F2).** A worker the hub starts runs as you and can write the config file.
+Two rules keep such an edit from widening the tools:
+
+- **Nested hubs take their steps from the parent.** The orchestration server a worker gets (`orchestration: true`)
+  is started with the parent hub's steps pinned in its environment (`AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE`,
+  `AGENT_HUB_ADVANCED`, each `1` or `0`, and `AGENT_HUB_TIERS_PINNED=1`). It does not read them from the file. The
+  parent pins the steps it read when it started, so a later edit reaches no nested hub until the top hub restarts.
+- **The top hub trusts only what `setup.js` recorded.** Each `setup.js` run writes a `setupStamp` beside the steps (the
+  three values and a hash of them). A step that the file turns on without a matching stamp stays off. The hub writes a
+  warning to its log, `agent_status` shows it under `setup.warning`, and the doctor lists it as `WARN setup`. Turning a
+  step off by hand still works. Running `setup.js` for one step turns any unstamped step back off rather than
+  stamping it. A config written by hand, or by a `setup.js` older than this change, has no stamp: run `setup.js` for
+  each step you want once more.
+
+What this does not stop: anything running as your user. The stamp is a hash, not a secret. A worker with a shell can
+run `node dist/setup.js advanced` itself, write a matching stamp, put `AGENT_HUB_ADVANCED=1` into the hub's entry in
+your CLI's MCP config, or edit the hub's code. These rules stop a careless or prompt-injected edit of the config file,
+not a determined process with your rights. Where that matters, run the worker in a sandbox that cannot write outside
+its folder (in the audit, Codex's own sandbox blocked the write), or pin the top hub's steps with the env vars in its
+MCP entry.
 
 Self-update stays on by default (example's example 1).
 

@@ -6,6 +6,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { stampSetup } from "../../dist/setup-stamp.js";
+
+/** The config as setup.js writes it; with `stamp`, only those steps are stamped and the rest of `setup` reads as a hand edit. */
+export function withStamp(stamp, raw) {
+  if (!stamp) return stampSetup(raw);
+  const { setupStamp } = stampSetup({ ...stamp, remoteMcp: { enabled: stamp.cloud === true }, advancedTools: stamp.advanced === true });
+  return { ...raw, setupStamp };
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeAgent = path.join(here, "fake-acp-agent.mjs");
@@ -61,14 +69,14 @@ export function removeDir(dir) {
  * or `{ error }` for a tool error. Passing the `dir` of an earlier hub (after its `close()`)
  * starts a restarted hub on the same state and provider sessions.
  */
-export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd, dir: reuse, setup = { advancedTools: true } } = {}) {
+export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd, dir: reuse, setup = { advancedTools: true }, stamp } = {}) {
   // Real path: on macOS the temp dir is under the /var -> /private/var symlink, and the hub's
   // process.cwd() would not compare equal to a HOME given the unresolved form.
   const dir = reuse ?? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-client-")));
   const config = path.join(dir, "config.json");
   fs.writeFileSync(
     config,
-    JSON.stringify({
+    JSON.stringify(withStamp(stamp, {
       defaultProvider: Object.keys(providers)[0],
       eventsPort: 0,
       updateCheck: false,
@@ -91,7 +99,7 @@ export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd
           },
         ]),
       ),
-    }),
+    })),
   );
   const transport = new StdioClientTransport({
     command: process.execPath,

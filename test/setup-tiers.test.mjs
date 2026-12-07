@@ -8,7 +8,11 @@ import path from "node:path";
 import test from "node:test";
 import { removeDir } from "./fixtures/hub-client.mjs";
 import { fileURLToPath } from "node:url";
-import { ADVANCED_TOOLS, COMMS_TOOLS, SIMPLE_TOOLS, describeSetup, setupState, writeSetup } from "../dist/setup-state.js";
+import { ADVANCED_TOOLS, COMMS_TOOLS, SIMPLE_TOOLS, describeSetup, setupState, setupWarning, writeSetup } from "../dist/setup-state.js";
+import { stampSetup } from "../dist/setup-stamp.js";
+import { remoteEnabled } from "../dist/remote/callers.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
 import { dumpTools } from "./fixtures/dump-tools.mjs";
 import { startHub } from "./fixtures/hub-client.mjs";
@@ -61,7 +65,7 @@ test("setupState: the file decides, an env var overrides it both ways, and each 
   const lines = describeSetup(none);
   for (const step of ["comms", "cloud", "advanced"]) assert.match(lines[step], new RegExp(`^not set up\\. .*Set it up with: node ".*setup\\.js" ${step}$`));
 
-  fs.writeFileSync(file, JSON.stringify({ comms: true, advancedTools: true, remoteMcp: { enabled: true } }));
+  fs.writeFileSync(file, JSON.stringify(stampSetup({ comms: true, advancedTools: true, remoteMcp: { enabled: true } })));
   const all = setupState(file, {});
   assert.ok(all.comms.on && all.cloud.on && all.advanced.on);
   assert.equal(all.comms.source, "config");
@@ -91,7 +95,8 @@ test("node dist/setup.js records a step in the config file, keeps every other ke
   assert.equal(cloud.status, 0, cloud.stderr);
   assert.match(cloud.stdout, /cloud is set up/);
   assert.match(cloud.stdout, /cloud\/cli\.js doctor/);
-  const after = JSON.parse(fs.readFileSync(file, "utf8"));
+  const { setupStamp, ...after } = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(setupStamp && [setupStamp.comms, setupStamp.cloud, setupStamp.advanced], [true, true, false], "setup.js stamps what it recorded");
   assert.deepEqual(after, { defaultProvider: "claude", providers: { x: { command: "y" } }, remoteMcp: { callers: [], enabled: true }, comms: true });
 
   assert.equal(run("advanced").status, 0);
@@ -105,7 +110,8 @@ test("node dist/setup.js records a step in the config file, keeps every other ke
   // A missing file is created.
   const fresh = path.join(dir, "sub", "config.json");
   writeSetup("comms", true, fresh);
-  assert.deepEqual(JSON.parse(fs.readFileSync(fresh, "utf8")), { comms: true });
+  const { setupStamp: _stamp, ...written } = JSON.parse(fs.readFileSync(fresh, "utf8"));
+  assert.deepEqual(written, { comms: true });
 });
 
 test("agent_status says what is not set up and how; permission_mode ask needs the advanced step", async (t) => {
@@ -130,11 +136,129 @@ test("agent_status says what is not set up and how; permission_mode ask needs th
 test("the cloud doctor lists each setup step and how to set it up", async (t) => {
   const dir = tmp(t, "setup-doctor-");
   const file = path.join(dir, "config.json");
-  fs.writeFileSync(file, JSON.stringify({ comms: true }));
+  fs.writeFileSync(file, JSON.stringify(stampSetup({ comms: true })));
   const lines = await cloudDoctor({ AGENT_HUB_CONFIG: file, PATH: "" }, { readOnly: true, agySignIn: async () => ({ ok: false, notFound: true, detail: "" }) });
   const byName = Object.fromEntries(lines.map((l) => [l.name, l]));
   assert.equal(byName["setup comms"].status, "ok");
   assert.equal(byName["setup cloud"].status, "WARN");
   assert.match(byName["setup cloud"].detail, /setup\.js" cloud$/);
   assert.equal(byName["setup advanced"].status, "info");
+});
+
+// Audit round 15, F2: a worker runs as the user and can write the hub config. These tests are that worker's edit.
+
+/** Write `patch` into the config by hand, as a worker would, keeping whatever stamp setup.js left. */
+function handEdit(file, patch) {
+  const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...raw, ...patch }));
+}
+
+/** Start the hub entry in `server` (an MCP stdio entry as the hub hands it to a worker) and list its tools. */
+async function toolsOf(server, baseEnv) {
+  const env = { ...baseEnv, ...Object.fromEntries(server.env.map((e) => [e.name, e.value])) };
+  const transport = new StdioClientTransport({ command: server.command, args: server.args, env, stderr: "ignore" });
+  const client = new Client({ name: "nested-probe", version: "0" });
+  await client.connect(transport);
+  try {
+    return (await client.listTools()).tools.map((x) => x.name).sort();
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+test("F2: the top hub ignores a step turned on in the config without setup.js, and says so", async (t) => {
+  const dir = tmp(t, "setup-unmarked-");
+  const file = path.join(dir, "config.json");
+  writeSetup("comms", true, file);
+  handEdit(file, { advancedTools: true, remoteMcp: { enabled: true } });
+
+  const state = setupState(file, {});
+  assert.equal(state.comms.on, true, "the stamped step still counts");
+  assert.equal(state.advanced.on, false, "an unstamped step is ignored");
+  assert.equal(state.cloud.on, false);
+  assert.equal(remoteEnabled(file, {}), false, "the daemon's cloud switch ignores it too");
+  assert.match(setupWarning(file, {}), /^ignored: the config file turns on cloud, advanced, but that was not recorded by setup\.js/);
+
+  // A forged stamp with the wrong hash is no stamp.
+  handEdit(file, { setupStamp: { comms: true, cloud: true, advanced: true, sha256: "0".repeat(64) } });
+  assert.equal(setupState(file, {}).advanced.on, false);
+  assert.equal(setupState(file, {}).comms.on, false, "a broken stamp trusts nothing");
+
+  // A config from before the stamp: every step is ignored until setup.js records it again.
+  fs.writeFileSync(file, JSON.stringify({ comms: true, advancedTools: true }));
+  assert.equal(setupState(file, {}).comms.on, false);
+  assert.match(setupWarning(file, {}), /setup\.js" comms and node ".*setup\.js" advanced/);
+
+  // Turning a step off by hand is honoured, and leaves no warning.
+  writeSetup("advanced", true, file);
+  handEdit(file, { advancedTools: false });
+  assert.equal(setupState(file, {}).advanced.on, false);
+  assert.equal(setupWarning(file, {}), null);
+
+  // setup.js for another step does not launder an unstamped one: it turns it back off.
+  writeSetup("advanced", false, file);
+  handEdit(file, { advancedTools: true });
+  const cliEnv = { ...process.env, AGENT_HUB_CONFIG: file, HOME: dir, USERPROFILE: dir };
+  for (const k of ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_TIERS_PINNED"]) delete cliEnv[k];
+  const cli = spawnSync(process.execPath, [setupJs, "comms"], { env: cliEnv, encoding: "utf8" });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /Note: the file turned on advanced without setup\.js\. That is now off/);
+  const after = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(after.advancedTools, false);
+  assert.equal(setupState(file, {}).advanced.on, false);
+
+  // The doctor and the running hub both report it.
+  handEdit(file, { advancedTools: true });
+  assert.equal(setupWarning(file, { AGENT_HUB_ADVANCED: "1" }), null, "an env var that decides the step is not reported as left off");
+  const lines = await cloudDoctor({ AGENT_HUB_CONFIG: file, PATH: "" }, { readOnly: true, agySignIn: async () => ({ ok: false, notFound: true, detail: "" }) });
+  const warn = lines.find((l) => l.name === "setup");
+  assert.equal(warn?.status, "WARN");
+  assert.match(warn.detail, /advanced/);
+
+  const dump = await dumpTools(repoRoot, { comms: true, advancedTools: true }, {}, { stamp: { comms: true } });
+  assert.deepEqual(names(dump), sorted(SIMPLE_TOOLS, COMMS_TOOLS), "a hand-added advancedTools registers no advanced tool");
+  assert.match(dump.hub.instructions, /Not set up yet: cloud, advanced\./);
+
+  const hub = await startHub(t, { setup: { comms: true, advancedTools: true }, stamp: { comms: true } });
+  const status = await hub.call("agent_status", {});
+  assert.match(status.setup.advanced, /^not set up/);
+  assert.match(status.setup.warning, /^ignored: the config file turns on advanced/);
+});
+
+test("F2: a nested hub takes its steps from its parent and ignores a widened config file", async (t) => {
+  // The top hub: nothing set up beyond the simple tools.
+  const top = await startHub(t, { setup: {} });
+  const lead = await top.call("agent_dispatch", { prompt: "hi", name: "lead", orchestration: true, permission_mode: "auto" });
+  assert.ok(lead.agent_id, JSON.stringify(lead));
+  const call = top.providerCalls().find((c) => c.method === "session/new" && (c.mcpServers ?? []).some((s) => s.name === "agent-hub"));
+  const nested = call.mcpServers.find((s) => s.name === "agent-hub");
+  const env = Object.fromEntries(nested.env.map((e) => [e.name, e.value]));
+  assert.deepEqual(
+    [env.AGENT_HUB_TIERS_PINNED, env.AGENT_HUB_COMMS, env.AGENT_HUB_REMOTE, env.AGENT_HUB_ADVANCED],
+    ["1", "0", "0", "0"],
+    "the parent pins its own steps",
+  );
+
+  // The worker widens the config, even through setup.js itself so the stamp is valid.
+  const config = path.join(top.dir, "config.json");
+  for (const step of ["comms", "cloud", "advanced"]) writeSetup(step, true, config);
+
+  // The worker's CLI starts the nested hub with the env the parent gave it, over its own inherited env.
+  const base = { ...process.env, AGENT_HUB_CONFIG: config, AGENT_HUB_SELF_UPDATE: "0", HOME: top.dir, USERPROFILE: top.dir };
+  for (const k of ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_TIERS_PINNED"]) delete base[k];
+  assert.deepEqual(await toolsOf(nested, base), sorted(SIMPLE_TOOLS), "the nested hub keeps the parent's tools");
+
+  // Control: without the pin, the same nested hub would have read the widened file.
+  const unpinned = { ...nested, env: nested.env.filter((e) => !["AGENT_HUB_TIERS_PINNED", "AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED"].includes(e.name)) };
+  assert.deepEqual(await toolsOf(unpinned, base), sorted(SIMPLE_TOOLS, COMMS_TOOLS, ADVANCED_TOOLS));
+
+  // A later orchestrator of the same running top hub still gets the steps the top hub started with.
+  const lead2 = await top.call("agent_dispatch", { prompt: "hi", name: "lead2", orchestration: true, permission_mode: "auto" });
+  assert.ok(lead2.agent_id, JSON.stringify(lead2));
+  const calls = top.providerCalls().filter((c) => c.method === "session/new" && (c.mcpServers ?? []).some((s) => s.name === "agent-hub"));
+  const env2 = Object.fromEntries(calls.at(-1).mcpServers.find((s) => s.name === "agent-hub").env.map((e) => [e.name, e.value]));
+  assert.equal(env2.AGENT_HUB_ADVANCED, "0");
+  assert.equal(env2.AGENT_HUB_COMMS, "0");
+  await top.call("agent_stop", { agent_id: "lead" });
+  await top.call("agent_stop", { agent_id: "lead2" });
 });

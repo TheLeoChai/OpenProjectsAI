@@ -1,6 +1,6 @@
 # mcp-agent-hub
 
-[![CI](https://github.com/exampleGW/mcp-agent-hub/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/exampleGW/mcp-agent-hub/actions/workflows/ci.yml)
+[![CI](https://github.com/examplemcp-agent-hub/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/examplemcp-agent-hub/actions/workflows/ci.yml)
 
 mcp-agent-hub is an MCP server. It lets the AI coding CLI you already use (Claude Code, Codex or Antigravity `agy`) start other AI agents, give them work, and collect their answers. The agents can run on Codex, Claude, Antigravity (Gemini), Cursor, Gemini or any agent that speaks the Agent Client Protocol (ACP). Each agent keeps its own login and runs as its own process. The hub keeps the transcripts and state.
 
@@ -73,7 +73,7 @@ Install through an AI session. Open Claude Code, Codex or `agy` and paste the pr
 Without an AI, run the same script yourself:
 
 ```bash
-git clone https://github.com/exampleGW/mcp-agent-hub.git
+git clone https://github.com/examplemcp-agent-hub.git
 cd mcp-agent-hub
 npm install
 npm run build

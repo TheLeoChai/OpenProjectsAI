@@ -87,7 +87,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 
 - Your own Claude Code, Codex or `agy` session can be woken by a message too, once its hooks are installed: `node scripts/sync-cli-configs.mjs --claude-hooks --hooks --apply`. A plain `codex` TUI and an `agy` terminal get the message at their next turn end. [Codex and Antigravity channels and hooks](../reference.md#codex-and-antigravity-channels-and-hooks) has the details.
 - A subagent can ask its parent and wait: `parent_message(kind: "question", message: "...", wait_for_reply: true)`. The parent answers with `child_reply`.
-- Dispatch with `permission_mode: "ask"` to hold an agent's tool requests for you. `agent_status` shows them, `agent_permission` answers them, and a watcher gets a `waiting_for_input` notice.
+- Dispatch with `permission_mode: "ask"` to hold an agent's tool requests for you. `agent_status` shows them, `agent_permission` answers them, and a watcher gets a `waiting_for_input` notice. This needs the advanced step as well as comms: run `node dist/setup.js advanced` and restart your CLI first. Without it the hub refuses the dispatch, because `agent_permission` is an advanced tool.
 - Loops are limited: after 8 hops or 24 messages on one chain, sends are refused. The limits are in [Agents talking to each other](../reference.md#agents-talking-to-each-other).
 
 Next: [A cloud session](03-cloud-session.md).

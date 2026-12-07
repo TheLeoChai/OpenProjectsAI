@@ -40,7 +40,7 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 : The provider could not start. Usually it is not signed in. Run `claude /login` (or `codex login`, or sign in to `agy`). For `cursor`, the Cursor CLI is not installed or not on PATH.
 
 `unknown agent "helper". Live agents: ...`
-: No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable` and `agent_resume` brings it back.
+: No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable`. `agent_resume` brings it back once the advanced step is set up (`node dist/setup.js advanced`, then restart your CLI); in simple mode, dispatch a new agent instead.
 
 `agent <id> is mid-turn (running); use mode "steer" or "interrupt"`
 : You sent `agent_send` with `mode: "turn"` to a busy agent. Wait for it with `agent_wait`, or use `mode: "steer"`.
@@ -52,7 +52,7 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 : Your CLI gave up on a long blocking call, even though the hub was still waiting. Dispatch without `wait`, then call `agent_wait` again until it returns. See [Troubleshooting](../reference.md#troubleshooting) in the reference.
 
 An agent seems stuck
-: `agent_status()` shows its state. `awaiting_permission` means it waits for you: answer with `agent_permission`. `agent_stop` ends it.
+: `agent_status()` shows its state. `awaiting_permission` means it waits for you: answer with `agent_permission`, a tool of the advanced step (`node dist/setup.js advanced`; only an agent dispatched with `permission_mode: "ask"` can be in this state, and that dispatch needs the same step). `agent_stop` ends it.
 
 `session registry daemon is disabled or unavailable`
 : The `session_*`, `child_reply` and `parent_message` tools need the daemon. Remove `AGENT_HUB_DAEMON_PORT=0` from the hub's environment, or check that nothing else holds port 8786.
