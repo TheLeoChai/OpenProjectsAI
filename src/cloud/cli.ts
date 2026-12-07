@@ -32,7 +32,7 @@ if (command === "doctor") {
 if (command !== "summon" || !flags.provider || !flags.task) usage(command ? 2 : 0);
 
 if (!loadRemoteConfig().enabled) {
-  console.error("remote access is off. Turn it on with AGENT_HUB_REMOTE=1 or remoteMcp.enabled in the config file before summoning cloud sessions.");
+  console.error("cloud is not set up. Set it up with `node dist/setup.js cloud` (it records remoteMcp.enabled and comms in the config file; AGENT_HUB_REMOTE=1 overrides) before summoning cloud sessions.");
   process.exit(3);
 }
 const cwd = flags.cwd ?? process.cwd();

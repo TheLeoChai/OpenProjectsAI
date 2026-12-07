@@ -1,6 +1,6 @@
 # Proposal: a smaller tool surface
 
-Status: proposal only. Nothing here is implemented. Owner: example.
+Status: proposal. Partly overtaken by example's example 3 (7 December 2026): with nothing set up the hub now registers eight tools, and the rest come with the setup steps in docs/reference.md, "Setup steps". The merges proposed below are not built. Owner: example.
 
 ## Why
 

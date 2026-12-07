@@ -1,6 +1,8 @@
 # Specifications
 
-These are example's specifications for mcp-agent-hub, in his words as the orchestrator collected them on 6 December 2026. Each one has a status and the evidence for it. Every "built" status below was checked against the code on main at 6f116bc.
+These are example's specifications for mcp-agent-hub, in his words as the orchestrator collected them on 6 December 2026. Each one has a status and the evidence for it. Every "built" status below was checked against the code on main at 6f116bc, except where a status names the rulings of 7 December 2026: those were checked against the branch that builds rulings 2 to 5.
+
+example answered the open decisions on 7 December 2026. His rulings are in [example's rulings, 7 December 2026](#leos-rulings-7-december-2026) below, and they replace the recommendations that were raised to him.
 
 Status words:
 
@@ -20,11 +22,11 @@ The audit rounds are independent runs against a fresh clone. Their reports are k
 | A3 | Summon cloud sessions on all three CLIs | Built and audited for Claude and agy. Codex start and reply: built, not tested live. Codex follow-ups: not supported by the Codex CLI |
 | A4 | Wake a waiting agent, agents talk, everyone notified | Built and audited for hub started agents on all three. A CLI's own terminal session: partly |
 | A5 | Several audit rounds before done | Followed: 13 audit rounds |
-| A6 | New features behind switches, off by default | Built and audited, with two deviations |
+| A6 | New features behind switches, off by default | Replaced by example 3: complex features are inactive until a setup step. Built, not audited |
 | B1 | Install through an AI session that lists every change | Built and audited (sandbox only) |
 | B2 | Install sets auto compaction to 70% | Built and audited for Claude and Codex. agy has no setting |
-| C1 | Only 1M+ context models | Not started |
-| C2 | Switch between hub memory and CLI compaction | Not started |
+| C1 | Only 1M+ context models | Built as ruled (example 4): refuse under 1M with hub memory on, warn otherwise. Not audited |
+| C2 | Switch between hub memory and CLI compaction | Decided (example 5): CLI compaction is the default, hub memory opt-in. The opt-in exists; hub memory is not built |
 | C3 | Context budget on a 1M model, compact at 70%, force at 80% | Not started. The 70% trigger exists through B2 |
 | C4 | Custom compaction, fresh session seeded from memory | Designed, not built |
 | D1 | Directives propagate to every worker and orchestrator | Not started |
@@ -32,7 +34,7 @@ The audit rounds are independent runs against a fresh clone. Their reports are k
 | E2 | Azure read everywhere, dev changes with example's OK, prod never | Not started |
 | E3 | Cloud MCP exposes named tools only | Built, not tested live for the hub's own remote tools. Azure: not started |
 | F1 | Slash command moves a session to the cloud | Designed, not built |
-| G1 | Simple mode for orchestrating only | Built, with one deviation |
+| G1 | Simple mode for orchestrating only | Built: eight simple tools until a setup step. Not audited |
 | G2 | Help people learn it | Built, not tested with a new user |
 | H1 | Agent review on every PR | Followed |
 | H2 | Change record in every PR body | Followed since PR #40 |
@@ -113,6 +115,8 @@ Evidence:
 
 Deviations are listed under Compliance below.
 
+Update, example 3 (7 December 2026): "No gatekeeping by switches." The simple tools are always there; comms, cloud and the advanced tools appear once a setup step is recorded in `~/.agent-hub/config.json` (`node dist/setup.js comms|cloud|advanced`, `src/setup.ts`, `src/setup-state.ts`). The steps write the keys the switches already read (`comms`, `remoteMcp.enabled`) and one new one (`advancedTools`). `AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE` and the new `AGENT_HUB_ADVANCED` still work, as overrides of the file. The daemon now reads the comms step from the file too (`src/daemon-entry.ts`), where it read only the environment before. `agent_status` (its `setup` field), the hub's MCP instructions and `node dist/cloud/cli.js doctor` say what is not set up and the command that sets it up. Tests: `test/setup-tiers.test.mjs` (tool surface with nothing set up, comms, cloud and all; the env overrides; the setup command; `agent_status`; the doctor) and `test/hub-tools.test.mjs` (each tool is still main's, unchanged). The live hub at `example\mcp-agent-hub` is still not redeployed without example's OK.
+
 ## B. Install
 
 ### B1
@@ -137,13 +141,19 @@ Evidence: `scripts/sync-cli-configs.mjs:135` (`COMPACT_PERCENT = 70`). With `--c
 
 Support only 1M+ context models.
 
-Status: not started. Nothing in `src` checks a model's context window.
+example 4 (7 December 2026): "1M+ models: refuse only when hub memory is on, warn otherwise."
+
+Status: built as ruled, covered by tests, not audited.
+
+Evidence: `src/model-window.ts` and `spawnAgent` in `src/hub.ts`. With hub memory on (`"memory": true` in the config file or `AGENT_HUB_MEMORY=1`), `agent_dispatch`, `agent_ask` and `agent_resume` (when it adopts a session by id) refuse an agent whose model has under 1M tokens, before the start when the model is named and right after it when the adapter picked its default (the agent is then stopped). With memory off they warn once per provider and model (`context_window_warning`). Windows come from each CLI's own data: a Claude model id with `[1m]`, or a full Claude id looked up in Anthropic's model table (https://platform.claude.com/docs/en/about-claude/models/overview: every current Claude model is 1M, `claude-haiku-4-5` is 200K; the table was read from the Claude API reference cached on 2026-11-03); for Codex, `model_context_window` in `config.toml` or the model's `context_window` in Codex's `models_cache.json` (every Codex model listed on this machine is 272K or 500K, `max_context_window` 872K). agy (`agy models` lists ids and names only), Gemini, Cursor and Claude Code aliases such as `opus` are UNKNOWN: warned about, never refused. Tests: `test/model-window.test.mjs`.
 
 ### C2
 
 A switch chooses the hub memory system or the CLI's default compaction.
 
-Status: not started. No such switch exists in `src/config.ts`.
+example 5 (7 December 2026): "Memory default: the CLI's own compaction; hub memory opt-in."
+
+Status: decided. The default is each CLI's own compaction, with the 70% trigger from B2 for Claude and Codex. The opt-in is `memory` in the config file or `AGENT_HUB_MEMORY=1` (`src/config.ts`); today it only switches on the 1M check of C1, because hub memory is not built. Documented in `docs/reference.md`, "Setup steps".
 
 ### C3
 
@@ -201,7 +211,7 @@ Status: designed, not built. Design: [docs/design/host-handoff.md](design/host-h
 
 A simple mode for users who only want to orchestrate other agents.
 
-Status: built, with one deviation. Simple mode is the hub with both switches off, described in Part 1 of the README (PR #55). Local `agent_dispatch` and `agent_ask` run live on all three providers.
+Status: built, not audited. With nothing set up the hub registers eight tools: `agent_dispatch`, `agent_wait`, `agent_status`, `agent_stop`, `agent_ask`, `agent_send`, `agent_transcript`, `agent_models` (README Part 1). Every tool belongs to one tier in `src/setup-state.ts`, and the hub stops at startup if one does not (`src/hub.ts`). Local `agent_dispatch` and `agent_ask` run live on all three providers.
 
 ### G2
 
@@ -227,14 +237,32 @@ Status: followed since PR #40. Every merged PR from #40 to #55 and PR #1 in this
 
 Things example asked for that we do not know how to build are raised to him as decisions, not guessed.
 
-Status: followed. Open decisions are kept in the orchestrator state and in PR bodies.
+Status: followed. Open decisions are kept in the orchestrator state and in PR bodies. example answered the open ones on 7 December 2026 (next section).
+
+## example's rulings, 7 December 2026
+
+example's answers to the decisions raised in PR #2, as the orchestrator recorded them. Quotation marks mark his exact words; the rest is the orchestrator's record of what he said.
+
+| # | example | What it changes | Status |
+|---|---|---|---|
+| 1 | Self-update stays ON by default. | Compliance item 1 is no longer a deviation. | No change needed |
+| 2 | "All should be available, what is the point of gate keeping?" Hub-started workers should not be cut off from the user's tools (read as: pass through the profile's MCP servers except a second agent-hub). | A1, A6 (Compliance item 2) | Built (see item 2 below) |
+| 3 | No gatekeeping by switches: complex features are inactive until set up through a setup process; without setup you get the simple tools only. | A6, G1 | Built (A6, G1) |
+| 4 | 1M+ models: refuse only when hub memory is on, warn otherwise. | C1 | Built (C1) |
+| 5 | Memory default: the CLI's own compaction; hub memory opt-in. | C2 | Decided and documented (C2) |
+| 6 | Forced compaction: the hub saves memories and starts a fresh seeded session, but our compaction must be better than each CLI's own, with a benchmark to prove it; CLI compaction stays available as a fallback. | C3, C4 | Not started |
+| 7 | Directives are enforced on all sessions as context. Also a central enforcer agent that oversees things and decides (like taking over the auto setting), default OFF and experimental. | D1 | Not started |
+| 8 | Approvals: worker, then orchestrator, then manager, then manual human approval. Separate "needs human approval" from "needs orchestrator/manager approval". A localhost approvals page: links to each worker session to talk, approve and decline buttons with optional text, a UI matching the type of question raised. | E1 | Not started |
+| 9 | Azure: agents use example's own login, gated by an MCP so they only have read access; any write needs human approval. | E2 | Not started. Only the azure-devops MCP exists today |
+| 10 | Cloud MCP tools run on example's machine behind the tunnel. | E3 | The hub's remote endpoint already does; not tested live |
+| 11 | Host handoff: OK to create the `example` repo; the other PR #41 items as recommended. | F1 | Not started |
 
 ## Compliance
 
 Checked on main at 6f116bc for every built spec. Deviations found:
 
-1. A6. The hub updates itself at startup by default. When it runs from a git checkout of `main` (`src/self-update.ts:432`), `src/self-update.ts:557` to `:563` enable the startup update unless `AGENT_HUB_SELF_UPDATE=0` or `selfUpdate: false` is set in the config file. A restart of a live hub that runs from such a checkout would pull and rebuild without example's OK.
-2. A6. Hub started Claude workers load only the hub's MCP servers (`src/agent-run.ts:87`, `strictMcpConfig: true`, and `--strict-mcp-config` in `src/channels/claude-channel.ts:397`). This came in with PR #40 and is not behind a switch.
+1. A6. Resolved by example 1: self-update stays on by default. The hub updates itself at startup when it runs from a git checkout of `main` (`src/self-update.ts:432`, `:557` to `:563`) unless `AGENT_HUB_SELF_UPDATE=0` or `selfUpdate: false` is set. Kept here so the behaviour stays visible: a restart of a live hub that runs from such a checkout pulls and rebuilds.
+2. A6. Fixed for example 2. Hub started workers get the profile's MCP servers minus any agent-hub (`src/profile-mcp.ts`). Claude keeps `strictMcpConfig` and the hub passes the profile's user and local scope servers itself, on new and resumed sessions. Codex gets `CODEX_CONFIG` with each agent-hub entry `enabled: false` for that launch. agy gets `--gemini-dir` pointing at a mirror of `~/.gemini` whose `mcp_config.json` leaves agent-hub out; checked live that `agy acp --gemini-dir` loads the mirror's servers and keeps its sign-in. What remains: (a) a stopped agy agent resumed by `agy --conversation <id>` loads the profile's agent-hub, because the top-level `agy` has no `--gemini-dir` flag (`agy --help`) and `XDG_CONFIG_HOME` does not move its MCP config (checked with `agy mcp list`); (b) Claude workers do not get a project's `.mcp.json` servers, plugin servers or claude.ai connectors; (c) Codex project `.codex/config.toml` servers are not checked for an agent-hub.
 3. A1. Waking a CLI's own terminal session, resuming by vendor command and cloud sessions need code per provider (`src/channels/`, `src/cloud/`). Only hub started sessions work with no code for a new ACP provider.
 4. A1 and A4. The agy terminal wake through its Stop hook is UNVERIFIED, and the main Claude account's inbox socket wake is covered by tests only.
 5. A1 and A3. Codex Cloud is not tested live, and cannot take follow up messages. The agy cloud reply poller is Windows only.
@@ -242,5 +270,7 @@ Checked on main at 6f116bc for every built spec. Deviations found:
 7. B2. On Claude models with a native 1M window, the override makes the window 1M, so 70% means about 700K tokens. Claude's own default compacts near 400K, so on those models the install delays compaction (`docs/install/cli-settings.md`, caveat 1).
 8. B2. Codex takes an absolute token count. The 70% value is tied to the model in `config.toml` at install time and is stale after a model change until the script runs again.
 9. B1. The installer was audited in a sandbox only. No audit installed into a real profile.
-10. G1. Simple mode still registers 22 tools. Only `agent_notify` is hidden when the switch is off (`src/hub.ts:1070`). [PROPOSAL-tool-surface.md](../PROPOSAL-tool-surface.md) at the repository root suggests about 9.
+10. G1. Fixed for example 3: simple mode registers eight tools. The tools outside comms and cloud are in a third step, `advanced`, which is the orchestrator's reading of "without setup you get the simple tools only"; whether example wants that step, or some of its tools (`agent_types`, `agent_resume`) back among the simple ones, is raised to him in the PR. `permission_mode: "ask"` is refused without the advanced step, because `agent_permission` answers the parked requests.
 11. A3. PR #54 (Codex reply poller) and PR #53 (agy User-Agent refresh) came after the last audit round.
+12. C1. Model windows for agy, Gemini, Cursor and Claude Code aliases are UNKNOWN: those agents are warned about and never refused, also with hub memory on. The Claude windows come from a table in `src/model-window.ts` and need updating when Anthropic ships a model.
+13. A6, G1, C1. The rulings of 7 December 2026 were built after the last audit round; no audit has run them.

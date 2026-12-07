@@ -1,3 +1,4 @@
+import { describeSetup, setupState } from "../setup-state.js";
 import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActive, loadRemoteConfig } from "../remote/callers.js";
 import { AGY_NO_REPLY_PATH, agyCommand, agySignInCheck } from "./antigravity-remote.js";
 import { CODEX_ENV_KEY, CODEX_ENV_VAR, loadCloudSettings } from "./config.js";
@@ -31,7 +32,11 @@ export async function cloudDoctor(
   } catch (e) {
     return [{ status: "FAIL", name: "config", detail: e instanceof Error ? e.message : String(e) }];
   }
-  out.push({ status: "info", name: "remote access", detail: cfg.enabled ? "ON (remoteMcp.enabled or AGENT_HUB_REMOTE=1)" : "off (the default): the daemon serves no remote route" });
+  // What is set up (example's example 3): each step that is not, with the command that sets it up.
+  for (const [step, line] of Object.entries(describeSetup(setupState(defaultConfigPath(env), env)))) {
+    out.push({ status: line.startsWith("set up") ? "ok" : step === "cloud" ? "WARN" : "info", name: `setup ${step}`, detail: line });
+  }
+  out.push({ status: "info", name: "remote access", detail: cfg.enabled ? "ON (cloud set up: remoteMcp.enabled, or AGENT_HUB_REMOTE=1)" : "off (cloud not set up): the daemon serves no remote route" });
   const killFile = defaultKillSwitchPath(env);
   const killed = killSwitchActive(killFile);
   out.push({ status: killed ? "WARN" : "ok", name: "kill switch", detail: killed ? `${killFile} exists: every remote request is refused` : "no remote.off file" });
@@ -88,7 +93,7 @@ export async function cloudDoctor(
       : {
           status: "WARN",
           name: "codex reply path",
-          detail: `the daemon's cloud reply poller is off (it needs remote access on, AGENT_HUB_COMMS=1, and AGENT_HUB_CLOUD_POLL not 0): a Codex Cloud task's result arrives only through the GitHub relay`,
+          detail: `the daemon's cloud reply poller is off (it needs cloud set up (node dist/setup.js cloud), and AGENT_HUB_CLOUD_POLL not 0): a Codex Cloud task's result arrives only through the GitHub relay`,
         },
   );
 

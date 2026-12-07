@@ -4,6 +4,7 @@ import { cloudChannels, withCloudPush } from "./cloud/index.js";
 import { CloudPoller, cloudPollEnabled, polledProviders } from "./cloud/poller.js";
 import { SessionClient } from "./session-client.js";
 import { remoteEnabled } from "./remote/callers.js";
+import { setupState } from "./setup-state.js";
 import { createGateway } from "./remote/gateway.js";
 import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./session-daemon.js";
 import { loadChannels } from "./delivery/channels.js";
@@ -14,8 +15,9 @@ const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
 const host = process.env.AGENT_HUB_DAEMON_HOST ?? "127.0.0.1";
 const dbPath = process.env.AGENT_HUB_SESSIONS_DB ?? path.join(baseDir, "sessions.db");
 const tokenFile = process.env.AGENT_HUB_DAEMON_TOKEN_FILE ?? path.join(baseDir, "daemon.token");
-// The communication contract (delivery ladder, liveness, the bus on this port) is off unless asked for.
-const comms = process.env.AGENT_HUB_COMMS === "1";
+// The communication contract (delivery ladder, liveness, the bus on this port) is off until comms is set up: `comms: true`
+// in the config file (`node dist/setup.js comms`), with AGENT_HUB_COMMS as the override, the same rule as the hub.
+const comms = setupState().comms.on;
 // Resume claims and the embedded bus's wake targets live here; the same state dir the hub uses.
 const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 

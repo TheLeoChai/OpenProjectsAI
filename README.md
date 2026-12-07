@@ -26,8 +26,13 @@ A full implementation means the code exists and an independent audit ran it agai
 - Local agents on Claude, Codex and Antigravity (agy): start, follow up, wait, stop (`agent_dispatch`, `agent_ask`, `agent_send`, `agent_wait`, `agent_stop`).
 - Agents the hub started, on all three: waking an idle agent, messages by name between agents, notices of turn end, done, failed and waiting for input, delivery to a stopped agent (A2, A4).
 - Cloud sessions for Claude and agy: start, reply without a tunnel, follow-up messages (A3). The agy reply poller runs on Windows only. Its User-Agent refresh after a 403 (PR #53) has not been audited yet.
-- New features behind `AGENT_HUB_COMMS` and `AGENT_HUB_REMOTE`, both off by default (A6).
 - Install through an AI session that shows every change and sets auto compaction to 70% for Claude and Codex (B1, B2). Audited in a sandbox home.
+
+### Built for example's rulings of 7 December 2026, not yet audited
+
+- Setup steps instead of switches (example's example 3). With nothing set up the hub has eight simple tools. `node dist/setup.js comms`, `cloud` and `advanced` record a step in the hub's config file and bring in the rest of the tools; `agent_status` and the doctor say what is not set up and how. The environment variables still work as overrides. Covered by tests, not yet audited live (G1, A6).
+- Hub-started workers get the profile's own MCP servers, without a second agent-hub, on Claude, Codex and agy (example's example 2). Run live for Claude on example. Codex and agy: the mechanism was checked live with each CLI, the worker path is covered by tests.
+- The 1M context window rule (example's example 4): with hub memory on, an agent whose model has under 1M tokens is refused; otherwise the hub warns once. Windows come from Claude's model ids and Codex's own model cache; anything else is UNKNOWN and only warned about. Covered by tests (C1).
 
 ### Not finished, and how to help
 
@@ -43,17 +48,18 @@ Each item says what is missing and where the code would go. Items marked "needs 
 | agy auto compaction (B2) | No setting exists in agy, so the install changes nothing. | Depends on the memory work below. |
 | Installer on real profiles (B1) | Audited in a sandbox only. | Run the dry run in [docs/install/INSTALL-PROMPT.md](docs/install/INSTALL-PROMPT.md) on your machine and report anything wrong. Code: `scripts/sync-cli-configs.mjs`. |
 | Remote MCP endpoint and tunnel (E3) | Built, not tested live. Five named tools, no terminal. | Code: `src/remote/`. Missing: an end to end run through the Cloudflare Tunnel in [docs/cloudflare-setup.md](docs/cloudflare-setup.md). |
-| Memory system, 1M models, context budget (C1 to C4) | C4 designed, not built. C1 to C3 not started. Needs a decision. | Design: [docs/design/long-memory-agents.md](docs/design/long-memory-agents.md). The switch would go in `src/config.ts`; nothing in `src` reads a model's context window yet. |
+| Memory system and context budget (C2 to C4) | example decided on 7 December 2026: the default stays each CLI's own compaction, hub memory is opt-in, and the hub's compaction must beat each CLI's own on a benchmark before it is used. C4 designed, not built; C2 and C3 not started. The 1M window check (C1) is built. | Design: [docs/design/long-memory-agents.md](docs/design/long-memory-agents.md). The opt-in is `memory` in `src/config.ts`; the window check is `src/model-window.ts`. |
 | Directives to every agent (D1) | Not started. Needs a decision. | Would live in the session daemon (`src/session-daemon.ts`, `src/session-db.ts`) and be added to each new agent's prompt. |
 | Approvals up the chain to example (E1) | Not started. Needs a decision. | Would build on the permission park (`agent_permission` in `src/hub.ts`) and the session tree in the daemon. Today a parked request goes up one level only. |
 | Azure access (E2, E3) | Not started. Needs a decision. | Named Azure tools would join the remote MCP in `src/remote/mcp-http.ts`, with access control per token. |
 | Moving a session to the cloud when the host goes off (F1) | Designed, not built. Needs a decision. | Design: [docs/design/host-handoff.md](docs/design/host-handoff.md), with its open questions in section 10. `/hub-restart` comes first. |
-| Smaller tool set in simple mode (G1) | Simple mode works but still registers 22 tools. | Tool registration is in `src/hub.ts`. Proposal: [PROPOSAL-tool-surface.md](PROPOSAL-tool-surface.md). |
+| Model windows for agy, Gemini and Cursor (C1) | UNKNOWN: these CLIs publish no context window the hub can read, so their agents are warned about, never refused. | `src/model-window.ts`. Missing: a source for each CLI's windows. |
+| agy worker resumed by its vendor command (A1, example 2) | A stopped agy agent resumed with `agy --conversation <id>` loads the profile's agent-hub, because the top-level `agy` has no `--gemini-dir`. | `src/channels/antigravity.ts`. Missing: an agy flag or env var for its config folder outside `agy acp`. |
 | Learning material (G2) | Built, not tried by a new user. | Follow the guides in [docs/learn](docs/learn) and open an issue where you got stuck. |
 
 ## Part 1. Simple mode: orchestrate other agents
 
-Simple mode needs no switches. `AGENT_HUB_COMMS` and `AGENT_HUB_REMOTE` stay off.
+Simple mode is the hub as installed, with nothing set up: eight tools. The other parts of this README each start with the setup step they need. `agent_status()` lists the steps and the command for each.
 
 ### Install
 
@@ -130,17 +136,17 @@ The hub also gives its own short guide to your CLI when it connects (MCP server 
 
 ## Part 2. Agents talking to each other
 
-This part needs `AGENT_HUB_COMMS=1`. Set it in the environment of the hub's MCP entry in each CLI, and make sure the daemon runs with it too. The first hub to start launches the daemon with its own environment, so a daemon that was already running without the switch must be stopped first. [Guide 2](docs/learn/02-two-agents-talking.md) has the steps.
+This part needs comms set up. From the hub's checkout run `node dist/setup.js comms`, then restart your CLI. It records `"comms": true` in `~/.agent-hub/config.json`, which the hub and the daemon both read. A daemon that was already running keeps the setting it started with, so stop it once. [Guide 2](docs/learn/02-two-agents-talking.md) has the steps. (`AGENT_HUB_COMMS=1` still works, as an override of the file.)
 
-With it on:
+Once it is set up:
 
 - `agent_send(to: "name", message: "...")` sends to any registered agent by name, whatever provider it runs on. `to` can also be `name@provider`, `name@provider:account` or `session:<id>`. An idle agent is woken. A running one gets the message when its turn ends. A stopped one is resumed by its own vendor (`claude --bg --resume`, `codex exec resume`, `agy --conversation <id>`) and its final reply comes back to you. An unknown name is an error that lists the nearest names.
 - `reply_to` answers a message by its `msg_id`.
 - Notices tell you what another agent did. `agent_notify(agent: "name", events: [...])` subscribes you to its `turn_end`, `done`, `failed` or `waiting_for_input`, without sending it anything. `agent_send` takes `notify_on` (`turn_end`, `done`, `failure`) and defaults to failures only, because every notice costs the receiver a turn.
 - Agents the hub started message each other with `peer_send`, which their uplink provides.
 - Waking. Your own CLI session can be woken when a message arrives once its hooks are installed (`node scripts/sync-cli-configs.mjs --claude-hooks --hooks --apply`). Claude uses its inbox socket. A Codex TUI started with `codex --remote ws://...` is woken at once. A plain `codex` TUI and an `agy` terminal get the message at their next turn end, through their Stop hook.
-- Waiting for an answer. A subagent can ask its parent with `parent_message(kind: "question", wait_for_reply: true)`. The parent answers with `child_reply`. These two use the session daemon, which is on by default, and do not need the switch.
-- Permissions. Dispatch with `permission_mode: "ask"` to park an agent's tool requests. `agent_status` shows them and `agent_permission` answers them. With the switch on, a parked request also sends a `waiting_for_input` notice to whoever watches that agent.
+- Waiting for an answer. A subagent can ask its parent with `parent_message(kind: "question", wait_for_reply: true)`. The parent answers with `child_reply`.
+- Permissions. Dispatch with `permission_mode: "ask"` to park an agent's tool requests. `agent_status` shows them and `agent_permission` answers them; `agent_permission` comes with the advanced step (`node dist/setup.js advanced`). A parked request also sends a `waiting_for_input` notice to whoever watches that agent.
 
 Loops between agents are limited. After 8 hops or 24 messages on one chain, or more than 6 messages a minute between one pair of sessions, sends are refused with an error. Delivery is at least once. Every copy of a message has the same `msg_id`, so skip an id you already handled.
 
@@ -148,7 +154,7 @@ The full tool list, the delivery ladder and the limits are in [Agents talking to
 
 ## Part 3. Cloud sessions
 
-This part needs `AGENT_HUB_REMOTE=1` (or `remoteMcp.enabled` in the config file) on the daemon and in the shell that runs `summon`. The reply pollers also need `AGENT_HUB_COMMS=1` on the daemon.
+This part needs cloud set up: `node dist/setup.js cloud` records `remoteMcp.enabled` and comms in the config file, which the daemon and `summon` read. Stop a running daemon once, as for Part 2. (`AGENT_HUB_REMOTE=1` still works, as an override.)
 
 Start a cloud session with:
 
@@ -210,9 +216,11 @@ The hub stores no credentials. Each provider signs in the way its own CLI does.
 | Google Gemini | `gemini` | Fetched on demand. Sign in with `gemini` or set `GEMINI_API_KEY`. |
 | Any ACP agent | your key | Add it under `providers` in `~/.agent-hub/config.json`. |
 
-A second account for the same vendor is one more provider entry. For a second Claude account, add a provider whose `env` sets `CLAUDE_CONFIG_DIR` to the second profile, name it something like `example`, and pass `provider: "example"`. `agent_auth` runs a provider's login flow from inside your CLI.
+A second account for the same vendor is one more provider entry. For a second Claude account, add a provider whose `env` sets `CLAUDE_CONFIG_DIR` to the second profile, name it something like `example`, and pass `provider: "example"`. `agent_auth` runs a provider's login flow from inside your CLI (advanced step).
 
 ### More features
+
+Several of these come with the advanced step (`node dist/setup.js advanced`): `agent_types`, `agent_resume`, `agent_wake`, `agent_events`, `agent_permission`, `agent_release_claim`, `agent_auth`, `agent_update` and `hub_version`. The session tools come with comms.
 
 - `context` seeds a new agent with a brief, files, or another agent's history. `agent_type` starts an agent from a Markdown preset in `.agent-hub/agents/` or `.claude/agents/`.
 - `orchestration: true` gives an agent the hub's own tools, so it can run workers of its own, one level deep.
@@ -225,7 +233,7 @@ A second account for the same vendor is one more provider entry. For a second Cl
 
 ### Configuration and updates
 
-Settings live in `~/.agent-hub/config.json`, and most have an `AGENT_HUB_*` environment variable. When the hub runs from a git checkout of `main`, it updates itself at startup and keeps the existing build if anything fails. `hub_version` reports which build is running. `agent_update` installs newer provider adapters. The full list is in the [reference](docs/reference.md#configuration).
+Settings live in `~/.agent-hub/config.json`, and most have an `AGENT_HUB_*` environment variable. When the hub runs from a git checkout of `main`, it updates itself at startup and keeps the existing build if anything fails. `agent_status` (its `build` field) and `hub_version` report which build is running. `agent_update` installs newer provider adapters. The full list is in the [reference](docs/reference.md#configuration).
 
 ### Roadmap
 
@@ -237,7 +245,6 @@ Everything here is planned and does not exist yet.
 - Shared owner preferences given to every agent.
 - Cloud lanes through a real tunnel: run the Cloudflare steps in [docs/cloudflare-setup.md](docs/cloudflare-setup.md) end to end, so a lane calls the hub from outside. Replies already come back without a tunnel (Part 3).
 - Required registration of the hub in every CLI and account on a machine.
-- A smaller tool surface. [PROPOSAL-tool-surface.md](PROPOSAL-tool-surface.md) suggests cutting the registered tools to about 9.
 
 ## License
 

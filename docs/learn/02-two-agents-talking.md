@@ -9,15 +9,15 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 
 ## Steps
 
-1. Turn the switch on for the hub. Add `AGENT_HUB_COMMS=1` to the environment of the agent-hub MCP entry in the CLI you work in.
+1. Set up comms. In a terminal, in the hub's checkout, run:
 
-   - Claude Code: in `~/.claude.json`, under `mcpServers` then `agent-hub`, add `"AGENT_HUB_COMMS": "1"` to its `env` object.
-   - Codex: in `~/.codex/config.toml`, under `[mcp_servers.agent-hub.env]`, add `AGENT_HUB_COMMS = "1"`.
-   - Antigravity: in `~/.gemini/config/mcp_config.json`, under `mcpServers` then `agent-hub`, add `"AGENT_HUB_COMMS": "1"` to its `env` object.
+   ```
+   node dist/setup.js comms
+   ```
 
-   Back up the file first. `comms: true` in `~/.agent-hub/config.json` turns it on for the hub too, but the daemon reads only the environment variable.
+   It writes `"comms": true` into `~/.agent-hub/config.json` and keeps everything else in that file. The hub and the daemon both read it. `node dist/setup.js` alone shows what is set up, and `node dist/setup.js off comms` takes it back out. (`AGENT_HUB_COMMS=1` in the environment of the agent-hub MCP entry still works too, as an override of the file.)
 
-2. Make sure the daemon runs with the switch. The first hub to start launches the daemon and passes it its own environment. A daemon that is already running keeps the setting it started with. Check it:
+2. Make sure the daemon runs with comms. A daemon that is already running keeps the setting it started with. Check it:
 
    ```
    curl http://127.0.0.1:8786/v1/health
@@ -36,7 +36,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 
    If no answer comes back at all, no daemon is running. That is fine.
 
-3. Restart your CLI. Its hub starts a new daemon with the switch on. Run the `curl` again. It should show `"comms": true`.
+3. Restart your CLI, so it reads the new tool list. Its hub starts a new daemon with comms. Run the `curl` again. It should show `"comms": true`.
 
 4. Start the agent that will answer. Ask your CLI:
 
@@ -46,7 +46,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
    Then agent_wait on "reviewer".
    ```
 
-5. Start the agent that will ask. It sends with `peer_send`, which every agent the hub starts has when the switch is on:
+5. Start the agent that will ask. It sends with `peer_send`, which every agent the hub starts has once comms is set up:
 
    ```
    Use agent-hub. agent_dispatch with name "writer", provider "codex", tools "read-only",
@@ -76,9 +76,9 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 
 ## If it does not work
 
-- `agent-to-agent messaging needs the communication contract: start the daemon and the hub with AGENT_HUB_COMMS=1.` The daemon runs without the switch. Go back to step 2.
-- The hub's log says `comms is on here but the daemon runs without AGENT_HUB_COMMS=1; agent messaging stays off`. Same fix, step 2.
-- `agent_notify` is not a known tool. The hub runs without the switch. Check step 1 and restart your CLI.
+- `agent-to-agent messaging needs comms set up: run `node dist/setup.js comms`, then stop the session daemon so the next hub starts it with comms ...` Comms is not set up, or the daemon started before it was. Steps 1 and 2.
+- The hub's log says `comms is set up here but the running daemon started without it`. Same fix, step 2.
+- `agent_notify` is not a known tool. Comms is not set up for this hub. Check step 1 (`node dist/setup.js` shows it) and restart your CLI.
 - The writer has no `peer_send` tool. Same cause as above.
 - `no registered agent is called "reviwer". Nearest names: reviewer. Nothing was sent.` Use the name as listed.
 - `no session daemon: agent messaging needs it (is AGENT_HUB_DAEMON_PORT 0?)`. The daemon is turned off. Remove `AGENT_HUB_DAEMON_PORT=0` from the hub's environment.

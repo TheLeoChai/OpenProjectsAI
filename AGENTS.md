@@ -25,8 +25,8 @@ Two different things can live in this file, and it is worth keeping them apart:
   `busy`, `wake`, `keepalive`, `models`, `update`, `debate`, `panel`, `nesting`. `panel`
   additionally needs Anthropic credentials.
   The token-free unit suites are `test/*.test.mjs` (bundled-adapters, claims, context,
-  cursor-lookup, definitions, delivery, fs-retry, hub-tools, install-settings, message-file, migrate-runs, nesting, orphan-recovery,
-  registry, run, self-update, session-daemon, shutdown, structured, tools, update-bounds,
+  cursor-lookup, definitions, delivery, fs-retry, hub-tools, install-settings, message-file, migrate-runs, model-window, nesting, orphan-recovery, profile-mcp,
+  registry, run, self-update, session-daemon, setup-tiers, shutdown, structured, tools, update-bounds,
   uplink, wait, wake, wake-lifecycle, wake-retry, win-cmd, worktree). `npm test` runs them
   all through `test/run-tests.mjs`; pass file paths to run just some.
 - **Test harnesses must pass `env: process.env`** to `StdioClientTransport`. Its default
@@ -69,7 +69,7 @@ agent_ask(agent: "gpt",
 
 ### Talking to another agent by name
 
-With `AGENT_HUB_COMMS=1` (daemon and hub), any agent the hub knows can be messaged by name, across providers:
+Once comms is set up (`node dist/setup.js comms`; `AGENT_HUB_COMMS=1` still overrides), any agent the hub knows can be messaged by name, across providers:
 
 ```
 agent_send(to: "reviewer", message: "...", notify_on: ["done"])   // wakes it if idle, queues if running
@@ -96,7 +96,7 @@ to report what they concluded, and don't expect to steer them yourself.
 
 ### Long jobs
 
-Don't block on real work. `agent_dispatch(..., wait: false)` returns immediately, then:
+Don't block on real work. `agent_dispatch(..., wait: false)` returns immediately, then (with the advanced step, `node dist/setup.js advanced`):
 
 ```
 agent_wake(action: "register", kind: "opencode",
