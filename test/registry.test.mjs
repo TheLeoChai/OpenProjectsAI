@@ -134,3 +134,26 @@ test("a hub-started Claude worker is strict about MCP servers on session/new and
   const other = JSON.parse(fs.readFileSync(path.join(dir, "fake-provider.json"), "utf8")).calls;
   assert.equal(other.find((c) => c.method === "session/new").meta, undefined);
 });
+
+// PR #9 review: a resume after the hub is gone reads the agent's posture from its session row, so the row must say both
+// how the hub answered its permission requests and which tool kinds the dispatch allowed.
+test("the session row records the permission mode, the tool allowlist and how far it is enforced", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-registry-posture-"));
+  const registry = new AgentRegistry(hubConfig(dir));
+  t.after(async () => {
+    await registry.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const registered = [];
+  registry.setSessionContext({ url: "http://127.0.0.1:9", authToken: "admin-token", registerSession: async (input) => (registered.push(input), input) }, "parent-session");
+  await registry.spawn({ name: "reader", permissionMode: "auto", tools: ["read", "search"] });
+  await registry.spawn({ name: "worker", permissionMode: "auto" });
+  await registry.spawn({ name: "denied", permissionMode: "deny" });
+  const ep = (name) => registered.find((r) => r.name === name)?.channel_endpoint;
+  assert.equal(ep("reader").hub_permission_mode, "auto");
+  assert.deepEqual(ep("reader").hub_tools, ["read", "search"]);
+  assert.match(ep("reader").hub_tools_enforcement, /^(full|partial)$/);
+  assert.equal(ep("worker").hub_permission_mode, "auto");
+  assert.equal(ep("worker").hub_tools, undefined, "no allowlist, nothing recorded");
+  assert.equal(ep("denied").hub_permission_mode, "deny");
+});

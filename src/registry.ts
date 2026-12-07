@@ -484,6 +484,13 @@ export class AgentRegistry {
           channel_endpoint: {
             ...(this.inbox ? this.inbox.endpoint : {}),
             ...(vendor.vendor === "claude" ? { config_dir: claudeDir ? path.resolve(claudeDir) : null } : {}),
+            // How this hub answers the agent's permission requests: a resume after the hub is gone passes the vendor's
+            // own flags for the same posture (src/channels/resume-posture.ts), since no client is there to ask.
+            hub_permission_mode: run.permissionMode,
+            // The dispatch's tool allowlist narrows `auto`: a resume must not get the vendor's approve-everything flag.
+            ...(run.tools ? { hub_tools: [...run.tools], ...(run.toolsEnforcement ? { hub_tools_enforcement: run.toolsEnforcement.level } : {}) } : {}),
+            // chat_mode held the live agent to discussion even under an explicit `auto`: its resume is restricted too.
+            ...(opts.configOptions?.collaboration_mode === CHAT_CONFIG_OPTIONS.collaboration_mode ? { hub_chat_mode: true } : {}),
             // Every tool it really has: with the contract on the uplink also carries peer_send, which reaches any
             // agent by name. Without it here the envelope told a worker it had no tool to answer its sender, and
             // it answered its parent instead.

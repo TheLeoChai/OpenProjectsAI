@@ -21,8 +21,10 @@ import type {
   ListingReport,
   ProviderChannels,
   StdioServerSpec,
+  TurnEnd,
 } from "../wake.js";
 import { escapeEnvelopeMarkers, fenceUntrustedBody, isUntrusted } from "./envelope-text.js";
+import { redactSecrets } from "../redact.js";
 import { probeLiveness, type Evidence, type LiveState, type LivenessDeps } from "./liveness.js";
 
 /** The delivery ops a channel table can hold; start, stop and notify are control ops, not rungs. */
@@ -312,6 +314,8 @@ export class DeliveryEngine {
   private readonly noticeLog = new Map<string, number[]>();
   /** Resumes this daemon carried out, until a provider listing shows the session loaded or its process ends. */
   private readonly resumed = new Map<string, { pid: number; identity?: string }>();
+  /** This daemon run, written on each resumed turn it waits for (resumed_turns.daemon_run). */
+  readonly runId = randomUUID();
   private readonly aborts = new Set<AbortController>();
   /** Sessions with a resume op still running (one the engine gave up waiting for included): never a second one. */
   private readonly pendingResume = new Set<string>();
@@ -498,10 +502,17 @@ export class DeliveryEngine {
    * never arrive), then everything queued is tried again, once, in order.
    */
   async recover(): Promise<void> {
+    // Taken before the first await: only what earlier daemon runs left is theirs to finish.
+    const orphaned = this.opts.db.resumedTurns().filter((t) => t.daemon_run !== this.runId);
     this.opts.db.clearLeases();
     this.pruneNow();
     await this.sweepDeadHubs().catch((e) => this.log(`hub sweep: ${String(e)}`));
     this.startHubSweep();
+    try {
+      this.finishOrphanedTurns(orphaned);
+    } catch (e) {
+      this.log(`resumed turns: ${String(e)}`);
+    }
     // Messages whose outcome was unknown when the last daemon went away keep their deadline.
     for (const m of this.opts.db.allPending()) {
       const since = Date.parse(m.pending_since ?? "") || Date.now();
@@ -1065,12 +1076,16 @@ export class DeliveryEngine {
    * one hop deeper in the message's chain, like any reply. When the turn ends the recipient's queue is drained again,
    * since nothing else (no hook) may say so.
    */
-  private relayReply(m: SessionMessage, recipientId: string, reply: Promise<string | null>): void {
+  private relayReply(m: SessionMessage, recipientId: string, reply: Promise<string | TurnEnd | null>): void {
     const fromDaemon = m.metadata?.system === true || m.from_session_id === DAEMON_SENDER;
     void reply.then(
-      (text) => {
+      (raw) => {
+        // A daemon that is stopping leaves the turn recorded: the next one tells the sender (finishOrphanedTurns).
         if (this.stopped) return;
-        const body = text?.trim();
+        this.opts.db.forgetResumedTurn(m.msg_id);
+        const end: TurnEnd = raw !== null && typeof raw === "object" ? raw : { text: raw };
+        const body = end.text?.trim();
+        if (!fromDaemon && this.opts.db.getSession(m.from_session_id)) this.tellTurnEnd(m, recipientId, end, !!body);
         if (body && !fromDaemon && this.opts.db.getSession(m.from_session_id)) {
           const cause = m.metadata?.chain as Chain | undefined;
           const chain: Chain =
@@ -1100,8 +1115,91 @@ export class DeliveryEngine {
         }
         this.onLivenessChange(recipientId);
       },
-      (e) => this.log(`reply relay ${m.msg_id}: ${String(e)}`),
+      (e) => {
+        this.log(`reply relay ${m.msg_id}: ${String(e)}`);
+        if (!this.stopped) this.opts.db.forgetResumedTurn(m.msg_id);
+      },
     );
+  }
+
+  /**
+   * Daemon start: a resumed turn the last daemon was waiting on when it went away (killed, crashed, stopped) can no longer
+   * be relayed, since the wait and the process's pipes died with it. Each sender is told once, instead of "delivered" and
+   * then nothing (audit round 19, R19-3). A turn whose answer or notice was already sent is only forgotten.
+   */
+  finishOrphanedTurns(turns = this.opts.db.resumedTurns()): number {
+    let told = 0;
+    for (const t of turns) {
+      // A turn this daemon run resumed itself (the daemon takes messages before its start-up sweep ends) is still
+      // waited for here: its answer is coming (review of 799ac5c, finding 1).
+      if (t.daemon_run === this.runId) continue;
+      this.opts.db.forgetResumedTurn(t.msg_id);
+      const m = this.opts.db.getMessage(t.msg_id);
+      if (!m || m.metadata?.system === true || m.from_session_id === DAEMON_SENDER || !this.opts.db.getSession(m.from_session_id)) continue;
+      if (this.opts.db.getMessage(`relay:${t.msg_id}`) || this.opts.db.getMessage(`notice:${t.msg_id}:resumed_turn`)) continue;
+      const who = this.nameOf(t.recipient_session_id);
+      const running = t.pid && (this.opts.liveness?.pidAlive ?? pidAlive)(t.pid);
+      const where = t.pid
+        ? running
+          ? ` Its process (pid ${t.pid}) still seems to be running, but the hub can no longer read its answer.`
+          : ` Its process (pid ${t.pid}) has ended.`
+        : "";
+      const { created } = this.opts.db.enqueueIdempotent({
+        msg_id: `notice:${t.msg_id}:resumed_turn`,
+        from_session_id: DAEMON_SENDER,
+        to_session_id: m.from_session_id,
+        kind: "blocker",
+        body:
+          `${who} was resumed for your message ${t.msg_id} (at ${t.started_at}), but the hub's session daemon stopped before that turn ended, so its answer was not relayed and never will be.${where} ` +
+          `The turn may or may not have done its work: read ${who}'s transcript (agent_transcript) before you send the message again.`,
+        metadata: { system: true, notice: "resumed_turn", about_msg_id: t.msg_id, source_session_id: t.recipient_session_id, daemon_restarted: true },
+      });
+      if (created) {
+        told++;
+        this.log(`resumed turn for ${t.msg_id} was lost with the last daemon; told ${m.from_session_id}`);
+        this.onLivenessChange(m.from_session_id, false);
+      }
+    }
+    return told;
+  }
+
+  /**
+   * A resumed turn that ended with no answer, or with actions its vendor denied, is told to the sender once. Without this
+   * the sender saw "delivered" and then nothing (an agy resume that auto-denied its MCP call and answered "").
+   */
+  private tellTurnEnd(m: SessionMessage, recipientId: string, end: TurnEnd, answered: boolean): void {
+    const denied = (end.denied ?? []).map((d) => d.trim()).filter(Boolean);
+    const notice = end.notice?.trim();
+    if (answered && denied.length === 0 && !notice) return;
+    const who = this.nameOf(recipientId);
+    const what = answered
+      ? denied.length
+        ? `${who} answered your message ${m.msg_id} (relayed separately), but in that resumed turn it was refused:`
+        : `${who} answered your message ${m.msg_id} (relayed separately).`
+      : end.ended === false
+        ? `${who} was resumed for your message ${m.msg_id}, but the hub did not see that turn end, so it has no answer to relay (the turn may still be running, or it ended where the hub could not read it).`
+        : `${who} was resumed for your message ${m.msg_id} and its turn ended with an empty answer, so there is no reply to relay.`;
+    const parts = [what];
+    if (notice) parts.push(`Note: ${notice}`);
+    // One line per denial, each redacted on its own: a rule that masks the rest of a line (an Authorization header) must
+    // not hide the denials after it.
+    if (denied.length) {
+      if (!answered) parts.push("Denied in that turn:");
+      for (const d of denied) parts.push(`  ${d.replace(/[\r\n]+/g, " ")}`);
+    }
+    // Redacted before it is cut: a cut inside a token would leave the rest of it unrecognised (audit round 19, R19-5).
+    if (end.note?.trim()) parts.push(`${end.ended === false ? "What the hub saw" : "The vendor said"}: ${redactSecrets(end.note.trim()).slice(0, 600).replace(/[\r\n]+/g, " ")}`);
+    this.opts.db.enqueueIdempotent({
+      msg_id: `notice:${m.msg_id}:resumed_turn`,
+      from_session_id: DAEMON_SENDER,
+      to_session_id: m.from_session_id,
+      kind: denied.length || !answered ? "blocker" : "progress",
+      // Denials quote the vendor: a denied command line, a tool's arguments, stderr. Any of them can carry a credential.
+      body: parts.map((p) => redactSecrets(p)).join("\n"),
+      metadata: { system: true, notice: "resumed_turn", about_msg_id: m.msg_id, source_session_id: recipientId },
+    });
+    this.log(`resumed turn for ${m.msg_id}: ${answered ? "answered" : "no answer"}${denied.length ? `, ${denied.length} denied` : ""}`);
+    this.onLivenessChange(m.from_session_id, false);
   }
 
   /**
@@ -1566,7 +1664,11 @@ export class DeliveryEngine {
         abandoned: e instanceof OpAbandoned,
       };
     }
-    if (out.ok && out.reply) this.relayReply(m, ctx.session.session_id, out.reply);
+    if (out.ok && out.reply) {
+      // Kept until the answer is relayed: a daemon that dies before then leaves the row for the next one (R19-3).
+      if (!(m.metadata?.system === true || m.from_session_id === DAEMON_SENDER)) this.opts.db.recordResumedTurn(m.msg_id, ctx.session.session_id, out.session?.pid, this.runId);
+      this.relayReply(m, ctx.session.session_id, out.reply);
+    }
     if (out.ok) return { kind: "ok", via: name, mechanism: op.mechanism, mode: out.mode, detail: out.detail, outcome: out, seq };
     return {
       kind: "failed",
@@ -1824,7 +1926,9 @@ export class DeliveryEngine {
       return this.result("resume", { ...base, detail: `resume outcome unknown (${s.detail}); not sent again, waiting to see whether the session comes up`, pending: true });
     }
     this.opts.claims.remove(key, claimed.claim_id);
-    if (s.kind === "failed" && s.hubCanResume && !s.permanent && (await this.hubHolds(session))) {
+    // Held even when the vendor's answer is final (an `ask` agent no headless resume can serve): agent_resume in the live
+    // hub does not have that refusal. Without such a hub a final answer fails the message once.
+    if (s.kind === "failed" && s.hubCanResume && (await this.hubHolds(session))) {
       return this.holdForHub(m, base, `resume failed (${s.detail})`);
     }
     return this.result("resume", {
@@ -1836,6 +1940,8 @@ export class DeliveryEngine {
       // that cannot be attempted, and failed at once when the provider's answer is final.
       bounded: s.kind === "failed",
       permanent: s.kind === "failed" && s.permanent === true,
+      // A final refusal that agent_resume would not have (an `ask` agent) gets the advice that fits this sender.
+      ...(s.kind === "failed" && s.permanent && s.hubCanResume ? { advice: this.resendAdvice(m.from_session_id) } : {}),
     });
   }
 

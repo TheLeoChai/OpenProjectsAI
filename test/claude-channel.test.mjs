@@ -16,7 +16,7 @@ import { SessionClient } from "../dist/session-client.js";
 import { configDirOf, createClaudeChannels, wireRefusal, parseClaudeVersion } from "../dist/channels/claude-channel.js";
 import { createHash } from "node:crypto";
 import { sendToInbox, inboxPayload, fitEnvelope, pruneSpill, spillFileName } from "../dist/channels/claude-socket.js";
-import { messageIdPresent } from "../dist/channels/claude-transcript.js";
+import { finalReply, messageIdPresent } from "../dist/channels/claude-transcript.js";
 import { parseBackgrounded, accountOfConfigDir, runClaude } from "../dist/channels/claude-cli.js";
 import { syncCliConfigs, installClaudeHooks, removeClaudeHooks } from "../scripts/sync-cli-configs.mjs";
 
@@ -1735,4 +1735,132 @@ test("review of fa48646, 6: a Claude cloud lane records the profile its summon r
   assert.equal(configDirOf(legacy, profiles, dir), work);
   // A hook session of the same account still keeps ~/.claude.
   assert.equal(configDirOf({ session_id: "h", cli_type: "claude-code", provider: "claude", account: "main", channel_endpoint: null }, profiles, dir), null);
+});
+
+// ------------------------------------------------------------------------- resume permission posture (agy-resume-hang)
+
+// A `claude --bg` session has no ACP client: a request the hub would have answered waits for a person who never comes.
+test("a resumed hub agent gets the posture its hub gave it: auto is Claude's auto, an allowlist or deny is dontAsk, ask is refused with one piece of advice", async (t) => {
+  const { client, fake, daemon } = await start(t);
+  await reg(client, "sender");
+  const posture = { auto: { hub_permission_mode: "auto" }, reader: { hub_permission_mode: "auto", hub_tools: ["read", "search"], hub_tools_enforcement: "partial" }, deny: { hub_permission_mode: "deny" }, ask: { hub_permission_mode: "ask" } };
+  for (const [name, ep] of Object.entries(posture)) {
+    await reg(client, `w-${name}`, { provider_session_id: `sess-posture-${name}`, status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: null, ...ep } });
+  }
+  fake.set({ listing: [], short: "post0001" });
+  for (const name of ["auto", "reader", "deny"]) {
+    const r = await send(client, "sender", `w-${name}`, `go ${name}`);
+    assert.equal(r.rung, "resume", JSON.stringify(r));
+  }
+  const ask = await send(client, "sender", "w-ask", "go ask");
+  assert.notEqual(ask.delivered, true);
+  const calls = fake.callsOf("--bg").map((c) => c.args);
+  assert.deepEqual(
+    calls.map((a) => a.slice(0, 3)),
+    [["--bg", "--permission-mode", "auto"], ["--bg", "--permission-mode", "dontAsk"], ["--bg", "--permission-mode", "dontAsk"]],
+    "an allowlisted auto agent is not given auto; ask spawned nothing",
+  );
+  assert.ok(calls.every((a) => a.indexOf("--permission-mode") < a.indexOf("--resume")));
+  const end = Date.now() + 5000;
+  let notice;
+  while (!notice && Date.now() < end) {
+    notice = (await client.getInbox("sender", false)).messages.find((m) => m.msg_id === `notice:${ask.message.msg_id}:undeliverable`);
+    if (!notice) await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.match(notice?.body ?? "", /w-ask was dispatched with permission_mode "ask"/);
+  assert.equal((notice.body.match(/agent_resume/g) ?? []).length, 1, `the advice once, from the ladder: ${notice.body}`);
+  assert.equal(daemon.db.getSession("w-ask").status, "stopped");
+});
+
+test("an ask agent whose dispatching hub still runs has its message held for agent_resume, not failed", async (t) => {
+  const { client, fake, daemon } = await start(t, { options: { unresumableMs: 300, heldRecheckMs: 50 } });
+  const hub = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e9)"], { stdio: "ignore", windowsHide: true });
+  t.after(() => hub.kill());
+  await new Promise((r) => hub.once("spawn", r));
+  await reg(client, "sender");
+  await reg(client, "w-askh", { cli_type: "acp-claude", provider: "claude", provider_session_id: "sess-ask-held1", status: "stopped", cwd: os.tmpdir(), channel_type: "webhook", channel_endpoint: { url: "http://127.0.0.1:1/deliver", token: "t", hub_permission_mode: "ask" }, hub_pid: hub.pid, host: os.hostname() });
+  fake.set({ listing: [] });
+  const r = await send(client, "sender", "w-askh", "HELD-ASK", { kind: "question", notify: ["failed"] });
+  assert.equal(r.message.delivery_status, "queued", JSON.stringify(r));
+  assert.match(r.detail, /held for agent_resume/);
+  await new Promise((res) => setTimeout(res, 700));
+  assert.equal(daemon.db.getMessage(r.message.msg_id).delivery_status, "queued", "still held past the unresumable bound");
+  assert.equal(fake.callsOf("--bg").length, 0, "nothing was started");
+  const toSender = daemon.db.db.prepare("SELECT * FROM messages WHERE to_session_id = 'sender'").all();
+  const held = toSender.filter((n) => n.msg_id === `notice:${r.message.msg_id}:failed`);
+  assert.equal(held.length, 1);
+  assert.match(held[0].body, /permission_mode "ask"/);
+  assert.equal(toSender.filter((n) => n.msg_id === `notice:${r.message.msg_id}:undeliverable`).length, 0);
+});
+
+test("an account that cannot use --permission-mode auto is resumed once more with Claude's default, and the sender is told", async (t) => {
+  const { client, fake } = await start(t);
+  await reg(client, "sender");
+  const transcript = writeTranscript(path.join(currentHome, ".claude"), "sess-noauto-0001");
+  await reg(client, "w-noauto", { provider_session_id: "sess-noauto-0001", status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: null, hub_permission_mode: "auto" } });
+  fake.set({ listing: [], short: "noau0001", autoUnavailable: true, transcript, reply: "ANSWERED" });
+  const r = await send(client, "sender", "w-noauto", "go");
+  assert.equal(r.rung, "resume", JSON.stringify(r));
+  const calls = fake.callsOf("--bg").map((c) => c.args);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].slice(0, 3), ["--bg", "--permission-mode", "auto"]);
+  assert.ok(!calls[1].includes("--permission-mode"), `the retry has no mode: ${calls[1].join(" ")}`);
+  const end = Date.now() + 5000;
+  let inbox = [];
+  while (Date.now() < end) {
+    inbox = (await client.getInbox("sender", false)).messages;
+    if (inbox.some((m) => m.msg_id === `notice:${r.message.msg_id}:resumed_turn`) && inbox.some((m) => m.msg_id === `relay:${r.message.msg_id}`)) break;
+    await new Promise((res) => setTimeout(res, 50));
+  }
+  assert.equal(inbox.find((m) => m.msg_id === `relay:${r.message.msg_id}`)?.body, "ANSWERED");
+  assert.match(inbox.find((m) => m.msg_id === `notice:${r.message.msg_id}:resumed_turn`)?.body ?? "", /refused or ignored --permission-mode auto for this account .*default permission mode/);
+});
+
+test("finalReply reports a refused tool call and whether the turn was seen to end", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-final-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const f = path.join(dir, "s.jsonl");
+  const line = (o) => JSON.stringify(o) + "\n";
+  const refusal = "Permission to use mcp__probe__probe_ping has been denied because Claude Code is running in don't ask mode.";
+  fs.writeFileSync(
+    f,
+    line({ type: "user", message: { content: "[agent-hub] message msg_id=m-1 kind=question" } }) +
+      line({ type: "assistant", message: { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "mcp__probe__probe_ping" }] } }) +
+      line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", is_error: true, content: refusal }] } }) +
+      line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t2", is_error: true, content: "Exit code 1: file not found" }] } }) +
+      // The OS refusing a file is the tool's own output, not Claude Code refusing the call (PR #9 review).
+      line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t3", is_error: true, content: "Exit code 1\nbash: /root/x: Permission denied" }] } }) +
+      line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t4", is_error: true, content: [{ type: "text", text: "EACCES: permission denied, open 'C:\\\\x'" }] }] } }) +
+      line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t5", is_error: true, content: "<tool_use_error>Permission for this action was denied by the Claude Code auto mode classifier. Reason: x</tool_use_error>" }] } }) +
+      line({ type: "system", subtype: "turn_duration" }),
+  );
+  const got = await finalReply(f, 0, "m-1", 2000, 20);
+  assert.equal(got.ended, true);
+  assert.equal(got.text, null);
+  assert.equal(got.denied.length, 2, `only Claude's own refusals: ${JSON.stringify(got.denied)}`);
+  assert.equal(got.denied[0], refusal);
+  assert.match(got.denied[1], /denied by the Claude Code auto mode classifier/);
+  fs.writeFileSync(f, line({ type: "user", message: { content: "msg_id=m-2" } }));
+  assert.deepEqual(await finalReply(f, 0, "m-2", 100, 20), { text: null, ended: false });
+});
+
+// PR #9 re-review: Claude's default is the profile's defaultMode (acceptEdits, say), so a deny or allowlisted agent whose
+// dontAsk is refused is not resumed again without a mode; it is refused, with a notice.
+test("a deny or allowlisted agent whose dontAsk Claude refuses is not resumed in Claude's default mode", async (t) => {
+  const { client, fake } = await start(t);
+  await reg(client, "sender");
+  await reg(client, "w-nodont", { provider_session_id: "sess-nodont-001", status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: null, hub_permission_mode: "auto", hub_tools: ["read"] } });
+  fake.set({ listing: [], short: "nodo0001", dontAskUnavailable: true });
+  const r = await send(client, "sender", "w-nodont", "go");
+  assert.notEqual(r.delivered, true);
+  const calls = fake.callsOf("--bg").map((c) => c.args);
+  assert.equal(calls.length, 1, `no retry without a mode: ${JSON.stringify(calls)}`);
+  assert.deepEqual(calls[0].slice(0, 3), ["--bg", "--permission-mode", "dontAsk"]);
+  const end = Date.now() + 5000;
+  let notice;
+  while (!notice && Date.now() < end) {
+    notice = (await client.getInbox("sender", false)).messages.find((m) => m.msg_id === `notice:${r.message.msg_id}:undeliverable`);
+    if (!notice) await new Promise((res) => setTimeout(res, 50));
+  }
+  assert.match(notice?.body ?? "", /refused or ignored --permission-mode dontAsk .*need that mode, so it was not resumed/);
 });

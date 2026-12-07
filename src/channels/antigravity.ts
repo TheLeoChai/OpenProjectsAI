@@ -6,8 +6,10 @@ import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { detach } from "./codex.js";
 import { spawnDirect } from "../cloud/exec.js";
 import { hubSessionEnv } from "./provider-env.js";
-import { agyHome } from "../profile-mcp.js";
-import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels } from "../wake.js";
+import { agyHome, agyResumeSettings, NO_PROFILE_HUB_ENV, noProfileHubMarker } from "../profile-mcp.js";
+import { redactSecrets, redactedTail } from "../redact.js";
+import type { ChannelOutcome, ChannelRequest, Op, ProviderChannels, TurnEnd } from "../wake.js";
+import { askModeRefusal, isHubStarted, resumePosture, unrecordedPostureNotice } from "./resume-posture.js";
 import { AGY_SEND_MECHANISM, AGY_SEND_TIMEOUT_MS } from "../cloud/agy-remote-api.js";
 import type { AgySender, AgySendOptions } from "../cloud/agy-remote-send.js";
 
@@ -168,10 +170,49 @@ function onAbortSignal(signal: AbortSignal, fn: () => void): () => void {
   return () => signal.removeEventListener("abort", fn);
 }
 
+/**
+ * The flags that give a resumed agy the permission posture its hub gave it. `agy --help` (1.5.25):
+ * "--dangerously-skip-permissions  Auto-approve all tool permission requests without prompting", which is what the hub's
+ * `auto` does for an ACP worker (allow_always). Without it a resumed (headless) agy runs in `request-review`, cannot prompt,
+ * and auto-denies MCP calls (audit agy-resume-hang), but it writes files in the workspace without asking (seen live on
+ * 1.5.25: a resume with no flag wrote the file, the same resume with `--mode plan` was denied `write_file`). So `deny` and
+ * `auto` with a tool allowlist, whose live ACP worker had edits refused by the hub, get `--mode plan` ("--mode  Set the
+ * agent execution mode for this session (accept-edits, auto, plan)"). A hub-started session with no recorded mode resumes as deny (resumePosture); one a person started keeps agy's default.
+ * `--mode auto` is no substitute for the flag: agy refused it for a personal account ("not available for this account").
+ */
+/** agy's warning that it ignored `--mode` for this account and runs in its default mode instead. */
+const AGY_MODE_REFUSED = /--mode \S+ is not available|continuing in the default mode/i;
+
+export function agyResumePostureArgs(session: SessionRecord): string[] {
+  const posture = resumePosture(session);
+  return posture === "full" ? ["--dangerously-skip-permissions"] : posture === "restricted" || posture === "deny" ? ["--mode", "plan"] : [];
+}
+
 async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecord, prompt: string, conversation?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
+  // An `ask` agent's requests go to agent_permission; a headless resume has nowhere to park them. Refused before anything runs.
+  if (conversation && resumePosture(session) === "ask") return askModeRefusal(session, "agy");
   // The provider's own env (`providers.agy-b.env.USERPROFILE`, a second account's home): the conversation and the
   // sign-in are under that home's .gemini. An env the caller sets (a test sandbox) still wins.
-  const opts: AntigravityChannelOptions = { ...baseOpts, env: { ...hubSessionEnv(session), ...(baseOpts.env ?? {}) } };
+  let opts: AntigravityChannelOptions = { ...baseOpts, env: { ...hubSessionEnv(session), ...(baseOpts.env ?? {}) } };
+  // A conversation the hub started is resumed without the profile's agent-hub, as its live worker ran (audit round 19,
+  // R19-1), whatever its posture, in its real home (profile-mcp.ts agyResumeSettings says how and why). One a person
+  // started by hand keeps its profile as it is.
+  let hubOff: string[] = [];
+  let marker: string | undefined;
+  if (conversation && isHubStarted(session)) {
+    let filtered: ReturnType<typeof agyResumeSettings>;
+    try {
+      filtered = agyResumeSettings(agyHome(opts.env), session.cwd);
+    } catch (e) {
+      // Never resumed with an unknown set of servers: its agent-hub could start, and under auto its calls be approved.
+      return { ok: false, detail: `agy --conversation ${conversation} not started: its MCP configuration could not be read to leave the agent-hub out (${e instanceof Error ? e.message : String(e)}); nothing was started` };
+    }
+    if (filtered) {
+      hubOff = ["--settings", filtered.settings];
+      marker = noProfileHubMarker();
+      opts = { ...opts, env: { ...opts.env, [NO_PROFILE_HUB_ENV]: marker } };
+    }
+  }
   const auth = await agySignedIn(opts);
   // A check that did not answer is retried like any failed resume; only an answer that asks for a sign-in says so.
   // A binary that cannot be started at all fails the message once: retrying the same refusal for a minute changes nothing.
@@ -186,8 +227,10 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
   // as `-p <prompt>` could never start (audit round 10 F2). `agy --help` (1.5.23): "--input-format  Input format for print
   // mode (text, stream-json). stream-json reads one NDJSON message per line from stdin and runs a turn for each; it requires
   // --output-format stream-json". One line, then stdin is closed, so agy runs exactly one turn and exits.
-  const args = [...launch.args, ...(conversation ? ["--conversation", conversation] : []), "--input-format", "stream-json", "--output-format", "stream-json"];
+  const args = [...launch.args, ...(conversation ? ["--conversation", conversation, ...agyResumePostureArgs(session), ...hubOff] : []), "--input-format", "stream-json", "--output-format", "stream-json"];
   const what = conversation ? `agy --conversation ${conversation}` : "agy";
+  // A hub-started conversation with no recorded posture resumes in plan mode, and the sender is told why (R19-2).
+  const postureNotice = conversation ? unrecordedPostureNotice(session, "agy's plan mode, --mode plan") : undefined;
   return new Promise((resolve) => {
     const started = spawnDirect(launch.command, args, {
       env: agyEnv(opts),
@@ -198,6 +241,15 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
     });
     if ("refused" in started) return resolve({ ok: false, ...(started.final ? { permanent: true } : {}), detail: `${what} could not be started (${started.refused}); nothing was started` });
     const { child } = started;
+    // The marker names this agy process, so only the MCP servers it starts itself take it as theirs (src/index.ts).
+    if (marker && child.pid) {
+      try {
+        fs.writeFileSync(marker, JSON.stringify({ pid: child.pid }));
+        child.once("exit", () => fs.rmSync(marker!, { force: true }));
+      } catch {
+        // No marker: a profile agent-hub starts, and its calls are still denied by --settings.
+      }
+    }
     child.stdin.on("error", () => undefined);
     child.stdin.end(agyStdinPrompt(prompt));
     let settled = false;
@@ -208,8 +260,27 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
     let buf = "";
     let stepText = "";
     let lastText: string | null = null;
-    let endReply: (t: string | null) => void = () => undefined;
-    const reply = new Promise<string | null>((r) => (endReply = r));
+    let endReply: (t: TurnEnd | null) => void = () => undefined;
+    const reply = new Promise<TurnEnd | null>((r) => (endReply = r));
+    // Headless agy cannot ask, so a denied action ends the turn: the `result` lists `denied_actions` and the failed tool
+    // step carries agy's reason. Both, and agy's stderr summary, go to the sender with the (often empty) answer.
+    const deniedSteps: string[] = [];
+    let deniedActions: string[] = [];
+    let resultText: string | null | undefined;
+    let replyTimer: NodeJS.Timeout | undefined;
+    const finishReply = (code?: number | null) => {
+      clearTimeout(replyTimer);
+      const text = resultText !== undefined ? resultText : (lastText ?? (stepText.trim() ? stepText : null));
+      const denied = deniedSteps.length ? deniedSteps : deniedActions;
+      // No `result` event: agy ended (or crashed) before reporting the turn's end, so an empty answer is not known to be one.
+      const ended = resultText !== undefined;
+      const said = stderr.split(/\r?\n/).find((l) => /denied|permission/i.test(l))?.trim();
+      // stderr is redacted before it is cut, so a cut inside a token cannot leave the rest of it readable (R19-5).
+      const rest = said ? "" : redactedTail(stderr, 300);
+      const tail = said ? `; it said: ${said}` : rest ? `; stderr: ${rest}` : "";
+      const note = ended ? said : `agy exited${code === undefined || code === null ? "" : ` ${code}`} without reporting the turn's result${tail}`;
+      endReply({ text, ...(ended ? {} : { ended: false }), ...(denied.length ? { denied } : {}), ...(note ? { note } : {}), ...(postureNotice ? { notice: postureNotice } : {}) });
+    };
     const done = (o: ChannelOutcome) => {
       if (settled) return;
       settled = true;
@@ -223,6 +294,8 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
     const offAbort = signal ? onAbortSignal(signal, () => done({ ok: false, ambiguous: true, detail: `${what} was cancelled; killed pid ${child.pid}` })) : () => undefined;
     const timer = setTimeout(() => done({ ok: false, ambiguous: true, detail: `${what} produced no output within ${waitMs} ms; killed pid ${child.pid}` }), waitMs);
     child.stdout.on("data", (d) => {
+      // A plan-mode resume agy would not run in plan mode is being killed: nothing it prints counts (R19-7).
+      if (modeLost) return;
       buf += d;
       let nl: number;
       while ((nl = buf.indexOf("\n")) >= 0) {
@@ -232,8 +305,8 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
         try {
           const ev = JSON.parse(line) as {
             event?: string;
-            step_update?: { step_type?: string; text_delta?: string; step_index?: number; state?: string };
-            result?: { response?: string; status?: string };
+            step_update?: { step_type?: string; text_delta?: string; step_index?: number; state?: string; tool_info?: { error?: { message?: string } } };
+            result?: { response?: string; status?: string; denied_actions?: { action?: string; display_name?: string }[] };
           };
           const step = ev.step_update;
           if (ev.event === "step_update" && step?.step_type === "agent_response") {
@@ -243,7 +316,15 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
               stepText = "";
             }
           }
-          if (ev.event === "result") endReply(typeof ev.result?.response === "string" && ev.result.response.trim() ? ev.result.response : lastText);
+          const err = step?.tool_info?.error?.message;
+          if (ev.event === "step_update" && step?.state === "ERROR" && err && /permission/i.test(err)) deniedSteps.push(err.split(/\r?\n/)[0].trim());
+          if (ev.event === "result") {
+            resultText = typeof ev.result?.response === "string" && ev.result.response.trim() ? ev.result.response : lastText;
+            deniedActions = (ev.result?.denied_actions ?? []).map((a) => `${a.display_name ?? a.action ?? "an action"} (${a.action ?? "?"} permission)`);
+            // agy prints its denial summary on stderr as it exits; wait for the exit, briefly, so it can be quoted.
+            replyTimer = setTimeout(() => finishReply(), 3000);
+            replyTimer.unref?.();
+          }
         } catch {
           // not JSON: ignore
         }
@@ -263,10 +344,46 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
         },
       });
     });
-    child.stderr.on("data", (d) => (stderr += d));
-    child.on("error", (e) => (endReply(null), done({ ok: false, detail: `could not start agy: ${e.message}` })));
-    child.on("close", (code) => (endReply(lastText ?? (stepText.trim() ? stepText : null)), done({ ok: false, detail: `agy exited ${code} before output: ${stderr.trim().slice(0, 200)}` })));
+    // A `--mode` agy cannot use for this account is not an error: agy warns on stderr and goes on in its default mode, which
+    // writes workspace files without asking (audit agy-resume-hang run 4: "warning: --mode auto is not available for this
+    // account; continuing in the default mode."). For a resume pinned to plan mode that is the posture lost, so the process
+    // is killed on the warning, before its turn can act, and the sender is told.
+    // The turn is treated as ended only once the process has exited (audit round 19, R19-7): killTree returns before
+    // taskkill has finished, and a process that is still running could still act.
+    const pinned = args.includes("--mode");
+    let modeLost = false;
+    child.stderr.on("data", (d) => {
+      stderr += d;
+      const warned = pinned && !modeLost ? stderr.split(/\r?\n/).find((l) => AGY_MODE_REFUSED.test(l))?.trim() : undefined;
+      if (!warned) return;
+      modeLost = true;
+      clearTimeout(timer);
+      clearTimeout(replyTimer);
+      const exited = exitOf(child, 15_000);
+      void killTree(child, 0);
+      const why = `${what} was stopped before it could act: agy would not run it in plan mode, which this agent's permissions need ("${redactSecrets(warned).slice(0, 300)}")`;
+      void exited.then((gone) => {
+        const how = gone ? "Nothing in that turn ran" : `Its process (pid ${child.pid}) had not exited 15 s after it was killed`;
+        endReply({ text: null, notice: `${why}. ${how}` });
+        done({ ok: false, permanent: true, detail: gone ? why : `${why}; ${how.toLowerCase()}` });
+      });
+    });
+    child.on("error", (e) => (clearTimeout(replyTimer), endReply(null), done({ ok: false, detail: `could not start agy: ${e.message}` })));
+    child.on("close", (code) => {
+      if (modeLost) return; // Settled by the kill above, once the exit is seen.
+      finishReply(code);
+      done({ ok: false, detail: `agy exited ${code} before output: ${redactSecrets(stderr.trim()).slice(0, 200)}` });
+    });
     if (child.pid) opts.onResumeSpawn?.(child.pid, session);
+  });
+}
+
+/** Resolves true once `child` has exited, or false after `ms`. */
+function exitOf(child: { exitCode: number | null; signalCode: NodeJS.Signals | null; once: (ev: "exit", fn: () => void) => unknown }, ms: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const t = setTimeout(() => resolve(false), ms);
+    child.once("exit", () => (clearTimeout(t), resolve(true)));
   });
 }
 

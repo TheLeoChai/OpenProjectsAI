@@ -89,6 +89,24 @@ An agent seems stuck
 `agent_notify` or `peer_send` is not a known tool
 : Comms is not set up for this hub. Run `node dist/setup.js comms` and restart the CLI. A tool of the advanced step (`agent_resume`, `agent_permission`, `hub_version` and the others in [Setup steps](../reference.md#setup-steps)) needs `node dist/setup.js advanced` the same way.
 
+`... was dispatched with permission_mode "ask", and a ... resumed by the daemon runs headless, where its permission requests cannot be parked for agent_permission; it was not resumed`
+: The agent is stopped and asks before every tool. While the hub that dispatched it runs, the message waits: call `agent_resume` there. Otherwise dispatch it again with another `permission_mode`, then send again. See [Resume permissions](../reference.md#resume-permissions).
+
+`agy --conversation ... was stopped before it could act: agy would not run it in plan mode, which this agent's permissions need`
+: The agent was dispatched with `deny` or a `tools` allowlist, and agy will not run plan mode for this account. Nothing in that turn ran. Resume it with `agent_resume` in a running hub, or dispatch it again.
+
+`claude refused or ignored --permission-mode dontAsk for this account (...); this agent's permissions (deny, or a tool allowlist) need that mode, so it was not resumed`
+: The same for a Claude agent. A session Claude started anyway was stopped. Resume it with `agent_resume` in a running hub, or dispatch it again.
+
+`... has no recorded permission mode (it was registered before the hub recorded one), so it was resumed in the most restrictive mode`
+: An agent from before the hub recorded permissions was resumed read only. Dispatch it again to give it its own permissions.
+
+`... but the hub's session daemon stopped before that turn ended, so its answer was not relayed and never will be`
+: The daemon died or was stopped while a resumed agent was working. Read the agent's transcript (`agent_transcript`) to see whether it finished, then send again if it did not.
+
+`... not started: its MCP configuration could not be read to leave the agent-hub out (...)` or `... its config could not be read to leave the agent-hub out (...)`
+: A resume of an agent the hub started must leave the profile's agent-hub out, so it reads agy's `mcp_config.json` files and `settings.json`, or Codex's `config.toml`. The reason names the file. Fix or remove it; the resume is retried for a minute, then failed with one notice.
+
 A message to an idle `codex` TUI waits
 : A plain `codex` TUI cannot be woken. The message is handed over at its next turn end. Start the TUI with `codex --remote ws://...` to make it wakeable. See [Codex and Antigravity channels and hooks](../reference.md#codex-and-antigravity-channels-and-hooks).
 

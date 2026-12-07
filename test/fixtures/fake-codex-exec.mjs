@@ -11,6 +11,16 @@ process.stdin.on("end", () => {
   out({ type: "thread.started", thread_id: thread });
   out({ type: "turn.started" });
   setTimeout(() => {
+    // A prompt with NEEDS_MCP calls an MCP tool. codex-cli 0.165.0 exec, run live: without
+    // --dangerously-bypass-approvals-and-sandbox the call fails with this exact error and the turn goes on.
+    if (input.includes("NEEDS_MCP") && !args.includes("--dangerously-bypass-approvals-and-sandbox")) {
+      out({ type: "item.completed", item: { id: "item_m", type: "mcp_tool_call", server: "probe", tool: "probe_ping", arguments: {}, result: null, error: { message: "MCP tool call requires approval, but approval policy is never" }, status: "failed" } });
+    }
+    // NO_TURN_END: the process ends before reporting the turn's end (a crash, a kill).
+    if (input.includes("NO_TURN_END")) {
+      process.stderr.write(process.env.FAKE_CODEX_STDERR ?? "thread panicked\n");
+      process.exit(3);
+    }
     out({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: answer } });
     out({ type: "turn.completed", usage: {} });
     process.exit(0);

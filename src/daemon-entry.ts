@@ -10,6 +10,7 @@ import { createGateway } from "./remote/gateway.js";
 import { DEFAULT_DAEMON_PORT, loadOrCreateDaemonToken, SessionDaemon } from "./session-daemon.js";
 import { loadChannels } from "./delivery/channels.js";
 import { processIdentity } from "./process-table.js";
+import { sweepAgyResumeHomes } from "./profile-mcp.js";
 
 const baseDir = path.join(os.homedir(), ".agent-hub");
 const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
@@ -22,6 +23,8 @@ const comms = setupState().comms.on;
 // Resume claims and the embedded bus's wake targets live here; the same state dir the hub uses.
 const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 
+// The homes an earlier version built to resume agy with USERPROFILE moved (no longer used): removed, links as links.
+for (const dir of sweepAgyResumeHomes(path.join(stateDir, "profiles"))) console.error(`[session-daemon] removed the unused agy resume home ${dir}`);
 const token = loadOrCreateDaemonToken(tokenFile);
 // Remote access (the MCP endpoint, the GitHub relay, cloud summon) is off unless the config file or
 // AGENT_HUB_REMOTE=1 turns it on. A malformed remote section stops the daemon rather than starting half-configured.

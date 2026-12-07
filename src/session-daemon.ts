@@ -27,6 +27,7 @@ import { DAEMON_SENDER, DeliveryEngine, isUntrusted, renderEnvelope, type Delive
 import type { LivenessDeps } from "./delivery/liveness.js";
 import { createChannelRegistry, type ChannelRegistry, type ProviderChannels, type StdioServerSpec } from "./wake.js";
 import { uplinkMcpServer } from "./nesting.js";
+import { HUB_POSTURE_KEYS } from "./channels/resume-posture.js";
 
 export const DEFAULT_DAEMON_PORT = 8786;
 
@@ -389,6 +390,36 @@ export class SessionDaemon {
     if (caller.admin) return null;
     if (this.db.isTrustedOrigin(origin) || this.webhookAllow.has(origin) || this.webhookAllow.has(host)) return null;
     return `a session credential may not point a channel at ${origin}: only the hub's own inbox or an origin the daemon's webhookAllow lists`;
+  }
+
+  /**
+   * The posture a resume runs with (`hub_permission_mode`, `hub_tools`, ...) is the hub's to write, with the daemon token.
+   * A session credential writing its endpoint cannot set or change it (a worker must not grant itself the vendor's
+   * approve-everything flag); what the hub recorded is kept, since an endpoint write replaces the whole endpoint.
+   */
+  private keepHubPosture(caller: Caller, endpoint: Record<string, unknown> | null | undefined, sessionId: string | undefined): Record<string, unknown> | null | undefined {
+    if (caller.admin || endpoint === undefined) return endpoint;
+    const recorded = sessionId ? this.db.getSession(sessionId)?.channel_endpoint : null;
+    const kept = Object.fromEntries(HUB_POSTURE_KEYS.filter((k) => recorded && k in recorded).map((k) => [k, recorded![k]]));
+    if (endpoint === null) return Object.keys(kept).length ? kept : null;
+    const rest = Object.fromEntries(Object.entries(endpoint).filter(([k]) => !(HUB_POSTURE_KEYS as readonly string[]).includes(k)));
+    return { ...rest, ...kept };
+  }
+
+  /**
+   * A session credential may not name a provider conversation another session's row already holds (audit round 19,
+   * R19-4): a child row on its own conversation (or another agent's) would resume that conversation outside the posture
+   * the hub recorded for it. Undefined when the write is allowed.
+   */
+  private providerSessionTaken(caller: Caller, providerSessionId: unknown, sessionId: string | undefined): string | undefined {
+    if (caller.admin || providerSessionId === undefined || providerSessionId === null || providerSessionId === "") return undefined;
+    // Compared trimmed and without case (providerSessionHolders). Vendors' ids are UUIDs and similar: anything outside
+    // ASCII letters, digits and `._:-` (whitespace, zero-width and other Unicode) could pass for another row's id.
+    if (typeof providerSessionId !== "string" || !/^[A-Za-z0-9._:-]+$/.test(providerSessionId)) return "provider_session_id may hold only ASCII letters, digits and . _ : -";
+    const holder = this.db.providerSessionHolders(providerSessionId).find((id) => id !== sessionId);
+    return holder
+      ? `provider_session_id ${providerSessionId} belongs to session ${holder}; a session credential cannot register another row on that conversation`
+      : undefined;
   }
 
   /** The daemon token is admin. With the contract on a session's own secret is accepted too, scoped to that session. */
@@ -1165,6 +1196,13 @@ export class SessionDaemon {
           }
           const urlDenied = this.urlChannelDenied(caller, body.channel_endpoint);
           if (urlDenied) return this.sendJson(res, 403, { error: urlDenied });
+          const taken = this.providerSessionTaken(caller, body.provider_session_id, body.session_id);
+          if (taken) return this.sendJson(res, 403, { error: taken });
+          body.channel_endpoint = this.keepHubPosture(caller, body.channel_endpoint, body.session_id);
+          // A child a session credential registers has no posture of the hub's: it resumes in the most restrictive one.
+          if (!caller.admin && body.session_id !== caller.session_id && !(body.session_id && this.db.getSession(body.session_id))) {
+            body.channel_endpoint = { ...(body.channel_endpoint ?? {}), hub_permission_mode: "deny", hub_posture_source: "session_child" };
+          }
         }
         let nameRequested: string | undefined;
         const nested = this.db.isNestedHubOfOwner(body); // decided before the row changes
@@ -1238,6 +1276,9 @@ export class SessionDaemon {
             }
             const urlDenied = this.urlChannelDenied(patchCaller, patch.channel_endpoint);
             if (urlDenied) return this.sendJson(res, 403, { error: urlDenied });
+            const taken = this.providerSessionTaken(patchCaller, patch.provider_session_id, id);
+            if (taken) return this.sendJson(res, 403, { error: taken });
+            patch.channel_endpoint = this.keepHubPosture(patchCaller, patch.channel_endpoint, id);
           }
           const before = this.db.getSession(id)?.status;
           const updated = this.db.updateSession(id, patch);

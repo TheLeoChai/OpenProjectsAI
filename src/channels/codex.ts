@@ -8,7 +8,10 @@ import { fitsCommandLine, spawnDirect } from "../cloud/exec.js";
 import { CODEX_CLOUD_NO_FOLLOWUP } from "../cloud/codex-cloud.js";
 import { hubSessionEnv } from "./provider-env.js";
 import type { SessionRecord } from "../session-db.js";
-import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels } from "../wake.js";
+import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels, TurnEnd } from "../wake.js";
+import { askModeRefusal, isHubStarted, resumePosture, unrecordedPostureNotice } from "./resume-posture.js";
+import { codexAgentHubNames } from "../profile-mcp.js";
+import { redactSecrets, redactedTail } from "../redact.js";
 
 /**
  * Codex channels of the communication contract (comms-contract.md 2.2, WP4).
@@ -464,7 +467,7 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
     const offAbort = onAbort(signal, () => client.close());
     const r = await runCodex(opts, session, ["queue", "--thread", threadId, "--message", text], 30_000, undefined, signal).finally(offAbort);
     if (r.code !== 0) {
-      return { ok: false, detail: `codex queue exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`, ambiguous: r.timedOut };
+      return { ok: false, detail: `codex queue exited ${r.code}: ${redactSecrets((r.stderr || r.stdout).trim()).slice(0, 200)}`, ambiguous: r.timedOut };
     }
     const wait = opts.queueConfirmMs ?? 15_000;
     const deadline = Date.now() + wait;
@@ -490,6 +493,61 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
 }
 
 /**
+ * The flags that give a resumed Codex thread the permission posture its hub gave it. Under `auto` the hub approves every
+ * request the ACP worker makes, sandbox escalations included; `codex exec resume --help` (0.165.0) offers one flag for
+ * that and no `--sandbox` or approval switch: "--dangerously-bypass-approvals-and-sandbox  Skip all confirmation prompts
+ * and execute commands without sandboxing". `auto` with a tool allowlist ran in Codex's `read-only` mode live (the hub
+ * switches an allowlisted worker into it, src/agent-run.ts gateTools), so its resume is pinned to the read-only sandbox with
+ * `-c sandbox_mode="read-only"` (the one override `exec resume` takes), whatever the user's config.toml says. `deny` is
+ * pinned the same way: under deny the hub refused every request, and a config.toml with `danger-full-access` would
+ * otherwise run the resumed turn's commands unsandboxed. Only a session a person started by hand keeps Codex's own config; a hub-started one with no recorded mode is deny.
+ */
+export function codexResumePostureArgs(session: SessionRecord): string[] {
+  const posture = resumePosture(session);
+  return posture === "full" ? ["--dangerously-bypass-approvals-and-sandbox"] : posture === "restricted" || posture === "deny" ? ["-c", 'sandbox_mode="read-only"'] : [];
+}
+
+/**
+ * `-c` turning off every agent-hub entry of the Codex home's config.toml, for a thread the hub started (audit round 19,
+ * R19-1). The live worker ran on a copy of the home without those entries (profile-mcp.ts codexHomeMirror), so it never
+ * had a second, top-level hub; a resume under the approve-everything flag would otherwise start one and have its calls
+ * approved. `codex exec` is a single process, so the override reaches every thread it opens, unlike codex-acp's own
+ * title thread that made the live worker need the copy. A nested table merges into config.toml (checked with
+ * `codex -c 'mcp_servers={"agent-hub"={enabled=false}}' mcp list` on 0.165.0: the entry is listed disabled, the others
+ * unchanged). A session a person started by hand keeps its profile as it is. No config.toml means no entry; one that is
+ * there but cannot be read or parsed throws, and the resume is refused and retried rather than run unfiltered.
+ */
+export function codexResumeHubOffArgs(session: SessionRecord, codexHome: string): string[] {
+  if (!isHubStarted(session)) return [];
+  const file = path.join(codexHome, "config.toml");
+  let toml: string;
+  try {
+    toml = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new Error(`${file} could not be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
+  }
+  let names: string[];
+  try {
+    names = codexAgentHubNames(toml);
+  } catch (e) {
+    throw new Error(`${file} could not be parsed (${e instanceof Error ? e.message : String(e)})`);
+  }
+  if (names.length === 0) return [];
+  const key = (k: string) => (/^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k));
+  return ["-c", `mcp_servers={${names.map((n) => `${key(n)}={enabled=false}`).join(",")}}`];
+}
+
+/** A completed item that Codex declined or cancelled because nobody could approve it, in Codex's own words. */
+function codexDenial(item: { type?: string; status?: string; error?: { message?: string } | null; server?: string; tool?: string; command?: string } | undefined): string | undefined {
+  if (!item || (item.status !== "failed" && item.status !== "declined")) return undefined;
+  const why = item.error?.message ?? item.status;
+  if (item.status !== "declined" && !/cancel|denied|declin|reject|approv|permission/i.test(why)) return undefined;
+  const what = item.type === "mcp_tool_call" ? `${item.server ?? "?"}/${item.tool ?? "?"}` : (item.command ?? item.type ?? "an action");
+  return `${what}: ${why}`;
+}
+
+/**
  * `codex exec [resume <id>] -`, prompt on stdin, left running after it has shown a turn starting.
  * Reports the pid and thread id of the process it started, so the engine can write them back (a
  * resumed thread whose row still carries the old, dead pid would be resumed a second time).
@@ -498,12 +556,25 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
  * tracks; the transcript keeps whatever it had done.
  */
 function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: string, resumeId?: string, signal?: AbortSignal): Promise<ChannelOutcome> {
+  // An `ask` agent's requests go to agent_permission; `codex exec` never prompts, so a resume could only deny them.
+  if (resumeId && resumePosture(session) === "ask") return Promise.resolve(askModeRefusal(session, "codex exec"));
   const launch = opts.launch ?? resolveCodexLaunch();
+  let hubOff: string[] = [];
+  if (resumeId) {
+    try {
+      hubOff = codexResumeHubOffArgs(session, codexHomeDir(opts, session));
+    } catch (e) {
+      // Never resumed with an unknown set of servers: its agent-hub could start, and under auto its calls be approved.
+      return Promise.resolve({ ok: false, detail: `codex exec resume ${resumeId} not started: its config could not be read to leave the agent-hub out (${e instanceof Error ? e.message : String(e)}); nothing was started` });
+    }
+  }
   const args = resumeId
-    ? ["exec", "resume", "--json", "--skip-git-repo-check", resumeId, "-"]
+    ? ["exec", "resume", "--json", "--skip-git-repo-check", ...codexResumePostureArgs(session), ...hubOff, resumeId, "-"]
     : ["exec", "--json", "--skip-git-repo-check", "-"];
   const what = resumeId ? `codex exec resume ${resumeId}` : "codex exec";
   const waitMs = opts.resumeStartTimeoutMs ?? 60_000;
+  // A hub-started thread with no recorded posture resumes read-only, and the sender is told why (audit round 19, R19-2).
+  const postureNotice = resumeId ? unrecordedPostureNotice(session, `Codex's read-only sandbox, -c sandbox_mode="read-only"`) : undefined;
   return new Promise((resolve) => {
     const started = spawnDirect(launch.command, [...launch.args, ...args], {
       env: codexEnv(opts, session),
@@ -521,8 +592,18 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
     let stderr = "";
     // The resumed process has no agent-hub tools, so the turn's last agent message is handed back as the reply.
     let lastText: string | null = null;
-    let endReply: (t: string | null) => void = () => undefined;
-    const reply = new Promise<string | null>((r) => (endReply = r));
+    // `codex exec` cannot ask anyone: a call it would have asked about is declined or cancelled, and the item says so.
+    const denied: string[] = [];
+    let failure: string | undefined;
+    let endReply: (t: TurnEnd | null) => void = () => undefined;
+    const reply = new Promise<TurnEnd | null>((r) => (endReply = r));
+    // `closed`: the process ended before `turn.completed` or `turn.failed`, so the turn's end was never reported.
+    const finishReply = (closed?: { code: number | null }) => {
+      // stderr is redacted before it is cut, so a cut inside a token cannot leave the rest of it readable (R19-5).
+      const tail = closed ? redactedTail(stderr, 300) : "";
+      const note = closed ? `codex exited${closed.code === null ? "" : ` ${closed.code}`} without reporting the turn's end${tail ? `; stderr: ${tail}` : ""}` : failure;
+      endReply({ text: lastText, ...(closed ? { ended: false } : {}), ...(denied.length ? { denied } : {}), ...(note ? { note } : {}), ...(postureNotice ? { notice: postureNotice } : {}) });
+    };
     const done = (o: ChannelOutcome) => {
       if (settled) return;
       settled = true;
@@ -543,11 +624,23 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
         buf = buf.slice(nl + 1);
         if (!line.startsWith("{")) continue;
         try {
-          const ev = JSON.parse(line) as { type?: string; thread_id?: string; item?: { type?: string; text?: string } };
+          const ev = JSON.parse(line) as {
+            type?: string;
+            thread_id?: string;
+            message?: string;
+            error?: { message?: string };
+            item?: { type?: string; text?: string; status?: string; error?: { message?: string } | null; server?: string; tool?: string; command?: string };
+          };
           if (ev.type === "thread.started") startedThread = ev.thread_id;
           if (ev.type === "item.completed" && (ev.item?.type === "agent_message" || ev.item?.type === "assistant_message") && ev.item.text) lastText = ev.item.text;
-          if (ev.type === "turn.completed") endReply(lastText);
-          if (ev.type === "turn.failed" || ev.type === "error") endReply(null);
+          const refusal = ev.type === "item.completed" ? codexDenial(ev.item) : undefined;
+          if (refusal) denied.push(refusal);
+          if (ev.type === "turn.completed") finishReply();
+          if (ev.type === "turn.failed" || ev.type === "error") {
+            failure = ev.error?.message ?? ev.message;
+            lastText = null;
+            finishReply();
+          }
           if (ev.type !== "turn.started") continue;
           if (resumeId && startedThread && startedThread !== resumeId) {
             // A different thread id means the resume did not continue this thread: do not call it delivered.
@@ -575,7 +668,7 @@ function codexExec(opts: CodexChannelOptions, session: SessionRecord, prompt: st
     });
     child.stderr.on("data", (d) => (stderr += d));
     child.on("error", (e) => done({ ok: false, detail: `could not start codex: ${e.message}` }));
-    child.on("close", (code) => (endReply(lastText), done({ ok: false, detail: `${what} exited ${code} before a turn started: ${stderr.trim().slice(-300)}` })));
+    child.on("close", (code) => (finishReply({ code }), done({ ok: false, detail: `${what} exited ${code} before a turn started: ${redactedTail(stderr, 300)}` })));
     child.stdin.on("error", () => undefined);
     child.stdin.end(prompt);
     if (child.pid) opts.onResumeSpawn?.(child.pid, session);

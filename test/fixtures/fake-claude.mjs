@@ -24,6 +24,15 @@ if (args[0] === "--version") {
     process.stderr.write("Workspace not trusted. Run claude in this directory once and accept the trust prompt.\n");
     process.exit(1);
   }
+  // state.autoUnavailable: an account that cannot use `--permission-mode auto` refuses it before starting anything.
+  if (state.dontAskUnavailable && args.includes("--permission-mode") && args[args.indexOf("--permission-mode") + 1] === "dontAsk") {
+    process.stderr.write("Error: permission mode dontAsk is not available for this account.\n");
+    process.exit(1);
+  }
+  if (state.autoUnavailable && args.includes("--permission-mode") && args[args.indexOf("--permission-mode") + 1] === "auto") {
+    process.stderr.write("Error: permission mode auto is not available for this account.\n");
+    process.exit(1);
+  }
   if (mode === "hang") setInterval(() => {}, 1 << 30);
   else if (mode === "copy") {
     process.stdout.write("note: session 7a6db765 is already running in the background, so this started a copy as 3077957d.\n");

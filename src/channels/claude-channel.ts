@@ -2,9 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
-import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
+import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels, TurnEnd } from "../wake.js";
 import { claudeProfileMcpServers } from "../profile-mcp.js";
 import { hubSessionEnv, providerEnv } from "./provider-env.js";
+import { askModeRefusal, resumePosture, unrecordedPostureNotice } from "./resume-posture.js";
+import { redactSecrets } from "../redact.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
 import { appearsInTranscript, finalReply, sessionTranscriptIn, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
@@ -127,6 +129,25 @@ interface LiveHint {
 }
 
 const BYPASS = "bypassPermissions";
+
+/**
+ * The flags that give a resumed hub agent the permission posture its hub gave it. A `claude --bg` session has no ACP
+ * client: a request it would ask about waits for a person at its terminal, and nobody comes. `claude --help` (2.1.337):
+ * `--permission-mode` choices include "auto" and "dontAsk". The hub's `auto` becomes Claude's "auto": approved without asking,
+ * Claude's own classifier still refusing what it finds risky (a refusal reaches the sender as a notice). "bypassPermissions"
+ * would match more closely but `--bg` refuses it until a person accepts its disclaimer interactively ("--bg with
+ * bypassPermissions requires accepting the disclaimer first", seen live), and the hub never accepts one. The hub's `deny`
+ * becomes "dontAsk", which denies anything not pre-approved without asking. `auto` with a tool allowlist becomes "dontAsk"
+ * too: Claude's tool names do not map exactly onto the hub's ACP kinds, and dontAsk still runs what Claude never asks
+ * about (Read, Grep, Glob), which are the kinds an allowlist cannot exclude anyway. A session a person started keeps Claude's own mode; a hub-started one with no recorded mode is deny.
+ */
+export function claudeResumePostureArgs(session: SessionRecord): string[] {
+  const posture = resumePosture(session);
+  return posture === "full" ? ["--permission-mode", "auto"] : posture === "restricted" || posture === "deny" ? ["--permission-mode", "dontAsk"] : [];
+}
+
+/** Claude saying the permission mode it was given cannot be used for this account (it refused, or it warned and went on). */
+const MODE_UNAVAILABLE = /(?:permission[- ]mode|\bauto mode\b)[^\n]{0,160}\b(?:not available|unavailable|not enabled|disabled|not supported|requires)\b/i;
 
 function endpointString(s: SessionRecord, key: string): string | undefined {
   const v = s.channel_endpoint?.[key];
@@ -433,6 +454,8 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     {
       const sid = claudeSessionId(req.session);
       if (!sid) return { ok: false, detail: "the session has no Claude session id to resume" };
+      // An `ask` agent's requests go to agent_permission; a background session can only wait for a person at its terminal.
+      if (resumePosture(req.session) === "ask") return askModeRefusal(req.session, "claude --bg session");
       const prompt = fitEnvelope(req.envelope, maxPrompt, req.message.msg_id, spillDir).text;
       const configDir = configDirOf(req.session, profiles(), home);
       // `claude --bg --resume` answers with a short id before it looks for the session, so a session that is not in this
@@ -448,11 +471,37 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const before: string | undefined = own;
       const from = before ? sizeOf(before) : 0;
       // `--mcp-config` takes several values: before `--resume`, or it swallows the prompt (seen live).
-      const r = await runClaude(cmd, ["--bg", ...mcpArgs(req, sid, configDir), "--resume", sid, prompt], {
-        cwd: req.session.cwd ?? undefined,
-        env: profileEnv(configDir),
-        timeoutMs: 60_000,
-      });
+      const posture = claudeResumePostureArgs(req.session);
+      const resumeWith = (flags: string[]) =>
+        runClaude(cmd, ["--bg", ...flags, ...mcpArgs(req, sid, configDir), "--resume", sid, prompt], {
+          cwd: req.session.cwd ?? undefined,
+          env: profileEnv(configDir),
+          timeoutMs: 60_000,
+        });
+      let r = await resumeWith(posture);
+      // A permission mode this account cannot use: refused before anything started, so resumed once more with Claude's
+      // default, and the sender told (a request in that mode waits for a person). Warned and run anyway: told the same.
+      let modeNotice: string | undefined;
+      const said = (x: { stdout: string; stderr: string }) => `${x.stderr}\n${x.stdout}`.match(MODE_UNAVAILABLE)?.[0]?.trim();
+      const unavailable = posture.length && !r.spawnError ? said(r) : undefined;
+      if (unavailable) {
+        const why = `claude refused or ignored ${posture.join(" ")} for this account ("${redactSecrets(unavailable).slice(0, 200)}")`;
+        // A deny or allowlisted agent must not fall back: Claude's default is the profile's defaultMode, which may be
+        // acceptEdits. Refused instead, and a session that started anyway in another mode is stopped.
+        if (posture.includes("dontAsk")) {
+          const startedId = parseBackgrounded(r.stdout).shortId;
+          if (startedId) await runClaude(cmd, ["stop", startedId], { env: profileEnv(configDir), timeoutMs: 15_000 });
+          return {
+            ok: false,
+            permanent: true,
+            detail: `${why}; this agent's permissions (deny, or a tool allowlist) need that mode, so it was not resumed${startedId ? ` (the session claude started, ${startedId}, was stopped)` : ""}`,
+          };
+        }
+        if (!parseBackgrounded(r.stdout).shortId) {
+          r = await resumeWith([]);
+          modeNotice = `${why}, so it was resumed in Claude's default permission mode, where a permission request waits for a person at its terminal`;
+        } else modeNotice = `${why}; it is running in whatever mode claude chose instead`;
+      }
       if (r.spawnError) return { ok: false, ...(r.refused ? { permanent: true } : {}), detail: `claude could not be started (${r.spawnError}); nothing was started` };
       const out = parseBackgrounded(r.stdout);
       if (out.copyId) {
@@ -465,7 +514,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         return { ok: false, ambiguous: true, detail: "claude --bg --resume did not answer in time and may have started the session" };
       }
       if (!out.shortId) {
-        const why = (r.stderr || r.stdout).trim().replace(/\s+/g, " ").slice(0, 240);
+        const why = redactSecrets((r.stderr || r.stdout).trim()).replace(/\s+/g, " ").slice(0, 240);
         return classifyResumeRefusal(why || `exit ${r.code}`, req.session, sid);
       }
       // The process exists now. Record it as live before looking for its pid, so a message that arrives
@@ -478,7 +527,14 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const transcript = before ?? transcriptPathOf({ ...req.session, channel_endpoint: { ...(req.session.channel_endpoint ?? {}), config_dir: configDir } }, home);
       return {
         ok: true,
-        reply: transcript ? finalReply(transcript, before ? from : 0, req.message.msg_id, replyWaitMs) : Promise.resolve(null),
+        reply: (transcript
+          ? finalReply(transcript, before ? from : 0, req.message.msg_id, replyWaitMs)
+          : Promise.resolve<TurnEnd>({ text: null, ended: false, note: "the session's transcript could not be found, so the turn was not observed" })
+        ).then((end) => {
+          // A hub-started session with no recorded posture resumes in dontAsk, and the sender is told why (R19-2).
+          const notice = [unrecordedPostureNotice(req.session, "Claude's dontAsk mode, --permission-mode dontAsk"), modeNotice].filter(Boolean).join(". ");
+          return notice ? { ...end, notice } : end;
+        }),
         detail: `resumed in the background as ${out.shortId}`,
         session: {
           ...(started && started.pid > 0 ? { pid: started.pid } : {}),
@@ -527,7 +583,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
     const target = listed?.id ?? shortId;
     if (listed) {
       const r = await runClaude(cmd, ["stop", target], { env: profileEnv(configDir), timeoutMs: 20_000 });
-      if (r.code !== 0) return { ok: false, detail: `claude stop ${target} failed before resuming again: ${(r.stderr || r.stdout).trim().slice(0, 200)}` };
+      if (r.code !== 0) return { ok: false, detail: `claude stop ${target} failed before resuming again: ${redactSecrets((r.stderr || r.stdout).trim()).slice(0, 200)}` };
       // `--bg --resume` of a session that is still running starts a copy instead: wait for the process to end.
       for (const end = Date.now() + 5000; listed.pid > 0 && pidAlive(listed.pid) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 100));
     }
@@ -563,7 +619,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const out = parseBackgrounded(r.stdout);
       if (!out.shortId) {
         if (r.timedOut) return { ok: false, ambiguous: true, detail: "claude --bg did not answer in time and may have started a session" };
-        return { ok: false, detail: `claude --bg refused: ${(r.stderr || r.stdout).trim().replace(/\s+/g, " ").slice(0, 240) || `exit ${r.code}`}` };
+        return { ok: false, detail: `claude --bg refused: ${redactSecrets((r.stderr || r.stdout).trim()).replace(/\s+/g, " ").slice(0, 240) || `exit ${r.code}`}` };
       }
       const started = await findStarted(configDir, (e) => e.id === out.shortId);
       if (started) markLive(started.sessionId, { at: Date.now(), configDir, pid: started.pid > 0 ? started.pid : undefined });
@@ -595,7 +651,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       }
       if (!target) return { ok: false, detail: "no background session id known for this session (not listed by claude agents)" };
       const r = await runClaude(cmd, ["stop", target], { env: profileEnv(configDir), timeoutMs: 20_000 });
-      if (r.code !== 0) return { ok: false, detail: `claude stop ${target} failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}` };
+      if (r.code !== 0) return { ok: false, detail: `claude stop ${target} failed: ${redactSecrets((r.stderr || r.stdout).trim()).slice(0, 200)}` };
       if (sid) hints.delete(sid);
       return { ok: true, detail: `stopped ${target}` };
     },
@@ -623,7 +679,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         return { ok: false, ...(r.refused ? { permanent: true } : { notStarted: true }), detail: `claude could not be started (${r.spawnError}); nothing was sent to the cloud session` };
       }
       if (r.timedOut) return { ok: false, ambiguous: true, detail: "claude -p --cloud did not answer in time" };
-      return r.code === 0 ? { ok: true, detail: "queued into the cloud session" } : { ok: false, detail: `claude -p --cloud failed: ${(r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}`}` };
+      return r.code === 0 ? { ok: true, detail: "queued into the cloud session" } : { ok: false, detail: `claude -p --cloud failed: ${redactSecrets((r.stderr || r.stdout).trim()).slice(0, 200) || `exit ${r.code}`}` };
     },
   };
 
