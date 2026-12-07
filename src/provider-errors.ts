@@ -140,5 +140,82 @@ export function rateLimitResetAt(message: string, data?: unknown, nowMs = Date.n
     for (const m of rel[1].matchAll(/(\d+)\s*(d|h|m|s)[a-z]*/gi)) ms += Number(m[1]) * UNIT_MS[m[2].toLowerCase()];
     if (ms > 0 && ms < 40 * 86_400_000) return new Date(nowMs + ms).toISOString();
   }
-  return undefined;
+  return clockReset(text, nowMs);
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/** An IANA zone name the runtime knows, else undefined (a label such as "Pacific Time" is not one). */
+function knownZone(zone: string | undefined): string | undefined {
+  if (!zone) return undefined;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+    return zone;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The wall clock of `zone` (or this machine's zone) at `utcMs`. */
+function wallClock(utcMs: number, zone?: string): { y: number; mo: number; d: number; h: number; mi: number } {
+  if (!zone) {
+    const t = new Date(utcMs);
+    return { y: t.getFullYear(), mo: t.getMonth(), d: t.getDate(), h: t.getHours(), mi: t.getMinutes() };
+  }
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric" })
+      .formatToParts(new Date(utcMs))
+      .map((p) => [p.type, Number(p.value)]),
+  );
+  return { y: parts.year, mo: parts.month - 1, d: parts.day, h: parts.hour % 24, mi: parts.minute };
+}
+
+/** The instant a wall-clock time in `zone` (or this machine's zone) names. Day overflow (31 + 1) rolls over. */
+function fromWallClock(y: number, mo: number, d: number, h: number, mi: number, zone?: string): number {
+  if (!zone) return new Date(y, mo, d, h, mi).getTime();
+  const guess = Date.UTC(y, mo, d, h, mi);
+  const offsetAt = (t: number) => {
+    const w = wallClock(t, zone);
+    return Date.UTC(w.y, w.mo, w.d, w.h, w.mi) - Math.floor(t / 60_000) * 60_000;
+  };
+  let t = guess - offsetAt(guess);
+  const again = guess - offsetAt(t);
+  if (again !== t) t = again; // the zone's offset changed between the guess and the answer (a DST switch)
+  return t;
+}
+
+/**
+ * A reset given as a clock time, the way Claude Code writes it (`YU` in its CLI: "5pm", "5:30pm", "Dec 8, 5pm",
+ * "Dec 8", each with an optional " (America/New_York)"), after "resets", "resets at", "try again at" (Codex's
+ * "try again at 5:05 PM") or "available again at". The zone in brackets is used when the runtime knows it; otherwise
+ * the time is read in this machine's zone, which is where the CLI that wrote it formatted it. A time with no date is
+ * the next one to come; a date with no year is this year's, or next year's once it has passed.
+ */
+function clockReset(text: string, nowMs: number): string | undefined {
+  const m =
+    /\b(?:resets?|try again|available again)\s+(?:at\s+|on\s+)?(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?,?\s*(?:at\s+)?)?(?:(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s?m\b\.?)?(?:\s*\(([^)\s]+)\))?/i.exec(
+      text,
+    );
+  if (!m || (m[1] === undefined && m[4] === undefined)) return undefined;
+  const zone = knownZone(m[7]);
+  let hour = 0;
+  let minute = 0;
+  if (m[4] !== undefined) {
+    hour = Number(m[4]) % 12 + (m[6].toLowerCase() === "p" ? 12 : 0);
+    minute = Number(m[5] ?? 0);
+    if (Number(m[4]) > 12 || minute > 59) return undefined;
+  }
+  const now = wallClock(nowMs, zone);
+  let at: number;
+  if (m[1] !== undefined) {
+    const month = MONTHS.indexOf(m[1].toLowerCase());
+    const day = Number(m[2]);
+    const year = m[3] !== undefined ? Number(m[3]) : now.y;
+    at = fromWallClock(year, month, day, hour, minute, zone);
+    if (m[3] === undefined && at < nowMs - 86_400_000) at = fromWallClock(year + 1, month, day, hour, minute, zone);
+  } else {
+    at = fromWallClock(now.y, now.mo, now.d, hour, minute, zone);
+    if (at < nowMs - 60_000) at = fromWallClock(now.y, now.mo, now.d + 1, hour, minute, zone);
+  }
+  return asResetTime(at, nowMs);
 }

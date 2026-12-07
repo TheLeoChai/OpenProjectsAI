@@ -186,7 +186,9 @@ export class BackgroundTasks {
     }
     const known = this.running.get(signal.id);
     if (!TERMINAL.has(signal.state)) {
-      if (!known) this.running.set(signal.id, { id: signal.id, label: signal.id, outputFilePath: signal.outputFilePath });
+      // A late progress update for a task already reported stopped is not a new task: re-adding it would show it as
+      // running forever (background_jobs_running on every later turn).
+      if (!known && !this.finished.has(signal.id)) this.running.set(signal.id, { id: signal.id, label: signal.id, outputFilePath: signal.outputFilePath });
       return null;
     }
     if (this.finished.has(signal.id)) return null;

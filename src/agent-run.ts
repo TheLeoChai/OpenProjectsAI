@@ -98,6 +98,9 @@ export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: 
   return { claudeCode: { options } };
 }
 
+/** Hub or agent-started turns in a row (wakes, follow-ups, the adapter's own) allowed without a turn from an orchestrator. */
+const DEFAULT_WAKE_CHAIN = 3;
+
 /** A running turn with no adapter output for this long is reported as stalled. */
 const DEFAULT_STALL_AFTER_MS = 120_000;
 
@@ -298,6 +301,8 @@ export class AgentRun {
   private readonly rlRetry: { fallbackMs: number; maxAttempts: number; graceMs: number } | null;
   private cancelRateLimitRetry: (() => void) | null = null;
   private firingRateLimitRetry = false;
+  /** Turns the hub sent without an orchestrator: wakes, follow-ups, rate-limit retries. */
+  private readonly hubTurns = new WeakSet<Turn>();
 
   constructor(opts: StartOptions) {
     this.id = opts.id ?? randomUUID();
@@ -306,7 +311,7 @@ export class AgentRun {
     this.stallAfterMs = opts.stallAfterMs ?? DEFAULT_STALL_AFTER_MS;
     const bg = opts.backgroundWake ?? setupState().comms.on;
     const o = typeof bg === "object" ? bg : {};
-    this.bgWake = bg ? { graceMs: o.graceMs ?? 3000, maxChain: o.maxChain ?? 3, retryMs: o.retryMs ?? 5000 } : null;
+    this.bgWake = bg ? { graceMs: o.graceMs ?? 3000, maxChain: o.maxChain ?? DEFAULT_WAKE_CHAIN, retryMs: o.retryMs ?? 5000 } : null;
     this.followUp = opts.backgroundJobsFollowUp === true;
     const rl = opts.rateLimitRetry;
     const ro = typeof rl === "object" && rl ? rl : {};
@@ -737,7 +742,8 @@ export class AgentRun {
     }
     // Any turn supersedes a scheduled retry; only a turn an orchestrator started resets the count of retries in a row.
     this.clearRateLimitRetry();
-    if (this.rateLimit && !this.firingRateLimitRetry) this.rateLimit.retries = 0;
+    // A message sent before the reset is most likely limited again; it must not buy a fresh set of automatic retries.
+    if (this.rateLimit && !this.firingRateLimitRetry && !this.beforeReset(this.rateLimit)) this.rateLimit.retries = 0;
     return this.beginTurn(structured ? withOutputInstruction(text, structured) : text, structured, undefined, resources);
   }
 
@@ -1066,6 +1072,58 @@ export class AgentRun {
     };
   }
 
+  /**
+   * The turn in flight when no orchestrator asked for it: one the adapter started by itself (Claude's turn after a
+   * background job ends), or one the hub sent (a wake, a follow-up, a rate-limit retry). Undefined otherwise.
+   */
+  get ownTurnInFlight(): Turn | undefined {
+    const t = this.activeTurn;
+    if (!t || (this.state !== "running" && this.state !== "awaiting_permission")) return undefined;
+    return t.selfStarted || this.hubTurns.has(t) ? t : undefined;
+  }
+
+  /**
+   * Start an orchestrator's turn once the agent's own turns are over, instead of refusing it as busy: a send that
+   * arrives while the adapter or the hub runs a turn nobody asked for waits for it (and for any such turn that follows
+   * at once), up to `maxWaitMs`. A turn an orchestrator started is not waited for: that is still `busy`.
+   */
+  async startTurnAfterOwnTurns(
+    text: string,
+    maxWaitMs: number,
+    structured?: StructuredRequest,
+    expect?: TurnExpectation,
+  ): Promise<{ turn: Turn; waitedFor: number[] }> {
+    const deadline = Date.now() + maxWaitMs;
+    const waitedFor: number[] = [];
+    for (let own = this.ownTurnInFlight; own; own = this.ownTurnInFlight) {
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        throw new TurnRefused(
+          "busy",
+          `agent ${this.id} is still in turn ${own.index}, which ${own.selfStarted ? "it started by itself" : "the hub started"} ` +
+            `(waited ${Math.round(maxWaitMs / 1000)} s for turns ${waitedFor.join(", ")}); send again, or use mode "steer"`,
+        );
+      }
+      if (!waitedFor.includes(own.index)) waitedFor.push(own.index);
+      await this.wait(left);
+    }
+    return { turn: this.startTurn(text, structured, undefined, expect), waitedFor };
+  }
+
+  /**
+   * startTurnAfterOwnTurns for a caller that does not wait: the message is queued behind the agent's own turn, and
+   * whether it was sent is recorded in the transcript (`queued_send_started` or `queued_send_failed`).
+   */
+  queueTurnAfterOwnTurns(text: string, maxWaitMs: number, structured?: StructuredRequest, expect?: TurnExpectation, onStart?: (t: Turn) => void): void {
+    void this.startTurnAfterOwnTurns(text, maxWaitMs, structured, expect).then(
+      ({ turn, waitedFor }) => {
+        onStart?.(turn);
+        this.push("queued_send_started", `turn ${turn.index}, after the agent's own turn(s) ${waitedFor.join(", ")}`);
+      },
+      (e) => this.push("queued_send_failed", e instanceof Error ? e.message : String(e)),
+    );
+  }
+
   /** Whether wait() would return at once, because no turn is in flight. */
   get settled(): boolean {
     return this.state !== "running" && this.state !== "awaiting_permission" && this.state !== "starting";
@@ -1161,15 +1219,32 @@ export class AgentRun {
   private startBackgroundFollowUp(turn: Turn): boolean {
     if (!this.followUp || turn.followUpOf !== undefined || turn.structuredRequested || !turn.backgroundJobs) return false;
     if (this.state !== "idle" || this.activeTurn || !this.ctx) return false;
+    // A follow-up is a turn the hub sends without an orchestrator, like a wake, so it counts toward the same cap and
+    // does not reset it: an agent that starts new background work on every wake or follow-up would otherwise loop.
+    const cap = this.bgWake?.maxChain ?? DEFAULT_WAKE_CHAIN;
+    if (this.wakeChain >= cap) {
+      this.push("background_follow_up_capped", `${this.wakeChain} hub or agent-started turns in a row without a turn from an orchestrator; not following up turn ${turn.index}`);
+      return false;
+    }
+    this.firingWake = true;
     try {
       const next = this.startTurn(backgroundFollowUpPrompt(turn.backgroundJobs));
       next.followUpOf = turn.index;
+      this.hubTurns.add(next);
+      this.wakeChain++;
       this.push("background_follow_up", `turn ${next.index} asks the agent to wait for what turn ${turn.index} left running`);
       return true;
     } catch (e) {
       this.push("background_follow_up_failed", e instanceof Error ? e.message : String(e));
       return false;
+    } finally {
+      this.firingWake = false;
     }
+  }
+
+  /** Whether the provider's reset time for `hold` is still ahead. Unknown counts as not ahead. */
+  private beforeReset(hold: RateLimitHold): boolean {
+    return hold.resetsAt !== undefined && Date.now() < Date.parse(hold.resetsAt);
   }
 
   private clearRateLimitRetry() {
@@ -1209,7 +1284,7 @@ export class AgentRun {
     hold.retries++;
     this.firingRateLimitRetry = true;
     try {
-      this.startTurn(rateLimitRetryPrompt(this.provider));
+      this.hubTurns.add(this.startTurn(rateLimitRetryPrompt(this.provider)));
       this.push("rate_limit_retry", `automatic retry ${hold.retries} after the limit reset`);
     } catch (e) {
       this.push("rate_limit_retry_failed", e instanceof Error ? e.message : String(e));
@@ -1304,7 +1379,7 @@ export class AgentRun {
     if (!wake) return;
     this.firingWake = true;
     try {
-      this.startTurn(wake.text);
+      this.hubTurns.add(this.startTurn(wake.text));
       this.wakeChain++;
       this.wakeRetries = 0;
       this.push("background_wake", wake.text);

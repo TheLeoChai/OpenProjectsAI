@@ -260,7 +260,8 @@ rl?.on("line", async (line) => {
         );
       }
       const permissions = await askPermissions(params.sessionId, text);
-      const sleep = Number(/SLEEP:(\d+)/.exec(text)?.[1] ?? 0);
+      // FAKE_ACP_HUB_SLEEP_MS slows the turns the hub sends by itself (wakes, follow-ups, retries: "[agent-hub] ...").
+      const sleep = Number(/SLEEP:(\d+)/.exec(text)?.[1] ?? (text.startsWith("[agent-hub]") ? process.env.FAKE_ACP_HUB_SLEEP_MS ?? 0 : 0));
       if (sleep) await new Promise((r) => setTimeout(r, sleep));
       // Other fakes sharing the file may have saved meanwhile; writing back the copy loaded
       // before the wait would drop the sessions they created, and crash them on their next prompt.

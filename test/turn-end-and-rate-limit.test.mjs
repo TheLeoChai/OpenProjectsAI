@@ -87,7 +87,11 @@ test("the reset time is read from structured data, then from the text, and never
   assert.equal(rateLimitResetAt(`Claude AI usage limit reached|${epoch}`, undefined, now), "2026-12-07T11:00:00.000Z");
   assert.equal(rateLimitResetAt("You've hit your usage limit. Try again in 2 hours 5 minutes.", undefined, now), "2026-12-07T12:05:00.000Z");
   assert.equal(rateLimitResetAt("limit hit, resets in 3h 20m", undefined, now), "2026-12-07T13:20:00.000Z");
-  assert.equal(rateLimitResetAt("You've hit your usage limit. Try again at 5:05 PM.", undefined, now), undefined, "no date or zone");
+  // Codex writes a clock time with no zone, in the machine's own zone: the next 5:05 PM there.
+  const local505 = new Date(now);
+  local505.setHours(17, 5, 0, 0);
+  if (local505.getTime() < now - 60_000) local505.setDate(local505.getDate() + 1);
+  assert.equal(rateLimitResetAt("You've hit your usage limit. Try again at 5:05 PM.", undefined, now), local505.toISOString(), "this machine's zone");
   assert.equal(rateLimitResetAt("x", { errorKind: "rate_limit" }, now), undefined, "Claude with no rate_limit_event");
   assert.equal(rateLimitResetAt("x", { resetsAt: now / 1000 - 86_400 }, now), undefined, "a reset in the past is a misread");
 });
@@ -249,6 +253,160 @@ test("rateLimitRetry gives up after maxAttempts retries in a row are limited too
   } finally {
     await done();
   }
+});
+
+test("Claude's clock-time resets are read, in the zone it names when the runtime knows it", () => {
+  const now = Date.parse("2026-12-07T10:00:00Z"); // 05:00 in New York, 10:00 in London, 19:00 in Tokyo
+  assert.equal(rateLimitResetAt("You've hit your limit · resets 5pm (America/New_York)", undefined, now), "2026-12-07T22:00:00.000Z");
+  assert.equal(rateLimitResetAt("You've hit your limit · resets 5:30pm (Europe/London)", undefined, now), "2026-12-07T17:30:00.000Z");
+  assert.equal(rateLimitResetAt("You've hit your limit · resets 7am (Asia/Tokyo)", undefined, now), "2026-12-07T22:00:00.000Z", "7am has passed in Tokyo: tomorrow's");
+  assert.equal(rateLimitResetAt("You've hit your weekly limit · resets Dec 9, 5pm (America/Los_Angeles)", undefined, now), "2026-12-10T01:00:00.000Z");
+  assert.equal(rateLimitResetAt("Claude usage limit reached. Your limit will reset at 5pm (America/New_York).", undefined, now), "2026-12-07T22:00:00.000Z");
+  assert.equal(rateLimitResetAt("spend limit reached · resets Dec 9 · request an increase", undefined, now), new Date(2026, 11, 9).toISOString(), "a date alone is that day's start, here");
+  const local = new Date(now);
+  local.setHours(17, 0, 0, 0);
+  if (local.getTime() < now - 60_000) local.setDate(local.getDate() + 1);
+  assert.equal(rateLimitResetAt("You've hit your limit · resets 5pm (Pacific Time)", undefined, now), local.toISOString(), "a zone label the runtime does not know: this machine's zone");
+  assert.equal(rateLimitResetAt("You've hit your limit · resets soon", undefined, now), undefined);
+  assert.equal(rateLimitResetAt("You've hit your limit · resets 25pm (UTC)", undefined, now), undefined, "not a time");
+});
+
+test("a late progress update for a finished task does not bring it back as running", async () => {
+  const { BackgroundTasks } = await import("../dist/background-wake.js");
+  const tasks = new BackgroundTasks();
+  tasks.apply({ kind: "spawned", id: "t1", description: "build", taskType: "shell" }, false);
+  tasks.apply({ kind: "state", id: "t1", state: "completed" }, false);
+  tasks.apply({ kind: "state", id: "t1", state: "running" }, false);
+  assert.deepEqual(tasks.runningTasks(), [], "t1 stopped and stays stopped");
+  tasks.apply({ kind: "state", id: "t2", state: "running" }, false);
+  assert.deepEqual(tasks.runningTasks().map((t) => t.id), ["t2"], "a task first seen through progress is still tracked");
+});
+
+test("the follow-up counts toward the wake cap: follow-up plus wake on a CHAIN agent stops (review of PR #11, finding 1)", async () => {
+  // The reviewer's reproduction: every hub wake starts another background task. It ran 60 turns in 12 s before the fix.
+  const { run, done } = await started({ backgroundWake: { graceMs: 50, maxChain: 3, retryMs: 200 }, backgroundJobsFollowUp: true });
+  try {
+    run.startTurn("go BGTASK:300:job CHAIN");
+    await new Promise((r) => setTimeout(r, 5000));
+    const settled = run.turns.length;
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(run.turns.length, settled, "no more turns: the chain stopped");
+    assert.ok(settled <= 5, `at most the orchestrator's turn and the cap's worth after it, got ${settled}`);
+    const kinds = run.events.map((e) => e.kind);
+    assert.ok(kinds.includes("background_follow_up"));
+    assert.ok(kinds.includes("background_wake_capped") || kinds.includes("background_follow_up_capped"), kinds.join(","));
+  } finally {
+    await done();
+  }
+});
+
+test("a follow-up is refused at the cap with its own event, and an orchestrator's turn resets the chain", async () => {
+  const { run, ends, done } = await started({ backgroundWake: { graceMs: 50, maxChain: 2, retryMs: 200 }, backgroundJobsFollowUp: true });
+  try {
+    run.startTurn("go BGTASK:300:job CHAIN");
+    await until(() => run.events.some((e) => e.kind === "background_follow_up_capped"), 8000);
+    await new Promise((r) => setTimeout(r, 800));
+    const before = run.turns.length;
+    run.startTurn("plain, from the orchestrator");
+    await until(() => run.turns.length === before + 1 && run.settled);
+    assert.ok(ends.at(-1).turn.prompt.startsWith("plain"), "the orchestrator still reaches it");
+  } finally {
+    await done();
+  }
+});
+
+test("an orchestrator's turn goes in after the agent's own turn instead of being refused as busy (finding 2)", async () => {
+  const dir0 = fs.mkdtempSync(path.join(os.tmpdir(), "turnend-"));
+  const { run, done } = await started({
+    backgroundJobsFollowUp: true,
+    providerConfig: { command: process.execPath, args: [fixture], env: { FAKE_ACP_STATE: path.join(dir0, "s.json"), FAKE_ACP_HUB_SLEEP_MS: "900" }, label: "fake" },
+  });
+  try {
+    run.startTurn("serve TOOLRUNNING:npm run dev");
+    await until(() => run.ownTurnInFlight !== undefined);
+    const own = run.ownTurnInFlight;
+    assert.equal(own.followUpOf, 0, "the hub's follow-up is running");
+    assert.throws(() => run.startTurn("mine"), /busy/, "a plain start is still refused");
+    const { turn, waitedFor } = await run.startTurnAfterOwnTurns("mine", 8000);
+    assert.deepEqual(waitedFor, [own.index]);
+    assert.equal(turn.prompt, "mine");
+    assert.equal(turn.index, own.index + 1);
+    await run.wait(8000);
+
+    // Queued without waiting: recorded in the transcript once it starts.
+    run.startTurn("again TOOLRUNNING:npm run dev");
+    await until(() => run.ownTurnInFlight !== undefined);
+    run.queueTurnAfterOwnTurns("queued one", 8000);
+    await until(() => run.events.some((e) => e.kind === "queued_send_started"));
+    assert.equal(run.turns.at(-1).prompt, "queued one");
+    await run.wait(8000);
+
+    // An orchestrator's own turn in flight is not waited for: still busy.
+    run.startTurn("slow SLEEP:800");
+    assert.equal(run.ownTurnInFlight, undefined);
+    await assert.rejects(run.startTurnAfterOwnTurns("too soon", 8000), /busy/);
+  } finally {
+    await done();
+    fs.rmSync(dir0, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("a message to a rate_limited agent before the reset keeps the retry count; after the reset it starts over (finding 3)", async () => {
+  const { run, ends, done } = await started({ rateLimitRetry: { graceMs: 60_000, maxAttempts: 2, fallbackMs: 60_000 } }, { gate: true });
+  try {
+    run.startTurn(`work RATELIMIT:${inSeconds(3600)}`);
+    await until(() => ends.length === 1);
+    run.rateLimit.retries = 2; // as if two automatic retries had already been limited
+    run.startTurn(`a peer's message RATELIMIT:${inSeconds(3600)}`);
+    await until(() => ends.length === 2);
+    assert.equal(run.state, "rate_limited");
+    assert.equal(run.rateLimit.retries, 2, "not reset by a message before the reset");
+    assert.ok(run.events.some((e) => e.kind === "rate_limit_retry_capped"), "so the cap still holds");
+
+    // Once the reset time has passed, an orchestrator's message is a fresh start.
+    run.rateLimit.resetsAt = new Date(Date.now() - 1000).toISOString();
+    run.startTurn("after the reset RATELIMIT:none");
+    await until(() => ends.length === 3);
+    assert.equal(run.rateLimit.retries, 0);
+  } finally {
+    await done();
+  }
+});
+
+test("through the hub: agent_send during the hub's own turn is queued or sent after it, never refused as busy", async (t) => {
+  const hub = await startHub(t, { providers: { fake: { FAKE_ACP_HUB_SLEEP_MS: "1500" } }, setup: { advancedTools: true, backgroundJobsFollowUp: true } });
+  await hub.call("agent_dispatch", { name: "srv", prompt: "serve TOOLRUNNING:npm run dev" });
+  const t0 = Date.now();
+  while (Date.now() - t0 < 10_000) {
+    const s = await hub.call("agent_status", { agent_id: "srv" });
+    if (s.turns === 2 && s.state === "running") break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const queued = await hub.call("agent_send", { agent_id: "srv", mode: "turn", message: "queued message" });
+  assert.equal(queued.outcome, "queued", JSON.stringify(queued));
+  assert.equal(queued.queued_behind_turn, 1);
+  const w = await hub.call("agent_wait", { agent_id: "srv", timeout_s: 20 });
+  const tr = await hub.call("agent_transcript", { agent_id: "srv", mode: "turns" });
+  assert.ok(tr.turns.some((x) => String(x.prompt).startsWith("queued message")), JSON.stringify(tr.turns.map((x) => x.prompt)));
+  assert.ok(!w.error, JSON.stringify(w));
+
+  // The queued message is an orchestrator's turn: let it end before the next round.
+  const t2 = Date.now();
+  while (Date.now() - t2 < 10_000 && (await hub.call("agent_status", { agent_id: "srv" })).state !== "idle") await new Promise((r) => setTimeout(r, 50));
+  const again = await hub.call("agent_send", { agent_id: "srv", mode: "turn", message: "again TOOLRUNNING:npm run dev" });
+  assert.ok(!again.error && !again._err, JSON.stringify(again));
+  const t1 = Date.now();
+  let seen;
+  while (Date.now() - t1 < 10_000) {
+    seen = await hub.call("agent_status", { agent_id: "srv" });
+    if (seen.state === "running" && seen.turns >= 5) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const after = await hub.call("agent_send", { agent_id: "srv", mode: "turn", message: "sent after", wait: true, timeout_s: 20 });
+  const turns = (await hub.call("agent_transcript", { agent_id: "srv", mode: "turns" })).turns.map((x) => String(x.prompt).slice(0, 40));
+  assert.equal(after.outcome, "startedAfterAgentTurn", JSON.stringify({ seen: seen?.turns, state: seen?.state, turns }));
+  assert.ok(after.waited_for_turns.length >= 1);
+  assert.match(after.reply, /sent after/);
 });
 
 test("a turn an orchestrator sends cancels the scheduled retry", async () => {

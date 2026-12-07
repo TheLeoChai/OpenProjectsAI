@@ -131,6 +131,7 @@ function healthFields(run: AgentRun, withStderr: boolean) {
             since: h.rateLimit.at,
             resets_at: h.rateLimit.resetsAt ?? null,
             ...(h.rateLimit.retryAt ? { retry_at: h.rateLimit.retryAt } : {}),
+            automatic_retries: h.rateLimit.retries,
             source: h.rateLimit.source,
             how_to_continue:
               h.rateLimit.source === "structured"
@@ -1022,7 +1023,10 @@ server.registerTool(
       "Continue the conversation with a running agent. mode='steer' injects the message into the " +
       "in-flight turn without killing it (the agent picks it up at its next step); mode='interrupt' " +
       "cancels the current turn first and then sends the message; mode='turn' requires the agent to " +
-      "be idle and starts a fresh turn. Use agent_ask instead for a plain back-and-forth. With " +
+      "be idle (or rate_limited) and starts a fresh turn. If the agent is in a turn no orchestrator asked for (the " +
+      "adapter's own turn after a background job ended, or a hub wake, follow-up or retry), mode='turn' waits for it " +
+      "(up to timeout_s) instead of refusing as busy: outcome 'startedAfterAgentTurn', or 'queued' without wait. " +
+      "Use agent_ask instead for a plain back-and-forth. With " +
       "mode='turn', expected_session_id and expected_completed_turns pin the send: it is refused " +
       "unless the agent is on that session with exactly that many turns taken, checked and reserved " +
       "atomically across every hub sharing the state dir. Refusals start with a code — " +
@@ -1142,7 +1146,7 @@ server.registerTool(
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
-    const sourceReport = body.source ? { prompt_source: body.source } : {};
+    const sourceReport: Record<string, unknown> = body.source ? { prompt_source: body.source } : {};
 
     let outcome = "startedNewTurn";
     try {
@@ -1154,7 +1158,31 @@ server.registerTool(
         );
       }
       let turn: Turn;
-      if (args.mode === "interrupt") {
+      const own = run.ownTurnInFlight;
+      if ((args.mode === "turn" || structured) && args.mode !== "interrupt" && own) {
+        // The agent is in a turn nobody asked for (Claude's own turn after a background job ended, a wake, a
+        // follow-up, a retry): the message goes in after it rather than being refused as busy.
+        const expect = { sessionId: args.expected_session_id, completedTurns: args.expected_completed_turns };
+        const maxWaitMs = (args.timeout_s ?? 300) * 1000;
+        if (!args.wait) {
+          run.queueTurnAfterOwnTurns(body.text, maxWaitMs, structured, expect, (t) => {
+            if (body.source) t.promptSource = body.source;
+          });
+          return json({
+            ...summary(run),
+            outcome: "queued",
+            queued_behind_turn: own.index,
+            note:
+              `The agent is in turn ${own.index}, which ${own.selfStarted ? "it started by itself" : "the hub started"}. Your message starts ` +
+              "the next turn as soon as that ends (up to timeout_s); the transcript records queued_send_started or queued_send_failed.",
+            ...sourceReport,
+          });
+        }
+        const started = await run.startTurnAfterOwnTurns(body.text, maxWaitMs, structured, expect);
+        turn = started.turn;
+        outcome = "startedAfterAgentTurn";
+        sourceReport.waited_for_turns = started.waitedFor;
+      } else if (args.mode === "interrupt") {
         turn = await run.cancelAndStart(body.text, structured);
       } else if (args.mode === "turn" || structured) {
         turn = run.startTurn(body.text, structured, undefined, {
@@ -1165,7 +1193,7 @@ server.registerTool(
         ({ outcome, turn } = await run.steer(body.text));
       }
       // A steer spliced into a running turn is not that turn's prompt, so only a turn it began is tagged.
-      if (body.source && outcome === "startedNewTurn") turn.promptSource = body.source;
+      if (body.source && (outcome === "startedNewTurn" || outcome === "startedAfterAgentTurn")) turn.promptSource = body.source;
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }
