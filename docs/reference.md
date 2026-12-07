@@ -790,7 +790,18 @@ that ends with work still running is followed by one hub turn asking the agent t
 and report; waiters, notices and turn-end hooks hear only the end of that follow-up turn, which carries `follow_up_of`
 (the index of the turn that left the work running) and, in `agent_wait`, `earlier_reply`. The hub sends one follow-up
 only: if the follow-up also ends with work running, it is reported with the warning. A structured (`output_schema`)
-exchange is not followed up.
+exchange is not followed up. A follow-up is a turn the hub sends without an orchestrator, so it counts toward the
+same cap as the background wake and the adapter's own turns (`backgroundWake.maxChain`, default 3 in a row with no
+turn from an orchestrator) and does not reset it; at the cap it is skipped with a `background_follow_up_capped` event
+and the turn end is reported with the warning. Without this an agent that starts new background work on every wake or
+follow-up would loop.
+
+A send that arrives while the agent is in a turn no orchestrator asked for (the Claude adapter's own turn after a
+background job ends, a wake, a follow-up, a rate-limit retry) is not refused as `busy`: `agent_send` with mode
+`turn` waits for that turn to end (up to `timeout_s`) and then starts its own, with `outcome:
+"startedAfterAgentTurn"` and `waited_for_turns`. Without `wait` it returns at once with `outcome: "queued"` and
+`queued_behind_turn`; the transcript records `queued_send_started` or `queued_send_failed`. A turn an orchestrator
+started is still `busy`.
 
 What each vendor lets the hub see. The hub tracks two signals for every agent, in shared code, so a new provider gets
 both without code:
@@ -804,7 +815,7 @@ both without code:
 |---|---|---|
 | Claude (`claude`, `example`, any `claude-agent-acp` provider) | Signal 1: a Bash `run_in_background` shell, a background subagent, a `Monitor` (type `monitor`), each until the adapter reports it stopped. Checked live. | Work started outside Claude Code's task system, such as a process a foreground command detached (`nohup`, `Start-Process`) and then returned. |
 | Codex (`codex-acp` 2.13.0) | Both signals: codex-acp also implements the `asyncTasks` extension and reports a command still running in a background terminal as a `shell` task, and the exec tool call stays `in_progress` at the turn end. The two are listed once, by the call's id. Checked live (a `Start-Sleep -Seconds 60` left running). | Its full background list (`state_update.background`, including background subagents) comes only over ACP v2, which the hub does not speak. A process a finished command detached is not seen. |
-| Antigravity (`agy acp`) | Signal 2 only. | agy publishes no background task list over ACP that the hub knows of. UNVERIFIED: agy is not installed on the machine this was built on; checking it needs a live `agy acp` turn that starts a background command. |
+| Antigravity (`agy acp`, 1.5.25) | Signal 2 only: a command agy started and reports `in_progress` when its turn ends. Checked live: `ping -n 40` asked to run in the background was an `execute` call still `in_progress` at the turn end and was reported. In the review's run of the same request agy kept its turn open until the command ended, so nothing was left running and no warning was right. | agy publishes no background task list over ACP that the hub knows of, so a process its command detached and reported finished is not seen. |
 | Cursor, Gemini, OpenCode, any other ACP provider | Signal 2 only, and signal 1 if the adapter implements the `asyncTasks` extension. | Anything the adapter does not report. |
 
 ### Usage and rate limits
@@ -815,11 +826,16 @@ When a provider's usage cap or rate limit stops a turn, the agent goes to `rate_
   "rate_limit"` with `rateLimit.resetsAt` (from the turn's last `rate_limit_event`), Codex's sends `codexErrorInfo:
   "usageLimitExceeded"` (or `rateLimitExceeded`, or an HTTP 429). Then from the text: an ISO time, Claude's
   `usage limit reached|<epoch>`, or a relative "try again in 2 hours 5 minutes" / "resets in 3h 20m" (for Codex this
-  text is in the error's `data.message`). A bare clock time with no date or zone, such as Codex's "try again at 5:05
-  PM", is not guessed at, so `resets_at` is then `null`. Other vendors: the error text is classified as before, and any
-  `resetsAt`, `resets_at`, `retry_after` or similar field in the data is read.
+  text is in the error's `data.message`), or a clock time the way Claude Code writes it: "resets 5pm", "resets
+  5:30pm", "resets Dec 9, 5pm", "resets Dec 9", each with an optional zone in brackets ("(America/New_York)"), and
+  Codex's "try again at 5:05 PM". The zone in brackets is used when the runtime knows it; otherwise the time is read in
+  this machine's zone, where the CLI that wrote it formatted it. A time with no date is the next one to come. Other
+  vendors: the error text is classified as before, and any `resetsAt`, `resets_at`, `retry_after` or similar field
+  in the data is read. Claude Code itself tags its usage-limit message with `error: "rate_limit"` (in the bundled
+  `claude.exe`, the 429 path returns `error:"rate_limit"` with the rate limit info), so claude-agent-acp sends
+  `errorKind: "rate_limit"` for a real subscription limit, which makes it `structured`.
 - `agent_status`, `agent_wait` and the `wait` results show `state: "rate_limited"` and `rate_limited: {since,
-  resets_at, retry_at, source, how_to_continue}`; the turn carries `rate_limit`. `source` is `structured` when the
+  resets_at, retry_at, automatic_retries, source, how_to_continue}`; the turn carries `rate_limit`. `source` is `structured` when the
   adapter's data said so, `text` when only the message reads that way.
 - When the adapter's structured data says it was a limit (`source: "structured"`, Claude and Codex), the session's
   claim is released. Whether or not the turn ran, the hub never sends its prompt again by itself, and what follows is a
@@ -843,7 +859,9 @@ then sends one continuation turn on the same session after the reset ("your prev
 rate limit ... check what you had already done in that turn, then continue the task and report"), at `resets_at` plus
 a minute, or after 15 minutes when the provider gave no reset time. A retry that is limited again schedules another,
 up to 3 in a row; then a `rate_limit_retry_capped` event is recorded and the agent waits for an orchestrator. Any turn
-sent to the agent cancels a scheduled retry. The object form `rateLimitRetry: {graceMs, fallbackMs, maxAttempts}`
+sent to the agent cancels a scheduled retry. A message sent before the reset time (a peer's message, say) is most
+likely limited again; it reschedules the retry but keeps `automatic_retries`, so it cannot buy a fresh set of
+retries. A send after the reset, or when no reset time is known, starts the count over. The object form `rateLimitRetry: {graceMs, fallbackMs, maxAttempts}`
 changes the minute, the 15 minutes and the 3. The retry timer lives in the hub that holds the agent: after a hub
 restart the agent is `resumable` with its reset time, and nothing retries it until it is sent a message.
 
