@@ -46,16 +46,20 @@ interface ServerSpec {
  * - its name: `agent-hub`, `mcp-agent-hub`, `agent_hub-x`, or any name that reads `agenthub` without its separators
  *   (`my-agent-hub`, `Agent Hub`);
  * - an `AGENT_HUB_*` variable in its env (the installer writes one into the hub's entry, and no other server reads them);
- * - the command itself: the package's bin shim, a script of a checkout of the package, or a wrapper script (.cmd, .bat,
- *   .ps1, .sh) one of whose lines launches the hub;
- * - the script node, tsx, bun or deno runs (its first argument that is not a flag, and the targets of -e and --import),
- *   resolved the way node does: relative to the entry's cwd, a folder through its package.json `main` or index.js, a
- *   missing extension as .js, .mjs or .cjs. It is the hub when the nearest package.json above it, through junctions, is
- *   `mcp-agent-hub` and it sits under that package's dist/ or src/, or when node runs that package's folder;
- * - the package npx, bunx, `pnpm dlx`, `npm exec` or `yarn dlx` runs: `mcp-agent-hub` by name, scope, version, git
- *   ref, git or tarball URL, or a local checkout;
- * - `npm start` / `npm run <x>` (and pnpm, yarn, bun) in the hub's own package, by `--prefix` or the cwd;
- * - a command line handed to `cmd /c`, `sh -c` or `pwsh -Command`, read the same way.
+ * - `NODE_OPTIONS` in its env preloading a hub script (`--import`, `--require`, `--loader`);
+ * - the command itself: the package's bin shim (`mcp-agent-hub` only), a script of a checkout of the package, or a
+ *   wrapper script (.cmd, .bat, .ps1, .sh) whose lines, sharing one cwd, launch the hub;
+ * - the script node, tsx, bun or deno runs (its first argument that is not an option or its value, what -e/-pe import
+ *   and what --import loads), resolved the way node does: relative to the entry's cwd, a Git Bash path, a folder through
+ *   its package.json `main` or index.js, a missing extension as .js, .mjs or .cjs when that file is there. It is the hub
+ *   when the nearest package.json above it, through junctions, is `mcp-agent-hub` and it sits under that package's
+ *   dist/ or src/, or when node runs that package's folder; a path no package.json on this machine holds counts by
+ *   its folder name;
+ * - the package npx, bunx, `pnpm dlx`, `npm exec`, `yarn dlx` or `deno run npm:` runs: `mcp-agent-hub` by name, scope,
+ *   version, alias target, git ref, git or tarball URL, or a local checkout;
+ * - the text of the `package.json` script `npm start` / `npm run <x>` (and pnpm, yarn, bun) runs, by `--prefix` or the cwd;
+ * - a command line handed to `cmd /c`, `sh -c`, `pwsh` (`-Command`, `-File`, `-EncodedCommand`), `env`, or a launcher's
+ *   remaining words, read the same way.
  * What it cannot see is in docs/reference.md (a binary wrapper, a command found on PATH, a path built at run time).
  */
 export function isAgentHubServer(name: string, spec: unknown): boolean {
@@ -63,6 +67,8 @@ export function isAgentHubServer(name: string, spec: unknown): boolean {
   const s = (spec ?? {}) as ServerSpec;
   if (envNames(s.env).some((k) => /^AGENT_HUB_/i.test(k))) return true;
   const cwd = typeof s.cwd === "string" && s.cwd ? s.cwd : undefined;
+  // NODE_OPTIONS loads its --import/--require into every node the server starts (the one env value read).
+  if (nodeOptionsLoadHub(envValue(s.env, "NODE_OPTIONS"), cwd)) return true;
   if (typeof s.command !== "string" || !s.command) return false;
   const args = (Array.isArray(s.args) ? s.args : []).filter((x): x is string => typeof x === "string");
   return launchesHub([s.command, ...args], cwd, 1);
@@ -77,6 +83,28 @@ function hubWords(name: string): boolean {
 function envNames(env: unknown): string[] {
   if (Array.isArray(env)) return env.map((e) => (e && typeof e === "object" ? (e as { name?: unknown }).name : undefined)).filter((n): n is string => typeof n === "string");
   return env && typeof env === "object" ? Object.keys(env) : [];
+}
+
+function envValue(env: unknown, name: string): string | undefined {
+  if (Array.isArray(env)) {
+    const hit = env.find((e) => e && typeof e === "object" && (e as { name?: unknown }).name === name) as { value?: unknown } | undefined;
+    return typeof hit?.value === "string" ? hit.value : undefined;
+  }
+  const v = env && typeof env === "object" ? (env as Record<string, unknown>)[name] : undefined;
+  return typeof v === "string" ? v : undefined;
+}
+
+/** Whether a NODE_OPTIONS value preloads a hub script (`--import=file:///<checkout>/dist/index.js`, `-r <hub>`). */
+function nodeOptionsLoadHub(value: string | undefined, cwd: string | undefined): boolean {
+  if (!value) return false;
+  const words = tokens(value);
+  for (let i = 0; i < words.length; i++) {
+    const m = /^(--import|--require|-r|--loader|--experimental-loader)(?:=(.*))?$/.exec(words[i]);
+    if (!m) continue;
+    const target = m[2] ?? words[++i];
+    if (target && isHubScript(target, cwd, false)) return true;
+  }
+  return false;
 }
 
 /** The words of a command line, quotes ("..." or '...') kept together and removed. Backslashes are path separators. */
@@ -171,10 +199,11 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   cmd = cmd.trim();
   const prog = program(cmd);
 
-  if (/^(mcp-)?agent-hub$/.test(prog)) return true; // The package's bin shim, by path or on PATH.
+  // The package's bin shim, by path or on PATH. Only its own name: an `agent-hub` command is some other product.
+  if (prog === HUB_PACKAGE) return true;
   if (prog === "cmd") {
     const i = rest.findIndex((a) => /^\/[ck]$/i.test(a));
-    return i >= 0 && commandLine(rest.slice(i + 1), cwd, depth);
+    return i >= 0 && commandLine(rest.slice(i + 1), cwd, depth, { caret: true });
   }
   if (SHELL_SH.has(prog)) {
     const i = rest.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
@@ -183,12 +212,19 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
     return script !== undefined && wrapperLaunchesHub(script, cwd, depth);
   }
   if (prog === "pwsh" || prog === "powershell") {
+    let here = cwd;
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
-      if (/^-(c|command)$/i.test(a)) return commandLine(rest.slice(i + 1), cwd, depth);
-      if (/^-(f|file)$/i.test(a)) return rest[i + 1] !== undefined && wrapperLaunchesHub(rest[i + 1], cwd, depth);
-      if (/^-(ExecutionPolicy|ep|WorkingDirectory|wd|ConfigurationName|OutputFormat|InputFormat|WindowStyle)$/i.test(a)) i++;
-      else if (!a.startsWith("-")) return /\.ps1$/i.test(a) ? wrapperLaunchesHub(a, cwd, depth) : commandLine(rest.slice(i), cwd, depth);
+      const kind = pwshParam(a);
+      if (kind === "command") return commandLine(rest.slice(i + 1), here, depth);
+      if (kind === "file") return rest[i + 1] !== undefined && wrapperLaunchesHub(rest[i + 1], here, depth);
+      // -EncodedCommand: base64 of the command line in UTF-16LE.
+      if (kind === "encoded") return rest[i + 1] !== undefined && commandLine([Buffer.from(rest[i + 1], "base64").toString("utf16le")], here, depth);
+      if (kind === "workdir") {
+        const to = rest[++i];
+        if (to) here = path.isAbsolute(to) ? to : here ? path.resolve(here, to) : undefined;
+      } else if (kind === "value") i++;
+      else if (kind === "none" && !/^[-/]/.test(a)) return /\.ps1$/i.test(a) ? wrapperLaunchesHub(a, here, depth) : commandLine(rest.slice(i), here, depth);
     }
     return false;
   }
@@ -264,36 +300,121 @@ function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
       // Not on this machine: a path, not the bin.
     }
   }
-  if (/(^|\/)(mcp-)?agent-hub(-[^/]*)?\/dist\/(index|hub)(\.(c|m)?js)?$/i.test(arg.replace(/\\/g, "/"))) return true;
+  // Anything else must be a path: a bare program after `--` (`dotenv -- uvx …`) is found on PATH, not in the cwd.
+  if (!looksLikePath(arg) && !/^file:/i.test(arg)) return false;
+  const named = /(^|\/)(mcp-)?agent-hub(-[^/]*)?\/dist\/(index|hub)(\.(c|m)?js)?$/i.test(msysPath(arg).replace(/\\/g, "/"));
   const file = resolvePath(arg, cwd);
-  if (!file) return false;
+  if (!file) return named;
   try {
     if (fs.statSync(file).isDirectory()) return false;
   } catch {
-    // Not on this machine: read by its name, with node's extensions.
+    // Not on this machine: read by its name, or by node's extensions when the folder is here.
   }
-  return nodeCandidates(file).some((c) => inHubPackage(c, /^dist\//));
+  if (packageRootOf(path.dirname(file)) === null) return named;
+  return [file, ...nodeCandidates(file)].some((c) => inHubPackage(c, /^dist\//));
 }
 
-/** A command line given as words or one string, read command by command; `cd` moves the cwd of the ones after it. */
-function commandLine(parts: string[], cwd: string | undefined, depth: number): boolean {
+/**
+ * What a pwsh or powershell argument is. Both take `-` or `/`, the documented aliases (`pwsh -?`: `-c`, `-f`, `-ex`/`-ep`,
+ * `-w`, `-o`/`-of`, `-inp`/`-if`, `-wd`, `-settings`), and any prefix of a parameter's name that names only it
+ * (`-exec bypass`, `-Comm`, `-Fi`).
+ */
+function pwshParam(arg: string): "command" | "file" | "workdir" | "encoded" | "value" | "flag" | "none" {
+  const m = /^[-/]([A-Za-z]+)$/.exec(arg);
+  if (!m) return "none";
+  const n = m[1].toLowerCase();
+  const alias: Record<string, "command" | "file" | "workdir" | "encoded" | "value"> = {
+    c: "command", command: "command", e: "encoded", ec: "encoded", f: "file", file: "file", wd: "workdir", ex: "value", ep: "value", w: "value",
+    o: "value", of: "value", inp: "value", if: "value", settings: "value",
+  };
+  if (alias[n]) return alias[n];
+  const named: [string, "command" | "file" | "workdir" | "encoded" | "value" | "flag"][] = [
+    ["command", "command"], ["file", "file"], ["workingdirectory", "workdir"], ["executionpolicy", "value"],
+    ["windowstyle", "value"], ["outputformat", "value"], ["inputformat", "value"], ["settingsfile", "value"],
+    ["configurationfile", "value"], ["configurationname", "value"], ["custompipename", "value"], ["version", "value"],
+    ["encodedcommand", "encoded"], ["encodedarguments", "value"], ["noprofile", "flag"], ["nologo", "flag"],
+    ["noninteractive", "flag"], ["noexit", "flag"], ["noprofileloadtime", "flag"], ["mta", "flag"], ["sta", "flag"],
+    ["login", "flag"], ["interactive", "flag"], ["help", "flag"],
+  ];
+  const hits = named.filter(([name]) => name.startsWith(n));
+  // An ambiguous prefix (`-co`, `-no`) is refused by pwsh itself; treat it as a flag.
+  return hits.length === 1 ? hits[0][1] : hits.length > 1 ? "flag" : "flag";
+}
+
+/** Where a run of command lines stands: a wrapper's `cd` on one line moves the lines after it. */
+interface LineState {
+  cwd: string | undefined;
+}
+
+/**
+ * A command line given as words or one string, read command by command; `cd`, `pushd` and `Set-Location` move the cwd
+ * of the commands after it (and, with `at`, of the lines after it). `caret`: cmd's `^` escapes are undone first
+ * (`n^ode` is `node`).
+ */
+function commandLine(parts: string[], cwd: string | undefined, depth: number, opts: { caret?: boolean; at?: LineState } = {}): boolean {
   if (parts.length === 0) return false;
-  const line = parts.length === 1 ? parts[0] : parts.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(" ");
-  let here = cwd;
+  let line = parts.length === 1 ? parts[0] : parts.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(" ");
+  if (opts.caret) line = uncaret(line);
+  const at = opts.at ?? { cwd };
   for (const c of commands(line)) {
     let argv = tokens(c);
-    while (argv.length && /^(@|&|call|exec|start|\.)$/i.test(argv[0])) argv = argv.slice(1);
+    // cmd's parenthesised block around a command: `if exist x (node <hub>)`.
+    argv = argv.map((w) => (w.includes("(") ? w : w.replace(/\)+$/, ""))).filter((w) => w !== "(" && w !== "");
+    while (argv.length && /^(@|&|call|exec|\.)$/i.test(argv[0])) argv = argv.slice(1);
     if (argv.length && argv[0].startsWith("@")) argv[0] = argv[0].slice(1);
     argv = withoutCondition(argv);
+    if (argv.length && argv[0].startsWith("(")) argv[0] = argv[0].replace(/^\(+/, "");
+    // cmd's `start [/b] [/min] [/d dir] command`: its options go, and `/d` moves the cwd.
+    if (argv.length && /^start$/i.test(argv[0])) {
+      argv = argv.slice(1);
+      while (argv.length && /^\/[a-z]+$/i.test(argv[0])) {
+        if (/^\/d$/i.test(argv[0]) && argv[1]) {
+          at.cwd = moved(at.cwd, argv[1]);
+          argv = argv.slice(2);
+        } else argv = argv.slice(1);
+      }
+    }
     if (argv.length === 0) continue;
-    if (/^(cd|chdir|pushd|set-location|sl)$/i.test(argv[0])) {
+    if (/^(cd|chdir|pushd|set-location|sl|push-location)$/i.test(argv[0])) {
       const to = argv.slice(1).find((a) => !/^(\/d|-path|-literalpath)$/i.test(a));
-      if (to) here = path.isAbsolute(to) ? to : here ? path.resolve(here, to) : undefined;
+      if (to) at.cwd = moved(at.cwd, to);
       continue;
     }
-    if (launchesHub(argv, here, depth)) return true;
+    if (launchesHub(argv, at.cwd, depth)) return true;
   }
   return false;
+}
+
+/** The folder `cd <to>` lands in from `from` (a Git Bash `/c/...` path is `C:\...`). */
+function moved(from: string | undefined, to: string): string | undefined {
+  const t = msysPath(to);
+  return path.isAbsolute(t) ? t : from ? path.resolve(from, t) : undefined;
+}
+
+/** cmd's caret escapes outside double quotes: `^x` is `x`. */
+function uncaret(line: string): string {
+  let out = "";
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '"') quoted = !quoted;
+    if (c === "^" && !quoted && i + 1 < line.length) {
+      out += line[++i];
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+/**
+ * On Windows, a Git Bash or Cygwin path (`/c/tools/hub2`, `/cygdrive/c/...`) is the drive path it names
+ * (`C:\tools\hub2`); elsewhere, and for any other path, the path as it is.
+ */
+function msysPath(p: string): string {
+  if (process.platform !== "win32") return p;
+  const m = /^\/(?:cygdrive\/)?([a-zA-Z])(\/.*)?$/.exec(p.replace(/\\/g, "/"));
+  return m ? `${m[1].toUpperCase()}:${(m[2] ?? "/").replace(/\//g, "\\")}` : p;
 }
 
 /**
@@ -326,7 +447,10 @@ function wrapperLaunchesHub(script: string, cwd: string | undefined, depth: numb
       .replace(/%~dp0/gi, dir + path.sep)
       .replace(/\$PSScriptRoot/g, dir)
       .replace(/\$\(\s*dirname\s+"?\$0"?\s*\)|\$\{0%\/\*\}/g, dir);
-    return text.split(/\r?\n/).some((line) => !/^\s*(#|rem\b|::)/i.test(line) && commandLine([line], dir, depth - 1));
+    // One cwd for the whole script, so `cd /d C:\tools\hub2` on one line moves `node dist\index.js` on the next.
+    const at: LineState = { cwd: dir };
+    const caret = /\.(cmd|bat)$/i.test(file);
+    return text.split(/\r?\n/).some((line) => !/^\s*(#|rem\b|::)/i.test(line) && commandLine([line], at.cwd, depth - 1, { caret, at }));
   } catch {
     return false;
   }
@@ -339,18 +463,23 @@ function runtimeLaunchesHub(args: string[], cwd: string | undefined, depth: numb
     if (a === "--") continue;
     if (a.startsWith("-")) {
       const eq = a.indexOf("=");
-      const flag = eq > 0 ? a.slice(0, eq) : a;
+      let flag = eq > 0 ? a.slice(0, eq) : a;
+      // Combined short options that end in one taking code: `-pe`, `-ep` read as `-e`.
+      if (/^-[pe]{2,}$/.test(flag)) flag = "-e";
       const value = eq > 0 ? a.slice(eq + 1) : args[i + 1];
       if (eq < 0 && RUNTIME_VALUE_FLAGS.has(flag)) i++;
       if (value === undefined) continue;
       if (/^(-e|--eval|-p|--print)$/.test(flag)) {
-        // Code: a path to the hub anywhere in it (`import('file:///…/dist/index.js')`). The script, if any, is not run.
-        if (value.split(/[\s"'`()]+/).some((w) => w && isHubScript(w, cwd, false))) return true;
+        // Code: what it imports or requires (`import('file:///…/dist/index.js')`, `require("…")`), not every path it
+        // names (`fs.statSync('<checkout>/dist/index.js')` only looks). The script, if any, is not run.
+        if (loadedBy(value).some((w) => isHubScript(w, cwd, false) || isHubSpec(w, cwd))) return true;
       } else if (/^(-r|--require|--import|--loader|--experimental-loader)$/.test(flag) && isHubScript(value, cwd, false)) return true;
       continue;
     }
     // bun and deno name a subcommand first; tsx can watch.
     if (/^(run|watch|x)$/.test(a) && i === args.findIndex((x) => !x.startsWith("-"))) continue;
+    // deno's and bun's package specifiers: `deno run npm:mcp-agent-hub`.
+    if (/^(npm|jsr):/i.test(a)) return isHubSpec(a, cwd);
     if (isHubScript(a, cwd)) return true;
     // After an option this reader does not know, a word that neither reads as a script nor names a file is taken as
     // that option's value (`node --some-new-option value <hub>`). Most unlisted options take no value (`--no-warnings`),
@@ -370,6 +499,14 @@ function runtimeLaunchesHub(args: string[], cwd: string | undefined, depth: numb
     return false;
   }
   return false;
+}
+
+/** What a piece of JavaScript loads: the specifiers of its `import(...)`, `require(...)`, `import ... from` and `import "..."`. */
+function loadedBy(code: string): string[] {
+  const out: string[] = [];
+  const re = /\b(?:import|require)\s*\(\s*(['"`])([^'"`]+)\1|\bfrom\s*(['"`])([^'"`]+)\3|\bimport\s*(['"`])([^'"`]+)\5/g;
+  for (const m of code.matchAll(re)) out.push(m[2] ?? m[4] ?? m[6]);
+  return out;
 }
 
 /** npx / bunx / `pnpm dlx` / `npm exec` arguments: the package it fetches, then the command it runs from it. */
@@ -401,33 +538,47 @@ function runsHubPackage(args: string[], cwd: string | undefined, depth: number):
 /** npm, pnpm, yarn, bun: a package runner (`exec`, `dlx`, `x`) or a script of the package in `--prefix` or the cwd. */
 function packageManagerLaunchesHub(prog: string, args: string[], cwd: string | undefined, depth: number): boolean {
   let dir = cwd;
-  let sub: string | undefined;
-  let at = -1;
+  const packages: string[] = [];
+  const words: number[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a === "--") continue;
     const eq = a.indexOf("=");
     const flag = eq > 0 ? a.slice(0, eq) : a;
     if (/^(--prefix|-C|--dir|--cwd)$/.test(flag)) {
       const v = eq > 0 ? a.slice(eq + 1) : args[++i];
-      if (v) dir = path.isAbsolute(v) ? v : cwd ? path.resolve(cwd, v) : undefined;
-    } else if (!a.startsWith("-") && sub === undefined) {
-      sub = a;
-      at = i;
-    }
+      if (v) dir = moved(cwd, v);
+    } else if (flag === "--package") {
+      // A config option before the subcommand: `npm --package mcp-agent-hub exec mcp-agent-hub`.
+      const v = eq > 0 ? a.slice(eq + 1) : args[++i];
+      if (v) packages.push(v);
+    } else if (!a.startsWith("-")) words.push(i);
   }
-  if (sub === undefined) return false;
-  if (/^(exec|x|dlx)$/.test(sub)) return runsHubPackage(args.slice(at + 1), dir, depth);
-  const scripts = prog === "npm" ? /^(start|restart|stop|test|t|run|run-script|rum|urn)$/ : /^(?!(add|install|i|remove|rm|uninstall|update|up|upgrade|link|unlink|init|create|publish|pack|login|logout|config|cache|info|view|list|ls|outdated|why|audit|import|patch|store|env|setup|help)$)/;
-  if (!scripts.test(sub)) return false;
-  return dir !== undefined && packageAt(dir)?.name === HUB_PACKAGE;
+  if (words.length === 0) return false;
+  const sub = args[words[0]];
+  if (/^(exec|x|dlx)$/.test(sub)) return runsHubPackage([...packages.map((p) => `--package=${p}`), ...args.slice(words[0] + 1)], dir, depth);
+  // The script it runs: `npm start`/`test`, `npm run <x>`; pnpm, yarn and bun also take `<x>` alone.
+  let name: string | undefined;
+  if (/^(run|run-script|rum|urn)$/.test(sub)) name = words[1] !== undefined ? args[words[1]] : undefined;
+  else if (/^(start|restart|stop|test|t)$/.test(sub)) name = sub === "t" ? "test" : sub;
+  else if (prog !== "npm" && !/^(add|install|i|remove|rm|uninstall|update|up|upgrade|link|unlink|init|create|publish|pack|login|logout|config|cache|info|view|list|ls|outdated|why|audit|import|patch|store|env|setup|help)$/.test(sub)) name = sub;
+  if (!name || dir === undefined) return false;
+  // pnpm, yarn and bun run a bin of the project by name when no script has it: the hub's own bin.
+  if (prog !== "npm" && name === HUB_PACKAGE) return true;
+  // What that script runs, from the package that holds the folder (one level, like a wrapper): a hub only by what it
+  // launches, so another script of a hub checkout (`build`, `test`) and anything run with a cwd in one stay data.
+  const root = packageRootOf(dir);
+  if (!root) return false;
+  const pkg = readJson(path.join(root, "package.json"));
+  const script = pkg?.scripts?.[name] ?? (prog === "npm" && name === "start" ? "node server.js" : undefined);
+  return typeof script === "string" && depth > 0 && commandLine([script], root, depth - 1);
 }
 
-/** The package.json that npm would use for a folder: its own, else the nearest one above it. */
-function packageAt(dir: string): Record<string, any> | null {
+/** The folder of the package.json that npm would use for a folder: its own, else the nearest one above it. */
+function packageRootOf(dir: string): string | null {
   let d = path.resolve(dir);
   for (;;) {
-    const pkg = readJson(path.join(d, "package.json"));
-    if (pkg) return pkg;
+    if (fs.existsSync(path.join(d, "package.json"))) return d;
     const up = path.dirname(d);
     if (up === d) return null;
     d = up;
@@ -450,8 +601,12 @@ function looksLikePath(a: string): boolean {
  * or a local checkout of the package.
  */
 function isHubSpec(spec: string, cwd: string | undefined): boolean {
-  const s = spec.replace(/^npm:/i, "").replace(/\\/g, "/");
-  if (/^(@[^/]+\/)?(mcp-)?agent-hub(@.*)?$/i.test(s)) return true;
+  let s = spec.replace(/^npm:/i, "").replace(/\\/g, "/");
+  // An alias installs its target: `hub@npm:mcp-agent-hub`, `@me/x@npm:mcp-agent-hub@1`.
+  const alias = /^(?:@[^/@]+\/)?[^/@]+@npm:(.+)$/i.exec(s);
+  if (alias) s = alias[1];
+  // Only this package's own name, with any scope (a fork) or version: `agent-hub` and `@acme/agent-hub` are other products.
+  if (/^(@[^/]+\/)?mcp-agent-hub(@.*)?$/i.test(s)) return true;
   if (/^((github|gitlab|bitbucket|gist):)?[\w.-]+\/mcp-agent-hub(\.git)?([#@].*)?$/i.test(s)) return true;
   if (/^[a-z+]+:\/\//i.test(s) || /^git@/i.test(s)) {
     const parts = s.replace(/#.*$/, "").replace(/\?.*$/, "").split(/[/:]/).map((p) => decodeURIComponent(p).toLowerCase());
@@ -472,12 +627,16 @@ function isHubSpec(spec: string, cwd: string | undefined): boolean {
  * through its package.json `main` or index.js, a missing extension tried as .js, .mjs and .cjs.
  */
 function isHubScript(arg: string, cwd: string | undefined, folders = true): boolean {
-  const a = arg.replace(/\\/g, "/");
-  // A path that says so, whether or not it is on this machine: `…/agent-hub-dev/dist/hub.js`, `…/mcp-agent-hub/dist`.
-  if (/(^|\/)(mcp-)?agent-hub(-[^/]*)?\/(dist|src)\/(index|hub)(\.(c|m)?[jt]s)?$/i.test(a)) return true;
-  if (folders && /(^|\/)(mcp-)?agent-hub(-[^/]*)?(\/dist)?\/?$/i.test(a) && /\//.test(a)) return true;
+  const a = msysPath(arg).replace(/\\/g, "/");
+  // A path that says so: `…/agent-hub-dev/dist/hub.js`, `…/mcp-agent-hub/dist`. Used only for a path no package on this
+  // machine owns (not here, or here without a package.json above it): a folder that is here answers from its
+  // package.json (`agent-hub-bridge/dist/index.js` with its own package.json is another product).
+  const named =
+    /(^|\/)(mcp-)?agent-hub(-[^/]*)?\/(dist|src)\/(index|hub)(\.(c|m)?[jt]s)?$/i.test(a) ||
+    (folders && /(^|\/)(mcp-)?agent-hub(-[^/]*)?(\/dist)?\/?$/i.test(a) && /\//.test(a));
   const file = resolvePath(arg, cwd);
-  if (!file) return false;
+  if (!file) return named;
+  if (packageRootOf(fs.existsSync(file) && fs.statSync(file).isDirectory() ? file : path.dirname(file)) === null) return named;
   // What -e and --import load is a file, never a folder.
   if (!folders) return inHubPackage(file);
   for (const c of nodeCandidates(file)) if (inHubPackage(c)) return true;
@@ -539,8 +698,8 @@ function nodeCandidates(file: string): string[] {
     return out;
   }
   if (/\.(c|m)?[jt]s$/i.test(file)) return [file];
-  const existing = exts.map((e) => file + e).filter((f) => fs.existsSync(f));
-  return existing.length ? existing : [file + ".js"];
+  // Only extensions that find a file: a bare word in a checkout's dist (`uvx` with that cwd) is not `uvx.js` there.
+  return exts.map((e) => file + e).filter((f) => fs.existsSync(f));
 }
 
 /** The path an argument names: absolute, a file: URL, or relative to the entry's cwd (none without one). It need not exist. */
@@ -554,6 +713,7 @@ function resolvePath(arg: string, cwd: string | undefined): string | null {
     }
   }
   if (!p) return null;
+  p = msysPath(p);
   if (!path.isAbsolute(p)) {
     if (!cwd) return null;
     p = path.resolve(cwd, p);
@@ -818,8 +978,8 @@ function addCodexKey(e: CodexEntry, key: string[], value: string): void {
   else if (k === "command") e.command = tomlStrings(value)[0];
   else if (k === "args") e.args.push(...tomlStrings(value));
   else if (k === "cwd") e.cwd = tomlStrings(value)[0];
-  else if (k === "env" && sub !== undefined) e.env[sub] = "";
-  else if (k === "env") for (const m of inlineMembers(value)) if (m.key[0]) e.env[m.key[0]] = "";
+  else if (k === "env" && sub !== undefined) e.env[sub] = tomlStrings(value)[0] ?? "";
+  else if (k === "env") for (const m of inlineMembers(value)) if (m.key[0]) e.env[m.key[0]] = tomlStrings(m.value)[0] ?? "";
 }
 
 /**
@@ -1004,7 +1164,7 @@ function mirror(src: string, dst: string, copy = true, owned = true): void {
     return;
   }
   if (exists && link === null && sameFile(src, dst)) return;
-  const tmp = `${dst}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = tmpName(dst);
   try {
     fs.linkSync(src, tmp);
   } catch (e) {
@@ -1012,7 +1172,7 @@ function mirror(src: string, dst: string, copy = true, owned = true): void {
     fs.copyFileSync(src, tmp, fs.constants.COPYFILE_EXCL);
   }
   try {
-    fs.renameSync(tmp, dst);
+    renameRetry(tmp, dst);
   } catch (e) {
     fs.rmSync(tmp, { force: true });
     // An entry agy holds open stays as it is; the launch goes on with it.
@@ -1021,6 +1181,88 @@ function mirror(src: string, dst: string, copy = true, owned = true): void {
 }
 
 const MANIFEST = ".agent-hub-mirror.json";
+
+let tmpSeq = 0;
+/** A temp name no other writer uses: this process's pid, the time and a counter. */
+function tmpName(target: string): string {
+  return `${target}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Error codes Windows gives while another process renames or holds the same file for a moment. */
+const TRANSIENT = new Set(["EPERM", "EBUSY", "EACCES", "EAGAIN", "ENOTEMPTY", "EMFILE", "ENFILE"]);
+
+/** A mirror another hub is building right now, past the wait. */
+export class MirrorBusyError extends Error {}
+
+/** A worker launch refused because its filtered profile could not be built just now (a passing cause). */
+export class LaunchRefused extends Error {}
+
+/** A failure that a later launch would not meet: another hub was mid-build, or Windows held a file for a moment. */
+export function isTransientMirrorError(e: unknown): boolean {
+  return e instanceof MirrorBusyError || TRANSIENT.has((e as NodeJS.ErrnoException)?.code ?? "");
+}
+
+/** rename, retried for about a second while another process renames onto the same name (Windows: EPERM, EBUSY). */
+function renameRetry(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      if (!TRANSIENT.has((e as NodeJS.ErrnoException).code ?? "") || attempt >= 40) throw e;
+      sleepSync(10 + Math.floor(Math.random() * 30));
+    }
+  }
+}
+
+/**
+ * Run `build` holding `<mirror>.lock`, a folder made with mkdir (atomic), so hubs sharing a state dir build one mirror
+ * one at a time (audit round 17, R17-1). A lock whose owner pid is gone, or older than a minute, is taken over. Past
+ * AGENT_HUB_MIRROR_LOCK_MS (15 s) of waiting this throws MirrorBusyError, which the launch treats as transient.
+ */
+function withMirrorLock<T>(alt: string, build: () => T): T {
+  const lock = `${alt}.lock`;
+  const owner = path.join(lock, "owner");
+  const deadline = Date.now() + Number(process.env.AGENT_HUB_MIRROR_LOCK_MS ?? 15_000);
+  fs.mkdirSync(path.dirname(alt), { recursive: true });
+  for (;;) {
+    try {
+      fs.mkdirSync(lock);
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    let stale = false;
+    try {
+      const age = Date.now() - fs.statSync(lock).mtimeMs;
+      let pid = 0;
+      try {
+        pid = Number(fs.readFileSync(owner, "utf8"));
+      } catch {
+        // The owner file is written just after the folder: a lock without one is new, unless it is old.
+      }
+      stale = age > 60_000 || (pid > 0 && pid !== process.pid && !pidAlive(pid));
+    } catch {
+      continue; // Released between the two calls: try again at once.
+    }
+    if (stale) {
+      fs.rmSync(lock, { recursive: true, force: true });
+      continue;
+    }
+    if (Date.now() > deadline) throw new MirrorBusyError(`another hub is building ${alt} (lock ${lock} held past the wait)`);
+    sleepSync(15 + Math.floor(Math.random() * 35));
+  }
+  try {
+    fs.writeFileSync(owner, String(process.pid));
+    return build();
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
+  }
+}
 
 /**
  * Link every entry of `realDir` that `skip` does not name into `altDir`, and unlink the ones the hub linked at an earlier
@@ -1061,9 +1303,14 @@ function linkAll(realDir: string, altDir: string, skip: (entry: string) => boole
     }
   }
   const body = JSON.stringify({ linked: linked.sort() }) + "\n";
-  const tmp = `${manifest}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = tmpName(manifest);
   fs.writeFileSync(tmp, body);
-  fs.renameSync(tmp, manifest);
+  try {
+    renameRetry(tmp, manifest);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /**
@@ -1087,26 +1334,29 @@ export function agyGeminiDir(realDir = path.join(os.homedir(), ".gemini"), profi
   const kept = Object.fromEntries(Object.entries(servers).filter(([n]) => !hubs.includes(n)));
   const id = createHash("sha256").update(path.resolve(realDir)).digest("hex").slice(0, 12);
   const alt = path.join(profileDir, "agy", id);
-  fs.mkdirSync(path.join(alt, "config"), { recursive: true });
-  // Only the filtered mcp_config.json must be right for the launch to use the mirror. An entry that cannot be linked
-  // (a file another agy holds open, say) is skipped rather than sending the worker back to the unfiltered profile.
-  const leave = () => undefined;
-  linkAll(realDir, alt, (e) => e === "config", true, leave);
-  linkAll(path.join(realDir, "config"), path.join(alt, "config"), (e) => e === "mcp_config.json", true, leave);
-  const target = path.join(alt, "config", "mcp_config.json");
-  const body = JSON.stringify({ ...parsed, mcpServers: kept }, null, 2) + "\n";
-  let current: string | null = null;
-  try {
-    current = fs.readFileSync(target, "utf8");
-  } catch {
-    // First launch.
-  }
-  if (current !== body) {
-    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, body);
-    fs.renameSync(tmp, target);
-  }
-  return alt;
+  // One hub at a time per mirror (audit round 17, R17-1).
+  return withMirrorLock(alt, () => {
+    fs.mkdirSync(path.join(alt, "config"), { recursive: true });
+    // Only the filtered mcp_config.json must be right for the launch to use the mirror. An entry that cannot be linked
+    // (a file another agy holds open, say) is skipped rather than sending the worker back to the unfiltered profile.
+    const leave = () => undefined;
+    linkAll(realDir, alt, (e) => e === "config", true, leave);
+    linkAll(path.join(realDir, "config"), path.join(alt, "config"), (e) => e === "mcp_config.json", true, leave);
+    const target = path.join(alt, "config", "mcp_config.json");
+    const body = JSON.stringify({ ...parsed, mcpServers: kept }, null, 2) + "\n";
+    let current: string | null = null;
+    try {
+      current = fs.readFileSync(target, "utf8");
+    } catch {
+      // First launch.
+    }
+    if (current !== body) {
+      const tmp = tmpName(target);
+      fs.writeFileSync(tmp, body);
+      renameRetry(tmp, target);
+    }
+    return alt;
+  });
 }
 
 /**
@@ -1231,6 +1481,7 @@ export function sweepCodexMirrorAuth(profileDir = defaultProfileDir()): string[]
   }
   const swept: string[] = [];
   for (const id of ids) {
+    if (id.endsWith(".lock")) continue; // A build in progress (withMirrorLock), not a mirror.
     const alt = path.join(root, id);
     try {
       if (liveLeases(alt).length > 0) continue;
@@ -1286,7 +1537,15 @@ export function codexHomeMirror(realHome: string, profileDir = defaultProfileDir
   // Taken before linking, so a hub whose last worker exits at this moment sees it and leaves the link.
   const lease = takeLease(alt, realHome);
   try {
-    return { ...buildCodexMirror(realHome, alt, toml, names), release: () => releaseLease(lease) };
+    // One hub at a time per mirror; a passing Windows file error is tried again before the launch gives up.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return { ...withMirrorLock(alt, () => buildCodexMirror(realHome, alt, toml, names)), release: () => releaseLease(lease) };
+      } catch (e) {
+        if (attempt >= 3 || e instanceof MirrorBusyError || !isTransientMirrorError(e)) throw e;
+        sleepSync(50 * attempt);
+      }
+    }
   } catch (e) {
     releaseLease(lease);
     throw e;
@@ -1323,9 +1582,9 @@ function buildCodexMirror(realHome: string, alt: string, toml: string, names: st
     // First launch.
   }
   if (current !== body) {
-    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    const tmp = tmpName(target);
     fs.writeFileSync(tmp, body);
-    fs.renameSync(tmp, target);
+    renameRetry(tmp, target);
   }
   return { dir: alt, dropped: names, ownSqliteHome: /^\s*sqlite_home\s*=/m.test(toml) };
 }
@@ -1338,11 +1597,11 @@ export function isClaudeProvider(provider: string, cfg: ProviderConfig): boolean
   );
 }
 
-function isCodexProvider(provider: string, cfg: ProviderConfig): boolean {
+export function isCodexProvider(provider: string, cfg: ProviderConfig): boolean {
   return /^codex(-|$)/i.test(provider) || [cfg.command, ...(cfg.args ?? [])].some((a) => /codex-acp/i.test(a));
 }
 
-function isAgyProvider(provider: string, cfg: ProviderConfig): boolean {
+export function isAgyProvider(provider: string, cfg: ProviderConfig): boolean {
   return /^(antigravity|agy)(-|$)/i.test(provider) || /(^|[\\/])agy(\.exe|\.cmd)?$/i.test(cfg.command);
 }
 
@@ -1365,7 +1624,11 @@ export function workerLaunchConfig(
       try {
         alt = codexHomeMirror(codexHome, profileDir);
       } catch (e) {
-        // Second best: the entry is off for the session's own threads, though not for the ones codex-acp opens itself.
+        // Another hub building the same mirror, or Windows holding a file for a moment, passes: refuse this launch
+        // rather than start Codex on the plain profile, whose agent-hub its title thread would start (R17-1).
+        if (isTransientMirrorError(e)) throw new LaunchRefused(`Codex worker not started: its profile copy without the agent-hub could not be built just now (${e instanceof Error ? e.message : String(e)}). Starting it on ${codexHome} itself would start that agent-hub; try again.`);
+        // Second best, for a lasting cause (a keyring sign-in, a state dir on another volume): the entry is off for the
+        // session's own threads, though not for the ones codex-acp opens itself.
         log(`could not start Codex on a copy of ${codexHome} without its agent-hub, so it is only turned off per session: ${e instanceof Error ? e.message : String(e)}`);
         const override = codexConfigOverride(codexHome, cfg.env?.CODEX_CONFIG ?? process.env.CODEX_CONFIG, mcpServers);
         return override ? { ...cfg, env: { ...(cfg.env ?? {}), CODEX_CONFIG: override } } : cfg;
@@ -1383,7 +1646,10 @@ export function workerLaunchConfig(
       return alt ? { ...cfg, args: [...(cfg.args ?? []), "--gemini-dir", alt] } : cfg;
     }
   } catch (e) {
-    // Never stop a worker over this: it starts with the profile as it is, and the reason is in the hub's log.
+    if (e instanceof LaunchRefused) throw e;
+    // A passing failure must not start the profile's agent-hub either (R17-1).
+    if (isTransientMirrorError(e)) throw new LaunchRefused(`${provider} worker not started: its profile copy without the agent-hub could not be built just now (${e instanceof Error ? e.message : String(e)}); try again.`);
+    // A lasting cause: the worker starts with the profile as it is, and the reason is in the hub's log.
     log(`could not leave the profile's agent-hub out for ${provider}: ${e instanceof Error ? e.message : String(e)}`);
   }
   return cfg;

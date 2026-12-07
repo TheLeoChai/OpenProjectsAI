@@ -18,6 +18,7 @@ import {
 } from "./worktree.js";
 import type { HubInbox } from "./comms.js";
 import { accountOfConfigDir } from "./channels/claude-cli.js";
+import { isAgyProvider, isClaudeProvider, isCodexProvider } from "./profile-mcp.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 import type { ToolKind } from "./tool-kinds.js";
 
@@ -62,13 +63,21 @@ export const CHAT_CONFIG_OPTIONS: Record<string, string | boolean> = {
  * memory; every run is also recorded in an on-disk store so that after a hub restart a
  * reference to it resumes the provider session instead of failing as "unknown agent".
  */
-/** The vendor a configured provider name runs ("example" is Claude), and the Claude account its config dir names. */
-export function vendorOfProvider(key: string, env?: Record<string, string>): { vendor: string; account?: string } {
+/**
+ * The vendor a configured provider runs, by what it launches as well as its name ("example" and a provider whose
+ * command is claude-agent-acp are Claude; "codex-b" and any codex-acp command are Codex; any `agy` command is
+ * Antigravity), and the Claude account its config dir names. The daemon finds a vendor's channels (wake, resume) by
+ * this, so a second account of any vendor resumes like the first (audit round 17, R17-3).
+ */
+export function vendorOfProvider(key: string, env?: Record<string, string>, launch?: { command?: string; args?: string[] }): { vendor: string; account?: string } {
+  const cfg = { command: launch?.command ?? "", args: launch?.args ?? [], env };
   const dir = env?.CLAUDE_CONFIG_DIR;
-  if (dir || /^claude(-|$)/i.test(key)) {
+  if (isClaudeProvider(key, cfg)) {
     const account = dir ? accountOfConfigDir(dir) : undefined;
     return { vendor: "claude", ...(account && account !== "main" ? { account } : {}) };
   }
+  if (isCodexProvider(key, cfg)) return { vendor: "codex" };
+  if (isAgyProvider(key, cfg)) return { vendor: "antigravity" };
   return { vendor: key };
 }
 
@@ -426,7 +435,7 @@ export class AgentRegistry {
 
     this.agents.set(run.id, run);
     persist();
-    const vendor = vendorOfProvider(key, cfg.env);
+    const vendor = vendorOfProvider(key, cfg.env, cfg);
     if (sessionLink && this.sessionClient) {
       const registered = this.sessionClient
         .registerSession({

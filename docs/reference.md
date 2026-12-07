@@ -815,41 +815,59 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
   names count, never the values;
 - it launches the hub. A server is a hub only by what it launches, never by the data it is handed, so a folder given
   to a filesystem or git server (`server-filesystem example\mcp-agent-hub`), `--exclude agent-hub`, a file of a
-  checkout given to a linter, a `cwd` inside a checkout and an env value are all kept. What counts as launching:
-  - the command itself is the package's bin shim (`mcp-agent-hub`, `mcp-agent-hub.cmd`, also `agent-hub`), a script
-    of a checkout (below), or a `.cmd`, `.bat`, `.ps1` or `.sh` wrapper of at most 64 KB one of whose lines launches
-    the hub (`%~dp0`, `$PSScriptRoot` and `$(dirname "$0")` are read as the script's folder; only one level of wrapper
-    is read);
+  checkout given to a linter, a `cwd` inside a checkout and an env value (other than `NODE_OPTIONS`, below) are all
+  kept. The hub is matched only by this package's own name, `mcp-agent-hub`, and by its real scripts: `agent-hub`,
+  `@acme/agent-hub` and a folder such as `agent-hub-bridge` with a `package.json` of its own are other products. What
+  counts as launching:
+  - the command itself is the package's bin shim (`mcp-agent-hub`, `mcp-agent-hub.cmd`), a script of a checkout
+    (below), or a `.cmd`, `.bat`, `.ps1` or `.sh` wrapper of at most 64 KB one of whose lines launches the hub. A
+    wrapper's lines share one cwd, so `cd /d C:\tools\hub2`, `pushd`, `Set-Location` or `cd` on one line moves the
+    `node dist\index.js` on the next; `%~dp0`, `$PSScriptRoot` and `$(dirname "$0")` are read as the script's folder,
+    and cmd's `^` escapes are undone in `.cmd`/`.bat` lines. Only one level of wrapper is read;
   - the script that `node`, `tsx`, `ts-node`, `bun` or `deno` runs (its first argument that is not an option or an
-    option's value, and what `-e`, `-p`, `--import` and `--require` load) is a script of a checkout. Node's options that
-    take a value (`--disable-warning X`, `--unhandled-rejections strict`) are listed; after an option that is not on
-    the list, a word that neither reads as a script (a `\` or `/`, or a script extension) nor names a file is read as
-    its value, so `node --no-warnings build/server.js example\mcp-agent-hub` runs `build/server.js` and is kept. A
-    path after such an option that node could not run (a folder with no `main` or index, or a path that is not here
-    and has no script extension) is read as the option's value when the next word is the hub
-    (`node --unknown-dir C:\x <hub>`). The script is a `.js`/`.mjs`/`.cjs`/`.ts` file under the
-    `dist/` or `src/` folder of the nearest package whose `package.json` is `mcp-agent-hub`, reached as node reaches
-    it: relative to the entry's `cwd`, a `file:` URL, through a junction, a folder through its `package.json` `main`
-    or `index.js` (`node C:\tools\hub2`, `node C:\tools\hub2\dist`, `node .` with a `cwd`), and a path without an
-    extension as `.js`, `.mjs` or `.cjs` (`node C:\tools\hub2\dist\index`). A path that names an `agent-hub` or
-    `mcp-agent-hub` folder's `dist` or `src` entry (`…/agent-hub-dev/dist/hub.js`) counts even when it is not on this
-    machine. A dependency inside the checkout has its own `package.json` and is not counted, nor is any other file of
-    the checkout (`scripts/tool.js`);
-  - the package that `npx`, `bunx`, `pnpx`, `pnpm dlx`, `npm exec`, `yarn dlx` or `bun x` runs (the first word that is
-    not a flag, or `--package`) is the hub: `mcp-agent-hub` with any scope or version, a git ref
-    (`github:<owner>/mcp-agent-hub#<ref>`, `<owner>/mcp-agent-hub`), a git or tarball URL with an `mcp-agent-hub` path
-    part (`git+https://…/mcp-agent-hub.git`, `https://codeload.github.com/<owner>/mcp-agent-hub/tar.gz/<ref>`,
-    `…/mcp-agent-hub-<version>.tgz`), or a local checkout. The command it then runs is read the same way (`npx tsx
-    src/index.ts`);
-  - `npm start`, `npm run <script>` (and `pnpm`, `yarn`, `bun run`) in the hub's own package, found from `--prefix`
-    (`-C`, `--dir`, `--cwd`) or the entry's `cwd`;
-  - a command line handed to `cmd /c`, `sh -c` / `bash -lc`, `pwsh -Command` or `-File`, or `env` / `cross-env`
-    (with `env -u NAME`, `-C DIR` and `-S "..."`), read the same way, `cd` and cmd's `if exist`, `if defined`,
-    `if errorlevel` and `if a==b` included (`cmd /c "cd /d C:\tools\hub2 && node dist\index.js"`); and what
-    another program runs after `--`: the hub's bin by its exact name (`mcp-agent-hub`, `.cmd`, `.ps1`, `.exe`, or an
-    extensionless shim file that exists) or a file that is a checkout's `dist/` entry. A folder after `--` is data (a
+    option's value), and what `-e`/`-p` (also combined, `-pe`), `--import`, `--require` and `--loader` load. Code given
+    to `-e` counts only by what it imports or requires (`import('file:///…/dist/index.js')`, `require("…")`), not by a
+    path it merely names (`fs.statSync('<checkout>\dist\index.js')`). Node's options that take a value
+    (`--disable-warning X`, `--unhandled-rejections strict`) are listed; after an option that is not on the list, a word
+    that neither reads as a script (a `\` or `/`, or a script extension) nor names a file is read as its value, so
+    `node --no-warnings build/server.js example\mcp-agent-hub` runs `build/server.js` and is kept. A path after such an
+    option that node could not run (a folder with no `main` or index, or a path that is not here and has no script
+    extension) is read as the option's value when the next word is the hub (`node --unknown-dir C:\x <hub>`). The
+    script is a `.js`/`.mjs`/`.cjs`/`.ts` file under the `dist/` or `src/` folder of the nearest package whose
+    `package.json` is `mcp-agent-hub`, reached as node reaches it: relative to the entry's `cwd`, a `file:` URL, a Git
+    Bash or Cygwin path (`/c/tools/hub2/...`, `/cygdrive/c/...`), through a junction, a folder through its
+    `package.json` `main` or `index.js` (`node C:\tools\hub2`, `node C:\tools\hub2\dist`, `node .` with a `cwd`), and a
+    path without an extension as `.js`, `.mjs` or `.cjs` when such a file is there (`node C:\tools\hub2\dist\index`).
+    A path that names an `agent-hub` or `mcp-agent-hub` folder's `dist` or `src` entry (`…/agent-hub-dev/dist/hub.js`)
+    counts by its name only when no `package.json` on this machine holds it (the path is not here); a path that is here
+    answers from its `package.json`. A dependency inside the checkout has its own `package.json` and is not counted,
+    nor is any other file of the checkout (`scripts/tool.js`). `deno run npm:mcp-agent-hub` counts by the package;
+  - the package that `npx`, `bunx`, `pnpx`, `pnpm dlx`, `npm exec` (also with `--package` before `exec`), `yarn dlx` or
+    `bun x` runs (the first word that is not a flag, or `--package`) is the hub: `mcp-agent-hub` with any scope or
+    version, an alias whose target it is (`hub@npm:mcp-agent-hub`), a git ref (`github:<owner>/mcp-agent-hub#<ref>`,
+    `<owner>/mcp-agent-hub`), a git or tarball URL with an `mcp-agent-hub` path part (`git+https://…/mcp-agent-hub.git`,
+    `https://codeload.github.com/<owner>/mcp-agent-hub/tar.gz/<ref>`, `…/mcp-agent-hub-<version>.tgz`), or a local
+    checkout. The command it then runs is read the same way (`npx tsx src/index.ts`);
+  - `npm start`, `npm test`, `npm run <script>`, and `pnpm`, `yarn` or `bun` with `<script>` or `run <script>`: the
+    script's text in the `package.json` of the folder from `--prefix` (`-C`, `--dir`, `--cwd`) or the entry's `cwd` is
+    read as a command line from that package's folder (one level, like a wrapper), so the hub's `dev` (`tsx
+    src/index.ts`) and a launcher package whose `start` runs the hub count, while the hub's `build` or `test`, and any
+    other program run with a `cwd` in a checkout (`bun other.ts`, `pnpm mcp-server-git --repository .`), do not.
+    `pnpm`, `yarn` or `bun` given the bin name `mcp-agent-hub` count; `npm start` with no `start` script runs `node
+    server.js`, read the same way;
+  - a command line handed to `cmd /c` (with `^` escapes undone, `start ["title"] [/b] [/min] [/d dir]`, `if exist`,
+    `if defined`, `if errorlevel`, `if a==b`, parenthesised blocks `if exist x (node …) else (…)`, and `for … do`), `sh -c` / `bash -lc`, `pwsh` or `powershell` with `-Command`, `-File`,
+    `-EncodedCommand` (base64 of UTF-16LE, decoded) or `-WorkingDirectory`, or `env` / `cross-env` (with `env -u NAME`,
+    `-C DIR` and `-S "..."`), read the same way, `cd` included (`cmd /c "cd /d C:\tools\hub2 && node dist\index.js"`).
+    pwsh's parameters are read as pwsh reads them: `-` or `/`, the documented aliases (`-ex`/`-ep`, `-w`, `-o`/`-of`,
+    `-inp`/`-if`, `-wd`, `-c`, `-f`, `-e`/`-ec`) and any prefix that names one parameter (`-exec bypass`, `-Fi`);
+  - `NODE_OPTIONS` in the entry's env with `--import`, `--require`/`-r` or `--loader` of a hub script (`--import=file:///
+    <checkout>/dist/index.js`): node loads it into every node process the server starts. No other env value is read;
+  - what another program runs after `--`: the hub's bin by its exact name (`mcp-agent-hub`, `.cmd`, `.ps1`, `.exe`, or
+    an extensionless shim file that exists) or a file that is a checkout's `dist/` entry. A folder after `--` is data (a
     proxy cannot run a folder), and so are other words (`grep -- agent-hub`, a linter given
-    `-- <checkout>\src\index.ts`);
+    `-- <checkout>\src\index.ts`); a bare program name after `--` (`dotenv -- uvx …`) is found on `PATH`, never in the
+    cwd;
   - a launcher that runs its remaining words, with or without `--` (`dotenv node <hub>`, `uvx mcp-proxy node <hub>`,
     `supergateway --stdio "node <hub>"`): from a word that is one of the programs above (by its bare name, or a path
     to that program file), the rest is read as that program's command line. A server whose words name no such program
@@ -861,18 +879,21 @@ bare program name such as `uvx`, `python` or `npx` is found on `PATH`, so a serv
 checkout's `src` or `dist` is not counted for that. A command with spaces is one path when that file exists (with
 `.exe`, `.cmd`, `.bat` or `.com` added) or when its arguments are given separately (`C:\Program Files\nodejs\node`).
 
-What this cannot see: a wrapper that is a binary (`.exe`), a wrapper inside a wrapper, a command found only on `PATH`
-by a name that says nothing (`start-hub` with no path), a path assembled at run time (environment variables), a
-relative path when the entry has no `cwd` (Codex resolves it against the worker's folder, which is not known when the
-profile is read), a copy of the hub whose `package.json` was renamed, a git URL or registry alias under another name
-(a fork renamed on GitHub, `npm:other-name`), a container that runs the hub at a path inside the image (`docker run …
-node /app/dist/index.js`: that path is not on this machine and says nothing), a launcher whose remaining words start
-with a program this reader does not follow (`python -m launcher node <hub>` is followed from `node`; `launcher
-my-runtime <hub>` is not), after a launcher's `--` an extensionless bin shim path that is not on this machine or a
-hub script outside `dist/` (`proxy -- <checkout>\src\index.ts`, read as data, as a linter's argument would be), an
-unlisted node option whose value reads as a script (a path with a script extension, or a folder node can run: it is
-taken as the script, as `node --no-warnings build/server.js` needs), cmd constructs other than the `if` forms above
-(`for`, parenthesised blocks), and a hub reached over HTTP. No entry is ever started to find out what it is.
+What this cannot see, and why: a wrapper that is a binary (`.exe`: not readable as text); a wrapper inside a wrapper,
+or an npm script that runs another script or wrapper (one level is read, to keep the check bounded); a command found
+only on `PATH` by a name that says nothing (`start-hub` with no path: nothing names the hub); a path assembled at run
+time (`%HUB%`, `$HUB`, a `NODE_OPTIONS` set outside the entry: the value is not in the profile); a relative path when
+the entry has no `cwd` (Codex resolves it against the worker's folder, which is not known when the profile is read); a
+copy of the hub whose `package.json` was renamed, a git URL or registry alias under another name (a fork renamed on
+GitHub, `npm:other-name`), and a tarball whose file name does not say `mcp-agent-hub` (`npx -y C:\x\hub-renamed.tgz`):
+only the archive's contents would say, and it is not unpacked; a container that runs the hub at a path inside the
+image (`docker run … node /app/dist/index.js`: that path is not on this machine and says nothing); a launcher whose
+remaining words start with a program this reader does not follow (`launcher my-runtime <hub>`); after a launcher's
+`--`, an extensionless bin shim path that is not on this machine, or a hub script outside `dist/`
+(`proxy -- <checkout>\src\index.ts`, read as data, as a linter's argument would be); an unlisted node option whose
+value reads as a script (a path with a script extension, or a folder node can run: it is taken as the script, as
+`node --no-warnings build/server.js` needs); cmd's delayed expansion and `call :label` jumps (only the text of each
+line is read, not cmd's control flow); and a hub reached over HTTP. No entry is ever started to find out what it is.
 
 Read as a hub although it may not be one (the price of the rules above, each judged rarer than the launch it
 catches): a server whose data holds a bare program name followed by a hub script (`tool --lang node <checkout>\dist\index.js`);
@@ -882,7 +903,7 @@ and `node --<unlisted boolean option> <folder with nothing to run, or an extensi
 | Vendor | How the profile's servers reach the worker, without agent-hub |
 |---|---|
 | Claude (every account, `claude`, `example`, ...) | The hub keeps `_meta.claudeCode.options.strictMcpConfig: true` on `session/new`, `session/resume` and `session/load`, so Claude Code adds nothing on its own, and passes the profile's servers itself as `_meta.claudeCode.options.mcpServers`: the user scope `mcpServers` of the profile's `.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`) and the local scope of the worker's folder (`projects["<cwd>"].mcpServers`, which wins on a shared name), without the ones `/mcp` disabled for that folder. A resumed session (`claude --bg --resume`) gets the same servers in its `--mcp-config` file beside the uplink. Not read: a project's `.mcp.json`, plugin servers, and claude.ai connectors, which need the account's own sign-in |
-| Codex | Codex loads `config.toml` (`$CODEX_HOME` or `~/.codex`) itself. When it names an agent-hub, the hub starts `codex-acp` with `CODEX_HOME` set to a mirror, `<stateDir>/profiles/codex/<id>`, whose `config.toml` is the real one without the agent-hub tables, sub-tables, inline tables and dotted keys (every other line kept as it was). Every other entry of the real home is linked: folders as junctions or symlinks, files as hard links and never copies, so a refreshed sign-in in `auth.json` reaches both (Codex rewrites `auth.json` in place: `login/src/auth/storage.rs`, `save`). What the hub linked is listed in the mirror's `.agent-hub-mirror.json`; at each launch a linked entry whose real one is gone (a deleted `AGENTS.md`, an `auth.json` removed by `codex logout`) is unlinked, anything Codex wrote inside the mirror itself is kept, and a folder of its own that the real home later also has is renamed aside (`<name>.mirror-only-<time>`), never deleted. Should the mirror's `auth.json` ever be its own file and newer than the real one, the launch stops there and falls back rather than replace it. The hub logs which entries it left out. `sessions`, `archived_sessions`, `skills`, `plugins`, `history.jsonl` and `session_index.jsonl` are created in the real home first if missing, so they are linked too: a skill or plugin a worker installs reaches the person's own Codex. Per-install state Codex makes on its first run (`.sandbox`, `.sandbox_migration`, `installation_id`, `cache`, `tmp`, `thread-writer-locks`) is not created in the real home, so on a home that lacks it (a fresh Codex user whose first run is a hub worker) it stays in the mirror: a second `installation_id`, and with `sandbox = "elevated"` a Windows sandbox set up per mirror (audit round 16, R16-5). A home Codex has already run in has them and the mirror links them. The mirror's `auth.json` link lasts only while a Codex worker runs on it: each worker holds a lease in the mirror's `.agent-hub-leases` folder (named by the hub's pid, so every hub on the same state dir sees it), the last worker to exit removes the link, a hub that exits removes the links its workers held, and each hub start removes the link of every mirror no live hub has a worker on (left by a hub that was killed). A mirror `auth.json` that may hold a sign-in Codex refreshed in the mirror alone is never removed: one that is its own file and newer than the real one, and, for a mirror made before this change (no `.agent-hub-home` naming its real home), one that is not still a hard link (link count 1) (audit round 16, R16-6). Upgrade note: hubs older than this change take no lease, so while one still runs a Codex worker, a new hub's start can remove that mirror's link under it (see the PR's promotion steps). The SQLite databases are not linked (SQLite keeps its WAL beside the file, so two folders would split it): the launch sets `CODEX_SQLITE_HOME` to the real home unless you set one or `config.toml` names its own `sqlite_home`. The reader also takes a top-level `mcp_servers = { ... }` table, which the mirror rewrites without the hub members. Why not `CODEX_CONFIG` with `enabled = false`: codex-acp gives `CODEX_CONFIG` only to the threads it opens for the session (`thread/start` `config`), and opens a thread of its own to write the session title (`SessionTitleGenerator`, an ephemeral `thread/start` with no `config`). That thread reads the plain `config.toml`, so Codex started the agent-hub entry about 1.5 s into every first turn (audit round 15, F1). With no agent-hub left in the mirror, an orchestrator's own `agent-hub` server is added by codex-acp as passed. Fallback: when no mirror can be made (the sign-in is in the keyring, `cli_auth_credentials_store = "keyring"` or `"auto"`, which Codex files under a hash of the `CODEX_HOME` path, or `auth.json` cannot be hard linked), the hub logs why and uses the per-session `CODEX_CONFIG` override as before, which hides the tools but does not stop the title thread from starting the process. Side effects of the mirror: an edit Codex makes to `config.toml` during a worker stays in the mirror, a file Codex replaces by renaming (`session_index.jsonl` when a thread is deleted) is not written back to the real home, and codex-acp's watch for session-list changes falls back to its 30 s check. Project `.codex/config.toml` files are not read |
+| Codex | Codex loads `config.toml` (`$CODEX_HOME` or `~/.codex`) itself. When it names an agent-hub, the hub starts `codex-acp` with `CODEX_HOME` set to a mirror, `<stateDir>/profiles/codex/<id>`, whose `config.toml` is the real one without the agent-hub tables, sub-tables, inline tables and dotted keys (every other line kept as it was). Every other entry of the real home is linked: folders as junctions or symlinks, files as hard links and never copies, so a refreshed sign-in in `auth.json` reaches both (Codex rewrites `auth.json` in place: `login/src/auth/storage.rs`, `save`). What the hub linked is listed in the mirror's `.agent-hub-mirror.json`; at each launch a linked entry whose real one is gone (a deleted `AGENTS.md`, an `auth.json` removed by `codex logout`) is unlinked, anything Codex wrote inside the mirror itself is kept, and a folder of its own that the real home later also has is renamed aside (`<name>.mirror-only-<time>`), never deleted. Should the mirror's `auth.json` ever be its own file and newer than the real one, the launch stops there and falls back rather than replace it. The hub logs which entries it left out. `sessions`, `archived_sessions`, `skills`, `plugins`, `history.jsonl` and `session_index.jsonl` are created in the real home first if missing, so they are linked too: a skill or plugin a worker installs reaches the person's own Codex. Per-install state Codex makes on its first run (`.sandbox`, `.sandbox_migration`, `installation_id`, `cache`, `tmp`, `thread-writer-locks`) is not created in the real home, so on a home that lacks it (a fresh Codex user whose first run is a hub worker) it stays in the mirror: a second `installation_id`, and with `sandbox = "elevated"` a Windows sandbox set up per mirror (audit round 16, R16-5). A home Codex has already run in has them and the mirror links them. The mirror's `auth.json` link lasts only while a Codex worker runs on it: each worker holds a lease in the mirror's `.agent-hub-leases` folder (named by the hub's pid, so every hub on the same state dir sees it), the last worker to exit removes the link, a hub that exits removes the links its workers held, and each hub start removes the link of every mirror no live hub has a worker on (left by a hub that was killed). A mirror `auth.json` that may hold a sign-in Codex refreshed in the mirror alone is never removed: one that is its own file and newer than the real one, and, for a mirror made before this change (no `.agent-hub-home` naming its real home), one that is not still a hard link (link count 1) (audit round 16, R16-6). Upgrade note: hubs older than this change take no lease, so while one still runs a Codex worker, a new hub's start can remove that mirror's link under it (see the PR's promotion steps). The SQLite databases are not linked (SQLite keeps its WAL beside the file, so two folders would split it): the launch sets `CODEX_SQLITE_HOME` to the real home unless you set one or `config.toml` names its own `sqlite_home`. The reader also takes a top-level `mcp_servers = { ... }` table, which the mirror rewrites without the hub members. Why not `CODEX_CONFIG` with `enabled = false`: codex-acp gives `CODEX_CONFIG` only to the threads it opens for the session (`thread/start` `config`), and opens a thread of its own to write the session title (`SessionTitleGenerator`, an ephemeral `thread/start` with no `config`). That thread reads the plain `config.toml`, so Codex started the agent-hub entry about 1.5 s into every first turn (audit round 15, F1). With no agent-hub left in the mirror, an orchestrator's own `agent-hub` server is added by codex-acp as passed. Hubs that share a state dir build a mirror one at a time: the build holds `<mirror>.lock` (a folder made with mkdir; a lock whose owner pid is gone, or older than a minute, is taken over), every rename is retried for about a second while Windows reports `EPERM` or `EBUSY`, and each writer uses its own temp name (audit round 17, R17-1: before this, about one build in four failed when hubs started Codex workers at the same moment). A failure that passes (the lock still held after `AGENT_HUB_MIRROR_LOCK_MS`, 15 s, or a Windows file error after three tries) refuses that worker's launch with a message to try again; it never starts Codex on the plain profile, whose agent-hub the title thread would start. The same holds for agy. Fallback, only for a lasting cause: when no mirror can be made because the sign-in is in the keyring (`cli_auth_credentials_store = "keyring"` or `"auto"`, which Codex files under a hash of the `CODEX_HOME` path) or `auth.json` cannot be hard linked (the state dir is on another volume), the hub logs why and uses the per-session `CODEX_CONFIG` override as before, which hides the tools but does not stop the title thread from starting the process. Side effects of the mirror: an edit Codex makes to `config.toml` during a worker stays in the mirror, a file Codex replaces by renaming (`session_index.jsonl` when a thread is deleted) is not written back to the real home, and codex-acp's watch for session-list changes falls back to its 30 s check. Project `.codex/config.toml` files are not read |
 | Antigravity | `agy acp` loads `~/.gemini/config/mcp_config.json` and has no per-session switch for it. When that file names an agent-hub, the hub starts `agy acp --gemini-dir <mirror>`, where the mirror (`<stateDir>/profiles/agy/<id>`, the hub's own state dir, so a sandboxed hub never writes under the real `~/.agent-hub`) links every entry of `~/.gemini` to the real one (folders as junctions or symlinks, files as hard links, else copies) except `config/mcp_config.json`, which is written without the agent-hub entries. Entries the real folder dropped are unlinked from the mirror, and one agy made inside the mirror is renamed aside rather than deleted, as for Codex. Conversations stay in the real `~/.gemini/antigravity-cli` (a top-level folder agy creates later, one that `~/.gemini` did not have when the mirror was built, stays in the mirror). An entry already right is left alone at the next launch, and one a running agy holds open is skipped, so parallel agy workers keep the filtered config. Checked live with the installed agy: `--gemini-dir` loads the mirror's MCP servers, sign-in is unaffected (agy keeps it in the Windows Credential Manager), and the session opens. A `--gemini-dir` you put in the provider's `args` is kept. A file agy replaces by renaming inside the mirror is not written back to `~/.gemini` |
 
 What remains: a stopped agy agent resumed by its vendor command (`agy --conversation <id>`, the delivery ladder's
@@ -890,7 +911,10 @@ resume rung) runs the top-level `agy`, which has no `--gemini-dir` flag, so it l
 is. The same holds for Codex: the comms channel's resume rung (`codex exec resume <id>`, `src/channels/codex.ts`) runs
 on the real `CODEX_HOME`, because it also serves sessions the person started by hand. That home is the session's
 provider's own `env.CODEX_HOME` from the hub's config when it sets one (a second Codex account resumes in its own
-home), else the daemon's `CODEX_HOME`, else `~/.codex`. A hub started that way is a
+home), else the daemon's `CODEX_HOME`, else `~/.codex`. The daemon finds a session's channels by its vendor, which
+the hub takes from what the provider runs as well as its name (`codex-b` or any `codex-acp` command is Codex, any `agy`
+command is Antigravity, any `claude-agent-acp` command or `CLAUDE_CONFIG_DIR` is Claude), so a second account of any
+vendor wakes and resumes like the first (audit round 17, R17-3). A hub started that way is a
 separate top-level hub; the worker's uplink is not affected.
 
 `agent_status` (no arguments) reports the policy in force under `orchestration`, including *why*
