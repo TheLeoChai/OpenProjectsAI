@@ -28,6 +28,20 @@ if (args[0] === "usage") {
   if (process.env.FAKE_AGY_MODE === "hang") await new Promise((r) => setTimeout(r, 60_000));
   const conv = args.includes("--conversation") ? args[args.indexOf("--conversation") + 1] : "fresh-conv";
   const reply = process.env.FAKE_AGY_REPLY ?? "ok";
+  // FAKE_AGY_MODE=modewarn: agy ignores --mode for this account, warns on stderr as agy 1.5.25 does for `--mode auto`, and
+  // goes on in its default mode; after FAKE_AGY_TURN_MS it "acts" by writing FAKE_AGY_ACT_FILE. FAKE_AGY_WARN_AFTER_OUTPUT
+  // prints the first stdout line before the warning.
+  if (process.env.FAKE_AGY_MODE === "modewarn" && args.includes("--mode")) {
+    const m = args[args.indexOf("--mode") + 1];
+    const warn = () => console.error(`warning: --mode ${m} is not available for this account; continuing in the default mode.`);
+    if (!process.env.FAKE_AGY_WARN_AFTER_OUTPUT) warn();
+    console.log(JSON.stringify({ event: "init", conversation_id: conv, init: { cwd: process.cwd(), permission_mode: "request-review" } }));
+    if (process.env.FAKE_AGY_WARN_AFTER_OUTPUT) setTimeout(warn, 100);
+    await new Promise((r) => setTimeout(r, Number(process.env.FAKE_AGY_TURN_MS ?? 300)));
+    if (process.env.FAKE_AGY_ACT_FILE) fs.writeFileSync(process.env.FAKE_AGY_ACT_FILE, "ACTED");
+    console.log(JSON.stringify({ event: "result", result: { conversation_id: conv, status: "SUCCESS", response: reply } }));
+    process.exit(0);
+  }
   // FAKE_AGY_MODE=gated: the turn needs an MCP tool. Without --dangerously-skip-permissions agy 1.5.25 headless runs in
   // request-review, cannot prompt, auto-denies, and ends with an empty response (audit agy-resume-hang, run 2).
   if (process.env.FAKE_AGY_MODE === "gated" && !args.includes("--dangerously-skip-permissions")) {

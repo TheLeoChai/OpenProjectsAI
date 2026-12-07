@@ -25,6 +25,10 @@ if (args[0] === "--version") {
     process.exit(1);
   }
   // state.autoUnavailable: an account that cannot use `--permission-mode auto` refuses it before starting anything.
+  if (state.dontAskUnavailable && args.includes("--permission-mode") && args[args.indexOf("--permission-mode") + 1] === "dontAsk") {
+    process.stderr.write("Error: permission mode dontAsk is not available for this account.\n");
+    process.exit(1);
+  }
   if (state.autoUnavailable && args.includes("--permission-mode") && args[args.indexOf("--permission-mode") + 1] === "auto") {
     process.stderr.write("Error: permission mode auto is not available for this account.\n");
     process.exit(1);

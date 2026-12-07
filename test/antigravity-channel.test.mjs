@@ -540,7 +540,7 @@ test("a resumed-turn notice is redacted: a credential in a denied command or the
       ok: true,
       mode: "queue",
       detail: "fake",
-      reply: Promise.resolve({ text: null, denied: [`curl -H "Authorization: Bearer ${bearer}" https://api.example.com/v1: declined`], note: `retry with API_KEY=${bearer}` }),
+      reply: Promise.resolve({ text: null, denied: [`curl -H "Authorization: Bearer ${bearer}" https://api.example.com/v1: declined`, "rm -rf build: declined"], note: `retry with API_KEY=${bearer}` }),
     }),
   };
   const { client } = await startDaemon(t, [ch]);
@@ -557,4 +557,47 @@ test("a resumed-turn notice is redacted: a credential in a denied command or the
   assert.ok(!notice.body.includes(bearer), notice.body);
   assert.match(notice.body, /\[redacted\]/);
   assert.match(notice.body, /curl -H/, "what was denied is still named");
+  // One line per denial: the header rule masks the rest of its own line only, so the next denial survives.
+  assert.match(notice.body, /^  rm -rf build: declined$/m, notice.body);
+});
+
+// PR #9 re-review: agy does not fail on a --mode it cannot use for the account; it warns and runs in its default mode,
+// which writes workspace files. A resume pinned to plan mode is killed on that warning, before its turn acts.
+test("a plan-mode resume that agy would run in its default mode instead is killed before it acts, and the sender is told", async (t) => {
+  const sb = sandbox(t, true);
+  const act = path.join(sb.dir, "acted.txt");
+  const env = { ...sb.opts.env, FAKE_AGY_MODE: "modewarn", FAKE_AGY_TURN_MS: "1500", FAKE_AGY_ACT_FILE: act };
+  const deny = { session_id: "agy:mw", name: "w-mw", provider_session_id: "c-mw", cwd: sb.dir, channel_endpoint: { hub_permission_mode: "deny" } };
+  // The warning before any output: the resume fails at once, finally.
+  const before = await createAntigravityChannels({ ...sb.opts, env }).ops.resume.run({ session: deny, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(before.ok, false);
+  assert.equal(before.permanent, true);
+  assert.match(before.detail, /stopped before it could act: agy would not run it in plan mode, .*--mode plan is not available for this account/);
+  // The warning after the first output line: already counted as delivered, so the reply carries the notice.
+  const after = await createAntigravityChannels({ ...sb.opts, env: { ...env, FAKE_AGY_WARN_AFTER_OUTPUT: "1" } }).ops.resume.run({ session: deny, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(after.ok, true, after.detail);
+  const end = await after.reply;
+  assert.equal(end.text, null);
+  assert.match(end.notice, /stopped before it could act.*Nothing in that turn ran/);
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.equal(fs.existsSync(act), false, "neither run got to act");
+  // A full-posture resume passes no --mode, so the same agy runs normally.
+  const auto = await createAntigravityChannels({ ...sb.opts, env }).ops.resume.run({ session: { ...deny, channel_endpoint: { hub_permission_mode: "auto" } }, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(auto.ok, true);
+  assert.equal((await auto.reply).text.trim(), "ok");
+});
+
+test("an explicit allowlist naming every kind still counts as restricted; only no allowlist is unrestricted", async (t) => {
+  const { TOOL_KINDS } = await import("../dist/tool-kinds.js");
+  const { resumePosture } = await import("../dist/channels/resume-posture.js");
+  const s = (ep) => ({ session_id: "x", channel_endpoint: ep });
+  assert.equal(resumePosture(s({ hub_permission_mode: "auto", hub_tools: [...TOOL_KINDS] })), "restricted");
+  assert.equal(resumePosture(s({ hub_permission_mode: "auto", hub_tools: [] })), "restricted");
+  assert.equal(resumePosture(s({ hub_permission_mode: "auto" })), "full");
+  const sb = sandbox(t, true);
+  const ch = createAntigravityChannels(sb.opts);
+  const out = await ch.ops.resume.run({ session: { session_id: "agy:all", provider_session_id: "c-all", cwd: sb.dir, channel_endpoint: { hub_permission_mode: "auto", hub_tools: [...TOOL_KINDS] } }, message: {}, envelope: "x", mode: "queue" });
+  assert.equal(out.ok, true, out.detail);
+  await out.reply;
+  assert.deepEqual(sb.runs()[0].args, ["--conversation", "c-all", "--mode", "plan", "--input-format", "stream-json", "--output-format", "stream-json"]);
 });

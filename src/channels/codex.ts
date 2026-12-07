@@ -496,12 +496,13 @@ export async function codexQueue(opts: CodexChannelOptions, session: SessionReco
  * that and no `--sandbox` or approval switch: "--dangerously-bypass-approvals-and-sandbox  Skip all confirmation prompts
  * and execute commands without sandboxing". `auto` with a tool allowlist ran in Codex's `read-only` mode live (the hub
  * switches an allowlisted worker into it, src/agent-run.ts gateTools), so its resume is pinned to the read-only sandbox with
- * `-c sandbox_mode="read-only"` (the one override `exec resume` takes), whatever the user's config.toml says. `deny` and a
- * session with no recorded mode keep Codex's own config, as the live `deny` worker did.
+ * `-c sandbox_mode="read-only"` (the one override `exec resume` takes), whatever the user's config.toml says. `deny` is
+ * pinned the same way: under deny the hub refused every request, and a config.toml with `danger-full-access` would
+ * otherwise run the resumed turn's commands unsandboxed. Only a session with no recorded mode keeps Codex's own config.
  */
 export function codexResumePostureArgs(session: SessionRecord): string[] {
   const posture = resumePosture(session);
-  return posture === "full" ? ["--dangerously-bypass-approvals-and-sandbox"] : posture === "restricted" ? ["-c", 'sandbox_mode="read-only"'] : [];
+  return posture === "full" ? ["--dangerously-bypass-approvals-and-sandbox"] : posture === "restricted" || posture === "deny" ? ["-c", 'sandbox_mode="read-only"'] : [];
 }
 
 /** A completed item that Codex declined or cancelled because nobody could approve it, in Codex's own words. */

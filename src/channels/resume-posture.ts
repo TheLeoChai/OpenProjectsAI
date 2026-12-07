@@ -1,6 +1,5 @@
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome } from "../wake.js";
-import { TOOL_KINDS } from "../tool-kinds.js";
 
 /**
  * The permission mode a hub-started agent was dispatched with, as its hub recorded it on the session row
@@ -21,12 +20,14 @@ export function hubPermissionMode(session: SessionRecord): HubPermissionMode | u
   return v === "auto" || v === "deny" || v === "ask" ? v : undefined;
 }
 
-/** The dispatch's tool allowlist (`agent_dispatch tools`), when it leaves out any kind. */
+/**
+ * The dispatch's tool allowlist (`agent_dispatch tools`). Any explicit list counts, even one naming every kind: the hub
+ * filtered that agent's requests by kind, and a kind added to TOOL_KINDS later is not on the list. Only no list at all
+ * means unrestricted.
+ */
 export function hubToolAllowlist(session: SessionRecord): string[] | undefined {
   const v = session.channel_endpoint?.hub_tools;
-  if (!Array.isArray(v)) return undefined;
-  const kinds = v.map(String);
-  return TOOL_KINDS.every((k) => kinds.includes(k)) ? undefined : kinds;
+  return Array.isArray(v) ? v.map(String) : undefined;
 }
 
 /**

@@ -175,8 +175,8 @@ test("codex exec resume passes the hub's posture (auto bypasses approvals, deny 
   const argv = fs.readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual(argv, [
     ["exec", "resume", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "thread-auto", "-"],
-    ["exec", "resume", "--json", "--skip-git-repo-check", "thread-deny", "-"],
+    ["exec", "resume", "--json", "--skip-git-repo-check", "-c", 'sandbox_mode="read-only"', "thread-deny", "-"],
     ["exec", "resume", "--json", "--skip-git-repo-check", "-c", 'sandbox_mode="read-only"', "thread-auto", "-"],
-    ["exec", "resume", "--json", "--skip-git-repo-check", "thread-deny", "-"],
+    ["exec", "resume", "--json", "--skip-git-repo-check", "-c", 'sandbox_mode="read-only"', "thread-deny", "-"],
   ], "the allowlisted agent got the read-only sandbox, not the bypass; ask spawned nothing");
 });

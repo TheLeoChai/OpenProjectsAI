@@ -485,6 +485,17 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
       const unavailable = posture.length && !r.spawnError ? said(r) : undefined;
       if (unavailable) {
         const why = `claude refused or ignored ${posture.join(" ")} for this account ("${unavailable.slice(0, 200)}")`;
+        // A deny or allowlisted agent must not fall back: Claude's default is the profile's defaultMode, which may be
+        // acceptEdits. Refused instead, and a session that started anyway in another mode is stopped.
+        if (posture.includes("dontAsk")) {
+          const startedId = parseBackgrounded(r.stdout).shortId;
+          if (startedId) await runClaude(cmd, ["stop", startedId], { env: profileEnv(configDir), timeoutMs: 15_000 });
+          return {
+            ok: false,
+            permanent: true,
+            detail: `${why}; this agent's permissions (deny, or a tool allowlist) need that mode, so it was not resumed${startedId ? ` (the session claude started, ${startedId}, was stopped)` : ""}`,
+          };
+        }
         if (!parseBackgrounded(r.stdout).shortId) {
           r = await resumeWith([]);
           modeNotice = `${why}, so it was resumed in Claude's default permission mode, where a permission request waits for a person at its terminal`;

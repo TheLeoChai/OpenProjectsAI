@@ -1843,3 +1843,24 @@ test("finalReply reports a refused tool call and whether the turn was seen to en
   fs.writeFileSync(f, line({ type: "user", message: { content: "msg_id=m-2" } }));
   assert.deepEqual(await finalReply(f, 0, "m-2", 100, 20), { text: null, ended: false });
 });
+
+// PR #9 re-review: Claude's default is the profile's defaultMode (acceptEdits, say), so a deny or allowlisted agent whose
+// dontAsk is refused is not resumed again without a mode; it is refused, with a notice.
+test("a deny or allowlisted agent whose dontAsk Claude refuses is not resumed in Claude's default mode", async (t) => {
+  const { client, fake } = await start(t);
+  await reg(client, "sender");
+  await reg(client, "w-nodont", { provider_session_id: "sess-nodont-001", status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: null, hub_permission_mode: "auto", hub_tools: ["read"] } });
+  fake.set({ listing: [], short: "nodo0001", dontAskUnavailable: true });
+  const r = await send(client, "sender", "w-nodont", "go");
+  assert.notEqual(r.delivered, true);
+  const calls = fake.callsOf("--bg").map((c) => c.args);
+  assert.equal(calls.length, 1, `no retry without a mode: ${JSON.stringify(calls)}`);
+  assert.deepEqual(calls[0].slice(0, 3), ["--bg", "--permission-mode", "dontAsk"]);
+  const end = Date.now() + 5000;
+  let notice;
+  while (!notice && Date.now() < end) {
+    notice = (await client.getInbox("sender", false)).messages.find((m) => m.msg_id === `notice:${r.message.msg_id}:undeliverable`);
+    if (!notice) await new Promise((res) => setTimeout(res, 50));
+  }
+  assert.match(notice?.body ?? "", /refused or ignored --permission-mode dontAsk .*need that mode, so it was not resumed/);
+});

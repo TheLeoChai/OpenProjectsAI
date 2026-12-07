@@ -179,6 +179,9 @@ function onAbortSignal(signal: AbortSignal, fn: () => void): () => void {
  * agent execution mode for this session (accept-edits, auto, plan)"). A session with no recorded mode keeps agy's default.
  * `--mode auto` is no substitute for the flag: agy refused it for a personal account ("not available for this account").
  */
+/** agy's warning that it ignored `--mode` for this account and runs in its default mode instead. */
+const AGY_MODE_REFUSED = /--mode \S+ is not available|continuing in the default mode/i;
+
 export function agyResumePostureArgs(session: SessionRecord): string[] {
   const posture = resumePosture(session);
   return posture === "full" ? ["--dangerously-skip-permissions"] : posture === "restricted" || posture === "deny" ? ["--mode", "plan"] : [];
@@ -306,7 +309,23 @@ async function agyRun(baseOpts: AntigravityChannelOptions, session: SessionRecor
         },
       });
     });
-    child.stderr.on("data", (d) => (stderr += d));
+    // A `--mode` agy cannot use for this account is not an error: agy warns on stderr and goes on in its default mode, which
+    // writes workspace files without asking (audit agy-resume-hang run 4: "warning: --mode auto is not available for this
+    // account; continuing in the default mode."). For a resume pinned to plan mode that is the posture lost, so the process
+    // is killed on the warning, before its turn can act, and the sender is told.
+    const pinned = args.includes("--mode");
+    let modeLost = false;
+    child.stderr.on("data", (d) => {
+      stderr += d;
+      const warned = pinned && !modeLost ? stderr.split(/\r?\n/).find((l) => AGY_MODE_REFUSED.test(l))?.trim() : undefined;
+      if (!warned) return;
+      modeLost = true;
+      void killTree(child, 0);
+      const why = `${what} was stopped before it could act: agy would not run it in plan mode, which this agent's permissions need ("${warned}")`;
+      clearTimeout(replyTimer);
+      endReply({ text: null, notice: `${why}. Nothing in that turn ran` });
+      done({ ok: false, permanent: true, detail: why });
+    });
     child.on("error", (e) => (clearTimeout(replyTimer), endReply(null), done({ ok: false, detail: `could not start agy: ${e.message}` })));
     child.on("close", (code) => (finishReply(code), done({ ok: false, detail: `agy exited ${code} before output: ${stderr.trim().slice(0, 200)}` })));
     if (child.pid) opts.onResumeSpawn?.(child.pid, session);

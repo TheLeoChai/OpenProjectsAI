@@ -1126,15 +1126,20 @@ export class DeliveryEngine {
         : `${who} was resumed for your message ${m.msg_id} and its turn ended with an empty answer, so there is no reply to relay.`;
     const parts = [what];
     if (notice) parts.push(`Note: ${notice}`);
-    if (denied.length) parts.push(`${answered ? "" : "Denied in that turn: "}${denied.join("; ")}`);
-    if (end.note?.trim()) parts.push(`${end.ended === false ? "What the hub saw" : "The vendor said"}: ${end.note.trim().slice(0, 600)}`);
+    // One line per denial, each redacted on its own: a rule that masks the rest of a line (an Authorization header) must
+    // not hide the denials after it.
+    if (denied.length) {
+      if (!answered) parts.push("Denied in that turn:");
+      for (const d of denied) parts.push(`  ${d.replace(/[\r\n]+/g, " ")}`);
+    }
+    if (end.note?.trim()) parts.push(`${end.ended === false ? "What the hub saw" : "The vendor said"}: ${end.note.trim().slice(0, 600).replace(/[\r\n]+/g, " ")}`);
     this.opts.db.enqueueIdempotent({
       msg_id: `notice:${m.msg_id}:resumed_turn`,
       from_session_id: DAEMON_SENDER,
       to_session_id: m.from_session_id,
       kind: denied.length || !answered ? "blocker" : "progress",
       // Denials quote the vendor: a denied command line, a tool's arguments, stderr. Any of them can carry a credential.
-      body: redactSecrets(parts.join("\n")),
+      body: parts.map((p) => redactSecrets(p)).join("\n"),
       metadata: { system: true, notice: "resumed_turn", about_msg_id: m.msg_id, source_session_id: recipientId },
     });
     this.log(`resumed turn for ${m.msg_id}: ${answered ? "answered" : "no answer"}${denied.length ? `, ${denied.length} denied` : ""}`);
