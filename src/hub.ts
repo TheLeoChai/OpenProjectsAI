@@ -125,6 +125,21 @@ function healthFields(run: AgentRun, withStderr: boolean) {
   return {
     ...(h.stalledSince ? { stalled_since: h.stalledSince, quiet_for_s: h.quietForS } : {}),
     ...(h.lastError ? { last_error: h.lastError } : {}),
+    ...(h.rateLimit
+      ? {
+          rate_limited: {
+            since: h.rateLimit.at,
+            resets_at: h.rateLimit.resetsAt ?? null,
+            ...(h.rateLimit.retryAt ? { retry_at: h.rateLimit.retryAt } : {}),
+            source: h.rateLimit.source,
+            how_to_continue:
+              h.rateLimit.source === "structured"
+                ? "The session is intact and holds no pending claim: agent_send (or agent_ask) to this agent after the reset continues it."
+                : "The session is intact, but only the error text says this was a limit, so the turn's claim is kept (pending_claim): " +
+                  "check what the provider did, release it with agent_release_claim, then agent_send to this agent.",
+          },
+        }
+      : {}),
     ...(h.adapterStderr ? { adapter_stderr: h.adapterStderr } : {}),
   };
 }
@@ -211,6 +226,7 @@ function summary(run: AgentRun) {
           chars: last.text.length,
           tool_calls: last.toolCalls.length,
           usage: last.usage,
+          ...turnNotes(run, last),
         }
       : null,
   };
@@ -369,6 +385,28 @@ function outputRequest(schema: Record<string, unknown> | undefined) {
  * followed by a hub-sent correction turn; `reply` stays the agent's answer to what was
  * actually asked, and the correction's text is reported beside it.
  */
+/**
+ * What an orchestrator must know before taking a turn's reply as the agent's result: the background work it left
+ * running (`background_jobs_running`), the earlier turn a hub follow-up continued, and a usage limit that stopped it.
+ */
+function turnNotes(run: AgentRun, last: Turn | undefined) {
+  if (!last) return {};
+  const earlier = last.followUpOf !== undefined ? run.turns.find((t) => t.index === last.followUpOf) : undefined;
+  return {
+    ...(last.backgroundJobs?.length
+      ? {
+          warning: "background_jobs_running",
+          background_jobs: last.backgroundJobs,
+          warning_detail:
+            "The turn ended while background work the agent started was still running, so this reply may not be the " +
+            "real result. Send the agent back (agent_send) to wait for that work in the foreground and report.",
+        }
+      : {}),
+    ...(earlier ? { follow_up_of: earlier.index, earlier_reply: earlier.text } : {}),
+    ...(last.rateLimit ? { rate_limit: last.rateLimit } : {}),
+  };
+}
+
 function replyFields(run: AgentRun, last: Turn | undefined) {
   if (!last?.structuredRequested) return { reply: last?.text ?? "" };
   const original =
@@ -491,6 +529,7 @@ function describeRun(runId: string) {
       model: live?.model ?? r.model,
       state: live?.state ?? (r.stopped_at ? "stopped" : "resumable"),
       live: Boolean(live),
+      ...(!live && !r.stopped_at && r.rate_limited ? { rate_limited: r.rate_limited } : {}),
       ...(r.worktree ? { worktree: { path: r.worktree.path, branch: r.worktree.branch } } : {}),
       turns: live?.totalTurns ?? r.turns ?? 0,
       created_at: r.created_at,
@@ -710,6 +749,7 @@ server.registerTool(
         ...seedReport,
         ...describeOrchestration(run),
         timed_out: result === null,
+        ...turnNotes(run, result?.turn ?? run.turns[run.turns.length - 1]),
         ...replyFields(run, result?.turn ?? run.turns[run.turns.length - 1]),
       });
     } finally {
@@ -868,6 +908,8 @@ server.registerTool(
         ...(created && run.tools ? { tools: run.tools, tools_enforcement: run.toolsEnforcement } : {}),
         round: (last?.index ?? 0) + 1,
         timed_out: result === null,
+        ...(run.state === "rate_limited" ? { state: run.state } : {}),
+        ...turnNotes(run, last),
         ...replyFields(run, last),
         ...(args.include_reasoning ? { reasoning: last?.thought ?? "" } : {}),
         error: last?.error ?? run.error,
@@ -1138,6 +1180,7 @@ server.registerTool(
         outcome,
         ...sourceReport,
         timed_out: result === null,
+        ...turnNotes(run, result?.turn ?? run.turns[run.turns.length - 1]),
         ...replyFields(run, result?.turn ?? run.turns[run.turns.length - 1]),
       });
     } finally {
@@ -1210,7 +1253,9 @@ server.registerTool(
     title: "Check agent status",
     description:
       "Report the state of one agent, or of every live agent when agent_id is omitted. States: " +
-      "starting, idle, running, awaiting_permission, completed, failed, stopped. The list also " +
+      "starting, idle, running, awaiting_permission, rate_limited (a usage limit stopped its last turn; agent_send " +
+      "continues the same session after the reset shown in rate_limited.resets_at), completed, failed, stopped. A " +
+      "turn that ended with the agent's background work still running carries warning: background_jobs_running. The list also " +
       "shows `resumable` agents: known from a previous hub process, reattachable with agent_resume. " +
       "With run_id, lists every agent dispatched with that run_id (live, resumable or stopped) and " +
       "each one's last finished turn, read from disk — nothing is resumed to answer.",
@@ -1260,6 +1305,7 @@ server.registerTool(
           turns: r.turns,
           updated_at: r.updated_at,
           stopped: Boolean(r.stopped_at),
+          ...(r.rate_limited && !r.stopped_at ? { rate_limited: r.rate_limited } : {}),
         })),
       });
     }
@@ -1288,6 +1334,7 @@ function waitResult(
     timed_out: result === null,
     turn_index: last?.index,
     stop_reason: last?.stopReason,
+    ...turnNotes(run, last),
     ...replyFields(run, last),
     ...(opts.thoughts ? { reasoning: last?.thought ?? "" } : {}),
     tool_calls: last?.toolCalls ?? [],
@@ -1707,7 +1754,17 @@ server.registerTool(
       // (registry.resume), not reported as live.
       const found = args.agent ? registry.find(args.agent) : null;
       const live = found && found.state !== "failed" ? found : null;
-      if (live) return json({ ...summary(live), note: "Already live; nothing to resume." });
+      if (live) {
+        const note =
+          live.state === "rate_limited"
+            ? live.rateLimit?.source === "structured"
+              ? "Already live and held by a usage limit, on the same session with no pending claim. agent_send to it " +
+                "(after the reset, if one is shown) continues the conversation; there is nothing to resume."
+              : "Already live and held by what its error text calls a usage limit, on the same session. Its claim is kept " +
+                "(pending_claim): check, agent_release_claim, then agent_send continues it; there is nothing to resume."
+            : "Already live; nothing to resume.";
+        return json({ ...summary(live), note });
+      }
 
       const record = args.agent ? registry.store.find(args.agent, { includeStopped: true }) : undefined;
       let run: AgentRun;

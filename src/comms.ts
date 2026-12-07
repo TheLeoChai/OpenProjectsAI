@@ -316,7 +316,8 @@ export class HubInbox {
     }
     // At-least-once delivery means the same message can arrive twice; one turn is enough.
     if (body.msg_id && this.seen.has(body.msg_id)) return this.reply(res, 200, { ok: true, duplicate: true });
-    if (run.state !== "idle") {
+    // A rate_limited agent takes a message like an idle one: the message is what continues its session.
+    if (run.state !== "idle" && run.state !== "rate_limited") {
       return this.reply(res, 409, { error: `agent is ${run.state}; it takes the message at its next turn end` });
     }
     try {

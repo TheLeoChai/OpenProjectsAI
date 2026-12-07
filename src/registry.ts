@@ -358,6 +358,8 @@ export class AgentRegistry {
       stallAfterMs: this.config.stallAfterMs,
       owners: this.owners,
       profileDir: path.join(this.config.stateDir, "profiles"),
+      // Throwaway sessions (model listing, auth) take no turns worth following up or retrying.
+      ...(opts.ephemeral ? {} : { backgroundJobsFollowUp: this.config.backgroundJobsFollowUp, rateLimitRetry: this.config.rateLimitRetry }),
     };
 
     const run = new AgentRun(start);
@@ -381,6 +383,15 @@ export class AgentRegistry {
         updated_at: new Date().toISOString(),
         turns: run.totalTurns,
         run_id: opts.runId,
+        ...(run.state === "rate_limited" && run.rateLimit
+          ? {
+              rate_limited: {
+                at: run.rateLimit.at,
+                ...(run.rateLimit.resetsAt ? { resets_at: run.rateLimit.resetsAt } : {}),
+                message: run.rateLimit.message,
+              },
+            }
+          : {}),
         ...(this.parentSessionId ? { parent_session_id: this.parentSessionId } : {}),
       });
     };
@@ -388,8 +399,17 @@ export class AgentRegistry {
     run.onTurnEnd = (payload) => {
       persist();
       // A correction turn's own text is the corrected object; keep the answer to what was asked.
-      const { correctionOf } = payload.turn;
+      const { correctionOf, followUpOf, backgroundJobs, rateLimit } = payload.turn;
       const original = correctionOf !== undefined ? run.turns.find((t) => t.index === correctionOf) : undefined;
+      const earlier = followUpOf !== undefined ? run.turns.find((t) => t.index === followUpOf) : undefined;
+      const jobs = backgroundJobs?.map((j) => `${j.type ? `${j.type} ` : ""}"${j.label}" (${j.source})`);
+      const limited = rateLimit && payload.state === "rate_limited"
+        ? {
+            ...(rateLimit.resetsAt ? { resets_at: rateLimit.resetsAt } : {}),
+            ...(run.rateLimit?.retryAt ? { retry_at: run.rateLimit.retryAt } : {}),
+            claim_released: rateLimit.source === "structured",
+          }
+        : undefined;
       const meta = {
         provider: run.provider,
         model: run.model,
@@ -397,6 +417,9 @@ export class AgentRegistry {
         name: run.name,
         ...(run.runId ? { run_id: run.runId } : {}),
         ...(original ? { correction_of: original.index, original_text: original.text } : {}),
+        ...(earlier ? { follow_up_of: earlier.index, earlier_text: earlier.text } : {}),
+        ...(jobs ? { warning: "background_jobs_running", background_jobs: jobs } : {}),
+        ...(limited ? { rate_limited: limited } : {}),
       };
       publishTurnEnd(this.config, payload, meta);
       this.bus?.publish({
@@ -409,6 +432,8 @@ export class AgentRegistry {
         // Enough of the reply to decide whether to wake up and act on it.
         preview: payload.turn.text.slice(0, 400),
         error: payload.turn.error,
+        ...(jobs ? { warning: "background_jobs_running", background_jobs: jobs } : {}),
+        ...(limited ? { rate_limited: limited } : {}),
       });
       if (this.comms) {
         // With the communication contract on, a hub-spawned agent's turn end also goes to the daemon:
@@ -421,6 +446,8 @@ export class AgentRegistry {
             agent_id: run.id,
             last_assistant_message: payload.turn.text.slice(0, 4000),
             ...(payload.turn.error ? { error: String(payload.turn.error) } : {}),
+            ...(jobs ? { warning: "background_jobs_running", background_jobs: jobs } : {}),
+            ...(limited ? { rate_limited: limited } : {}),
             event_id: `${run.id}:${payload.turn.index}`,
           })
           .catch(() => undefined);

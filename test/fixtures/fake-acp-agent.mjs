@@ -289,6 +289,34 @@ rl?.on("line", async (line) => {
           error: { code: Number(errcode[1]), message: errcode[2], ...(errdata ? { data: JSON.parse(errdata[1]) } : {}) },
         });
       }
+      // `RATELIMIT:<resetsAt epoch s>` fails the turn as claude-agent-acp 0.114.0 does when the account is capped
+      // (result-end.js turnErrorData: errorKind plus the turn's last rate_limit_event); `RATELIMIT:none` gives no reset.
+      // `CODEXLIMIT:` fails it as codex-acp 2.13.0 does (createTurnErrorData with codexErrorInfo usageLimitExceeded).
+      const rl = /RATELIMIT:(\d+|none)/.exec(text);
+      if (rl) {
+        save(state);
+        const rateLimit = rl[1] === "none" ? undefined : { status: "rejected", resetsAt: Number(rl[1]), rateLimitType: "five_hour" };
+        return send({ id, error: { code: -32603, message: "Internal error", data: { errorKind: "rate_limit", ...(rateLimit ? { rateLimit } : {}) } } });
+      }
+      if (text.includes("CODEXLIMIT:")) {
+        save(state);
+        return send({
+          id,
+          error: {
+            code: -32603,
+            message: "Internal error",
+            data: { message: "You've hit your usage limit. Try again in 2 hours 5 minutes.", codexErrorInfo: "usageLimitExceeded" },
+          },
+        });
+      }
+      // `TOOLRUNNING:<title>` reports a tool call in progress and ends the turn without ever reporting it finished.
+      const running = /TOOLRUNNING:(.*)$/m.exec(text);
+      if (running) {
+        send({
+          method: "session/update",
+          params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "call_bg1", title: running[1], kind: "execute", status: "in_progress" } },
+        });
+      }
       if (text.includes("AUTHFAIL:")) {
         save(state);
         return send({ id, error: { code: -32000, message: "Authentication required: OAuth access token has been revoked." } });

@@ -485,7 +485,7 @@
       {
         "name": "agent_status",
         "title": "Check agent status",
-        "description": "Report the state of one agent, or of every live agent when agent_id is omitted. States: starting, idle, running, awaiting_permission, completed, failed, stopped. The list also shows `resumable` agents: known from a previous hub process, reattachable with agent_resume. With run_id, lists every agent dispatched with that run_id (live, resumable or stopped) and each one's last finished turn, read from disk — nothing is resumed to answer.",
+        "description": "Report the state of one agent, or of every live agent when agent_id is omitted. States: starting, idle, running, awaiting_permission, rate_limited (a usage limit stopped its last turn; agent_send continues the same session after the reset shown in rate_limited.resets_at), completed, failed, stopped. A turn that ended with the agent's background work still running carries warning: background_jobs_running. The list also shows `resumable` agents: known from a previous hub process, reattachable with agent_resume. With run_id, lists every agent dispatched with that run_id (live, resumable or stopped) and each one's last finished turn, read from disk — nothing is resumed to answer.",
         "inputSchema": {
           "type": "object",
           "properties": {

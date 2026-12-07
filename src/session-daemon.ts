@@ -58,6 +58,38 @@ const HOOK_EVENTS: Record<string, SessionStatus> = {
   failed: "idle",
 };
 
+/**
+ * The notice text for each turn-level event of a POST /v1/notify report. A turn that ended with the agent's background
+ * work still running says so first, so its watcher knows the reply is not the result and can send the agent back; a
+ * turn a usage limit stopped says when it resets and that the same agent can be continued.
+ */
+export function noticeTexts(who: string, body: Record<string, unknown>): Record<string, string> {
+  const str = (k: string) => (typeof body[k] === "string" && body[k] ? (body[k] as string) : null);
+  const jobs = Array.isArray(body.background_jobs) ? body.background_jobs.filter((j): j is string => typeof j === "string") : [];
+  const background =
+    str("warning") === "background_jobs_running"
+      ? ` Warning (background_jobs_running): its turn ended while background work it started is still running${jobs.length ? `: ${jobs.slice(0, 5).join(", ")}${jobs.length > 5 ? `, and ${jobs.length - 5} more` : ""}` : ""}. ` +
+        "Its reply may not be the real result; send it back to wait for that work and report."
+      : "";
+  const rl = body.rate_limited !== null && typeof body.rate_limited === "object" ? (body.rate_limited as Record<string, unknown>) : null;
+  const resets = rl && typeof rl.resets_at === "string" ? rl.resets_at : null;
+  const retry = rl && typeof rl.retry_at === "string" ? rl.retry_at : null;
+  const failed = rl
+    ? `Agent ${who} was stopped by a usage or rate limit${resets ? ` that resets at ${resets}` : " (no reset time given)"}. ` +
+      (rl.claim_released === false
+        ? "It is kept as rate_limited on the same session, but only the error text says it was a limit, so its claim is kept: " +
+          "check what it did, release it with agent_release_claim, then agent_send to it."
+        : "It is kept as rate_limited on the same session, with no pending claim: agent_send to it after the reset continues it" +
+          (retry ? `; the hub will retry it by itself at ${retry}.` : "."))
+    : `Agent ${who} failed${str("error") ? `: ${str("error")}` : ""}.`;
+  return {
+    turn_end: `Agent ${who} finished a turn.${background}`,
+    completed: `Agent ${who} completed.${background}`,
+    failed,
+    waiting_input: `Agent ${who} is waiting for input.`,
+  };
+}
+
 interface ReplyWaiter {
   resolve: (msg: SessionMessage | null) => void;
   timer: NodeJS.Timeout;
@@ -898,15 +930,12 @@ export class SessionDaemon {
       provider: providerKey(updated),
       preview,
       ...(str("error") ? { error: str("error") } : {}),
+      ...(str("warning") ? { warning: str("warning"), background_jobs: body.background_jobs } : {}),
+      ...(body.rate_limited && typeof body.rate_limited === "object" ? { rate_limited: body.rate_limited } : {}),
     });
 
     const who = `${updated.name ?? updated.session_id} (${providerKey(updated)}/${updated.account ?? "main"})`;
-    const text: Record<string, string> = {
-      turn_end: `Agent ${who} finished a turn.`,
-      completed: `Agent ${who} completed.`,
-      failed: `Agent ${who} failed${str("error") ? `: ${str("error")}` : ""}.`,
-      waiting_input: `Agent ${who} is waiting for input.`,
-    };
+    const text = noticeTexts(who, body);
     // Requests for input within one turn are one notice, then one summary with the count when the turn ends:
     // a turn with fifteen permission prompts is not fifteen paid turns for its watcher, and none is lost.
     let waitingSummary = 0;
