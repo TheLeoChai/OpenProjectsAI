@@ -778,6 +778,9 @@ starting → idle → running → awaiting_permission → completed | failed | s
   outside the workspace or using the network). The user profile is not changed. Antigravity asks by default
   and is left alone. Allow rules in a Claude profile's `permissions.allow` still apply, so a command they allow
   is not asked about.
+- With the `policy` step set up, `auto` agents are put in that same asking mode and each call is checked against
+  `policy.json` first: allowed calls are approved, refused ones cancelled, and calls that need approval are parked
+  as under `ask`. See [Tool-call policy](#tool-call-policy-setup-step-policy).
 
 ### Nested orchestration
 
@@ -1665,11 +1668,12 @@ rest appear once their setup step is recorded in the config file, and a restart 
 | comms | `node dist/setup.js comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
 | cloud | `node dist/setup.js cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Cloud sessions: `summon`, the reply poller and the remote MCP endpoint's five tools for cloud lanes. The hub itself has no cloud-only tools |
 | advanced | `node dist/setup.js advanced` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `agent_auth`, `agent_update`, `hub_version`, `agent_events`, `agent_wake`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
+| policy | `node dist/setup.js policy` (needs advanced first) | `"policy": { "enabled": true }` | No tool. Writes `policy.json` when absent, installs the PreToolUse policy hook in every Claude profile, Codex and agy, makes the daemon answer `POST /v1/hooks/decide`, and checks hub-started agents' tool calls against the policy. See [Tool-call policy](#tool-call-policy-setup-step-policy) |
 
 `node dist/setup.js` alone lists each step as set up or not, with the command for the rest; `node dist/setup.js off
 <step>` takes one back out (taking cloud out leaves comms). `agent_status` (no arguments) carries the same lines under
 `setup`, the hub's MCP instructions name the steps not set up, and `node dist/cloud/cli.js doctor` lists them too. The
-environment variables `AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE` and `AGENT_HUB_ADVANCED` still work, as overrides of the
+environment variables `AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE`, `AGENT_HUB_ADVANCED` and `AGENT_HUB_POLICY` still work, as overrides of the
 file: `1` turns a step on, and any other value, an empty one included, turns it off (`AGENT_HUB_REMOTE` keeps its own rule: `1` on, `0` off, anything else defers to the file). The installer sets no step up by itself: after its consent page, the install prompt asks
 which steps you want and runs `setup.js` for them.
 
@@ -1798,6 +1802,88 @@ Session daemon and archive settings (each also readable from `config.json` as `d
 `AGENT_HUB_DEPTH` is set by the hub itself when it spawns a copy inside a sub-orchestrator's
 session, and is not something to set by hand: a hub that sees it stays in the state directory its
 parent gave it and leaves the event bus, the update check and the self-update to the top-level hub.
+
+### Tool-call policy (setup step `policy`)
+
+Step 0 of `docs/design/next-phase.md` (section 1): the shared piece that directives' enforcer (R7), approvals (R8) and
+the Azure gate (R9) will build on. Inactive until set up (example 3): without the step nothing below runs, the route
+answers 404 and no hook is installed.
+
+```bash
+node dist/setup.js policy               # writes policy.json if absent, installs the hook in every CLI profile, records the step
+node dist/setup.js policy --dry-run     # shows what would change, writes nothing
+node dist/setup.js off policy           # removes the hook again; policy.json is kept
+```
+
+Options for a sandbox or a daemon elsewhere: `--home <dir>` (the home whose CLI profiles get the hook), `--claude-profile
+<dir>` (repeatable; default every profile found), `--daemon-url <url>` and `--token-file <file>` (baked into the hook
+command). After setting it up, stop a running session daemon once so the next one serves the route, and restart the CLI
+you use the hub from. Codex asks you to trust a new hook once (`/hooks` in its TUI).
+
+**The policy file** is `policy.json` next to the hub config (`~/.agent-hub/policy.json`, or `AGENT_HUB_POLICY_FILE`):
+
+```json
+{ "version": 1, "default": "allow", "rules": [
+  { "id": "pr-merge", "decision": "needs_supervisor", "tools": ["shell"], "command": "^gh\\s+pr\\s+merge\\b", "reason": "..." }
+] }
+```
+
+Each rule has an `id`, a `decision` (`allow`, `needs_supervisor`, `needs_human` or `refuse`) and optionally `tools` (a
+kind: `shell`, `edit`, `read`, `mcp`, `other`; or `mcp:<server>/<tool>`; or `tool:<name as the CLI sends it>`; `*` is a
+wildcard), `command` (a case-insensitive regular expression one shell command of the call must match), `path` (the same
+for a path the call touches, or its command line), `fail_closed` and `reason`. The first rule that matches decides; no
+match takes `default`. A shell line is split on `&&`, `||`, `;`, `|` and newlines outside quotes, and `bash -c`,
+`sh -c`, `pwsh -c`/`-Command`, `powershell -Command` and `cmd /c` are unwrapped, so `bash -c "git push --force origin
+main"` matches like the bare command. The file is re-read when it changes; a file that does not validate is refused by
+setup and answered with 500 by the daemon.
+
+The default rules (R8's table, without the Azure write rule, which comes with the Azure gate):
+
+| Rule | Decision | Matches |
+|---|---|---|
+| `secrets` | `refuse` | `az account get-access-token`; any path or command touching `~/.azure`, a Claude profile's `.credentials.json`, `~/.codex/auth.json` or `~/.gemini/oauth_creds.json` |
+| `admin-merge` | `needs_human` | `gh pr merge ... --admin` |
+| `force-push-default` | `needs_human` | `git push` with `--force`, `--force-with-lease`, `-f` or a `+` refspec, to `main` or `master` |
+| `repo-delete` | `needs_human` | `gh repo delete` |
+| `linear-delete` | `needs_human` | a Linear MCP tool named `delete_*` |
+| `pr-merge` | `needs_supervisor` | `gh pr merge` |
+| `git-push` | `needs_supervisor` | `git push` |
+
+**`POST /v1/hooks/decide`** on the session daemon. Auth: the daemon token, or (comms on) a session credential. Body:
+`{ "cli": "claude" | "codex" | "agy", "tool_name": "...", "tool_input": {...}, "session_id"?, "cwd"?, "hub_owned"?,
+"attended"? }`. Answers 200 with `{ "decision": "allow" | "deny" | "ask", "class": <the rule's decision>, "rule": <id or
+null>, "reason": "...", "fail_closed": bool }` from the policy alone (no waiting); 400 for a body that is not a JSON
+object, a `cli` other than the three or a missing `tool_name`; 401 without a valid credential; 404 while the policy step
+is not set up; 405 for a method other than POST; 500 when `policy.json` cannot be read or is invalid. Until the approvals
+store (R8) exists, `refuse` is `deny`, both approval classes are `ask`, and `allow` is `allow`.
+
+**The hook** (`hooks/claude/pre-tool-use.mjs`, `hooks/codex/pre-tool-use.mjs`, `hooks/antigravity/pre-tool-use.mjs`,
+sharing `hooks/policy/pre-tool-use.mjs`) is installed on PreToolUse for every tool, with a 30 s timeout: in each Claude
+profile's `settings.json` (exec form, marked `--agent-hub-hook`), in Codex's `hooks.json` and in agy's
+`~/.gemini/config/hooks.json` (matcher `*`). It runs in hub-owned sessions too (the registration hooks still skip them).
+What it prints:
+
+| Verdict | Claude | Codex | agy |
+|---|---|---|---|
+| `allow` | nothing: Claude's own permission rules decide | nothing | `{"decision":"allow"}`: agy's own rules decide |
+| `deny` | `hookSpecificOutput.permissionDecision: "deny"` with the reason | the same | `{"decision":"deny","reason":...}` |
+| `ask` | `permissionDecision: "ask"` | nothing: Codex has no ask in PreToolUse, so its own approval policy decides | `{"decision":"ask","reason":...}` |
+
+`allow` never grants anything: a hook `allow` in Claude would skip its permission prompt, so the hook stays silent and
+the policy can only make a CLI stricter. **Hub down:** when the daemon cannot be reached or answers anything but 200 or
+404, the hook prints nothing and the CLI decides as it would without the hub, except for a call that a rule marked
+`fail_closed` matches: that is denied ("the hub cannot be reached and rule X fails closed"). The hook evaluates those
+rules itself with the hub's evaluator (`dist/policy/evaluate.js`); if that cannot be loaded and the file has
+`fail_closed` rules, every call is denied. No default rule is `fail_closed`. With the policy not set up in the daemon
+(404) the hook prints nothing.
+
+**Hub-started agents.** With the step set up, an agent in `permission_mode: "auto"` is put in its adapter's asking mode,
+as `ask` does, so its tool calls reach the hub, and each permission request is checked before the mode applies: `allow`
+is approved as `auto` always did, `refuse` is cancelled (`permission_denied` names the rule), and the two approval
+classes are parked like `ask` (state `awaiting_permission`, a `policy_decision` event naming the class and rule,
+answered with `agent_permission`) until the approvals store of R8 takes them. `refuse` is cancelled in `ask` mode too.
+`deny` is unchanged. An unreadable policy file parks the call. `AGENT_HUB_POLICY` (`1` or anything else) overrides the
+file, like the other steps' variables, and nested hubs get it pinned.
 
 ---
 

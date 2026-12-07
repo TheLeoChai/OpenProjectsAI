@@ -13,6 +13,10 @@
  * --claude-hooks --uninstall removes only the hooks this script wrote (their command carries --agent-hub-hook); add
  * --restore-backup to put back the newest settings.json backup that predates them instead. Other flags: --claude-profile <dir> (repeatable), --daemon-url, --token-file, --home <dir> (a sandbox home).
  *
+ * `--policy-hooks` installs the PreToolUse policy hook (docs/design/next-phase.md, section 1) into every Claude profile's
+ * settings.json, Codex's hooks.json and agy's ~/.gemini/config/hooks.json; with `--uninstall` it removes only that hook.
+ * `node dist/setup.js policy` runs it (with --no-mcp, which leaves every MCP entry and the hub config alone).
+ *
  * `--compact` sets the auto compaction trigger to 70% (COMPACT_PERCENT): CLAUDE_AUTOCOMPACT_PCT_OVERRIDE in each Claude
  * profile's settings.json env, and model_auto_compact_token_limit in Codex's config.toml, computed from the model's context
  * window (--codex-context-window <tokens> when Codex does not name it). agy has no such setting and is only reported.
@@ -199,7 +203,9 @@ function readJsonOrEmpty(file) {
   return fs.existsSync(file) && readText(file).trim() ? readJson(file) : {};
 }
 
-const hookMarker = /hooks[\\/](codex|antigravity)[\\/](hook|stop)\.mjs/;
+const hookMarker = /hooks[\\/](codex|antigravity)[\\/](hook|stop|pre-tool-use)\.mjs/;
+/** The policy hook in Codex's or agy's hooks file (the Claude one is matched with its marker by isPolicyHook). */
+const policyHookMarker = /hooks[\\/](codex|antigravity)[\\/]pre-tool-use\.mjs/;
 
 /** A hooks.json template with its `{{HOOKS_DIR}}` filled in for this checkout. */
 function hooksTemplate(provider) {
@@ -224,6 +230,33 @@ export function mergeHooks(existing, template) {
     const kept = (out.hooks[event] ?? []).filter((e) => !(e.hooks ?? []).some((h) => hookMarker.test(String(h.command ?? ""))));
     out.hooks[event] = [...kept, ...entries];
   }
+  return out;
+}
+
+/**
+ * The policy hook entry for Codex's or agy's hooks.json. Codex runs the command through a shell; agy's matcher is a regex
+ * over the tool name, and `*` matches every tool. 30 s, inside agy's default (30 s) and Codex's, so the daemon's own
+ * bound (20 s) always answers first.
+ */
+export function policyHooksTemplate(provider, { daemonUrl = null, tokenFile = null, policyFile = null } = {}) {
+  const fwd = (x) => x.replace(/\\/g, "/");
+  const script = fwd(path.join(repoRoot, "hooks", provider, "pre-tool-use.mjs"));
+  const extra = [...(daemonUrl ? [`--url "${daemonUrl}"`] : []), ...(tokenFile ? [`--token-file "${fwd(tokenFile)}"`] : []), ...(policyFile ? [`--policy "${fwd(policyFile)}"`] : [])].join(" ");
+  const command = `node "${script}"${extra ? ` ${extra}` : ""}`;
+  const entry = { hooks: [{ type: "command", command, timeout: 30 }] };
+  return { hooks: { PreToolUse: [provider === "antigravity" ? { matcher: "*", ...entry } : entry] } };
+}
+
+/** `existing` without the policy hook entries (and without an event left empty by that); every other hook is kept. */
+export function removePolicyHooks(existing) {
+  const out = { ...existing, hooks: { ...(existing.hooks ?? {}) } };
+  for (const [event, entries] of Object.entries(out.hooks)) {
+    if (!Array.isArray(entries)) continue;
+    const kept = entries.filter((e) => !(e.hooks ?? []).some((h) => policyHookMarker.test(String(h.command ?? ""))));
+    if (kept.length) out.hooks[event] = kept;
+    else if (entries.length) delete out.hooks[event];
+  }
+  if (Object.keys(out.hooks).length === 0) delete out.hooks;
   return out;
 }
 
@@ -375,6 +408,50 @@ export function removeClaudeHooks(settings) {
   return next;
 }
 
+/** The Claude policy hook: PreToolUse on every tool, in exec form, marked as ours. */
+function claudePolicyEntry(opts) {
+  const entry = claudeHookEntry("pre-tool-use.mjs", opts);
+  // The policy file, for the offline fallback (rules marked fail_closed), before the marker.
+  if (opts.policyFile) entry.args.splice(entry.args.length - 1, 0, "--policy", opts.policyFile.replace(/\\/g, "/"));
+  return { ...entry, timeout: 30 };
+}
+
+/** A policy hook this script wrote: the marker and hooks/claude/pre-tool-use.mjs. */
+function isPolicyHook(h) {
+  if (typeof h?.command !== "string" || !Array.isArray(h.args)) return false;
+  const parts = [h.command, ...h.args.map(String)];
+  return parts.includes(HUB_HOOK_MARKER) && parts.join(" ").replace(/\\/g, "/").includes("hooks/claude/pre-tool-use.mjs");
+}
+
+/** Put the policy hook into a Claude settings object (one copy, current command), leaving every other hook alone. */
+export function installClaudePolicyHook(settings, opts = {}) {
+  const next = removeClaudePolicyHook(settings);
+  next.hooks = next.hooks ?? {};
+  const groups = Array.isArray(next.hooks.PreToolUse) ? next.hooks.PreToolUse : [];
+  next.hooks.PreToolUse = [...groups, { matcher: "*", hooks: [claudePolicyEntry(opts)] }];
+  return next;
+}
+
+/** Take the policy hook out of a Claude settings object and nothing else. */
+export function removeClaudePolicyHook(settings) {
+  const next = structuredClone(settings);
+  if (!next.hooks || typeof next.hooks !== "object" || !Array.isArray(next.hooks.PreToolUse)) return next;
+  const kept = [];
+  for (const group of next.hooks.PreToolUse) {
+    if (!Array.isArray(group?.hooks)) {
+      kept.push(group);
+      continue;
+    }
+    const hooks = group.hooks.filter((h) => !isPolicyHook(h));
+    if (hooks.length) kept.push({ ...group, hooks });
+    else if (hooks.length === group.hooks.length) kept.push(group);
+  }
+  if (kept.length) next.hooks.PreToolUse = kept;
+  else delete next.hooks.PreToolUse;
+  if (Object.keys(next.hooks).length === 0) delete next.hooks;
+  return next;
+}
+
 /** The newest `<file>.bak-*` that has none of the hub's hooks in it: the state before they were installed. */
 function newestCleanBackup(file) {
   const dir = path.dirname(file);
@@ -407,6 +484,12 @@ export function syncCliConfigs({
   claudeProfiles = null,
   /** Install the SessionStart, Stop and Notification hooks (hooks/claude) into each Claude profile. Off unless asked. */
   claudeHooks = false,
+  /** Install the PreToolUse policy hook into every Claude profile, Codex and agy (with uninstall: remove it). */
+  policyHooks = false,
+  /** With policyHooks: the policy file the hooks read when the hub is down (fail_closed rules). */
+  policyFile = null,
+  /** The hub config and the MCP entries (steps 1 to 4). Off for setup.js policy, which only touches hooks. */
+  mcpEntries = true,
   /** With claudeHooks: remove the hub's hooks instead of installing them (only marked entries). */
   uninstall = false,
   /** With uninstall: put back the newest backup of settings.json taken before the hooks were installed, instead of editing it. */
@@ -422,7 +505,7 @@ export function syncCliConfigs({
   if (apply) {
     // A dry run reads and parses every config and merges every hook file without writing. A
     // malformed one throws here, before the first write, so no failure leaves a partial install.
-    syncCliConfigs({ home, apply: false, archiveDir, daemonPort, hooks, claudeProfiles, claudeHooks, uninstall, restoreBackup, daemonUrl, tokenFile, compact, codexContextWindowTokens });
+    syncCliConfigs({ home, apply: false, archiveDir, daemonPort, hooks, claudeProfiles, claudeHooks, policyHooks, policyFile, mcpEntries, uninstall, restoreBackup, daemonUrl, tokenFile, compact, codexContextWindowTokens });
   }
   const results = [];
   // Every file this run writes, with the backup taken first, so --undo can put the run back (journal) and a dry run can
@@ -465,7 +548,7 @@ export function syncCliConfigs({
   };
 
   // 1. ~/.agent-hub/config.json
-  {
+  if (mcpEntries) {
     const file = path.join(home, ".agent-hub", "config.json");
     const existing = fs.existsSync(file) ? readJson(file) : {};
     const next = {
@@ -490,7 +573,7 @@ export function syncCliConfigs({
       // A profile whose JSON cannot be read is reported and skipped; the others are still done and nothing of it is overwritten.
       const skip = (target, f, e) => push({ target, file: f, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
 
-      if (!(claudeHooks && uninstall)) {
+      if (mcpEntries && !(claudeHooks && uninstall)) {
         try {
           if (fs.existsSync(file)) {
             const data = JSON.parse(readText(file));
@@ -547,7 +630,7 @@ export function syncCliConfigs({
   }
 
   // 3. OpenAI Codex CLI & Desktop (~/.codex/config.toml, or $CODEX_HOME/config.toml: codexHomeFor)
-  {
+  if (mcpEntries) {
     const file = path.join(codexHomeFor(home), "config.toml");
     if (fs.existsSync(file)) {
       const raw = fs.readFileSync(file, "utf8");
@@ -583,7 +666,7 @@ export function syncCliConfigs({
   }
 
   // 4. Google Antigravity CLI (~/.gemini/config/mcp_config.json)
-  {
+  if (mcpEntries) {
     const file = path.join(home, ".gemini", "config", "mcp_config.json");
     const dirExists = fs.existsSync(path.join(home, ".gemini"));
     if (dirExists) {
@@ -644,6 +727,48 @@ export function syncCliConfigs({
       push({ target: "antigravity-hooks", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
     } else {
       push({ target: "antigravity-hooks", file: path.join(home, ".gemini"), status: "not_installed" });
+    }
+  }
+
+  // 4d. The PreToolUse policy hook (only with `policyHooks: true`): every Claude profile, Codex, agy.
+  if (policyHooks) {
+    const mainDir = path.resolve(path.join(home, ".claude"));
+    for (const dir of (claudeProfiles ?? discoverClaudeProfiles(home)).map((d) => path.resolve(d))) {
+      const target = dir === mainDir ? "claude-code-policy-hook" : `claude-code:${path.basename(dir).replace(/^\.claude-?/, "") || path.basename(dir)}-policy-hook`;
+      const file = path.join(dir, "settings.json");
+      if (!fs.existsSync(dir)) {
+        push({ target, file, status: "not_installed" });
+        continue;
+      }
+      try {
+        const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "";
+        const existing = text ? JSON.parse(text) : {};
+        const next = uninstall ? removeClaudePolicyHook(existing) : installClaudePolicyHook(existing, { daemonUrl, tokenFile, policyFile });
+        const changed = JSON.stringify(existing) !== JSON.stringify(next);
+        const backup = changed ? write(file, JSON.stringify(next, null, 2) + "\n") : null;
+        push({ target, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
+      } catch (e) {
+        push({ target, file, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    const others = [
+      ["codex-policy-hook", codexHomeFor(home), path.join(codexHomeFor(home), "hooks.json"), "codex", "Codex asks you to trust a new hook once, in the TUI (/hooks)"],
+      ["antigravity-policy-hook", path.join(home, ".gemini"), path.join(home, ".gemini", "config", "hooks.json"), "antigravity", undefined],
+    ];
+    for (const [target, dir, file, provider, note] of others) {
+      if (!fs.existsSync(dir)) {
+        push({ target, file: dir, status: "not_installed" });
+        continue;
+      }
+      try {
+        const prev = readJsonOrEmpty(file);
+        const next = uninstall ? removePolicyHooks(prev) : mergeHooks(prev, policyHooksTemplate(provider, { daemonUrl, tokenFile, policyFile }));
+        const changed = JSON.stringify(prev) !== JSON.stringify(next);
+        const backup = changed ? write(file, JSON.stringify(next, null, 2) + "\n") : null;
+        push({ target, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup, ...(note && !uninstall ? { note } : {}) });
+      } catch (e) {
+        push({ target, file, status: "skipped_invalid_json", error: e instanceof Error ? e.message : String(e) });
+      }
     }
   }
 
@@ -709,7 +834,7 @@ export function syncCliConfigs({
   }
 
   // 5. Cursor (~/.cursor/mcp.json — only update if file already exists)
-  {
+  if (mcpEntries) {
     const file = path.join(home, ".cursor", "mcp.json");
     if (fs.existsSync(file)) {
       // An empty or whitespace-only file (Cursor leaves a 0-byte one) is an empty config, as for the other CLIs.
@@ -731,7 +856,7 @@ export function syncCliConfigs({
   }
 
   // 6. OpenCode (~/.config/opencode/opencode.json — only update if local file exists)
-  {
+  if (mcpEntries) {
     const file = path.join(home, ".config", "opencode", "opencode.json");
     if (fs.existsSync(file)) {
       const data = readJson(file);
@@ -802,9 +927,9 @@ export function undoLastRun({ home = os.homedir(), apply = false } = {}) {
   return results;
 }
 
-const SWITCHES = ["--apply", "--dry-run", "--undo", "--compact", "--hooks", "--claude-hooks", "--uninstall", "--restore-backup"];
+const SWITCHES = ["--apply", "--dry-run", "--undo", "--compact", "--hooks", "--claude-hooks", "--policy-hooks", "--no-mcp", "--uninstall", "--restore-backup"];
 const VALUE_FLAGS = ["--home", "--claude-profile", "--daemon-url", "--token-file", "--codex-context-window"];
-const USAGE = `usage: node scripts/sync-cli-configs.mjs [--apply] [--compact] [--hooks] [--claude-hooks [--uninstall [--restore-backup]]]
+const USAGE = `usage: node scripts/sync-cli-configs.mjs [--apply] [--compact] [--hooks] [--claude-hooks [--uninstall [--restore-backup]]] [--policy-hooks [--uninstall]] [--no-mcp]
        [--claude-profile <dir>]... [--daemon-url <url>] [--token-file <file>] [--codex-context-window <tokens>] [--home <dir>]
        node scripts/sync-cli-configs.mjs --undo [--apply] [--home <dir>]
 Without --apply every run is a dry run. --home <dir> works on a sandbox home instead of the real one.`;
@@ -847,6 +972,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     apply,
     hooks: process.argv.includes("--hooks"),
     claudeHooks: process.argv.includes("--claude-hooks"),
+    policyHooks: process.argv.includes("--policy-hooks"),
+    mcpEntries: !process.argv.includes("--no-mcp"),
     uninstall: process.argv.includes("--uninstall"),
     restoreBackup: process.argv.includes("--restore-backup"),
     claudeProfiles: profiles.length ? profiles : null,
