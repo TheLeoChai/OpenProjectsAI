@@ -23,7 +23,7 @@ if (args[0] === "usage") {
     }
     prompt = ev.message.content;
   } else if (args.includes("-p")) prompt = args[args.indexOf("-p") + 1];
-  if (process.env.FAKE_AGY_LOG) fs.appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ args, prompt, pid: process.pid, at: Date.now(), home: process.env.USERPROFILE ?? null }) + "\n");
+  if (process.env.FAKE_AGY_LOG) fs.appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ args, prompt, pid: process.pid, at: Date.now(), home: process.env.USERPROFILE ?? null, homeEnv: process.env.HOME ?? null }) + "\n");
   // FAKE_AGY_MODE=hang: a run that never produces output (a wedged agy).
   if (process.env.FAKE_AGY_MODE === "hang") await new Promise((r) => setTimeout(r, 60_000));
   const conv = args.includes("--conversation") ? args[args.indexOf("--conversation") + 1] : "fresh-conv";
@@ -57,5 +57,7 @@ if (args[0] === "usage") {
   await new Promise((r) => setTimeout(r, Number(process.env.FAKE_AGY_TURN_MS ?? 300)));
   console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: conv, step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: reply } }));
   console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: conv, step_index: 1, state: "DONE", step_type: "agent_response", text_delta: "\n" } }));
+  // FAKE_AGY_STDERR: what agy prints on stderr as it exits (a run with no result quotes it to the sender).
+  if (process.env.FAKE_AGY_STDERR) process.stderr.write(process.env.FAKE_AGY_STDERR);
   if (process.env.FAKE_AGY_MODE !== "noresult") console.log(JSON.stringify({ event: "result", result: { conversation_id: conv, status: "SUCCESS", response: reply + "\n" } }));
 }

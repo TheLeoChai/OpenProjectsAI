@@ -523,7 +523,8 @@ test("only the daemon's admin token writes the resume posture; a session credent
   await own.updateSession("w", { channel_endpoint: null });
   assert.equal(daemon.db.getSession("w").channel_endpoint.hub_permission_mode, "deny", "clearing the endpoint does not clear the posture");
   await own.registerSession({ session_id: "w-child", parent_session_id: "w", cli_type: "fake", provider: "fake", name: "w-child", status: "idle", channel_endpoint: { hub_permission_mode: "auto", x: 1 } });
-  assert.deepEqual(daemon.db.getSession("w-child").channel_endpoint, { x: 1 }, "a child it registers gets no posture from it");
+  // Audit round 19, R19-4: no posture of its choosing, and the most restrictive one recorded by the daemon instead.
+  assert.deepEqual(daemon.db.getSession("w-child").channel_endpoint, { x: 1, hub_permission_mode: "deny", hub_posture_source: "session_child" }, "a child it registers gets no posture from it");
   await client.updateSession("w", { channel_endpoint: { hub_permission_mode: "auto" } });
   assert.equal(daemon.db.getSession("w").channel_endpoint.hub_permission_mode, "auto", "the admin token can");
 });

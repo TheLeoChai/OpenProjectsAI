@@ -470,6 +470,14 @@ export class SessionDb {
     this.db.exec("CREATE TABLE IF NOT EXISTS channel_trust (origin TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (origin, session_id))");
     // The session credential that registered a session, so a child cannot be used to shed its parent's limits.
     this.ensureColumn("sessions", "cred_parent", "TEXT");
+    // A resumed turn whose answer the daemon is waiting to relay (audit round 19, R19-3). The wait lives in the daemon's
+    // memory; this row outlives it, so a daemon that starts after one died mid-turn tells the sender instead of nothing.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS resumed_turns (
+      msg_id TEXT PRIMARY KEY,
+      recipient_session_id TEXT NOT NULL,
+      pid INTEGER,
+      started_at TEXT NOT NULL
+    )`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS chains_stopped (
       chain_id TEXT PRIMARY KEY,
       origin TEXT NOT NULL,
@@ -1018,6 +1026,34 @@ export class SessionDb {
   credParent(sessionId: string): string | null {
     const row = this.db.prepare("SELECT cred_parent FROM sessions WHERE session_id = ?").get(sessionId) as { cred_parent: string | null } | undefined;
     return row?.cred_parent ?? null;
+  }
+
+  /** Record a resumed turn whose answer is being waited for, until forgetResumedTurn. */
+  recordResumedTurn(msgId: string, recipientSessionId: string, pid: number | null | undefined): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO resumed_turns (msg_id, recipient_session_id, pid, started_at) VALUES (?, ?, ?, ?)")
+      .run(msgId, recipientSessionId, pid ?? null, new Date().toISOString());
+  }
+
+  forgetResumedTurn(msgId: string): void {
+    this.db.prepare("DELETE FROM resumed_turns WHERE msg_id = ?").run(msgId);
+  }
+
+  /** Resumed turns a daemon was waiting on when it went away. */
+  resumedTurns(): { msg_id: string; recipient_session_id: string; pid: number | null; started_at: string }[] {
+    const rows = this.db.prepare("SELECT msg_id, recipient_session_id, pid, started_at FROM resumed_turns ORDER BY started_at").all() as Record<string, unknown>[];
+    return rows.map((r) => ({
+      msg_id: String(r.msg_id),
+      recipient_session_id: String(r.recipient_session_id),
+      pid: r.pid === null || r.pid === undefined ? null : Number(r.pid),
+      started_at: String(r.started_at),
+    }));
+  }
+
+  /** Every session whose row names this provider conversation (a Codex thread, an agy conversation, a Claude session). */
+  providerSessionHolders(providerSessionId: string): string[] {
+    const rows = this.db.prepare("SELECT session_id FROM sessions WHERE provider_session_id = ?").all(providerSessionId) as { session_id: string }[];
+    return rows.map((r) => String(r.session_id));
   }
 
   setCredParent(sessionId: string, parent: string): void {

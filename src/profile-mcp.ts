@@ -1811,6 +1811,23 @@ export function agyGeminiDir(realDir = path.join(agyHome(), ".gemini"), profileD
   }
 }
 
+/**
+ * The home to resume a hub-started agy conversation in, or null when the real `.gemini` names no agent-hub (audit round
+ * 19, R19-1). The live worker ran `agy acp --gemini-dir <copy without the agent-hub>`; agy's resume (`agy --conversation`,
+ * 1.5.25) takes no `--gemini-dir` ("flags provided but not defined: -gemini-dir") and reads `.gemini` only from
+ * USERPROFILE on Windows (HOME elsewhere; HOME alone did not move it, checked with `agy mcp list`). So the resume runs
+ * with that variable pointing at `<profileDir>/agy-home/<id>`, whose only entry is `.gemini`, a junction to the same
+ * filtered copy the live worker used; conversations and the sign-in stay linked to the real folder.
+ */
+export function agyResumeHome(realHome: string, profileDir = defaultProfileDir(), lockWait?: number): string | null {
+  const alt = agyGeminiDir(path.join(realHome, ".gemini"), profileDir, lockWait);
+  if (!alt) return null;
+  const home = path.join(profileDir, "agy-home", path.basename(alt));
+  fs.mkdirSync(home, { recursive: true });
+  mirror(alt, path.join(home, ".gemini"), false, true);
+  return home;
+}
+
 function buildAgyMirror(realDir: string, alt: string, parsed: Record<string, unknown>, kept: Record<string, unknown>, lockWait?: number): string {
   return withMirrorLock(alt, () => {
     fs.mkdirSync(path.join(alt, "config"), { recursive: true });

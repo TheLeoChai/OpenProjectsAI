@@ -504,6 +504,11 @@ export class DeliveryEngine {
     this.pruneNow();
     await this.sweepDeadHubs().catch((e) => this.log(`hub sweep: ${String(e)}`));
     this.startHubSweep();
+    try {
+      this.finishOrphanedTurns();
+    } catch (e) {
+      this.log(`resumed turns: ${String(e)}`);
+    }
     // Messages whose outcome was unknown when the last daemon went away keep their deadline.
     for (const m of this.opts.db.allPending()) {
       const since = Date.parse(m.pending_since ?? "") || Date.now();
@@ -1071,7 +1076,9 @@ export class DeliveryEngine {
     const fromDaemon = m.metadata?.system === true || m.from_session_id === DAEMON_SENDER;
     void reply.then(
       (raw) => {
+        // A daemon that is stopping leaves the turn recorded: the next one tells the sender (finishOrphanedTurns).
         if (this.stopped) return;
+        this.opts.db.forgetResumedTurn(m.msg_id);
         const end: TurnEnd = raw !== null && typeof raw === "object" ? raw : { text: raw };
         const body = end.text?.trim();
         if (!fromDaemon && this.opts.db.getSession(m.from_session_id)) this.tellTurnEnd(m, recipientId, end, !!body);
@@ -1104,8 +1111,49 @@ export class DeliveryEngine {
         }
         this.onLivenessChange(recipientId);
       },
-      (e) => this.log(`reply relay ${m.msg_id}: ${String(e)}`),
+      (e) => {
+        this.log(`reply relay ${m.msg_id}: ${String(e)}`);
+        if (!this.stopped) this.opts.db.forgetResumedTurn(m.msg_id);
+      },
     );
+  }
+
+  /**
+   * Daemon start: a resumed turn the last daemon was waiting on when it went away (killed, crashed, stopped) can no longer
+   * be relayed, since the wait and the process's pipes died with it. Each sender is told once, instead of "delivered" and
+   * then nothing (audit round 19, R19-3). A turn whose answer or notice was already sent is only forgotten.
+   */
+  finishOrphanedTurns(): number {
+    let told = 0;
+    for (const t of this.opts.db.resumedTurns()) {
+      this.opts.db.forgetResumedTurn(t.msg_id);
+      const m = this.opts.db.getMessage(t.msg_id);
+      if (!m || m.metadata?.system === true || m.from_session_id === DAEMON_SENDER || !this.opts.db.getSession(m.from_session_id)) continue;
+      if (this.opts.db.getMessage(`relay:${t.msg_id}`) || this.opts.db.getMessage(`notice:${t.msg_id}:resumed_turn`)) continue;
+      const who = this.nameOf(t.recipient_session_id);
+      const running = t.pid && (this.opts.liveness?.pidAlive ?? pidAlive)(t.pid);
+      const where = t.pid
+        ? running
+          ? ` Its process (pid ${t.pid}) still seems to be running, but the hub can no longer read its answer.`
+          : ` Its process (pid ${t.pid}) has ended.`
+        : "";
+      const { created } = this.opts.db.enqueueIdempotent({
+        msg_id: `notice:${t.msg_id}:resumed_turn`,
+        from_session_id: DAEMON_SENDER,
+        to_session_id: m.from_session_id,
+        kind: "blocker",
+        body:
+          `${who} was resumed for your message ${t.msg_id} (at ${t.started_at}), but the hub's session daemon stopped before that turn ended, so its answer was not relayed and never will be.${where} ` +
+          `The turn may or may not have done its work: read ${who}'s transcript (agent_transcript) before you send the message again.`,
+        metadata: { system: true, notice: "resumed_turn", about_msg_id: t.msg_id, source_session_id: t.recipient_session_id, daemon_restarted: true },
+      });
+      if (created) {
+        told++;
+        this.log(`resumed turn for ${t.msg_id} was lost with the last daemon; told ${m.from_session_id}`);
+        this.onLivenessChange(m.from_session_id, false);
+      }
+    }
+    return told;
   }
 
   /**
@@ -1132,7 +1180,8 @@ export class DeliveryEngine {
       if (!answered) parts.push("Denied in that turn:");
       for (const d of denied) parts.push(`  ${d.replace(/[\r\n]+/g, " ")}`);
     }
-    if (end.note?.trim()) parts.push(`${end.ended === false ? "What the hub saw" : "The vendor said"}: ${end.note.trim().slice(0, 600).replace(/[\r\n]+/g, " ")}`);
+    // Redacted before it is cut: a cut inside a token would leave the rest of it unrecognised (audit round 19, R19-5).
+    if (end.note?.trim()) parts.push(`${end.ended === false ? "What the hub saw" : "The vendor said"}: ${redactSecrets(end.note.trim()).slice(0, 600).replace(/[\r\n]+/g, " ")}`);
     this.opts.db.enqueueIdempotent({
       msg_id: `notice:${m.msg_id}:resumed_turn`,
       from_session_id: DAEMON_SENDER,
@@ -1608,7 +1657,11 @@ export class DeliveryEngine {
         abandoned: e instanceof OpAbandoned,
       };
     }
-    if (out.ok && out.reply) this.relayReply(m, ctx.session.session_id, out.reply);
+    if (out.ok && out.reply) {
+      // Kept until the answer is relayed: a daemon that dies before then leaves the row for the next one (R19-3).
+      if (!(m.metadata?.system === true || m.from_session_id === DAEMON_SENDER)) this.opts.db.recordResumedTurn(m.msg_id, ctx.session.session_id, out.session?.pid);
+      this.relayReply(m, ctx.session.session_id, out.reply);
+    }
     if (out.ok) return { kind: "ok", via: name, mechanism: op.mechanism, mode: out.mode, detail: out.detail, outcome: out, seq };
     return {
       kind: "failed",

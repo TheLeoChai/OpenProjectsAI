@@ -351,7 +351,7 @@ export const AGENT_SEND_COMMS_TEXT =
   " To message ANY registered agent by name instead (any provider, including sessions the hub did not start), " +
   "pass `to` (name, name@provider[:account], or session:<id>) instead of agent_id. The hub never creates a queue for an unknown name: " +
   "it errors and lists the nearest names. An idle recipient is woken, a running one gets the message at its next turn end, a stopped " +
-  "one is resumed or reported unreachable. `reply_to` answers a message you were sent, by its msg_id (refused otherwise). `notify_on` (turn_end, done, failure) says which " +
+  "one is resumed with the permissions it was dispatched with (an `ask` agent is held for agent_resume while its hub runs, else refused), or reported unreachable. `reply_to` answers a message you were sent, by its msg_id (refused otherwise). `notify_on` (turn_end, done, failure) says which " +
   "of the recipient's events should be delivered back to you as messages; the default is failure only (the reply comes back as a message; ask for turn_end or done only when you will act on it). mode, wait and the other fields below apply only to agent_id. " +
   "A chain of messages caused by replies or notices stops after 8 hops or 24 messages: the send is refused, nothing is delivered on that chain, and whoever started it is told once. " +
   "At most 6 messages a minute, 60 an hour and 200 a day go from one session to one other (sending a seventh task to one worker within a minute is refused; wait, or batch them into one message). When the daily cap is hit both sides are told once. " +

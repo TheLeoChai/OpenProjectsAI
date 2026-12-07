@@ -18,7 +18,7 @@ process.stdin.on("end", () => {
     }
     // NO_TURN_END: the process ends before reporting the turn's end (a crash, a kill).
     if (input.includes("NO_TURN_END")) {
-      process.stderr.write("thread panicked\n");
+      process.stderr.write(process.env.FAKE_CODEX_STDERR ?? "thread panicked\n");
       process.exit(3);
     }
     out({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: answer } });

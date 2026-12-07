@@ -406,6 +406,19 @@ export class SessionDaemon {
     return { ...rest, ...kept };
   }
 
+  /**
+   * A session credential may not name a provider conversation another session's row already holds (audit round 19,
+   * R19-4): a child row on its own conversation (or another agent's) would resume that conversation outside the posture
+   * the hub recorded for it. Undefined when the write is allowed.
+   */
+  private providerSessionTaken(caller: Caller, providerSessionId: unknown, sessionId: string | undefined): string | undefined {
+    if (caller.admin || typeof providerSessionId !== "string" || !providerSessionId) return undefined;
+    const holder = this.db.providerSessionHolders(providerSessionId).find((id) => id !== sessionId);
+    return holder
+      ? `provider_session_id ${providerSessionId} belongs to session ${holder}; a session credential cannot register another row on that conversation`
+      : undefined;
+  }
+
   /** The daemon token is admin. With the contract on a session's own secret is accepted too, scoped to that session. */
   private callerOf(req: http.IncomingMessage): Caller | null {
     const header = req.headers.authorization;
@@ -1180,7 +1193,13 @@ export class SessionDaemon {
           }
           const urlDenied = this.urlChannelDenied(caller, body.channel_endpoint);
           if (urlDenied) return this.sendJson(res, 403, { error: urlDenied });
+          const taken = this.providerSessionTaken(caller, body.provider_session_id, body.session_id);
+          if (taken) return this.sendJson(res, 403, { error: taken });
           body.channel_endpoint = this.keepHubPosture(caller, body.channel_endpoint, body.session_id);
+          // A child a session credential registers has no posture of the hub's: it resumes in the most restrictive one.
+          if (!caller.admin && body.session_id !== caller.session_id && !(body.session_id && this.db.getSession(body.session_id))) {
+            body.channel_endpoint = { ...(body.channel_endpoint ?? {}), hub_permission_mode: "deny", hub_posture_source: "session_child" };
+          }
         }
         let nameRequested: string | undefined;
         const nested = this.db.isNestedHubOfOwner(body); // decided before the row changes
@@ -1254,6 +1273,8 @@ export class SessionDaemon {
             }
             const urlDenied = this.urlChannelDenied(patchCaller, patch.channel_endpoint);
             if (urlDenied) return this.sendJson(res, 403, { error: urlDenied });
+            const taken = this.providerSessionTaken(patchCaller, patch.provider_session_id, id);
+            if (taken) return this.sendJson(res, 403, { error: taken });
             patch.channel_endpoint = this.keepHubPosture(patchCaller, patch.channel_endpoint, id);
           }
           const before = this.db.getSession(id)?.status;
