@@ -797,11 +797,28 @@ and the turn end is reported with the warning. Without this an agent that starts
 follow-up would loop.
 
 A send that arrives while the agent is in a turn no orchestrator asked for (the Claude adapter's own turn after a
-background job ends, a wake, a follow-up, a rate-limit retry) is not refused as `busy`: `agent_send` with mode
-`turn` waits for that turn to end (up to `timeout_s`) and then starts its own, with `outcome:
-"startedAfterAgentTurn"` and `waited_for_turns`. Without `wait` it returns at once with `outcome: "queued"` and
-`queued_behind_turn`; the transcript records `queued_send_started` or `queued_send_failed`. A turn an orchestrator
-started is still `busy`.
+background job ends, a wake, a follow-up, a rate-limit retry), or while other sends are queued or a queued send's turn
+is running, is not refused as `busy`: `agent_send` with mode `turn` joins a queue. Queued sends are started first
+in, first out, one turn each, each once the turn before it has ended, and before any wake, follow-up or retry the hub
+would send on its own.
+
+- Without `wait` the call returns at once with `outcome: "queued"`, `send_id`, `queue_position` and
+  `queued_behind_turn`. `agent_status` and `agent_wait` list the sends still waiting under `queued_sends`.
+- `agent_wait` waits through the agent's own turn and every queued send, so the turn it returns is the reply to the
+  last queued message.
+- With `wait` the call returns `outcome: "startedAfterAgentTurn"` and `waited_for_turns`. The whole call, queue and
+  reply together, blocks for at most `timeout_s`. A caller that stops waiting (its MCP request is cancelled) takes the
+  message out of the queue, and nothing is sent later.
+- A queued send that cannot be delivered is never dropped silently. That is a send still queued `timeout_s` after it
+  was queued (code `timeout`), one whose own turn it waited for failed (`own_turn_failed`, every send queued behind
+  it), one whose agent failed or was stopped (`agent_unavailable`), and a pinned send that no longer matches when its
+  time comes (`refused`; the next queued send still goes). It is listed under `undelivered_sends` in `agent_status`
+  and `agent_wait` (the last 20, with the code, reason and the first 200 characters), published as
+  `queued_send_failed` on the event bus, and, with comms on, sent to the sending hub's session as a `blocker` message
+  from the agent ("Your message to agent ... was not delivered: ..."). A `wait` caller learns it from the call's error
+  instead.
+
+A turn an orchestrator started directly, with nothing queued, still refuses a new turn as `busy`.
 
 What each vendor lets the hub see. The hub tracks two signals for every agent, in shared code, so a new provider gets
 both without code:
@@ -844,6 +861,14 @@ When a provider's usage cap or rate limit stops a turn, the agent goes to `rate_
   `rate_limited` under the same name and id, `how_to_continue` and the notice say so, and the refusal of the next send
   carries the exact `agent_release_claim` call. No automatic retry is scheduled for it. (A claim left by a hub from
   before this change is also released by hand.)
+- agy reports a limit only as text. For an agy provider the hub then runs `agy usage` in the provider's own home (read
+  only; it starts no session, and its output cannot be shaped by the prompt). Only when the agent's model group (its
+  model id's first word: `gemini-4-argon-high` is "Gemini Models") shows 0% remaining in a window with a reset still
+  ahead does the limit count as confirmed: `source: "provider_check"`, `resets_at` from that row, the claim released
+  and a retry scheduled like a structured limit. Anything else keeps the claim: no row for the group, a model the hub
+  does not know, quota above 0%, a reset already past, or a check that fails or takes over 15 s. The turn ends once the
+  check has answered, so the turn end and its notice already say which it was. A `rate_limit_check` event records
+  what `agy usage` said.
 - The agent row in `<stateDir>/agents.json` keeps `rate_limited: {at, resets_at, message}` until a turn succeeds, so
   after a hub restart `agent_status` lists it under `resumable` with that field, and `agent_send` or `agent_resume` by
   the same name or id resumes the same provider session.
