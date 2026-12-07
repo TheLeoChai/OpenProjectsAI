@@ -75,8 +75,11 @@ process.on("uncaughtException", (e) => {
   note(`uncaught exception: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
   process.exit(1);
 });
+// Node's default for an unhandled rejection is to exit 1; a listener would replace that, so it logs and exits the same way.
 process.on("unhandledRejection", (e) => {
-  note(`unhandled rejection (kept running): ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+  exitReason = "unhandled rejection";
+  note(`unhandled rejection: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+  process.exit(1);
 });
 // A request a client gives up on while the loop is blocked looks like a dead daemon from outside: say so when it happens.
 let tick = Date.now();

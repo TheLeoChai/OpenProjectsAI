@@ -4,7 +4,7 @@ import path from "node:path";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, Op, ProviderChannels } from "../wake.js";
 import { claudeProfileMcpServers } from "../profile-mcp.js";
-import { hubSessionEnv } from "./provider-env.js";
+import { hubSessionEnv, providerEnv } from "./provider-env.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
 import { appearsInTranscript, finalReply, sessionTranscriptIn, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
@@ -147,7 +147,13 @@ export function configDirOf(s: SessionRecord, profiles: ClaudeProfile[], home = 
   const dir = endpointString(s, "config_dir");
   if (dir) return dir;
   const account = s.account ?? "main";
-  if (/^acp-/i.test(s.cli_type ?? "")) {
+  if (s.channel_endpoint?.cloud === true) {
+    // A cloud lane the hub summoned: like a hub row, it runs in the profile the summon used. Since the review of fa48646 the
+    // summon records it (`config_dir`, above); an older lane is looked up as the summon does (src/cloud/claude-cloud.ts,
+    // claudeAccountDirs): a hub provider's CLAUDE_CONFIG_DIR that names this account, else the account's own profile.
+    const named = providerEnv(s.provider).CLAUDE_CONFIG_DIR;
+    if (named && accountOfConfigDir(named, home) === account) return named;
+  } else if (/^acp-/i.test(s.cli_type ?? "")) {
     // A session the hub started. It recorded the dir it ran with (`config_dir`, null for the default profile) since R18-2;
     // an older row falls back to its provider's dir in the hub's config.
     if (s.channel_endpoint && "config_dir" in s.channel_endpoint && s.channel_endpoint.config_dir === null) return null;

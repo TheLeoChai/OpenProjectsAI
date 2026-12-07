@@ -1700,3 +1700,39 @@ test("PR #8 round 5: a Claude provider of any name resumes in its own CLAUDE_CON
   // R18-2: a hub session that recorded the default profile (null) stays there, whatever its provider's env says now.
   assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: { config_dir: null } }, profiles, dir), null);
 });
+
+test("review of fa48646, 6: a Claude cloud lane records the profile its summon ran in, and follow-ups use it, also when that folder is named .claude", async (t) => {
+  const { startCloudLane } = await import("../dist/cloud/index.js");
+  const { claudeCloud } = await import("../dist/cloud/claude-cloud.js");
+  const { codexCloud } = await import("../dist/cloud/codex-cloud.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-cloud-dir-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const work = path.join(dir, "work", ".claude");
+  fs.mkdirSync(work, { recursive: true });
+  const cfg = path.join(dir, "config.json");
+  fs.writeFileSync(cfg, JSON.stringify({ providers: { claude: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: work } } } }));
+  const saved = process.env.AGENT_HUB_CONFIG;
+  process.env.AGENT_HUB_CONFIG = cfg;
+  t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = saved)));
+  // The summon, with a fake CLI and a fake daemon client that keeps what is registered.
+  const rec = async () => ({ code: 0, stdout: '{"session_id":"session_01X","url":"https://claude.ai/code/session_01X"}', stderr: "", timedOut: false, notFound: false });
+  const rows = new Map();
+  const client = {
+    registerSession: async (r) => (rows.set(r.session_id, { ...r }), {}),
+    updateSession: async (id, patch) => (rows.set(id, { ...rows.get(id), ...patch }), {}),
+    health: async () => ({}),
+  };
+  const providers = { claude: claudeCloud(rec, cfg, rec, () => "unknown"), codex: codexCloud(rec) };
+  const out = await startCloudLane({ client, providers, killed: () => false }, { provider: "claude", account: "main", task: "t", cwd: dir, project: "https://github.com/acme/x" });
+  assert.equal(out.ok, true, out.error);
+  const row = rows.get(out.session_id);
+  assert.equal(row.cli_type, "claude", "a cloud row, not acp-*");
+  assert.equal(row.channel_endpoint.config_dir, path.resolve(work), "the profile the summon ran in, kept after the update");
+  const profiles = [{ account: "main", configDir: null }];
+  assert.equal(configDirOf({ ...row, account: "main" }, profiles, dir), path.resolve(work), "a follow-up runs where the lane was summoned");
+  // A lane registered before this change, with no recorded dir: looked up as the summon does.
+  const legacy = { session_id: "cloud-old", cli_type: "claude", provider: "claude", account: "main", channel_endpoint: { cloud: true, cloud_session_id: "session_01Y" } };
+  assert.equal(configDirOf(legacy, profiles, dir), work);
+  // A hook session of the same account still keeps ~/.claude.
+  assert.equal(configDirOf({ session_id: "h", cli_type: "claude-code", provider: "claude", account: "main", channel_endpoint: null }, profiles, dir), null);
+});

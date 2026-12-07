@@ -217,6 +217,10 @@ const NODE_LIKE = new Set([
 ]);
 /** Python and other package runners: their first word that is not an option is the program they run. */
 const PY_RUNNERS = new Set(["uvx", "uv", "pipx"]);
+/** uv's and pipx's options that take a value: skipped, so `uvx --from git+https://…/agent-hub-tools agent-tools` runs `agent-tools`. */
+const PY_VALUE_OPTIONS = /^(--(from|with|with-editable|with-requirements|python|index|index-url|extra-index-url|default-index|find-links|constraint|constraints|override|overrides|build-constraint|build-constraints|cache-dir|directory|project|config-file|index-strategy|keyring-provider|resolution|prerelease|exclude-newer|python-preference|refresh-package|reinstall-package|upgrade-package|env-file|color|allow-insecure-host|link-mode|config-setting|spec|pip-args|python-platform|torch-backend|no-build-package|no-binary-package)|-(p|f|P|C))$/;
+/** Package managers: a word that names one, given as another program's option value, is that program's data. */
+const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 /** Search and lint tools: their `--` ends their options, so the word after it is a pattern or a file. */
 const SEARCHERS = /(^|[-_])(grep|rg|ripgrep|ag|ack|fd|find|search|lint|eslint)([-_]|$)/i;
 const SHELL_SH = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
@@ -238,8 +242,8 @@ const RUNTIME_VALUE_FLAGS = new Set([
   "--tls-cipher-list", "--tls-keylog", "--es-module-specifier-resolution",
   // tsx, ts-node, bun, deno.
   "-c", "--tsconfig", "-P", "--project", "--cwd", "--config", "--compiler", "--preload", "--env", "--import-map", "--lock",
-  // node --run <script> (Node 22+); nodemon's --ext and --delay (its --watch is not listed: node's own is a switch).
-  "--run", "--ext", "--delay",
+  // node --run <script> (Node 22+).
+  "--run",
 ]);
 /** npx, pnpm dlx, npm exec and the like: flags that take the next word as their value. */
 const RUNNER_VALUE_FLAGS = new Set(["-p", "--package", "-c", "--call", "--cache", "--registry", "-w", "--workspace", "--prefix", "-C", "--dir", "--cwd", "--userconfig", "--shell-mode"]);
@@ -348,6 +352,7 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
     const name = rest.filter((a) => !a.startsWith("-"))[1];
     return name !== undefined && cwd !== undefined && packageScriptLaunchesHub(cwd, name, depth, "deno");
   }
+  if (prog === "nodemon") return nodemonLaunchesHub(rest, cwd, depth);
   if (NODE_LIKE.has(prog)) return runtimeLaunchesHub(rest, cwd, depth);
   // pm2-runtime and pm2 take a subcommand before the script.
   if (prog === "pm2-runtime" || prog === "pm2") return runtimeLaunchesHub(rest[0] === "start" ? rest.slice(1) : rest, cwd, depth);
@@ -368,7 +373,17 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   if (PY_RUNNERS.has(prog)) {
     const sub = prog === "uv" || prog === "pipx" ? rest.findIndex((a) => !a.startsWith("-")) : -1;
     const from = sub >= 0 && /^(run|tool)$/.test(rest[sub]) ? (rest[sub + 1] === "run" ? sub + 2 : sub + 1) : 0;
-    const at = rest.findIndex((a, i) => i >= from && !a.startsWith("-"));
+    // The first word that is neither an option nor an option's value (`--from <spec>`, `--with <pkg>`, `-p <python>`).
+    let at = -1;
+    for (let i = from; i < rest.length; i++) {
+      if (rest[i] === "--") continue;
+      if (rest[i].startsWith("-")) {
+        if (!rest[i].includes("=") && PY_VALUE_OPTIONS.test(rest[i])) i++;
+        continue;
+      }
+      at = i;
+      break;
+    }
     if (at >= 0 && !LAUNCHERS.has(program(rest[at]))) return launchesHub(rest.slice(at), cwd, depth);
   }
   // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like): the hub's bin by its exact name, or a
@@ -392,13 +407,17 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
       continue;
     }
     if (w.startsWith("-")) continue;
+    // A package manager's name given as the value of this program's own option is its data (`github-mcp --allow pnpm
+    // --repo mcp-agent-hub`: `--allow` and `--repo` are github-mcp's options, so pnpm runs nothing here). A runtime word
+    // in that place is still a launch (`mcp-proxy --pass-environment node <hub>`), as before.
+    const prev = rest[i - 1];
+    if (PACKAGE_MANAGERS.has(program(w)) && prev !== undefined && /^--?[A-Za-z]/.test(prev) && !prev.includes("=") && !COMMAND_OPTIONS.test(prev)) continue;
     // A bare program name, or a path to one that exists (`--repository C:\repos\node` is a folder, not node).
     if (LAUNCHERS.has(program(w)) && (!/[\\/]/.test(w) || isFileAt(w, cwd))) return launchesHub(rest.slice(i), cwd, depth);
     if (/\s/.test(w.trim())) {
       const line = tokens(w);
       // A command line in one argument: positional (`launcher "node <hub>"`) or the value of an option that takes a
       // command (`--stdio "node <hub>"`). The value of any other option is text (`--desc "node dist/index.js"`).
-      const prev = rest[i - 1];
       const valueOfOther = prev !== undefined && prev.startsWith("-") && !prev.includes("=") && !COMMAND_OPTIONS.test(prev);
       if (!valueOfOther && line.length > 1 && LAUNCHERS.has(program(line[0]))) return commandLine([w], cwd, depth);
     }
@@ -696,6 +715,43 @@ function runtimeLaunchesHub(args: string[], cwd: string | undefined, depth: numb
   return false;
 }
 
+/** nodemon's options that take a value (`nodemon --help options`); its other options go to node. */
+const NODEMON_VALUE = /^(--watch|-w|--ext|-e|--ignore|-i|--delay|-d|--signal|-s|--config|--exec|-x|--cwd)$/;
+
+/**
+ * `nodemon [options] [script] [args]`: its own options and their values are skipped (`--watch <dir>` is not the script);
+ * `--exec <cmd>` runs the script with that command instead of node (`--exec tsx src/index.ts`); `--cwd <dir>` moves.
+ */
+function nodemonLaunchesHub(args: string[], cwd: string | undefined, depth: number): boolean {
+  let exec: string | undefined;
+  let here = cwd;
+  const pass: string[] = [];
+  let positional: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      positional = args.slice(i + 1);
+      break;
+    }
+    if (!a.startsWith("-")) {
+      positional = args.slice(i);
+      break;
+    }
+    const eq = a.indexOf("=");
+    const flag = eq > 0 ? a.slice(0, eq) : a;
+    if (!NODEMON_VALUE.test(flag)) {
+      pass.push(a);
+      continue;
+    }
+    const value = eq > 0 ? a.slice(eq + 1) : args[++i];
+    if (value === undefined) break;
+    if (flag === "--exec" || flag === "-x") exec = value;
+    else if (flag === "--cwd") here = moved(here, value);
+  }
+  if (exec) return launchesHub([...tokens(exec), ...positional], here, depth);
+  return runtimeLaunchesHub([...pass, ...positional], here, depth);
+}
+
 /** What a piece of JavaScript loads: the specifiers of its `import(...)`, `require(...)`, `import ... from` and `import "..."`. */
 function loadedBy(code: string): string[] {
   const out: string[] = [];
@@ -750,21 +806,13 @@ function packageManagerLaunchesHub(prog: string, args: string[], cwd: string | u
       // A config option before the subcommand: `npm --package mcp-agent-hub exec mcp-agent-hub`.
       const v = eq > 0 ? a.slice(eq + 1) : args[++i];
       if (v) packages.push(v);
-    } else if (/^(-w|--workspace|--filter|-F)$/.test(flag) && !((prog === "yarn" || prog === "pnpm") && flag === "-w")) {
+    } else if (/^(-w|--workspace|--filter|--filter-prod|-F)$/.test(flag) && !((prog === "yarn" || prog === "pnpm") && flag === "-w")) {
       const v = eq > 0 ? a.slice(eq + 1) : args[++i];
       if (v) selectors.push(v);
     } else if (/^(--workspaces|-ws|-r|--recursive)$/.test(flag)) everyWorkspace = true;
-    else if (
-      (prog === "npm" || prog === "pnpm") &&
-      words.length === 0 &&
-      /^--[a-z]/i.test(a) &&
-      eq < 0 &&
-      !PM_SWITCHES.test(a) &&
-      args[i + 1] !== undefined &&
-      !args[i + 1].startsWith("-")
-    ) {
-      // npm and pnpm read options with nopt: an option they do not know takes the next word as its value, so
-      // `pnpm --repo mcp-agent-hub` sets `repo` and runs nothing (`github-mcp --allow pnpm --repo mcp-agent-hub` is data).
+    else if (words.length === 0 && eq < 0 && PM_VALUE_OPTIONS.test(a)) {
+      // An option of the package manager that takes a value (`--registry <url>`, `--loglevel warn`). Every other option
+      // is a switch, so the word after it is the subcommand (`npm --prefer-online run dev`).
       i++;
     } else if (!a.startsWith("-")) words.push(i);
   }
@@ -840,22 +888,23 @@ function workspaceDirs(dir: string, selectors: string[], every: boolean): string
     }
   };
   walk(root, 1);
-  if (every) return found.map((f) => f.dir);
   const glob = (pat: string) => new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*?/g, ".*")}$`, "i");
-  const out = new Set<string>();
-  for (const raw of selectors) {
-    // pnpm: `name...` (with dependencies), `...name` (with dependents), `{path}`, `!name` (excluded: nothing to add).
-    if (raw.startsWith("!")) continue;
+  /** The workspaces one selector names: pnpm's `name...` (with dependencies), `...name` (with dependents), `{path}`. */
+  const named = (raw: string): string[] => {
     const sel = raw.replace(/^\.\.\.\^?|\^?\.\.\.$/g, "").replace(/^\{(.*)\}$/, "$1").replace(/\\/g, "/");
     const asPath = sel.replace(/^\.\//, "").replace(/\/+$/, "");
-    for (const f of found) {
-      if (f.name === sel || f.rel === asPath || (/\*/.test(sel) && (glob(sel).test(f.name) || glob(asPath).test(f.rel)))) out.add(f.dir);
-    }
+    const hits = found.filter((f) => f.name === sel || f.rel === asPath || (/\*/.test(sel) && (glob(sel).test(f.name) || glob(asPath).test(f.rel)))).map((f) => f.dir);
     // A path to a folder outside the walk.
     const p = moved(dir, sel);
-    if (p && fs.existsSync(path.join(p, "package.json"))) out.add(p);
-  }
-  return [...out];
+    if (p && fs.existsSync(path.join(p, "package.json"))) hits.push(p);
+    return hits;
+  };
+  // A filter narrows a recursive run (`pnpm -r --filter web dev` runs web only), and `!name` takes a workspace out; with
+  // only exclusions, every other workspace is selected, as pnpm does.
+  const include = selectors.filter((s) => !s.startsWith("!"));
+  const exclude = new Set(selectors.filter((s) => s.startsWith("!")).flatMap((s) => named(s.slice(1))).map((d) => path.resolve(d)));
+  const base = include.length > 0 ? include.flatMap(named) : every || exclude.size > 0 ? found.map((f) => f.dir) : [];
+  return [...new Set(base.map((d) => path.resolve(d)))].filter((d) => !exclude.has(d));
 }
 
 /**
@@ -889,8 +938,13 @@ function wslPath(p: string): string {
   return p.startsWith("/") ? "\u0000wsl" : p;
 }
 
-/** npm's and pnpm's switches that take no value, so the word after one is the subcommand (`npm --silent run dev`). */
-const PM_SWITCHES = /^--(no-.*|silent|quiet|verbose|loglevel-silent|recursive|workspace-root|workspaces|include-workspace-root|if-present|ignore-scripts|frozen-lockfile|prefer-offline|offline|global|yes|no|json|parseable|long|color|stream|aggregate-output|parallel|sequential|reverse|shamefully-hoist|strict-peer-dependencies|use-stderr|fail-if-no-match|bail|resume-from|dev|prod|production|save-dev|save-exact|force|legacy-peer-deps|dry-run|foreground-scripts|ignore-workspace|ignore-workspace-root-check|enable-pre-post-scripts)$/i;
+/**
+ * Options of npm, pnpm, yarn and bun that take the next word as their value (npm's config of a non-Boolean type, pnpm's
+ * and yarn's options with an argument). Only these skip a word: any other option is read as a switch, so a Boolean the
+ * list does not name (`--prefer-online`, `--audit`, `--progress`) never hides the script after it. Missing a value
+ * option here reads its value as the subcommand, which at worst drops a server; never the other way round.
+ */
+const PM_VALUE_OPTIONS = /^(--(registry|cache|userconfig|globalconfig|loglevel|reporter|scope|tag|otp|access|auth-type|script-shell|node-options|before|omit|include|install-strategy|location|workspace-concurrency|store-dir|virtual-store-dir|lockfile-dir|modules-dir|node-linker|package-import-method|resolution-mode|changed-files-ignore-pattern|test-pattern|resume-from|depth|save-prefix|init-module|editor|shell|browser|viewer|umask|fetch-retries|fetch-timeout|maxsockets|network-concurrency|child-concurrency|proxy|https-proxy|noproxy|cafile|cert|key|ca|config|cwd-root|mutex|network-timeout|modules-folder|cache-folder|global-folder|link-folder|preferred-cache-folder|use-yarnrc|preid)|-L)$/i;
 
 /** The folder of the package.json that npm would use for a folder: its own, else the nearest one above it. */
 function packageRootOf(dir: string): string | null {

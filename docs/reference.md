@@ -834,7 +834,9 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
     Only one level of wrapper is read;
   - the script that `node`, `tsx`, `ts-node`, `bun`, `deno` or a dev runner (`nodemon`, `ts-node-dev`, `node-dev`,
     `babel-node`, `vite-node`, `jiti`, `esno`, `swc-node`, `pm2-runtime [start]`) runs (its first argument that is not
-    an option or an option's value), and what `-e`/`-p` (also combined, `-pe`), `--import`, `--require` and `--loader`
+    an option or an option's value; nodemon's own options `--watch`/`-w`, `--ext`/`-e`, `--ignore`/`-i`, `--delay`,
+    `--signal`, `--config` and their values are skipped, `--exec <cmd>` runs the script with that command, and `--cwd`
+    moves), and what `-e`/`-p` (also combined, `-pe`), `--import`, `--require` and `--loader`
     load: a hub script, the package by its bare name (`--import mcp-agent-hub`, which node finds in `node_modules`), or
     a `data:` URL whose code imports one. `node --run <script>` and `deno task <task>` are read as `npm run` is (below),
     and `yarn node <script>` as node. Code given
@@ -869,10 +871,13 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
     other program run with a `cwd` in a checkout (`bun other.ts`, `pnpm mcp-server-git --repository .`), do not.
     `pnpm`, `yarn` or `bun` given the bin name `mcp-agent-hub` count, with or without a `cwd`; `npm start` with no
     `start` script runs `node server.js`, read the same way. Workspaces are followed: npm's `-w`/`--workspace` (a path
-    or a package name) and `--workspaces`, pnpm's `--filter`/`-F` (a name, a path, a glob, `name...`) and `-r`, and
+    or a package name) and `--workspaces`, pnpm's `--filter`/`-F` (a name, a path, a glob, `name...`, and `!name` to
+    leave one out; a filter narrows `-r`, and only exclusions select every other workspace) and `-r`, and
     `yarn workspace <name> <script>` read that workspace's script; workspace folders are found up to three levels under
-    the root package, never in `node_modules`. An option npm or pnpm does not know, before the script name, takes the
-    next word as its value, as their option parser does (`pnpm --repo mcp-agent-hub` runs nothing);
+    the root package, never in `node_modules`. Before the script name, only the package manager's options that take a
+    value (`--registry`, `--loglevel`, `--reporter`, `--cache` and the rest of the list in `PM_VALUE_OPTIONS`) skip the
+    next word; any other option is read as a switch (`npm --prefer-online run dev` runs `dev`). A package manager named
+    as the value of another program's option is that program's data (`github-mcp --allow pnpm --repo mcp-agent-hub`);
   - a command line handed to `cmd /c` (with `^` escapes undone, `start ["title"] [/b] [/min] [/d dir]`, `if exist`,
     `if defined`, `if errorlevel`, `if a==b`, parenthesised blocks `if exist x (node …) else (…)`, and `for … do`), `sh -c` / `bash -lc`, `pwsh` or `powershell` with `-Command`, `-File`,
     `-EncodedCommand` (base64 of UTF-16LE, decoded) or `-WorkingDirectory`, or `env` / `cross-env` (with `env -u NAME`,
@@ -897,8 +902,9 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
     `-- <checkout>\src\index.ts`); a bare program name after `--` (`dotenv -- uvx …`) is found on `PATH`, never in the
     cwd. A search or lint tool's `--` (a program named `grep`, `rg`, `ripgrep`, `ag`, `ack`, `fd`, `find`, `search`,
     `lint` or `eslint`, alone or as a part of its name) ends its options, so what follows is its pattern
-    (`uvx mcp-ripgrep -- mcp-agent-hub` is kept). `uvx`, `uv run`, `uv tool run` and `pipx run` run their first word as
-    the program, read as such;
+    (`uvx mcp-ripgrep -- mcp-agent-hub` is kept). `uvx`, `uv run`, `uv tool run` and `pipx run` run their first word
+    that is neither an option nor an option's value (`--from`, `--with`, `--python`/`-p`, `--index-url`, `--spec` and
+    the like) as the program, read as such (`uvx --from git+https://…/agent-hub-tools agent-tools` runs `agent-tools`);
   - a launcher that runs its remaining words, with or without `--` (`dotenv node <hub>`, `uvx mcp-proxy node <hub>`,
     `supergateway --stdio "node <hub>"`): from the first word that is one of the programs above (by its bare name, or a
     path to that program file), the rest is read as that program's command line, and only that word: what follows it
@@ -927,8 +933,9 @@ that says nothing (`start-hub` with no path: nothing names the hub); a path asse
 `$(...)` other than pwsh's `Join-Path`, a `NODE_OPTIONS` set in the environment the CLI itself runs in rather than in
 the entry or its command line: the value is not in the profile); a workspace selector that names neither a package, a
 path nor a glob (pnpm's `--filter "[origin/main]"` since a git ref), or a workspace more than three levels below its
-root; an option npm or pnpm does not know that takes no value, before the script name (`npm --some-switch run dev`:
-read as taking `run` as its value, as their option parser does for an unknown option); a relative path when
+root; a package manager named as the value of another program's option and followed by the hub's bin (`launcher
+--via pnpm mcp-agent-hub`: read as that program's data, so `github-mcp --allow pnpm --repo mcp-agent-hub` is kept); a
+relative path when
 the entry has no `cwd` (Codex resolves it against the worker's folder, which is not known when the profile is read); a
 copy of the hub whose `package.json` was renamed, a git URL or registry alias under another name (a fork renamed on
 GitHub, `npm:other-name`), and a tarball whose file name does not say `mcp-agent-hub` (`npx -y C:\x\hub-renamed.tgz`):
@@ -946,7 +953,9 @@ unescaping them, as TOML does (`x.command` and `"\u0078".args` are one server).
 Read as a hub although it may not be one (the price of the rules above, each judged rarer than the launch it
 catches): a server whose data holds a bare program name followed by a hub script (`tool --lang node <checkout>\dist\index.js`);
 and `node --<unlisted boolean option> <folder with nothing to run, or an extensionless path that is not here>
-<hub checkout>`, where node would fail on that folder anyway.
+<hub checkout>`, where node would fail on that folder anyway; and a value option of npm, pnpm, yarn or bun that the
+reader does not list, before a hub checkout's script name (its value is read as the subcommand, so the entry is read as
+running that word's script or bin: at worst a server is dropped, never a hub kept).
 
 | Vendor | How the profile's servers reach the worker, without agent-hub |
 |---|---|
@@ -975,7 +984,10 @@ started (registered as `acp-<vendor>`): a session the person's own CLI hook regi
 `antigravity`, with a plain provider name) keeps the home it recorded. For Claude that is the `config_dir` the hook
 wrote, and none means the default `~/.claude`; a second-account hook row without one (no socket) uses the person's
 own `~/.claude-<account>`. A hub provider's `CLAUDE_CONFIG_DIR` never moves a hook session, whatever that folder is
-called (`D:\work\.claude` included; audit round 18, R18-4). A hub started that way is a
+called (`D:\work\.claude` included; audit round 18, R18-4). A Claude cloud lane is treated like a hub row: its
+summon records the profile it ran in (`channel_endpoint.config_dir`, the account's dir from the hub's config, so a
+provider dir named `.claude` is the main account's), and follow-ups run there; a lane registered before that is looked
+up as the summon does. A hub started that way is a
 separate top-level hub; the worker's uplink is not affected.
 
 `agent_status` (no arguments) reports the policy in force under `orchestration`, including *why*

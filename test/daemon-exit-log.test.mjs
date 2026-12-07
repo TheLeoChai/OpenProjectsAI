@@ -10,6 +10,47 @@ import { fileURLToPath } from "node:url";
 
 const entry = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "dist", "daemon-entry.js");
 
+/** Start dist/daemon-entry.js in a sandbox; `preload` is code node runs in the daemon's own process first. */
+async function runDaemon(t, port, preload) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-exit-log-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const config = path.join(dir, "config.json");
+  fs.writeFileSync(config, "{}");
+  const env = {
+    ...process.env,
+    HOME: dir,
+    USERPROFILE: dir,
+    AGENT_HUB_CONFIG: config,
+    AGENT_HUB_DAEMON_PORT: String(port),
+    AGENT_HUB_SESSIONS_DB: path.join(dir, "sessions.db"),
+    AGENT_HUB_DAEMON_TOKEN_FILE: path.join(dir, "daemon.token"),
+    AGENT_HUB_STATE_DIR: path.join(dir, "runs"),
+    AGENT_HUB_REMOTE: "0",
+    AGENT_HUB_COMMS: "0",
+  };
+  delete env.NODE_OPTIONS;
+  const child = spawn(process.execPath, [...(preload ? [`--import=data:text/javascript,${encodeURIComponent(preload)}`] : []), entry], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  t.after(() => child.exitCode === null && child.kill());
+  let err = "";
+  child.stderr.on("data", (d) => (err += d));
+  const code = await new Promise((r) => child.on("exit", r));
+  return { code, err };
+}
+
+test("review of fa48646, 1: an unhandled rejection is logged and still ends the daemon with exit code 1, as Node's default does", async (t) => {
+  const { code, err } = await runDaemon(t, 0, "setTimeout(() => Promise.reject(new Error('r18-rejected')), 1500);");
+  assert.equal(code, 1);
+  assert.match(err, /unhandled rejection: Error: r18-rejected/);
+  assert.match(err, /exit code 1 \(unhandled rejection\)/);
+});
+
+test("O1: an uncaught exception is logged with its stack and ends the daemon with exit code 1", async (t) => {
+  const { code, err } = await runDaemon(t, 0, "setTimeout(() => { throw new Error('r18-thrown'); }, 1500);");
+  assert.equal(code, 1);
+  assert.match(err, /uncaught exception: Error: r18-thrown/);
+  assert.match(err, /exit code 1 \(uncaught exception\)/);
+});
+
 test("O1: a daemon that cannot take its port exits with its code and reason written to stderr", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-exit-log-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));

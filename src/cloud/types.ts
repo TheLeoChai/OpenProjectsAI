@@ -70,6 +70,11 @@ export interface CloudProvider {
   noReplyPathWithoutTunnel?: string;
   /** What a human must set up, shown by `doctor`. */
   needs: string[];
+  /**
+   * The local profile an account's summon runs in (Claude: its CLAUDE_CONFIG_DIR). Recorded on the lane as
+   * `channel_endpoint.config_dir`, so a follow-up runs in the same profile.
+   */
+  configDirFor?: (account: string) => string | undefined;
 }
 
 export interface CloudDeps {

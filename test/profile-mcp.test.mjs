@@ -1630,3 +1630,68 @@ test("audit 18 R18-2: a Claude worker is recorded with the config dir it inherit
   delete process.env.CLAUDE_CONFIG_DIR;
   assert.deepEqual(vendorOfProvider("claude", undefined, plain, claudeConfigDir(plain)), { vendor: "claude" });
 });
+
+test("review of fa48646, 2: an npm or pnpm switch the reader does not list never hides the script after it; only value options skip a word", (t) => {
+  const { hub } = r18Scratch(t);
+  const drop = ["--prefer-online", "--audit", "--progress", "--timing", "--foreground-scripts", "--no-audit"].map((sw) => [`npm ${sw} run dev`, { command: "npm", args: [sw, "run", "dev"], cwd: hub }]);
+  drop.push(
+    ["pnpm --prefer-online dev", { command: "pnpm", args: ["--prefer-online", "dev"], cwd: hub }],
+    ["npm --loglevel warn run dev (a value option)", { command: "npm", args: ["--loglevel", "warn", "run", "dev"], cwd: hub }],
+    ["npm --registry <url> run dev", { command: "npm", args: ["--registry", "https://registry.example/", "run", "dev"], cwd: hub }],
+    ["pnpm --reporter silent dev", { command: "pnpm", args: ["--reporter", "silent", "dev"], cwd: hub }],
+  );
+  for (const [n, spec] of drop) assert.equal(isAgentHubServer("srv", spec), true, n);
+  // `--allow` and `--repo` are github-mcp's options: the pnpm it names runs nothing.
+  assert.equal(isAgentHubServer("srv", { command: "npx", args: ["-y", "github-mcp", "--allow", "pnpm", "--repo", "mcp-agent-hub"] }), false);
+  assert.equal(isAgentHubServer("srv", { command: "npx", args: ["-y", "tool", "--package-manager", "npm", "run", "dev"], cwd: hub }), false);
+  // A runtime word in that place is still read as before.
+  assert.equal(isAgentHubServer("srv", { command: "uvx", args: ["mcp-proxy", "--pass-environment", "node", path.join(hub, "dist", "index.js")] }), true);
+});
+
+test("review of fa48646, 3: uvx and uv run skip their options' values to find the program", (t) => {
+  const { hub } = r18Scratch(t);
+  const keep = [
+    ["uvx --from git+https://…/agent-hub-tools agent-tools", { command: "uvx", args: ["--from", "git+https://github.com/acme/agent-hub-tools", "agent-tools"] }],
+    ["uvx --from=… agent-tools", { command: "uvx", args: ["--from=git+https://github.com/acme/agent-hub-tools", "agent-tools"] }],
+    ["uvx --with x -p 3.12 mcp-server-git --repository <checkout>", { command: "uvx", args: ["--with", "agent-hub-extras", "-p", "3.12", "mcp-server-git", "--repository", hub] }],
+    ["uv tool run --python 3.12 --from ./agent-hub agent-tools", { command: "uv", args: ["tool", "run", "--python", "3.12", "--from", "./mcp-agent-hub", "agent-tools"] }],
+    ["pipx run --spec ./mcp-agent-hub tool", { command: "pipx", args: ["run", "--spec", "./mcp-agent-hub", "tool"] }],
+  ];
+  for (const [n, spec] of keep) assert.equal(isAgentHubServer("srv", spec), false, n);
+  assert.equal(isAgentHubServer("srv", { command: "uvx", args: ["--from", "mcp-proxy", "mcp-proxy", "node", path.join(hub, "dist", "index.js")] }), true, "the program's own words are still read");
+});
+
+test("review of fa48646, 4: a pnpm filter narrows a recursive run, and ! takes a workspace out", (t) => {
+  const { mono } = r18Scratch(t);
+  fs.mkdirSync(path.join(mono, "packages", "web"), { recursive: true });
+  fs.writeFileSync(path.join(mono, "packages", "web", "package.json"), JSON.stringify({ name: "web", scripts: { dev: "vite" } }));
+  const run = (args) => isAgentHubServer("srv", { command: "pnpm", args, cwd: mono });
+  for (const args of [["-r", "--filter", "web", "run", "dev"], ["--filter", "web", "-r", "dev"], ["-r", "--filter", "!mcp-agent-hub", "dev"], ["--filter", "!mcp-agent-hub", "dev"], ["--filter=web", "--recursive", "dev"]]) {
+    assert.equal(run(args), false, args.join(" "));
+  }
+  for (const args of [["-r", "dev"], ["-r", "--filter", "mcp-agent-hub", "dev"], ["--filter", "!web", "dev"], ["-r", "--filter", "web", "--filter", "mcp-agent-hub", "dev"], ["-r", "--filter", "./packages/*", "--filter", "!web", "dev"]]) {
+    assert.equal(run(args), true, args.join(" "));
+  }
+  assert.equal(isAgentHubServer("srv", { command: "npm", args: ["run", "dev", "--workspaces"], cwd: mono }), true);
+});
+
+test("review of fa48646, 5: nodemon's own options and their values are not its script; --exec and --cwd are followed", (t) => {
+  const { S, hub, entry } = r18Scratch(t);
+  const probe = path.join(S, "proj", "probe.js");
+  const keep = [
+    ["nodemon --watch <checkout> probe.js", { command: "npx", args: ["-y", "nodemon", "--watch", hub, probe] }],
+    ["nodemon -w <checkout>/src -e ts,js -i dist probe.js", { command: "nodemon", args: ["-w", path.join(hub, "src"), "-e", "ts,js", "-i", "dist", probe] }],
+    ["nodemon --delay 2 --signal SIGTERM --config <checkout>/nodemon.json probe.js", { command: "nodemon", args: ["--delay", "2", "--signal", "SIGTERM", "--config", path.join(hub, "nodemon.json"), probe] }],
+    ["nodemon --exec python srv.py, cwd <hub>", { command: "nodemon", args: ["--exec", "python", "srv.py"], cwd: hub }],
+  ];
+  for (const [n, spec] of keep) assert.equal(isAgentHubServer("srv", spec), false, n);
+  const drop = [
+    ["nodemon --watch src <hub entry>", { command: "nodemon", args: ["--watch", "src", entry], cwd: hub }],
+    ["nodemon --exec tsx <hub>/src/index.ts", { command: "nodemon", args: ["--exec", "tsx", path.join(hub, "src", "index.ts")] }],
+    ["nodemon -x \"node --inspect\" <hub entry>", { command: "nodemon", args: ["-x", "node --inspect", entry] }],
+    ["nodemon --cwd <hub> dist/index.js", { command: "nodemon", args: ["--cwd", hub, "dist/index.js"] }],
+    ["nodemon --inspect <hub entry> (a node option passed on)", { command: "nodemon", args: ["--inspect", entry] }],
+    ["nodemon -- <hub entry>", { command: "nodemon", args: ["--", entry] }],
+  ];
+  for (const [n, spec] of drop) assert.equal(isAgentHubServer("srv", spec), true, n);
+});

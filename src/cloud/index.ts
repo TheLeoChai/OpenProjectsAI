@@ -1,3 +1,4 @@
+import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { hashToken } from "../remote/callers.js";
 import { defaultKillSwitchPath, killSwitchActive } from "../remote/callers.js";
@@ -162,7 +163,17 @@ export async function startCloudLane(
     return { ok: true, agent_id: agentId, provider: spec.provider, account, branch, mechanism: op.mechanism, verified: op.verified, prompt, lane_key_sha256: hashToken(laneKey), note: "dry run: nothing was registered or started, and the provider's precondition (for Antigravity, the agy sign-in) was not checked; `node dist/cloud/cli.js doctor` checks it. To register the lane by hand, set channel_endpoint.lane_key_sha256 to this value" };
   }
 
-  const endpoint = { cloud: true, provider: spec.provider, project, branch, lane_key_sha256: hashToken(laneKey), ...(spec.remoteCaller ? { remote_caller: spec.remoteCaller } : {}) };
+  // The profile the summon runs in, so a follow-up runs there too (a provider dir named `.claude` is the main account's).
+  const configDir = provider.configDirFor?.(account);
+  const endpoint = {
+    cloud: true,
+    provider: spec.provider,
+    project,
+    branch,
+    lane_key_sha256: hashToken(laneKey),
+    ...(configDir ? { config_dir: path.resolve(configDir) } : {}),
+    ...(spec.remoteCaller ? { remote_caller: spec.remoteCaller } : {}),
+  };
   if (deps.client) {
     await deps.client.registerSession({
       session_id: sessionId,
