@@ -67,6 +67,19 @@ function splitTop(line: string): Piece[] {
       i++;
       continue;
     }
+    if ((c === "$" && line[i + 1] === "{") || (c === "{" && line[i + 1] === "}")) {
+      // `${HOME}` and `${a}.b` are words, and `{}` is xargs' and find's placeholder; neither separates commands. A
+      // substitution inside `${ }` is still found by substitutions().
+      let depth = 0;
+      let j = c === "{" ? i : i + 1;
+      for (; j < line.length; j++) {
+        if (line[j] === "{") depth++;
+        else if (line[j] === "}" && --depth === 0) break;
+      }
+      cur += line.slice(i, j + 1);
+      i = j;
+      continue;
+    }
     if (c === "@" && line[i + 1] === "(") {
       // PowerShell's @( ): an array argument (`-ArgumentList @('push','origin')`) stays in its word. Its inside is also
       // read as commands, because @( ) runs what it holds (substitutions).
@@ -143,6 +156,7 @@ const PREFIX_PROGRAMS = new Set(["env", "sudo", "nohup", "time", "command", "exe
 const PREFIX_VALUE_OPTS = new Set(["-u", "-g", "-n", "-C", "-k", "-s", "--unset", "--user", "--group", "-I", "-L", "-P", "-d", "-a", "-E", "--max-args", "--max-procs", "--delimiter", "--arg-file", "--replace", "-c", "-j", "--jobs", "--interval", "--class", "--classdata"]);
 /** A PowerShell assignment or cast before a command: `$out =`, `$x +=`, `[string]$x =`, `$null =`, `[void]`. */
 const PS_TARGET = /^(\[[^\]]+\])*\$[\w:{}?]+(?:\.[\w]+|\[[^\]]*\])*$/;
+const PS_MEMBER = /^(?:\.\w+|\[[^\]]*\])+$/;
 const PS_ASSIGN = /^[+\-*/%?]?=$/;
 /** Shell words that come before a command: `if git push; then`, `do git push`, `! git push`. */
 const KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "{", "coproc", "foreach", "-and", "-or"]);
@@ -179,6 +193,17 @@ function stripPrefixes(tokens: string[]): string[] {
     }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0])) {
       t.shift();
+      continue;
+    }
+    // `($a).b = git push`: the parenthesis split off `$a`, so what is left is `.b` or `[0]`, then the assignment.
+    if (PS_MEMBER.test(t[0]) && t.length > 2 && PS_ASSIGN.test(t[1])) {
+      t.splice(0, 2);
+      continue;
+    }
+    const memberGlued = /^(?:\.\w+|\[[^\]]*\])+[+\-*/%?]?=(.*)$/.exec(t[0]);
+    if (memberGlued && t.length > 1) {
+      if (memberGlued[1]) t[0] = memberGlued[1];
+      else t.shift();
       continue;
     }
     if (PS_TARGET.test(t[0]) && t.length > 2 && PS_ASSIGN.test(t[1])) {
@@ -397,8 +422,8 @@ const MESSAGE_OPTS: Record<string, Set<string>> = {
   gh: new Set(["-b", "--body", "-t", "--title", "-n", "--notes"]),
 };
 const PRINTERS = new Set(["echo", "printf", "write-host", "write-output", "write", "say"]);
-/** Programs that read the names piped into them as files or commands (review of PR #15, T4); `tee` and `--body-file -` do not. */
-const PATH_READERS = new Set(["xargs", "cat", "type", "get-content", "gc", "head", "tail", "less", "more", "tac", "nl", "source", ".", "sh", "bash", "zsh", "dash", "pwsh", "powershell", "cmd", "iex", "invoke-expression", "remove-item", "rm", "del", "copy-item", "cp", "move-item", "mv"]);
+/** Programs that read the names piped into them as files or commands (review of PR #15, T4; V5: also the other readers, `xargs -I{}`, a `while read` loop and `ForEach-Object`); `tee` and `--body-file -` do not. */
+const PATH_READERS = new Set(["xargs", "cat", "type", "get-content", "gc", "head", "tail", "less", "more", "tac", "nl", "source", ".", "sh", "bash", "zsh", "dash", "pwsh", "powershell", "cmd", "iex", "invoke-expression", "remove-item", "rm", "del", "copy-item", "cp", "move-item", "mv", "sed", "awk", "gawk", "grep", "egrep", "fgrep", "rg", "ag", "base64", "od", "xxd", "hexdump", "strings", "cut", "sort", "select-string", "sls", "findstr", "read", "readarray", "mapfile", "foreach-object", "foreach", "%"]);
 
 /** The canonical form of one command: `git -C /x push origin main` is `git push origin main`. */
 export function canonical(tokens: string[]): { program: string; args: string[]; text: string } {

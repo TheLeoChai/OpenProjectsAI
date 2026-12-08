@@ -29,8 +29,9 @@ import { createChannelRegistry, type ChannelRegistry, type ProviderChannels, typ
 import { uplinkMcpServer } from "./nesting.js";
 import { HUB_POSTURE_KEYS } from "./channels/resume-posture.js";
 import { evaluate, hookReason, hookVerdict, loadPolicy } from "./policy/evaluate.js";
-import { sweepOwned, verifyOwned, type VerifyOptions } from "./policy/owned.js";
-import { stopAncestry, warmAncestry } from "./policy/ancestry.js";
+import { OWNED_BUDGET_MS, OwnedRegistry, verifyOwned, type VerifyOptions } from "./policy/owned.js";
+import { peerPid, stopAncestry, warmAncestry } from "./policy/ancestry.js";
+import { failClosedWarning } from "./setup-policy.js";
 
 export const DEFAULT_DAEMON_PORT = 8786;
 
@@ -173,7 +174,7 @@ export interface SessionDaemonOptions {
    */
   policyFile?: string | null;
   /** How `hub_owned` claims are checked (src/policy/owned.ts): the records' folder and the process table. Tests set it. */
-  owned?: VerifyOptions;
+  owned?: VerifyOptions & { peer?: (clientPort: number, serverPort: number) => Promise<number | null> };
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
   /**
    * Remote access (cloud lanes, the GitHub relay): a module mounted in front of the daemon's own routes.
@@ -322,7 +323,12 @@ export class SessionDaemon {
       // The ownership proof reads a hook's ancestor chain through a worker whose startup is paid here, not in a hook's
       // wait; and records left by adapters that died with their hub are dropped (review of PR #15, T1 and T3).
       if (!this.owned.lookup) warmAncestry();
-      sweepOwned(this.owned.dir);
+      // A policy.json from before the current defaults lacks their credential rules; say so, as `setup policy` does (V2).
+      try {
+        for (const w of failClosedWarning(loadPolicy(this.policyFile), this.policyFile)) console.error(`[session-daemon] ${w}`);
+      } catch {
+        // An unreadable policy is reported by every decide call (500).
+      }
     }
     const server = http.createServer((req, res) => void this.handle(req, res));
     this.server = server;
@@ -408,7 +414,9 @@ export class SessionDaemon {
   private readonly callers = new WeakMap<http.IncomingMessage, Caller>();
   private readonly webhookAllow: Set<string>;
   private readonly policyFile: string | null;
-  private readonly owned: VerifyOptions;
+  private readonly owned: NonNullable<SessionDaemonOptions["owned"]>;
+  /** The hub-started adapters, registered by the hub (src/policy/owned.ts). In memory only: a restart forgets them. */
+  private readonly ownedReg = new OwnedRegistry();
 
   /** An admin registered this session with a channel URL: that origin is trusted for as long as the session lives. */
   private trustChannel(sessionId: string, endpoint: Record<string, unknown> | null | undefined): void {
@@ -553,9 +561,50 @@ export class SessionDaemon {
     const approval = d.decision === "needs_supervisor" || d.decision === "needs_human";
     const hubOwned =
       cli === "codex" && approval && body.hub_owned === true
-        ? await verifyOwned(body.hub_owned_token, body.hook_pid, cli, this.owned)
+        ? await this.proveOwned(req, body.hub_owned_token, cli)
         : body.hub_owned === true && cli !== "codex";
     this.sendJson(res, 200, { decision: hookVerdict(d, cli, hubOwned), class: d.decision, rule: d.rule, reason: hookReason(d, cli, hubOwned), fail_closed: d.fail_closed });
+  }
+
+  /** The owner of the connection `req` came in on: the kernel's answer (src/policy/ancestry.ts), never a pid in a body. */
+  private peerOf(req: http.IncomingMessage, budgetMs: number): Promise<number | null> {
+    const { remotePort, localPort } = req.socket;
+    const find = this.owned.peer ?? ((c, s) => peerPid(c, s, budgetMs));
+    return remotePort && localPort ? find(remotePort, localPort) : Promise.resolve(null);
+  }
+
+  /** The hook's own pid is the owner of its connection; the rest of the budget goes to the chain. */
+  private async proveOwned(req: http.IncomingMessage, token: unknown, cli: string): Promise<boolean> {
+    const budget = this.owned.timeoutMs ?? OWNED_BUDGET_MS;
+    const t0 = Date.now();
+    const hook = await this.peerOf(req, Math.min(budget / 2, 2000));
+    return verifyOwned(this.ownedReg, token, hook, cli, { ...this.owned, timeoutMs: Math.max(budget - (Date.now() - t0), 100) });
+  }
+
+  /**
+   * `POST /v1/hooks/owned` (daemon token only): the hub registers the token of an adapter it just started, with the
+   * adapter's pid and vendor. The hub's pid is the connection's owner, and the adapter must be its live child.
+   * `POST /v1/hooks/owned/forget` removes it when the adapter exits.
+   */
+  private async handleOwned(method: string, pathname: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (!this.policyFile) return this.sendJson(res, 404, { error: "the policy is not set up (node dist/setup.js policy)" });
+    if (method !== "POST") return this.sendJson(res, 405, { error: "use POST" });
+    if (!this.callers.get(req)?.admin) return this.sendJson(res, 403, { error: "only the daemon token registers a hub-started adapter" });
+    let body: Record<string, unknown>;
+    try {
+      const raw = await this.readJson(req);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("body must be a JSON object");
+      body = raw as Record<string, unknown>;
+    } catch (e) {
+      return this.sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
+    }
+    if (pathname.endsWith("/forget")) {
+      this.ownedReg.forget(body.token);
+      return this.sendJson(res, 200, { ok: true });
+    }
+    const hub = await this.peerOf(req, 2000);
+    const ok = await this.ownedReg.register(body.token, body.adapter_pid, body.vendor, hub, this.owned);
+    this.sendJson(res, ok ? 200 : 422, ok ? { ok: true } : { error: "the adapter is not a live child of the connection's process, or the request is not valid" });
   }
 
   private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -1246,6 +1295,7 @@ export class SessionDaemon {
     }
 
     if (pathname === "/v1/hooks/decide") return this.handleDecide(method, req, res);
+    if (pathname === "/v1/hooks/owned" || pathname === "/v1/hooks/owned/forget") return this.handleOwned(method, pathname, req, res);
 
     try {
       if (this.comms) {

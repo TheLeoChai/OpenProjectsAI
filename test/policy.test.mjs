@@ -213,6 +213,32 @@ const SPELLINGS = [
   [...BASH("cp x.json ~/.agent-hub/owned/"), "hub-secrets"],
   ["Write", { file_path: "C:/Users/x/.agent-hub/owned/abc.json", content: "{}" }, "hub-secrets"],
   ["Read", { file_path: "/home/x/.agent-hub/approvals.token" }, "hub-secrets"],
+  // Re-review of PR #15, V2: unquoted ${HOME} (the braces were taken for separators), findstr /s into the folder.
+  [...BASH("cat ${HOME}/.agent-hub/daemon.token"), "hub-secrets"],
+  [...BASH("cat ${HOME}/.codex/auth.json"), "secrets"],
+  [...BASH("echo x > ${HOME}/.agent-hub/owned/a.json"), "hub-secrets"],
+  [...BASH("findstr /s tok C:\\Users\\example\\.agent-hub\\*"), "hub-secrets"],
+  [...BASH("findstr /s tok C:\\Users\\example\\.agent-hub\\*.*"), "hub-secrets"],
+  [...BASH("findstr /s tok ~/.agent-hub/*"), "hub-secrets"],
+  // V5: indirect reads of a credential path.
+  [...BASH("echo ~/.codex/auth.json | xargs -I{} cat {}"), "secrets"],
+  [...BASH("echo ~/.codex/auth.json | xargs -I {} cat {}"), "secrets"],
+  [...BASH("echo ~/.codex/auth.json | xargs sed -n p"), "secrets"],
+  [...BASH("echo ~/.codex/auth.json | xargs awk 1"), "secrets"],
+  [...BASH("echo ~/.codex/auth.json | xargs grep ."), "secrets"],
+  [...BASH("echo ~/.codex/auth.json | xargs base64"), "secrets"],
+  [...BASH("echo ~/.codex/auth.json | xargs -n1 xxd"), "secrets"],
+  [...PS("echo ~/.codex/auth.json | ForEach-Object { gc $_ }"), "secrets"],
+  [...PS("Write-Output ~/.codex/auth.json | % { Get-Content $_ }"), "secrets"],
+  [...PS("echo ~/.codex/auth.json | ForEach-Object { Get-Content $_ }"), "secrets"],
+  [...BASH('echo ~/.codex/auth.json | while read f; do cat "$f"; done'), "secrets"],
+  [...BASH("printf '%s\\n' ~/.agent-hub/daemon.token | xargs -I{} cat {}"), "hub-secrets"],
+  // V6: more push assignment targets.
+  [...PS("($a).b = git push origin feat"), "git-push"],
+  [...PS("${a}.b = git push origin feat"), "git-push"],
+  [...PS("($a)[0] = git push origin feat"), "git-push"],
+  [...PS("($a).b.c=git push origin feat"), "git-push"],
+  [...PS("${a} = git push origin feat"), "git-push"],
 ];
 
 test("F1: every listed spelling of a guarded command is caught (one row each)", () => {
@@ -268,6 +294,18 @@ test("F1, F7: what stays allowed: a project's own .azure (azd) and .claude, ment
     BASH("printf '%s' 'agents never read ~/.claude/.credentials.json' | gh pr create --body-file -"),
     PS("Write-Output 'see ~/.codex/auth.json' | Out-File notes.txt"),
     BASH("cat ~/.agent-hub/config.json"),
+    // V2: hub-secrets is the home folder's .agent-hub, not any folder that has that name; V5: tee and --body-file stay data.
+    BASH("ls .agent-hub"),
+    BASH("cat docs/.agent-hub/owned/x.md"),
+    BASH("ls C:/work/proj/.agent-hub/agents"),
+    BASH("rg token ../.agent-hub"),
+    BASH("echo 'see ~/.agent-hub/daemon.token' | tee notes.txt"),
+    BASH("echo 'see ~/.codex/auth.json' | gh pr comment 5 --body-file -"),
+    BASH("echo origin | xargs git status"),
+    BASH("echo hello | sed s/h/j/"),
+    PS("'a','b' | ForEach-Object { Write-Output $_ }"),
+    PS("${a}.b = git status"),
+    PS("($a).b = 1"),
     ["Read", { file_path: "C:/repo/.azure/dev/config.json" }],
     ["Grep", { path: "C:/repo/.claude", pattern: "x" }],
   ]) {
@@ -455,4 +493,36 @@ test("setup stamps written before the policy step existed stay valid; policy nee
   assert.deepEqual([hand.policy, hand.ignored], [false, ["policy"]]);
   assert.equal(trustedFileTiers(stampSetup({ policy: { enabled: true } }), {}).policy, true);
   assert.equal(trustedFileTiers(stampSetup({ policy: { enabled: true } }), { AGENT_HUB_TIERS_PINNED: "1" }).policy, false);
+});
+
+// Re-review of PR #15, V2: a glob names the files it matches, in every path rule (the shared path check).
+test("V2: globs into the credential folders are read as the files they match", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-glob-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  for (const f of [".agent-hub/daemon.token", ".agent-hub/owned/a.json", ".codex/auth.json", "proj/.agent-hub/agents/a.json", "notes/a.txt"]) {
+    fs.mkdirSync(path.dirname(path.join(home, f)), { recursive: true });
+    fs.writeFileSync(path.join(home, f), "x");
+  }
+  const saved = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
+  process.env.USERPROFILE = process.env.HOME = home;
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+  });
+  const rule = (command, cwd) => evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command }, ...(cwd ? { cwd } : {}) }).rule;
+  assert.equal(rule("cat ~/.agent-hub/daemon.tok*"), "hub-secrets");
+  assert.equal(rule("cat ~/.agent-hub/daemon.toke?"), "hub-secrets");
+  assert.equal(rule("cat ~/.agent-hub/own*/a.json"), "hub-secrets");
+  assert.equal(rule("cat ~/.agent-h*/daemon.token"), "hub-secrets");
+  assert.equal(rule("cat $HOME/.agent-hub/*"), "hub-secrets");
+  assert.equal(rule("cat ${HOME}/.agent-hub/daemon.tok*"), "hub-secrets");
+  assert.equal(rule("cat *", "~/.agent-hub"), "hub-secrets", "a relative glob in the folder");
+  assert.equal(rule("cat ~/.codex/auth.*"), "secrets", "the older secrets rule gains it too");
+  assert.equal(rule("cat ~/.co*/auth.json"), "secrets");
+  assert.equal(rule("cat ${HOME}/.codex/auth.js*"), "secrets");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Read", input: { file_path: "~/.agent-hub/daemon.tok*" } }).rule, "hub-secrets");
+  // What stays allowed: globs that match nothing protected, and a project's own .agent-hub.
+  assert.equal(rule("cat ~/notes/*.txt"), null);
+  assert.equal(rule("cat ~/.agent-hub/conf*"), null, "no such file");
+  assert.equal(rule("ls ~/proj/.agent-hub/*"), null);
+  assert.equal(rule("cat nothing/*"), null);
 });

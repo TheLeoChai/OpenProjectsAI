@@ -1,36 +1,36 @@
-import fs from "node:fs";
-import path from "node:path";
-import { createHash, randomBytes } from "node:crypto";
-import { defaultConfigPath } from "../remote/callers.js";
+import { randomBytes, createHash } from "node:crypto";
 import { pidAlive } from "../process-table.js";
 import { lookupAncestors, type AncestorLookup, type ProcRow } from "./ancestry.js";
 
 /**
- * Whether a hook runs in a session the hub started (review of PR #10, S4; review of PR #15, T1 to T3).
+ * Whether a hook runs in a session the hub started (review of PR #10, S4; review of PR #15, T1 to T3 and V1).
  *
- * `AGENT_HUB_OWNED_SESSION=1` is inherited by everything an agent's shell starts, so the claim has to be proved:
+ * `AGENT_HUB_OWNED_SESSION=1` is inherited by everything an agent's shell starts, so the claim has to be proved. The
+ * proof is kept in the daemon's memory, never in a file an agent's script could write:
  *
- * - The hub gives each adapter it starts a random token (`AGENT_HUB_OWNED_TOKEN`) and writes a record named by the
- *   token's hash: the adapter's pid and start time, the hub's pid and start time, the vendor. Agents may not write or
- *   read that folder (the `hub-secrets` default rule, fail closed).
- * - The daemon (`verifyOwned`) reads the record for the token the hook sent, checks the vendor is the hook's CLI, then
- *   reads only the hook's ancestor chain (src/policy/ancestry.ts) and checks its shape:
+ * - The hub gives each adapter it starts a random token (`AGENT_HUB_OWNED_TOKEN`) and registers it with the daemon over
+ *   the token-authenticated API (`POST /v1/hooks/owned`). The daemon takes the hub's pid from the registering
+ *   connection (`peerPid`, the kernel's answer, not the body), reads the adapter's parent itself, and keeps the pids and
+ *   start times it saw. A body names only the token, the adapter's pid and the vendor.
+ * - A hook's claim (`verifyOwned`) is checked for the token's record, the vendor, and the hook's own pid, which is again
+ *   the owner of the hook's connection, never a pid the hook reports. Then only the hook's ancestor chain
+ *   (src/policy/ancestry.ts) is read and its shape checked:
  *     hook <- [up to 2 shells: the one the CLI runs the hook in] <- the CLI <- [only cmd or node launchers] <- adapter
  *     <- hub
- *   The adapter's parent must be the recorded hub, alive, and both must have the recorded start times (a pid reused by a
+ *   The adapter's parent must be the registered hub, alive, with the start times the daemon saw (a pid reused by a
  *   later process fails). A Codex an agent runs by hand sits under that agent's tool shell or under a second CLI, which
  *   is neither a launcher nor the adapter, so it fails whatever its executable is called.
  *
- * Unknown means no: a missing record, a chain that cannot be read in time, a pid that is gone.
+ * Unknown means no: no record, a connection whose owner cannot be found, a chain that cannot be read in time, a pid that is gone.
+ * Left open: a process that holds the daemon token can register itself as a hub, as it can do anything else the token allows.
  */
 export const OWNED_TOKEN_ENV = "AGENT_HUB_OWNED_TOKEN";
 
-/** How long the daemon may spend proving a claim. The hook waits longer for a claim (CLAIM_TIMEOUT_MS in the hook). */
-export const OWNED_BUDGET_MS = 6000;
-
-export function defaultOwnedDir(env: NodeJS.ProcessEnv = process.env): string {
-  return env.AGENT_HUB_OWNED_DIR ?? path.join(path.dirname(defaultConfigPath(env)), "owned");
-}
+/**
+ * How long the daemon may spend proving a claim (finding the connection's owner, then the chain). The hook waits longer
+ * for a claim (CLAIM_TIMEOUT_MS in the hook), and its own entry allows 10 s in all (V4).
+ */
+export const OWNED_BUDGET_MS = 4000;
 
 const hash = (token: string) => createHash("sha256").update(token).digest("hex").slice(0, 32);
 
@@ -40,70 +40,73 @@ export function newOwnedToken(): string {
 
 export interface OwnedRecord {
   adapter_pid: number;
-  adapter_started_ms: number;
+  /** As the daemon read it, null when the system gave none. */
+  adapter_started_ms: number | null;
   hub_pid: number;
-  hub_started_ms: number;
+  hub_started_ms: number | null;
   vendor: string;
 }
 
-/** `vendor` is the CLI behind the adapter (`codex` for a `codex-b` provider), as the hook names itself. */
-export function recordOwned(token: string, adapterPid: number, vendor: string, dir = defaultOwnedDir()): void {
-  fs.mkdirSync(dir, { recursive: true });
-  sweepOwned(dir);
-  const rec: OwnedRecord = {
-    adapter_pid: adapterPid,
-    adapter_started_ms: Date.now(),
-    hub_pid: process.pid,
-    hub_started_ms: Math.round(performance.timeOrigin),
-    vendor,
-  };
-  fs.writeFileSync(path.join(dir, `${hash(token)}.json`), JSON.stringify(rec) + "\n");
+export interface VerifyOptions {
+  lookup?: AncestorLookup;
+  /** Default OWNED_BUDGET_MS. */
+  timeoutMs?: number;
 }
 
-export function forgetOwned(token: string, dir = defaultOwnedDir()): void {
-  fs.rmSync(path.join(dir, `${hash(token)}.json`), { force: true });
-}
+/** The hub-started adapters the daemon knows, by the hash of their token. */
+export class OwnedRegistry {
+  private readonly recs = new Map<string, OwnedRecord>();
 
-/** Remove the records whose adapter or hub is no longer running (T3): an adapter killed with its hub leaves one. */
-export function sweepOwned(dir = defaultOwnedDir(), alive: (pid: number) => boolean = pidAlive): number {
-  let removed = 0;
-  let names: string[];
-  try {
-    names = fs.readdirSync(dir).filter((n) => /^[0-9a-f]{32}\.json$/.test(n));
-  } catch {
-    return 0;
+  constructor(private readonly alive: (pid: number) => boolean = pidAlive) {}
+
+  get size(): number {
+    return this.recs.size;
   }
-  for (const n of names) {
-    const file = path.join(dir, n);
-    try {
-      const r = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (alive(Number(r?.adapter_pid)) && alive(Number(r?.hub_pid))) continue;
-    } catch {
-      // An unreadable record is removed too.
+
+  /**
+   * Register `token` for the adapter `adapterPid` of `vendor`, started by the process `hubPid` (the registering
+   * connection's owner). False when the adapter is not a live child of `hubPid`.
+   */
+  async register(token: unknown, adapterPid: unknown, vendor: unknown, hubPid: number | null, opts: VerifyOptions = {}): Promise<boolean> {
+    if (typeof token !== "string" || !/^[0-9a-f]{16,128}$/.test(token) || typeof vendor !== "string" || !vendor) return false;
+    if (!Number.isInteger(adapterPid) || (adapterPid as number) <= 0 || !hubPid) return false;
+    this.sweep();
+    const budget = opts.timeoutMs ?? OWNED_BUDGET_MS;
+    const rows = await withTimeout((opts.lookup ?? ((pid, max) => lookupAncestors(pid, max, budget)))(adapterPid as number, 2), budget);
+    if (!rows || rows.length < 2 || rows[0].pid !== adapterPid || rows[0].ppid !== hubPid || rows[1].pid !== hubPid) return false;
+    this.recs.set(hash(token), { adapter_pid: rows[0].pid, adapter_started_ms: rows[0].startedMs, hub_pid: rows[1].pid, hub_started_ms: rows[1].startedMs, vendor });
+    return true;
+  }
+
+  forget(token: unknown): void {
+    if (typeof token === "string") this.recs.delete(hash(token));
+  }
+
+  get(token: unknown): OwnedRecord | null {
+    return typeof token === "string" ? (this.recs.get(hash(token)) ?? null) : null;
+  }
+
+  /** Drop the records whose adapter or hub is no longer running: an adapter killed with its hub leaves one (T3). */
+  sweep(alive: (pid: number) => boolean = this.alive): number {
+    let removed = 0;
+    for (const [k, r] of this.recs) {
+      if (alive(r.adapter_pid) && alive(r.hub_pid)) continue;
+      this.recs.delete(k);
+      removed++;
     }
-    fs.rmSync(file, { force: true });
-    removed++;
+    return removed;
   }
-  return removed;
 }
 
-function readOwned(token: string, dir: string): OwnedRecord | null {
-  if (!/^[0-9a-f]{16,128}$/.test(token)) return null;
-  try {
-    const r = JSON.parse(fs.readFileSync(path.join(dir, `${hash(token)}.json`), "utf8"));
-    const ints = ["adapter_pid", "hub_pid", "adapter_started_ms", "hub_started_ms"].every((k) => Number.isInteger(r?.[k]) && r[k] > 0);
-    return ints && typeof r.vendor === "string" ? (r as OwnedRecord) : null;
-  } catch {
-    return null;
-  }
-}
+const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T | null> =>
+  Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), ms).unref())]);
 
 const SHELLS = /^(cmd|powershell|pwsh|bash|sh|zsh|dash|ksh|ash|fish|nu|busybox|conhost)$/i;
 const LAUNCHERS = /^(cmd|node)$/i;
-/** How far a recorded start time may be from the one the system reports (the hub records its own at spawn). */
+/** How far a recorded start time may be from the one the system reports. */
 const START_SLACK_MS = 15_000;
 
-const sameStart = (recorded: number, row: ProcRow) => row.startedMs === null || Math.abs(row.startedMs - recorded) <= START_SLACK_MS;
+const sameStart = (recorded: number | null, row: ProcRow) => recorded === null || row.startedMs === null || Math.abs(row.startedMs - recorded) <= START_SLACK_MS;
 
 /** The shape check on an ancestor chain `[hook, parent, ...]` (exported for tests). */
 export function ownedByChain(rows: ProcRow[], hookPid: number, rec: OwnedRecord): boolean {
@@ -123,23 +126,14 @@ export function ownedByChain(rows: ProcRow[], hookPid: number, rec: OwnedRecord)
   return sameStart(rec.adapter_started_ms, adapter) && sameStart(rec.hub_started_ms, hub);
 }
 
-export interface VerifyOptions {
-  dir?: string;
-  lookup?: AncestorLookup;
-  /** Default OWNED_BUDGET_MS. */
-  timeoutMs?: number;
-}
-
-/** True only when `token` names a live hub-started adapter of `cli` that the hook process `hookPid` runs under. */
-export async function verifyOwned(token: unknown, hookPid: unknown, cli: string, opts: VerifyOptions = {}): Promise<boolean> {
-  if (typeof token !== "string" || !Number.isInteger(hookPid)) return false;
-  const dir = opts.dir ?? defaultOwnedDir();
-  const rec = readOwned(token, dir);
-  if (!rec || rec.vendor !== cli) return false;
+/**
+ * True only when `token` names a live hub-started adapter of `cli` that the process `hookPid` runs under. `hookPid` is the
+ * owner of the hook's connection to the daemon, found by the caller; null (not found) is false.
+ */
+export async function verifyOwned(reg: OwnedRegistry, token: unknown, hookPid: number | null, cli: string, opts: VerifyOptions = {}): Promise<boolean> {
+  const rec = reg.get(token);
+  if (!rec || rec.vendor !== cli || !hookPid) return false;
   const budget = opts.timeoutMs ?? OWNED_BUDGET_MS;
-  const rows = await Promise.race([
-    (opts.lookup ?? ((pid, max) => lookupAncestors(pid, max, budget)))(hookPid as number, 16),
-    new Promise<null>((r) => setTimeout(() => r(null), budget).unref()),
-  ]);
-  return rows ? ownedByChain(rows, hookPid as number, rec) : false;
+  const rows = await withTimeout((opts.lookup ?? ((pid, max) => lookupAncestors(pid, max, budget)))(hookPid, 16), budget);
+  return rows ? ownedByChain(rows, hookPid, rec) : false;
 }

@@ -62,7 +62,7 @@ import {
 import { setupState } from "./setup-state.js";
 import { defaultPolicyPath, evaluate, loadPolicy, type PolicyDecision } from "./policy/evaluate.js";
 import { writeGrant } from "./azure/store.js";
-import { OWNED_TOKEN_ENV, forgetOwned, newOwnedToken, recordOwned } from "./policy/owned.js";
+import { OWNED_TOKEN_ENV, newOwnedToken } from "./policy/owned.js";
 import { agyHome, agyLiveRefusal, agyStrictOnlyRead, claudeConfigDir, claudeProfileMcpServers, isAgyProvider, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
@@ -143,8 +143,10 @@ export interface StartOptions {
    * its tool calls here, and `auto` approves only what the policy allows.
    */
   policyFile?: string | null;
-  /** The CLI behind the provider (`codex` for `codex-b`), recorded with the adapter's ownership token. */
+  /** The CLI behind the provider (`codex` for `codex-b`), registered with the adapter's ownership token. */
   vendor?: string;
+  /** Tells the session daemon the adapter's ownership token, pid and vendor (src/policy/owned.ts); unset: no registration. */
+  ownedRegistry?: { register: (token: string, adapterPid: number, vendor: string) => Promise<void>; forget: (token: string) => Promise<void> };
   maxEvents: number;
   name?: string;
   /** Caller-chosen id of the run (plan) this agent belongs to. */
@@ -452,12 +454,12 @@ export class AgentRun {
     this.proc = proc;
     this.owners = opts.owners;
     if (ownedToken && proc.pid !== undefined) {
-      try {
-        recordOwned(ownedToken, proc.pid, opts.vendor ?? opts.provider);
-        proc.once("exit", () => forgetOwned(ownedToken));
-      } catch (e) {
-        // Without the record the daemon treats the session as not hub-owned: stricter, never looser.
-        this.push("config_failed", `ownership record: ${e instanceof Error ? e.message : String(e)}`);
+      // Without the registration the daemon treats the session as not hub-owned: stricter, never looser. It is not
+      // awaited: the CLI needs seconds to start, and a hook that runs first is only refused (a Codex approval call).
+      const reg = opts.ownedRegistry;
+      if (reg) {
+        void reg.register(ownedToken, proc.pid, opts.vendor ?? opts.provider).catch((e) => this.push("config_failed", `ownership registration: ${e instanceof Error ? e.message : String(e)}`));
+        proc.once("exit", () => void reg.forget(ownedToken).catch(() => undefined));
       }
     }
     // Recorded before anything can go wrong with the session: the record is what a later hub

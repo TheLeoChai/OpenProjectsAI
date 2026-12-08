@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { defaultConfigPath } from "../remote/callers.js";
 import { analyzeShell, canonical, normalizePath, tokenize } from "./shell-parse.js";
@@ -136,7 +137,8 @@ export const DEFAULT_POLICY: PolicyFile = {
       id: "hub-secrets",
       decision: "refuse",
       tools: ["shell", "read", "edit"],
-      path: String.raw`\.agent-hub[\\/]+(?:owned(?:[\\/]|$)|(?:daemon|approvals)\.token$)|\.agent-hub[\\/]*$`,
+      // Anchored to the home folder: a project's own `.agent-hub` (the hub reads `<project>/.agent-hub/agents`) is not one.
+      path: String.raw`^${HOME}[\\/]+\.agent-hub(?:[\\/]+(?:owned(?:[\\/]|$)|(?:daemon|approvals)\.token$)|[\\/]*(?:\*(?:\.\*)?)?$)`,
       fail_closed: true,
       reason: "touches the hub's own credentials (its daemon token or its ownership records); agents never do",
     },
@@ -333,6 +335,46 @@ const READ_TOOLS = /^(read|glob|grep|ls|view_file|view_file_outline|view_code_it
 const EDIT_TOOLS = /^(edit|write|multiedit|notebookedit|apply_patch|write_to_file|replace_file_content|multi_replace_file_content|delete_file)$/i;
 const SHELL_TOOLS = /^(bash|powershell|shell|exec_command|local_shell|run_command|run_shell_command)$/i;
 
+const GLOB = /[*?]/;
+
+/**
+ * The concrete paths a glob path names (V2): `~/.agent-hub/daemon.tok*` is `~/.agent-hub/daemon.token`, as the shell
+ * would expand it. `*` and `?` match a leading dot too (PowerShell and cmd do). Nothing when the folder does not
+ * exist, or the path is relative and there is no working folder.
+ * shortcut: no `[a-z]` classes or `**`, at most 100 matches per segment; add them when a bypass shows up.
+ */
+function expandGlob(p: string, cwd?: string): string[] {
+  // Results keep the command's own spelling of the home folder (`~/.agent-hub/daemon.token`), which is what the rules read.
+  const home = /^(?:~|\$\{?HOME\}?|\$env:(?:USERPROFILE|HOME)|%USERPROFILE%)(?=[\\/]|$)/i.exec(p)?.[0];
+  let rest = p.slice(home?.length ?? 0).replace(/\\/g, "/");
+  if (!home && !/^(?:[A-Za-z]:)?\//.test(rest)) {
+    if (!cwd) return [];
+    rest = `${cwd.replace(/[\\/]+$/, "")}/${rest}`.replace(/\\/g, "/");
+  }
+  const segs = rest.split("/");
+  const root = home ? { shown: home, real: os.homedir().replace(/\\/g, "/") } : { shown: segs[0], real: segs[0] };
+  if (!home) segs.shift();
+  let cur = [root];
+  for (const seg of segs) {
+    if (!seg) continue;
+    if (!GLOB.test(seg)) {
+      cur = cur.map((c) => ({ shown: `${c.shown}/${seg}`, real: `${c.real}/${seg}` }));
+      continue;
+    }
+    const re = new RegExp(`^${seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "i");
+    const next: typeof cur = [];
+    for (const c of cur) {
+      try {
+        for (const name of fs.readdirSync(/^[A-Za-z]:$/.test(c.real) ? `${c.real}/` : c.real || "/")) if (re.test(name)) next.push({ shown: `${c.shown}/${name}`, real: `${c.real}/${name}` });
+      } catch {
+        // No such folder: no match.
+      }
+    }
+    cur = next.slice(0, 100);
+  }
+  return cur.map((c) => c.shown);
+}
+
 /** One shape for a tool call from any CLI, so a rule is written once. */
 export function normalizeAction(a: ToolAction): NormalizedAction {
   const input = (a.input && typeof a.input === "object" ? a.input : {}) as Record<string, unknown>;
@@ -399,7 +441,10 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
   const base = cwd?.replace(/[\\/]+$/, "");
   const resolved = base ? paths.filter((p) => !/^([A-Za-z]:[\\/]|[\\/]|~|\$|%)/.test(p)).map((p) => normalizePath(`${base}/${p}`)) : [];
   const commands = line ? [line, ...shell.commands] : [];
-  return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...paths, ...resolved, ...shell.paths])], ...(mcp ? { mcp, input: a.input } : {}) };
+  const all = [...new Set([...paths, ...resolved, ...shell.paths])];
+  // A glob names the files it matches, so every path rule sees those too (the shared path check).
+  const globbed = all.filter((x) => GLOB.test(x)).flatMap((x) => expandGlob(x, cwd));
+  return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...all, ...globbed])],...(mcp ? { mcp, input: a.input } : {}) };
 }
 
 // ------------------------------------------------------------------ evaluating

@@ -28,10 +28,20 @@ const here = path.dirname(fileURLToPath(import.meta.url));
  */
 export const DECIDE_TIMEOUT_MS = Number(process.env.AGENT_HUB_DECIDE_TIMEOUT_MS) || 3000;
 /**
- * The wait when the hook presents a hub-owned claim: the daemon may spend up to 6 s proving it (src/policy/owned.ts,
- * OWNED_BUDGET_MS) on a busy machine, and the installed hook entry allows 10 s, so 8 s fits between them.
+ * The most the hook waits when it presents a hub-owned claim. The daemon spends up to 4 s proving it (src/policy/owned.ts,
+ * OWNED_BUDGET_MS: the connection's owner, then the process chain). The installed hook entry allows 10 s in all, and the
+ * hook's own startup counts against it, so the wait is also cut to what is left (claimWaitMs).
  */
-export const CLAIM_TIMEOUT_MS = Number(process.env.AGENT_HUB_CLAIM_TIMEOUT_MS) || 8000;
+export const CLAIM_TIMEOUT_MS = Number(process.env.AGENT_HUB_CLAIM_TIMEOUT_MS) || 5500;
+/** The `timeout` of the installed hook entry (scripts/sync-cli-configs.mjs). */
+export const HOOK_ENTRY_TIMEOUT_MS = 10_000;
+/** Left after the wait for the offline fallback (it loads the evaluator) and the output. */
+const HOOK_MARGIN_MS = 1500;
+
+/** The claim wait: CLAIM_TIMEOUT_MS, less what node's startup (process.uptime) has already used of the entry's 10 s. */
+export function claimWaitMs(uptimeMs = process.uptime() * 1000) {
+  return Math.max(DECIDE_TIMEOUT_MS, Math.min(CLAIM_TIMEOUT_MS, HOOK_ENTRY_TIMEOUT_MS - HOOK_MARGIN_MS - uptimeMs));
+}
 
 /** The tool call in one shape, from the CLI's stdin. */
 export function parseInput(cli, input) {
@@ -144,10 +154,10 @@ export async function decide(cli, input, target = daemonTarget()) {
     tool_input: c.tool_input,
     cwd: c.cwd,
     hub_owned: hubOwned,
-    // The proof the daemon checks for a hub-owned claim: the adapter's token and where this hook sits in the process tree.
-    ...(hubOwned && process.env.AGENT_HUB_OWNED_TOKEN ? { hub_owned_token: process.env.AGENT_HUB_OWNED_TOKEN, hook_pid: process.pid } : {}),
+    // The proof the daemon checks for a hub-owned claim: the adapter's token; the hook's place in the process tree is read from this connection's owner.
+    ...(hubOwned && process.env.AGENT_HUB_OWNED_TOKEN ? { hub_owned_token: process.env.AGENT_HUB_OWNED_TOKEN } : {}),
     ...(cli === "claude" ? { attended: process.env.CLAUDE_CODE_SESSION_ATTENDED === "1" } : {}),
-  }, claim ? Math.max(CLAIM_TIMEOUT_MS, DECIDE_TIMEOUT_MS) : DECIDE_TIMEOUT_MS);
+  }, claim ? claimWaitMs() : DECIDE_TIMEOUT_MS);
   if (res.status === 200 && res.json && typeof res.json.decision === "string") return { verdict: res.json.decision, reason: res.json.reason };
   // Anything else, a 404 included (a daemon that does not serve the policy), is a daemon that cannot decide.
   return offlineVerdict(cli, c, undefined, res.failed ?? (res.status === 404 ? "404" : "down"));

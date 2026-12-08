@@ -11,7 +11,7 @@ import { promisify } from "node:util";
  * that took 5 to 8 s on a busy machine.
  *
  * - Windows: a long-lived PowerShell 7 worker walks `Get-Process`'s `.Parent` (no WMI), one request per line on stdin.
- *   Its startup is paid once; a lookup then takes tens of milliseconds. The worker stops after a quiet minute. Where
+ *   Its startup is paid once; a lookup then takes tens of milliseconds. Started by the daemon (warmAncestry) it stays up and is restarted if it dies; started by a lookup alone, it stops after a quiet minute. Where
  *   PowerShell 7 is missing, Windows PowerShell answers with a filtered CIM query per pid (slower, still correct).
  * - Linux: `/proc/<pid>/stat`. Other systems: `ps -o ppid=,comm=,etimes= -p <pid>` per pid.
  *
@@ -56,11 +56,16 @@ class WindowsWorker {
   private waiting: { resolve: (rows: ProcRow[] | null) => void; rows: ProcRow[] }[] = [];
   private chain: Promise<unknown> = Promise.resolve();
   private idle: NodeJS.Timeout | null = null;
+  /** Set by warm(): the worker stays up (no idle stop) and comes back if it dies (V3). Cleared by stop(). */
+  private keep = false;
+  private startedAt = 0;
+  private restart: NodeJS.Timeout | null = null;
 
   private start(): Worker {
     const exe = process.env.AGENT_HUB_PWSH ?? (hasPwsh() ? "pwsh.exe" : "powershell.exe");
     // The script goes in -EncodedCommand, so stdin carries only the requests the script reads.
     const encoded = Buffer.from(WORKER_SCRIPT, "utf16le").toString("base64");
+    this.startedAt = Date.now();
     const proc = spawn(exe, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
     proc.stdout.setEncoding("utf8");
     proc.stdout.on("data", (d: string) => {
@@ -81,11 +86,15 @@ class WindowsWorker {
       }
     });
     const fail = () => {
-      if (this.proc === proc) this.proc = null;
+      // Only the current worker's own waiters: an old worker's late exit must not fail a newer worker's lookups.
+      if (this.proc !== proc) return;
+      this.proc = null;
       for (const w of this.waiting.splice(0)) w.resolve(null);
+      this.scheduleRestart();
     };
     proc.on("exit", fail);
     proc.on("error", fail);
+    proc.stdin.on("error", fail); // EPIPE when the worker has just died
     proc.unref();
     (proc.stdout as unknown as { unref?: () => void }).unref?.();
     (proc.stdin as unknown as { unref?: () => void }).unref?.();
@@ -93,14 +102,15 @@ class WindowsWorker {
     return proc;
   }
 
-  lookup(pid: number, max: number, timeoutMs: number): Promise<ProcRow[] | null> {
+  /** One attempt; null when the worker died, did not answer in time, or could not start. */
+  private attempt(pid: number, max: number, timeoutMs: number): Promise<ProcRow[] | null> {
     const run = async () => {
       const proc = this.proc ?? this.start();
       if (this.idle) clearTimeout(this.idle);
       return new Promise<ProcRow[] | null>((resolve) => {
         const timer = setTimeout(() => {
           // A worker that does not answer in time is ended, so the next lookup starts clean.
-          this.stop();
+          this.kill();
           resolve(null);
         }, timeoutMs);
         // Held while the answer is pending (the caller awaits it); idle, the worker keeps nothing alive.
@@ -108,25 +118,57 @@ class WindowsWorker {
         out.ref?.();
         this.waiting.push({ rows: [], resolve: (rows) => (clearTimeout(timer), out.unref?.(), resolve(rows)) });
         proc.stdin.write(`${pid} ${max}\n`);
-      }).finally(() => {
-        this.idle = setTimeout(() => this.stop(), 60_000);
-        this.idle.unref();
-      });
+      }).finally(() => this.armIdle());
     };
     const p = this.chain.then(run, run);
     this.chain = p.catch(() => undefined);
     return p;
   }
 
-  /** Start the worker ahead of the first lookup, so that lookup does not pay PowerShell's startup. */
-  warm(): void {
-    if (!this.proc) this.start();
+  /** A lookup whose worker died mid-call is tried once more, on a fresh worker, inside the same budget (V3). */
+  async lookup(pid: number, max: number, timeoutMs: number): Promise<ProcRow[] | null> {
+    const deadline = Date.now() + timeoutMs;
+    const first = await this.attempt(pid, max, timeoutMs);
+    const left = deadline - Date.now();
+    return first ?? (left > 300 ? this.attempt(pid, max, left) : null);
+  }
+
+  private armIdle(): void {
     if (this.idle) clearTimeout(this.idle);
+    this.idle = null;
+    if (this.keep) return;
     this.idle = setTimeout(() => this.stop(), 60_000);
     this.idle.unref();
   }
 
+  private scheduleRestart(): void {
+    if (!this.keep || this.restart) return;
+    // A worker that dies at once (no PowerShell, a bad exe) is retried slowly, not in a loop.
+    const delay = Date.now() - this.startedAt < 5000 ? 10_000 : 300;
+    this.restart = setTimeout(() => {
+      this.restart = null;
+      if (this.keep && !this.proc) this.start();
+    }, delay);
+    this.restart.unref();
+  }
+
+  /** Start the worker ahead of the first lookup and keep it up (restarting it if it dies) until stop(). */
+  warm(): void {
+    this.keep = true;
+    if (!this.proc) this.start();
+    this.armIdle();
+  }
+
+  /** Ends the worker; it is not restarted. */
   stop(): void {
+    this.keep = false;
+    if (this.restart) clearTimeout(this.restart);
+    this.restart = null;
+    this.kill();
+  }
+
+  /** Ends the current worker only (a hung one); a warm worker comes back. */
+  private kill(): void {
     const p = this.proc;
     this.proc = null;
     for (const w of this.waiting.splice(0)) w.resolve(null);
@@ -138,6 +180,12 @@ class WindowsWorker {
         // Gone already.
       }
     }
+    this.scheduleRestart();
+  }
+
+  /** The worker's pid, for tests. */
+  get pid(): number | undefined {
+    return this.proc?.pid;
   }
 }
 
@@ -151,7 +199,7 @@ function hasPwsh(): boolean {
 
 const worker = process.platform === "win32" ? new WindowsWorker() : null;
 
-/** Start the Windows worker early (the daemon does it when the policy is set up). A no-op elsewhere. */
+/** Start the Windows worker and keep it up until stopAncestry (the daemon does it when the policy is set up). A no-op elsewhere. */
 export function warmAncestry(): void {
   worker?.warm();
 }
@@ -159,6 +207,9 @@ export function warmAncestry(): void {
 export function stopAncestry(): void {
   worker?.stop();
 }
+
+/** The Windows worker's pid, for tests. */
+export const ancestryWorkerPid = (): number | undefined => worker?.pid;
 
 // ------------------------------------------------------------------ Linux and others
 
@@ -213,3 +264,57 @@ export const lookupAncestors = (pid: number, max = 16, timeoutMs = 5000): Promis
   if (process.platform === "linux") return Promise.resolve(linuxChain(pid, max));
   return psChain(pid, max);
 };
+
+// ------------------------------------------------------------------ who owns a connection
+
+/**
+ * The pid of the process on the other end of a local TCP connection (V1): the kernel's answer, so a hook or a hub cannot
+ * name another process by writing a pid in a request. `clientPort` is the peer's port, `serverPort` the daemon's.
+ * Null when it cannot be found in `timeoutMs`; the caller treats that as "not proved".
+ * - Windows: `netstat -ano`. Linux: `/proc/net/tcp*` for the socket's inode, then the `/proc/<pid>/fd` that holds it.
+ * - Others: `lsof` (UNVERIFIED: not run on macOS).
+ */
+export async function peerPid(clientPort: number | undefined, serverPort: number | undefined, timeoutMs = 3000): Promise<number | null> {
+  if (!clientPort || !serverPort) return null;
+  try {
+    if (process.platform === "win32") {
+      const { stdout } = await execFileP("netstat", ["-ano", "-p", "tcp"], { timeout: timeoutMs, windowsHide: true, maxBuffer: 32 * 1024 * 1024 });
+      const re = new RegExp(String.raw`^\s*TCP\s+\S+:${clientPort}\s+\S+:${serverPort}\s+ESTABLISHED\s+(\d+)\s*$`, "im");
+      return Number(re.exec(stdout)?.[1]) || null;
+    }
+    if (process.platform === "linux") return linuxPeer(clientPort, serverPort);
+    const { stdout } = await execFileP("lsof", ["-nP", `-iTCP:${clientPort}`, "-sTCP:ESTABLISHED", "-Fpn"], { timeout: timeoutMs });
+    let pid = 0;
+    for (const line of stdout.split("\n")) {
+      if (line.startsWith("p")) pid = Number(line.slice(1));
+      else if (line.startsWith("n") && new RegExp(String.raw`:${clientPort}->\S*:${serverPort}$`).test(line.trim())) return pid || null;
+    }
+  } catch {
+    // Not found in time, or the tool is missing.
+  }
+  return null;
+}
+
+function linuxPeer(clientPort: number, serverPort: number): number | null {
+  const hex = (n: number) => n.toString(16).toUpperCase().padStart(4, "0");
+  let inode = "";
+  for (const f of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    try {
+      for (const line of fs.readFileSync(f, "utf8").split("\n").slice(1)) {
+        const c = line.trim().split(/\s+/);
+        if (c[3] === "01" && c[1]?.endsWith(`:${hex(clientPort)}`) && c[2]?.endsWith(`:${hex(serverPort)}`)) inode = c[9];
+      }
+    } catch {
+      // No such table.
+    }
+  }
+  if (!inode || inode === "0") return null;
+  for (const p of fs.readdirSync("/proc").filter((n) => /^\d+$/.test(n))) {
+    try {
+      for (const fd of fs.readdirSync(`/proc/${p}/fd`)) if (fs.readlinkSync(`/proc/${p}/fd/${fd}`) === `socket:[${inode}]`) return Number(p);
+    } catch {
+      // A process that is gone or not ours.
+    }
+  }
+  return null;
+}

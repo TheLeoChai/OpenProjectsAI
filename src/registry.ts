@@ -350,6 +350,7 @@ export class AgentRegistry {
       permissionMode,
       ...(this.config.policyFile !== undefined ? { policyFile: this.config.policyFile } : {}),
       vendor: vendorOfProvider(key, cfg.env, cfg).vendor,
+      ...(this.sessionClient ? { ownedRegistry: { register: (t: string, pid: number, v: string) => this.sessionClient!.registerOwned(t, pid, v), forget: (t: string) => this.sessionClient!.forgetOwned(t) } } : {}),
       maxEvents: this.config.maxEvents,
       name: opts.name,
       runId: opts.runId,

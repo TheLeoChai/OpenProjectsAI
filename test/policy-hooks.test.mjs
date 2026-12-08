@@ -13,8 +13,7 @@ import { SessionDaemon } from "../dist/session-daemon.js";
 import { AgentRegistry } from "../dist/registry.js";
 import { DEFAULT_POLICY, evaluate } from "../dist/policy/evaluate.js";
 const evaluateDefault = (tool, input) => evaluate(DEFAULT_POLICY, { cli: "claude", tool, input });
-import { newOwnedToken, ownedByChain, recordOwned, sweepOwned, verifyOwned } from "../dist/policy/owned.js";
-import { createHash } from "node:crypto";
+import { OwnedRegistry, newOwnedToken, ownedByChain, verifyOwned } from "../dist/policy/owned.js";
 import { parseInput, render } from "../hooks/policy/pre-tool-use.mjs";
 import { installClaudeHooks, installClaudePolicyHook, mergeHooks, policyHooksTemplate, removeClaudeHooks, removeClaudePolicyHook, removePolicyHooks } from "../scripts/sync-cli-configs.mjs";
 
@@ -292,42 +291,51 @@ test("T1, T2: the ownership chain accepts the adapter's own Codex and refuses ev
   assert.equal(ownedByChain(chain(genuine), 99, rec()), false, "a chain that is not the hook's");
 });
 
-test("T1: verifyOwned passes with a slow chain lookup inside its budget, and fails past it", async (t) => {
-  const dir = tempDir(t, "owned");
+/** A registry holding one adapter (pid 20, hub pid 10) for `token`, through the same register() the daemon calls. */
+async function registryWith(token, vendor = "codex") {
+  const reg = new OwnedRegistry(() => true);
+  const lookup = async () => chain([[20, 10, "node", HUB_T + 5_100], [10, 1, "node", HUB_T + 40]]);
+  assert.equal(await reg.register(token, 20, vendor, 10, { lookup }), true);
+  return reg;
+}
+
+test("V1, T1: registration reads the adapter's parent itself, and verifyOwned passes a slow lookup inside its budget and fails past it", async () => {
   const token = newOwnedToken();
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, `${createHash("sha256").update(token).digest("hex").slice(0, 32)}.json`), JSON.stringify(rec()));
+  const reg = await registryWith(token);
   const slow = (ms, rows) => () => new Promise((r) => setTimeout(() => r(rows), ms));
-  // 4 s, as a busy machine takes: inside the default 6 s budget
-  let started = Date.now();
-  assert.equal(await verifyOwned(token, 26, "codex", { dir, lookup: slow(4000, chain(genuine)) }), true);
-  assert.ok(Date.now() - started >= 3900);
-  assert.equal(await verifyOwned(token, 26, "codex", { dir, lookup: slow(300, chain(genuine)), timeoutMs: 100 }), false, "past the budget");
-  assert.equal(await verifyOwned(token, 26, "claude", { dir, lookup: slow(0, chain(genuine)) }), false, "a token recorded for another vendor");
-  assert.equal(await verifyOwned(newOwnedToken(), 26, "codex", { dir, lookup: slow(0, chain(genuine)) }), false, "no record");
-  assert.equal(await verifyOwned(token, 26, "codex", { dir, lookup: async () => null }), false, "no chain");
-  assert.equal(await verifyOwned(token, "26", "codex", { dir, lookup: slow(0, chain(genuine)) }), false, "not a pid");
-  // the review's one-line record (no hub, no start times) is not a record
-  const review = newOwnedToken();
-  fs.writeFileSync(path.join(dir, `${createHash("sha256").update(review).digest("hex").slice(0, 32)}.json`), JSON.stringify({ adapter_pid: 20, vendor: "codex" }));
-  assert.equal(await verifyOwned(review, 26, "codex", { dir, lookup: slow(0, chain(genuine)) }), false);
-  started = Date.now();
+  // 3 s, as a busy machine takes: inside the default 4 s budget
+  const started = Date.now();
+  assert.equal(await verifyOwned(reg, token, 26, "codex", { lookup: slow(3000, chain(genuine)) }), true);
+  assert.ok(Date.now() - started >= 2900);
+  assert.equal(await verifyOwned(reg, token, 26, "codex", { lookup: slow(300, chain(genuine)), timeoutMs: 100 }), false, "past the budget");
+  assert.equal(await verifyOwned(reg, token, 26, "claude", { lookup: slow(0, chain(genuine)) }), false, "a token registered for another vendor");
+  assert.equal(await verifyOwned(reg, newOwnedToken(), 26, "codex", { lookup: slow(0, chain(genuine)) }), false, "no record");
+  assert.equal(await verifyOwned(reg, token, 26, "codex", { lookup: async () => null }), false, "no chain");
+  assert.equal(await verifyOwned(reg, token, null, "codex", { lookup: slow(0, chain(genuine)) }), false, "the connection's owner was not found");
+  // Not registered: a bad token, a pid that is not a number, an adapter that is not the hub's child, no hub pid.
+  const lookup = async () => chain([[20, 10, "node"], [10, 1, "node"]]);
+  const fresh = new OwnedRegistry();
+  assert.equal(await fresh.register("short", 20, "codex", 10, { lookup }), false);
+  assert.equal(await fresh.register(newOwnedToken(), "20", "codex", 10, { lookup }), false);
+  assert.equal(await fresh.register(newOwnedToken(), 20, "codex", 11, { lookup }), false, "the adapter's parent is not the registering process");
+  assert.equal(await fresh.register(newOwnedToken(), 20, "codex", null, { lookup }), false);
+  assert.equal(await fresh.register(newOwnedToken(), 20, "codex", 10, { lookup: async () => null }), false);
+  assert.equal(fresh.size, 0);
 });
 
-test("T3: records whose adapter or hub is gone are swept", (t) => {
-  const dir = tempDir(t, "sweep");
-  const write = (name, r) => fs.writeFileSync(path.join(dir, name), JSON.stringify(r));
-  write("a".repeat(32) + ".json", rec({ adapter_pid: 20, hub_pid: 10 }));
-  write("b".repeat(32) + ".json", rec({ adapter_pid: 21, hub_pid: 10 }));
-  write("c".repeat(32) + ".json", rec({ adapter_pid: 20, hub_pid: 11 }));
-  write("d".repeat(32) + ".json", "{ not json");
-  fs.writeFileSync(path.join(dir, "notes.txt"), "kept: not a record");
-  assert.equal(sweepOwned(dir, (pid) => pid === 20 || pid === 10), 3);
-  assert.deepEqual(fs.readdirSync(dir).sort(), ["a".repeat(32) + ".json", "notes.txt"]);
-  // recordOwned sweeps too: a record of a dead adapter does not outlive the next spawn
-  write("e".repeat(32) + ".json", rec({ adapter_pid: 2 ** 22 + 7, hub_pid: process.pid }));
-  recordOwned(newOwnedToken(), process.pid, "codex", dir);
-  assert.equal(fs.existsSync(path.join(dir, "e".repeat(32) + ".json")), false);
+test("T3: registrations whose adapter or hub is gone are swept, and forget removes one", async () => {
+  const reg = new OwnedRegistry(() => true);
+  const add = async (adapter, hub) => {
+    const t = newOwnedToken();
+    assert.equal(await reg.register(t, adapter, "codex", hub, { lookup: async () => chain([[adapter, hub, "node"], [hub, 1, "node"]]) }), true);
+    return t;
+  };
+  const [a, b, c, d] = [await add(20, 10), await add(21, 10), await add(20, 11), await add(22, 10)];
+  assert.equal(reg.sweep((pid) => pid === 20 || pid === 10), 3);
+  assert.ok(reg.get(a));
+  assert.deepEqual([b, c, d].map((x) => reg.get(x)), [null, null, null]);
+  reg.forget(a);
+  assert.equal(reg.get(a), null);
 });
 
 /** Run the hook through a real chain: this test process is the hub, owned-chain.mjs the adapter, CLI and forger. */
@@ -342,44 +350,133 @@ function chainRun(role, env) {
   return { pid: p.pid, go: () => p.stdin.end("go\n"), done };
 }
 const verdictOf = (out) => (out ? JSON.parse(out).hookSpecificOutput.permissionDecision : "nothing");
+/** What the hub does when it starts an adapter: register its token, over the API, from this process (the hub). */
+const registerAdapter = (daemon, token, pid) =>
+  fetch(`${daemon.address}/v1/hooks/owned`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` }, body: JSON.stringify({ token, adapter_pid: pid, vendor: "codex" }) });
 
-test("T1, T2, S4: a real hub-started chain is believed (also with a 4 s lookup); the env var alone and the review's forgery are not", async (t) => {
+test("V1, T1, T2, S4: a real hub-started chain is believed; the env var alone, the review's forgeries and a forged record file are not", async (t) => {
   const dir = tempDir(t, "owned-live");
-  const { daemon } = await daemonWith(t, DEFAULT_POLICY, { owned: { dir } });
+  const { daemon } = await daemonWith(t, DEFAULT_POLICY);
   const env = (token) => ({ HOOK_URL: daemon.address, AGENT_HUB_OWNED_SESSION: "1", ...(token ? { AGENT_HUB_OWNED_TOKEN: token } : {}), OWNED_DIR: dir });
   // The claim without a token: the hand-started deny.
   const claimed = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: true });
   assert.equal(claimed.json.decision, "deny");
   assert.match(claimed.json.reason, /hand-started session/);
-  // Genuine: the token recorded for the adapter this test started; the hook runs two levels below it.
+  // Genuine: the adapter this test started, registered by this test (the hub); the hook runs two levels below it.
   const token = newOwnedToken();
   const adapter = chainRun("adapter", env(token));
-  recordOwned(token, adapter.pid, "codex", dir);
+  assert.equal((await registerAdapter(daemon, token, adapter.pid)).status, 200);
   adapter.go();
   assert.equal(verdictOf(await adapter.done), "nothing", "a proved hub-started Codex is left to the hub, which parks the call");
   // The env var alone (no token) through the same chain: denied.
   const bare = chainRun("adapter", env(null));
   bare.go();
   assert.equal(verdictOf(await bare.done), "deny");
-  // The review's forgery, both record shapes: the forger names itself as the adapter. Denied.
-  for (const shape of ["review", "full"]) {
+  // The review's forgeries (PR #15 round 1, and the live one of the re-review): the forger writes a record file that names
+  // itself or its parent shell as the adapter. The daemon reads no file, so there is no record for the forger's token.
+  for (const shape of ["review", "full", "shifted"]) {
     const forged = chainRun("forger", { ...env(newOwnedToken()), FORGE_SHAPE: shape, HUB_STARTED_MS: String(Math.round(performance.timeOrigin)) });
     assert.equal(verdictOf(await forged.done), "deny", `forgery, ${shape} record`);
   }
+  // Registering needs the daemon token, and an adapter that is the caller's child.
+  assert.equal((await fetch(`${daemon.address}/v1/hooks/owned`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status, 401);
+  assert.equal((await registerAdapter(daemon, newOwnedToken(), process.pid)).status, 422, "this process is not its own child");
 });
 
-test("T1: a genuine chain is believed when the chain lookup takes 4 s (a busy machine), inside the hook's claim wait", async (t) => {
-  const dir = tempDir(t, "owned-slow");
+test("V1: a hook_pid in the body is not believed: the connection's owner is the hook, so a pid inside a genuine chain does not help", async (t) => {
+  const token = newOwnedToken();
+  const lookup = async (pid) => (pid === 26 ? chain(genuine) : pid === 999 ? chain([[999, 998, "node"], [998, 1, "explorer"]]) : chain([[20, 10, "node", HUB_T + 5_100], [10, 1, "node", HUB_T + 40]]));
+  let peer = 999;
+  const { daemon } = await daemonWith(t, DEFAULT_POLICY, { owned: { lookup, peer: async () => (peer === "hub" ? 10 : peer) } });
+  peer = "hub";
+  assert.equal((await fetch(`${daemon.address}/v1/hooks/owned`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` }, body: JSON.stringify({ token, adapter_pid: 20, vendor: "codex" }) })).status, 200);
+  const body = { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: true, hub_owned_token: token, hook_pid: 26 };
+  peer = 999; // a script outside the genuine chain, with the genuine token, naming a hook pid that is inside it
+  assert.equal((await decide(daemon, body)).json.decision, "deny");
+  peer = 26; // the genuine hook's own connection
+  assert.equal((await decide(daemon, { ...body, hook_pid: 999 })).json.decision, "allow");
+  peer = null; // an owner that cannot be found is not proved
+  assert.equal((await decide(daemon, body)).json.decision, "deny");
+});
+
+test("V1: the real connection owner is found (this process, on a loopback connection to the daemon)", async (t) => {
+  const { peerPid } = await import("../dist/policy/ancestry.js");
+  const seen = await new Promise((resolve) => {
+    const server = net.createServer((sock) => {
+      peerPid(sock.remotePort, sock.localPort).then((pid) => {
+        sock.end();
+        server.close();
+        resolve(pid);
+      });
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const c = net.connect(server.address().port, "127.0.0.1");
+      c.on("close", () => c.destroy());
+      c.on("error", () => {});
+    });
+  });
+  assert.equal(seen, process.pid);
+  assert.equal(await peerPid(1, 2), null, "no such connection");
+});
+
+test("T1, V4: a genuine chain is believed when the chain lookup takes 3 s (a busy machine), inside the hook's claim wait", async (t) => {
   const { lookupAncestors } = await import("../dist/policy/ancestry.js");
-  const lookup = (pid, max) => new Promise((r) => setTimeout(() => r(lookupAncestors(pid, max, 8000)), 4000));
-  const { daemon } = await daemonWith(t, DEFAULT_POLICY, { owned: { dir, lookup } });
+  const lookup = (pid, max) => new Promise((r) => setTimeout(() => r(lookupAncestors(pid, max, 8000)), 3000));
+  const { daemon } = await daemonWith(t, DEFAULT_POLICY, { owned: { lookup } });
   const token = newOwnedToken();
   const adapter = chainRun("adapter", { HOOK_URL: daemon.address, AGENT_HUB_OWNED_SESSION: "1", AGENT_HUB_OWNED_TOKEN: token });
-  recordOwned(token, adapter.pid, "codex", dir);
+  assert.equal((await registerAdapter(daemon, token, adapter.pid)).status, 200);
   const started = Date.now();
   adapter.go();
   assert.equal(verdictOf(await adapter.done), "nothing");
-  assert.ok(Date.now() - started >= 4000, "the 4 s lookup was waited for");
+  assert.ok(Date.now() - started >= 3000, "the 3 s lookup was waited for");
+});
+
+test("V4: the claim wait, the hook's startup and the margin fit inside the hook entry's timeout", async () => {
+  const { claimWaitMs, CLAIM_TIMEOUT_MS, HOOK_ENTRY_TIMEOUT_MS, DECIDE_TIMEOUT_MS } = await import("../hooks/policy/pre-tool-use.mjs");
+  const { OWNED_BUDGET_MS } = await import("../dist/policy/owned.js");
+  const entry = policyHooksTemplate("codex").hooks.PreToolUse[0].hooks[0].timeout * 1000;
+  assert.equal(HOOK_ENTRY_TIMEOUT_MS, entry, "the hook knows the installed timeout");
+  assert.ok(OWNED_BUDGET_MS < CLAIM_TIMEOUT_MS, "the daemon's proof fits in the claim wait");
+  for (const startup of [300, 1000, 3000]) assert.ok(startup + claimWaitMs(startup) + 1000 <= entry, `startup ${startup} ms`);
+  assert.equal(claimWaitMs(0), CLAIM_TIMEOUT_MS);
+  assert.ok(claimWaitMs(9000) >= DECIDE_TIMEOUT_MS, "never below the plain wait");
+});
+
+test("V2: the daemon warns at start when policy.json lacks the hub-secrets rule, and not when it has it", async (t) => {
+  const start = async (policy) => {
+    const lines = [];
+    const orig = console.error;
+    console.error = (...a) => lines.push(a.join(" "));
+    try {
+      await daemonWith(t, policy);
+    } finally {
+      console.error = orig;
+    }
+    return lines.join("\n");
+  };
+  const old = await start({ version: 1, default: "allow", rules: DEFAULT_POLICY.rules.filter((r) => r.id !== "hub-secrets") });
+  assert.match(old, /\[session-daemon\] warning: .*has no rule hub-secrets of the current defaults/);
+  assert.doesNotMatch(await start(DEFAULT_POLICY), /warning/);
+});
+
+test("V3: a warm ancestry worker is restarted when it dies, and a lookup whose worker died mid-call is retried", { skip: process.platform !== "win32" }, async (t) => {
+  const { warmAncestry, stopAncestry, lookupAncestors, ancestryWorkerPid } = await import("../dist/policy/ancestry.js");
+  warmAncestry();
+  t.after(stopAncestry);
+  const first = ancestryWorkerPid();
+  assert.ok(first, "started with the daemon");
+  assert.equal((await lookupAncestors(process.pid, 4, 15000))?.[0].pid, process.pid);
+  process.kill(first);
+  // A lookup in the moment the worker dies: its call is lost, the retry answers.
+  assert.equal((await lookupAncestors(process.pid, 4, 15000))?.[0].pid, process.pid);
+  // Killed again with nobody asking: it comes back by itself.
+  const second = ancestryWorkerPid();
+  process.kill(second);
+  const until = Date.now() + 15000;
+  while ((!ancestryWorkerPid() || ancestryWorkerPid() === second) && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+  assert.ok(ancestryWorkerPid() && ancestryWorkerPid() !== second, "restarted without a lookup");
+  assert.equal((await lookupAncestors(process.pid, 4, 15000))?.[0].pid, process.pid);
 });
 
 test("T2: the default policy refuses the forger's steps, fail closed", () => {

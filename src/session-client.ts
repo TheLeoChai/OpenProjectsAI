@@ -158,6 +158,15 @@ export class SessionClient {
     return (await res.json()) as { ok: boolean; pid: number; sessions: number; comms?: boolean; cloud_poll?: string[] };
   }
 
+  /** Tell the daemon a hub-started adapter's ownership token (src/policy/owned.ts). Throws when the daemon refuses it. */
+  async registerOwned(token: string, adapterPid: number, vendor: string): Promise<void> {
+    await this.request("POST", "/v1/hooks/owned", { token, adapter_pid: adapterPid, vendor }, 10_000);
+  }
+
+  async forgetOwned(token: string): Promise<void> {
+    await this.request("POST", "/v1/hooks/owned/forget", { token }, 5_000);
+  }
+
   registerSession(input: RegisterSessionInput): Promise<SessionRecord> {
     return this.request<SessionRecord>("POST", "/v1/sessions/register", input);
   }
