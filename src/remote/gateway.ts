@@ -7,6 +7,10 @@ import { GITHUB_WEBHOOK_PATH, GithubRelay } from "./github-relay.js";
 import { readRawBody, sendJson, viaTunnel, type DaemonExtension, type DaemonExtensionFactory } from "./http.js";
 import { InFlight, watchKillSwitch } from "./kill.js";
 import { MCP_PATH, RemoteMcp } from "./mcp-http.js";
+import { DbProxy, readDbProxyConfig, resolveDbServer, DB_READ_TOOLS } from "./db-proxy.js";
+import { RoutineService, readRoutineSettings } from "../cloud/routines.js";
+import { claudeAccountDirs } from "../cloud/claude-cloud.js";
+import { readOrg, readToken } from "../cloud/poller.js";
 
 export interface GatewayOptions {
   configPath?: string;
@@ -17,6 +21,10 @@ export interface GatewayOptions {
   providers?: Record<string, CloudProvider>;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
+  /** The mcp-db proxy for `db_read` (tests); production starts the server named in config or the Claude profile. Null: none. */
+  db?: DbProxy | null;
+  /** The Routine service for `routine_start` and `routine_list` (tests). */
+  routines?: RoutineService;
 }
 
 /** Paths a request that came through Cloudflare may reach. Everything else on the daemon is local-only. */
@@ -44,7 +52,29 @@ export function createGateway(options: GatewayOptions = {}): DaemonExtensionFact
       audit.write({ caller: "kill-switch", tool: "kill", project: null, outcome: "ok", detail: `remote.off appeared: ${ended} in-flight remote calls ended` });
     });
 
-    const mcp = new RemoteMcp(ctx, { config: () => callers.current(), killSwitch, audit, inFlight });
+    // example 10: the read-only mcp-db tools, started on first use. None when no mcp-db is configured or in the profile.
+    let db: DbProxy | null | undefined = options.db;
+    const dbProxy = () => {
+      if (db === undefined) {
+        const cfg = readDbProxyConfig(configPath);
+        const spec = resolveDbServer(cfg);
+        db = spec ? new DbProxy(spec, cfg?.tools ?? DB_READ_TOOLS) : null;
+      }
+      return db;
+    };
+    // example 11: Routines, no daily cap unless cloud.routines.daily_cap is set.
+    const routines =
+      options.routines ??
+      new RoutineService({
+        stateDir: ctx.stateDir,
+        settings: () => readRoutineSettings(configPath, env),
+        credentials: (account) => {
+          const dir = claudeAccountDirs(configPath)[account];
+          const token = dir ? readToken(dir) : null;
+          return dir && token ? { token, org: readOrg(dir) } : null;
+        },
+      });
+    const mcp = new RemoteMcp(ctx, { config: () => callers.current(), killSwitch, audit, inFlight, db: dbProxy, routines });
     const relay = new GithubRelay(ctx, {
       get secret() {
         return options.githubSecret !== undefined ? options.githubSecret : githubSecret(callers.current(), env);
@@ -56,7 +86,10 @@ export function createGateway(options: GatewayOptions = {}): DaemonExtensionFact
     });
 
     return {
-      stop: unwatch,
+      stop: () => {
+        unwatch();
+        void db?.close();
+      },
       async handle(req, res, url, daemonAuthorized) {
         const p = url.pathname;
 

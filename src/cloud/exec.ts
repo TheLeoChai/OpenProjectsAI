@@ -5,6 +5,7 @@ import { spawn, type ChildProcessByStdio, type ChildProcessWithoutNullStreams, t
 import type { Readable, Writable } from "node:stream";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 export interface RunResult {
   code: number | null;
@@ -514,3 +515,32 @@ export function brief(r: RunResult, max = 300): string {
   const s = (r.stderr.trim() || r.stdout.trim() || (r.timedOut ? "timed out" : `exit ${r.code}`)).replace(/\s+/g, " ");
   return s.split(os.homedir()).join("~").slice(0, max);
 }
+
+/**
+ * runCli on a worker thread, for a long-running process's background work (the daemon's cloud poller): the result is
+ * the same, but the synchronous part of starting the program (CreateProcess on Windows, which held the daemon's event
+ * loop for 1.6 to 3.9 s starting `agy.exe`; audit round 20 item 7) is paid by the worker. A worker that cannot start or
+ * that fails is reported as a start failure, never thrown.
+ */
+export const runCliOffThread: CliRunner = (command, args, opts = {}) =>
+  new Promise((resolve) => {
+    let done = false;
+    const finish = (r: RunResult) => {
+      if (done) return;
+      done = true;
+      resolve(r);
+    };
+    const failed = (e: unknown) => {
+      const why = `could not run ${command} on a worker thread: ${e instanceof Error ? e.message : String(e)}`;
+      finish({ code: null, stdout: "", stderr: why, timedOut: false, notFound: false, spawnError: why });
+    };
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL("./run-cli-worker.js", import.meta.url), { workerData: { command, args, opts } });
+    } catch (e) {
+      return failed(e);
+    }
+    worker.once("message", (r: RunResult) => finish(r));
+    worker.once("error", failed);
+    worker.once("exit", (code) => failed(new Error(`the worker exited ${code} without a result`)));
+  });

@@ -53,6 +53,8 @@ export interface Turn {
   promptSource?: PromptSource;
   /** The agent started this turn itself, for example when its background task finished (`prompt` says why). */
   selfStarted?: boolean;
+  /** Tool calls the hub refused in this turn for the vendor's own rules (agy deny rules, a profile agent-hub), and why. */
+  hubRefusals?: string[];
   /**
    * Background work the agent left running when this turn ended (see `background_jobs_running` in agent_wait). Set
    * only on a turn that ended normally while the hub could see work still running.
@@ -97,6 +99,8 @@ export interface PendingPermission {
   toolCall: unknown;
   options: { optionId: string; name: string; kind: string }[];
   resolve: (optionId: string | null) => void;
+  /** An Azure gate call the policy parked: approving it hands the gate a one-time grant for these arguments. */
+  azureArgs?: string[];
 }
 
 export type PermissionMode = "auto" | "deny" | "ask";

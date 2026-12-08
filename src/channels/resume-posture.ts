@@ -63,12 +63,17 @@ export function resumePosture(session: SessionRecord): ResumePosture | undefined
 }
 
 /**
- * The notice for a hub-started agent resumed in the most restrictive posture because its row records none, or undefined.
+ * The notice for an agent resumed in the most restrictive posture because its row records none (a hub-started row) or
+ * because a session credential registered it (the daemon pinned it to deny), or undefined.
  * `how` names the vendor's mode (agy's plan mode, Codex's read-only sandbox, Claude's dontAsk).
  */
 export function unrecordedPostureNotice(session: SessionRecord, how: string): string | undefined {
-  if (hubPermissionMode(session) || !isHubStarted(session)) return undefined;
   const who = session.name ?? session.session_id;
+  // A child a session credential registered: the daemon pinned it to deny, and the sender is told so (audit round 20, R20-4).
+  if (session.channel_endpoint?.hub_posture_source === "session_child" && hubPermissionMode(session) === "deny") {
+    return `${who} was registered by another agent's session, not by a hub, so it has no permissions of its own and was resumed in the most restrictive mode (${how}): it could read but not edit, run commands or call tools that need approval. Dispatch it from a hub to give it its own permissions`;
+  }
+  if (hubPermissionMode(session) || !isHubStarted(session)) return undefined;
   return `${who} has no recorded permission mode (it was registered before the hub recorded one), so it was resumed in the most restrictive mode (${how}): it could read but not edit, run commands or call tools that need approval. Dispatch it again to give it its own permissions`;
 }
 

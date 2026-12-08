@@ -189,8 +189,22 @@ async function askPermissions(sessionId, text) {
     });
     outcomes.push(`${kind}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
   }
+  // `CODEXRUN:<command>` (to the end of its line): a command approval as codex-acp sends it: no `kind`, the command in a
+  // PowerShell wrapper string, and an "allow always" option that would become a stored rule.
+  for (const [, command] of text.matchAll(/CODEXRUN:([^\n]+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_codex_${outcomes.length}`, title: command.trim(), rawInput: { command: `"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command '${command.trim()}'`, cwd: "C:\\w" } },
+      options: [
+        { optionId: "allow_once", name: "Yes", kind: "allow_once" },
+        { optionId: "accept_execpolicy_amendment", name: "Yes, and don't ask again", kind: "allow_always" },
+        { optionId: "cancel", name: "No", kind: "reject_once" },
+      ],
+    });
+    outcomes.push(`codexrun=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
   // `RUN:<command>` (to the end of its line): an execute call with that command as its raw input, as Claude's adapter sends.
-  for (const [, command] of text.matchAll(/RUN:([^\n]+)/g)) {
+  for (const [, command] of text.matchAll(/(?<![A-Z])RUN:([^\n]+)/g)) {
     const res = await request("session/request_permission", {
       sessionId,
       toolCall: { toolCallId: `call_run_${outcomes.length}`, title: command.trim(), kind: "execute", rawInput: { command: command.trim() } },
@@ -201,6 +215,52 @@ async function askPermissions(sessionId, text) {
     });
     outcomes.push(`run=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
   }
+  // `CLAUDECALL:<command>`: as claude-agent-acp really sends a Bash call: a tool_call update with the kind, then a
+  // permission request with no kind. `BARECALL:<command>`: the request alone, no kind anywhere.
+  for (const [, how, command] of text.matchAll(/(CLAUDE|BARE)CALL:([^\n]+)/g)) {
+    const toolCallId = `call_claude_${outcomes.length}`;
+    if (how === "CLAUDE") send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId, title: command.trim(), kind: "execute", status: "pending", rawInput: { command: command.trim() } } } });
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId, title: command.trim(), rawInput: { command: command.trim(), description: "run it" } },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "reject", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    outcomes.push(`${how.toLowerCase()}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
+  // `MCPAZ:<command>`: a call of the Azure gate's MCP tool, as Claude's adapter names an MCP tool.
+  for (const [, command] of text.matchAll(/MCPAZ:([^\n]+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_az_${outcomes.length}`, title: "mcp__azure__az", kind: "other", rawInput: { command: command.trim() } },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "reject", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    outcomes.push(`az=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
+  // MCP:<server> asks about an MCP call, and PATH:<tool>:<path> about a file tool, in the shapes agy 1.5.25 sends.
+  for (const [, server] of text.matchAll(/MCP:([\w-]+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_mcp_${server}`, title: "MCP Tool probe_ping", kind: "execute", name: "call_mcp_tool", rawInput: { Arguments: {}, ServerName: server, ToolName: "probe_ping" } },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    });
+    outcomes.push(`mcp:${server}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
+  for (const [, tool, file] of text.matchAll(/PATH:(\w+):(\S+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_${tool}`, title: `File ${file}`, kind: tool === "read_file" ? "read" : "edit", name: tool, rawInput: { Path: file } },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    });
+    outcomes.push(`${tool}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
+  // FAKE_ACP_SILENT_REJECT: like agy, a refused call ends the turn with no text.
+  if (process.env.FAKE_ACP_SILENT_REJECT === "1" && outcomes.some((o) => /=(deny|reject|cancelled)$/.test(o))) return null;
   return outcomes.length ? ` [${outcomes.join(" ")}]` : "";
 }
 
@@ -228,6 +288,7 @@ rl?.on("line", async (line) => {
           promptCapabilities: { embeddedContext: process.env.FAKE_ACP_EMBEDDED === "1" },
         },
         authMethods: [],
+        ...(process.env.FAKE_ACP_AGENT_NAME ? { agentInfo: { name: process.env.FAKE_ACP_AGENT_NAME, version: "0" } } : {}),
       };
       break;
     case "session/new": {
@@ -341,7 +402,7 @@ rl?.on("line", async (line) => {
       const scripted = /REPLIES:(.*)$/m.exec(text);
       if (scripted) s.queue = JSON.parse(scripted[1]);
       const reply = s.queue?.length ? s.queue.shift() : `heard ${s.history.length}: ${s.history.join(" | ")}${permissions}`;
-      send({
+      if (permissions !== null) send({
         method: "session/update",
         params: {
           sessionId: params.sessionId,

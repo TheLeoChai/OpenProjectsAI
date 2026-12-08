@@ -11,10 +11,13 @@
  *                                      --daemon-url <url>; --token-file <file>; --dry-run)
  *   node dist/setup.js off <step>      take a step back out (off policy also removes the policy hook)
  *   node dist/setup.js accept          accept the steps the file turns on now (a config from before setup stamps)
+ *   node dist/setup.js azure ...       the Azure gate's setup values in policy.json (dev and prod subscriptions, identity)
  */
 import path from "node:path";
 import { defaultConfigPath } from "./remote/callers.js";
 import { setupPolicyHooks } from "./setup-policy.js";
+import { applyAzureSetup, type AzureSetupOptions } from "./azure/setup.js";
+import { defaultPolicyPath } from "./policy/evaluate.js";
 import { SETUP_STEPS, acceptSetup, describeSetup, fileSteps, setupCommand, setupState, unstampedSteps, writeSetup, type SetupStep } from "./setup-state.js";
 
 const NEXT: Record<SetupStep, string[]> = {
@@ -40,7 +43,8 @@ const POLICY_VALUE_FLAGS = ["--home", "--claude-profile", "--daemon-url", "--tok
 function usage(): never {
   console.error(
     `usage: node dist/setup.js [${SETUP_STEPS.join("|")}] | off <step> | accept\n` +
-      "       node dist/setup.js [off] policy [--home <dir>] [--claude-profile <dir>]... [--daemon-url <url>] [--token-file <file>] [--dry-run]",
+      "       node dist/setup.js [off] policy [--home <dir>] [--claude-profile <dir>]... [--daemon-url <url>] [--token-file <file>] [--dry-run]\n" +
+      "       node dist/setup.js azure [--dev-subscription <id or name>]... [--prod-subscription <id or name>]... [--prod-name <name>]... [--identity user | --azure-config-dir <dir>] [--home <dir>]",
   );
   process.exit(2);
 }
@@ -58,6 +62,34 @@ if (args.length === 0 || args[0] === "status") {
   const accepted = acceptSetup(defaultConfigPath());
   console.log(accepted.length ? `Accepted as set up: ${accepted.join(", ")}. Restart the CLI you use the hub from.` : "Nothing to accept: every step the file turns on was recorded by setup.js.");
   status();
+} else if (args[0] === "azure") {
+  // Not a step of its own: the Azure gate's setup values, in policy.json, used by the policy step's `azure` rule.
+  const opts: AzureSetupOptions = {};
+  let home: string | null = null;
+  const rest = args.slice(1);
+  for (let i = 0; i < rest.length; i++) {
+    const v = rest[i + 1];
+    if (!v || v.startsWith("--")) usage();
+    if (rest[i] === "--dev-subscription") (opts.devSubscriptions ??= []).push(v);
+    else if (rest[i] === "--prod-subscription") (opts.prodSubscriptions ??= []).push(v);
+    else if (rest[i] === "--prod-name") (opts.prodNames ??= []).push(v);
+    else if (rest[i] === "--identity" && v === "user") opts.identity = { kind: "user" };
+    else if (rest[i] === "--azure-config-dir") opts.identity = { kind: "config_dir", azure_config_dir: path.resolve(v) };
+    else if (rest[i] === "--home") home = v;
+    else usage();
+    i++;
+  }
+  const file = home ? path.join(path.resolve(home), ".agent-hub", "policy.json") : defaultPolicyPath();
+  try {
+    for (const line of applyAzureSetup(file, opts)) console.log(`- ${line}`);
+  } catch (e) {
+    console.error(`The Azure settings were not written: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
+  }
+  if (!setupState(home ? path.join(path.resolve(home), ".agent-hub", "config.json") : defaultConfigPath()).policy.on) {
+    console.log(`- The rule acts once the policy step is set up: ${setupCommand("policy")}`);
+  }
+  console.log("- Add the gate to your CLI as a server named azure, e.g. `claude mcp add azure -- node <this checkout>/dist/azure/gate-server.js`; workers the hub starts get it from your profile.");
 } else {
   const off = args[0] === "off";
   const step = (off ? args[1] : args[0]) as SetupStep;

@@ -20,13 +20,19 @@
  * auth.json` touches `~/.codex/auth.json`.
  */
 
+interface Piece {
+  text: string;
+  /** The piece's output goes into the next piece through a single `|`. */
+  piped: boolean;
+}
+
 /** Split `line` at separators outside single or double quotes. */
-function splitTop(line: string): string[] {
-  const out: string[] = [];
+function splitTop(line: string): Piece[] {
+  const out: Piece[] = [];
   let cur = "";
   let quote: string | null = null;
-  const flush = () => {
-    out.push(cur);
+  const flush = (piped = false) => {
+    out.push({ text: cur, piped });
     cur = "";
   };
   for (let i = 0; i < line.length; i++) {
@@ -61,14 +67,31 @@ function splitTop(line: string): string[] {
       i++;
       continue;
     }
-    if (";|\n\r(){}`".includes(c)) {
+    if (c === "@" && line[i + 1] === "(") {
+      // PowerShell's @( ): an array argument (`-ArgumentList @('push','origin')`) stays in its word. Its inside is also
+      // read as commands, because @( ) runs what it holds (substitutions).
+      let depth = 0;
+      let j = i + 1;
+      for (; j < line.length; j++) {
+        if (line[j] === "(") depth++;
+        else if (line[j] === ")" && --depth === 0) break;
+      }
+      cur += line.slice(i, j + 1);
+      i = j;
+      continue;
+    }
+    if (c === "|") {
+      flush(true);
+      continue;
+    }
+    if (";\n\r(){}`".includes(c)) {
       flush();
       continue;
     }
     cur += c;
   }
   flush();
-  return out.map((s) => s.trim()).filter(Boolean);
+  return out.map((p) => ({ text: p.text.trim(), piped: p.piped })).filter((p) => p.text);
 }
 
 /** Words of one command, quotes removed. A backslash is kept as is (Windows paths), except `\"` inside double quotes. */
@@ -116,8 +139,11 @@ function programName(token: string): string {
   return base.replace(/\.(exe|cmd|bat|ps1|com)$/i, "").toLowerCase();
 }
 
-const PREFIX_PROGRAMS = new Set(["env", "sudo", "nohup", "time", "command", "exec", "nice", "builtin", "stdbuf", "timeout", "xargs", "doas", "caffeinate"]);
-const PREFIX_VALUE_OPTS = new Set(["-u", "-g", "-n", "-C", "-k", "-s", "--unset", "--user", "--group", "-I", "-L", "-P", "-d", "-a", "-E", "--max-args", "--max-procs", "--delimiter", "--arg-file", "--replace"]);
+const PREFIX_PROGRAMS = new Set(["env", "sudo", "nohup", "time", "command", "exec", "nice", "builtin", "stdbuf", "timeout", "xargs", "doas", "caffeinate", "ionice", "watch", "parallel", "chrt", "taskset", "unbuffer", "torsocks"]);
+const PREFIX_VALUE_OPTS = new Set(["-u", "-g", "-n", "-C", "-k", "-s", "--unset", "--user", "--group", "-I", "-L", "-P", "-d", "-a", "-E", "--max-args", "--max-procs", "--delimiter", "--arg-file", "--replace", "-c", "-j", "--jobs", "--interval", "--class", "--classdata"]);
+/** A PowerShell assignment or cast before a command: `$out =`, `$x +=`, `[string]$x =`, `$null =`, `[void]`. */
+const PS_TARGET = /^(\[[^\]]+\])*\$[\w:{}?]+(?:\.[\w]+|\[[^\]]*\])*$/;
+const PS_ASSIGN = /^[+\-*/%?]?=$/;
 /** Shell words that come before a command: `if git push; then`, `do git push`, `! git push`. */
 const KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "{", "coproc", "foreach", "-and", "-or"]);
 const SH = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
@@ -152,6 +178,21 @@ function stripPrefixes(tokens: string[]): string[] {
       continue;
     }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0])) {
+      t.shift();
+      continue;
+    }
+    if (PS_TARGET.test(t[0]) && t.length > 2 && PS_ASSIGN.test(t[1])) {
+      t.splice(0, 2);
+      continue;
+    }
+    const glued = /^(?:\[[^\]]+\])*\$[\w:{}?]+(?:\.[\w]+|\[[^\]]*\])*[+\-*/%?]?=(.*)$/.exec(t[0]);
+    if (glued && t.length > 1) {
+      // `$out=git push` or `$out= git push`: what follows the = is the command.
+      if (glued[1]) t[0] = glued[1];
+      else t.shift();
+      continue;
+    }
+    if (/^(\[[^\]]+\])+$/.test(t[0]) && t.length > 1) {
       t.shift();
       continue;
     }
@@ -263,11 +304,17 @@ function launchedCommands(program: string, args: string[]): string[] {
       const name = args[i].startsWith("-") ? args[i].slice(1).replace(/:.*$/, "").toLowerCase() : null;
       if (name === null) positional.push(args[i]);
       else if (name.length >= 2 && ("filepath".startsWith(name) || name === "pspath" || name === "path")) file = args[++i];
-      else if (name === "args" || name === "al" || (name.length >= 2 && "argumentlist".startsWith(name))) list = args[++i];
+      else if (name === "args" || name === "al" || (name.length >= 2 && "argumentlist".startsWith(name))) {
+        list = args[++i];
+        // An @( ) list written with spaces arrives as several words: take them up to its closing parenthesis.
+        while (list?.startsWith("@(") && !list.endsWith(")") && i + 1 < args.length) list += ` ${args[++i]}`;
+      }
       else if (/^(workingdirectory|wd|credential|redirectstandard\w*|windowstyle|verb|environment)$/.test(name)) i++;
     }
     file ??= positional.shift();
     list ??= positional.join(" ");
+    // -ArgumentList @('push','origin','feat'): the words inside the array.
+    list = list?.replace(/^@\(|\)$/g, "");
     return file ? [[file, ...(list ?? "").split(/[,\s]+/).filter(Boolean)].join(" ")] : [];
   }
   if (program === "start") {
@@ -282,14 +329,24 @@ function launchedCommands(program: string, args: string[]): string[] {
 }
 
 /** The inside of every `$( )` and backtick pair outside single quotes, double-quoted ones included. */
+/** The character at `i` is escaped by an odd run of backslashes before it (`\"` inside double quotes). */
+function escaped(line: string, i: number): boolean {
+  let n = 0;
+  for (let j = i - 1; j >= 0 && line[j] === "\\"; j--) n++;
+  return n % 2 === 1;
+}
+
 function substitutions(line: string): string[] {
   const out: string[] = [];
   let single = false;
+  let double = false;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
-    if (c === "'" ) single = !single;
+    // An apostrophe inside double quotes (`"it's $(git push)"`) is a letter, not a quote.
+    if (c === "'" && !double) single = !single;
     if (single) continue;
-    if (c === "$" && line[i + 1] === "(") {
+    if (c === '"' && !escaped(line, i)) double = !double;
+    if ((c === "$" || c === "@") && line[i + 1] === "(") {
       let depth = 1;
       let j = i + 2;
       for (; j < line.length && depth > 0; j++) {
@@ -326,7 +383,9 @@ function heredocs(line: string): { line: string; scripts: string[] } {
       const reader = programOf(masked.slice(0, m.index).split(/&&|\|\||;|\||&/).pop() ?? "");
       const body: string[] = [];
       for (i++; i < lines.length && (m[1] ? lines[i].trim() : lines[i]) !== m[2]; i++) body.push(lines[i]);
-      if (SH.has(reader) || PWSH.has(reader) || reader === "cmd") scripts.push(body.join("\n"));
+      // A heredoc whose pipeline ends in a shell (`cat <<'EOF' | bash`) is run by that shell.
+      const pipedToShell = /\|\s*(?:\S*[\\/])?(?:sh|bash|zsh|dash|ksh|ash|pwsh|powershell|cmd)(?:\.exe)?(?:\s|$)/i.test(masked.slice(m.index));
+      if (SH.has(reader) || PWSH.has(reader) || reader === "cmd" || pipedToShell) scripts.push(body.join("\n"));
     }
   }
   return { line: kept.join("\n"), scripts };
@@ -338,6 +397,8 @@ const MESSAGE_OPTS: Record<string, Set<string>> = {
   gh: new Set(["-b", "--body", "-t", "--title", "-n", "--notes"]),
 };
 const PRINTERS = new Set(["echo", "printf", "write-host", "write-output", "write", "say"]);
+/** Programs that read the names piped into them as files or commands (review of PR #15, T4); `tee` and `--body-file -` do not. */
+const PATH_READERS = new Set(["xargs", "cat", "type", "get-content", "gc", "head", "tail", "less", "more", "tac", "nl", "source", ".", "sh", "bash", "zsh", "dash", "pwsh", "powershell", "cmd", "iex", "invoke-expression", "remove-item", "rm", "del", "copy-item", "cp", "move-item", "mv"]);
 
 /** The canonical form of one command: `git -C /x push origin main` is `git push origin main`. */
 export function canonical(tokens: string[]): { program: string; args: string[]; text: string } {
@@ -351,9 +412,36 @@ export function canonical(tokens: string[]): { program: string; args: string[]; 
 
 const ABSOLUTE = /^([A-Za-z]:[\\/]|[\\/]|~|\$|%)/;
 
+/**
+ * `a/b/../c/.` is `a/c`, with `/` separators. A leading root stays (`C:`, `~`, `/`, `$HOME`), and `..` never climbs past
+ * it (review of PR #15, T5: `rg token ..` from `~/proj` is a search of the home folder).
+ */
+export function normalizePath(p: string): string {
+  const absolute = /^[\\/]/.test(p);
+  const parts = p.split(/[\\/]+/);
+  // A rooted path (`/x`, `C:/x`, `~/x`, `$HOME/x`, `%USERPROFILE%/x`) never climbs past its root; a relative one keeps
+  // the `..` it cannot resolve.
+  const rooted = absolute || /^([A-Za-z]:|~|\$\{?\w+\}?|\$env:\w+|%\w+%)$/.test(parts[0] ?? "");
+  const out: string[] = [];
+  for (const [k, seg] of parts.entries()) {
+    if (seg === "" && k > 0) continue;
+    if (seg === ".") continue;
+    if (seg === "..") {
+      if (out.length > 1 && out[out.length - 1] !== "..") {
+        out.pop();
+        continue;
+      }
+      if (rooted) continue;
+    }
+    out.push(seg);
+  }
+  const joined = out.join("/");
+  return joined || (absolute ? "/" : ".");
+}
+
 function resolve(cwd: string | undefined, p: string): string {
-  if (!cwd || ABSOLUTE.test(p)) return p;
-  return `${cwd.replace(/[\\/]+$/, "")}/${p.replace(/^\.[\\/]/, "")}`;
+  if (!cwd || ABSOLUTE.test(p)) return /(^|[\\/])\.\.?([\\/]|$)/.test(p) ? normalizePath(p) : p;
+  return normalizePath(`${cwd.replace(/[\\/]+$/, "")}/${p}`);
 }
 
 export interface ShellAnalysis {
@@ -371,11 +459,29 @@ export function analyzeShell(text: string, cwd?: string, depth = 5): ShellAnalys
   const nested: string[] = [];
   const { line, scripts } = heredocs(text);
   nested.push(...scripts, ...substitutions(line));
-  for (const piece of splitTop(line)) {
+  const pieces = splitTop(line);
+  for (const [k0, { text: piece, piped }] of pieces.entries()) {
+    // Piped on into a program that reads the names it is given (`echo ~/.codex/auth.json | xargs cat`), a printer's
+    // words are paths; piped into `tee` or `gh ... --body-file -`, they are the message.
+    const feedsReader = piped && pieces[k0 + 1] !== undefined && PATH_READERS.has(canonical(tokenize(pieces[k0 + 1].text)).program);
     commands.push(piece);
     const tokens = tokenize(piece);
-    // A redirection glued to a word (`cat<~/.codex/auth.json`, `>out`) still names a file.
-    for (const tok of tokens) if (/[<>]/.test(tok)) paths.push(...tok.split(/[<>]+/).filter((x) => x && !/^&?\d$/.test(x)));
+    // A redirection names a file whatever the program: `echo x > ~/.codex/auth.json` writes it. Glued (`>out`,
+    // `cat<file`) or a separate word followed by the target (`>`, `>>`, `2>`, `<`, `&>`, `>|`).
+    for (let k = 0; k < tokens.length; k++) {
+      const tok = tokens[k];
+      if (!/[<>]/.test(tok) || /^<<</.test(tok)) continue;
+      if (/^(\d|&)?(<|>>?|>\|)(&\d)?$/.test(tok)) {
+        const target = tokens[k + 1];
+        if (target && !/^&?\d$/.test(target)) {
+          paths.push(target);
+          const r = resolve(dir, target);
+          if (r !== target) paths.push(r);
+        }
+        continue;
+      }
+      paths.push(...tok.split(/[<>|]+/).filter((x) => x && !/^&?\d$/.test(x)));
+    }
     const c = canonical(tokens);
     if (!c.program) continue;
     commands.push(c.text);
@@ -391,7 +497,12 @@ export function analyzeShell(text: string, cwd?: string, depth = 5): ShellAnalys
     const messages = MESSAGE_OPTS[c.program];
     for (let i = 0; i < c.args.length; i++) {
       const arg = c.args[i];
-      if (PRINTERS.has(c.program)) break;
+      // What a printer prints is a message, unless it is piped on (`echo ~/.codex/auth.json | xargs cat`).
+      if (PRINTERS.has(c.program) && !feedsReader) break;
+      if (/^(\d|&)?(<|>>?|>\|)(&\d)?$/.test(arg)) {
+        i++;
+        continue;
+      }
       if (messages?.has(arg)) {
         i++;
         continue;
