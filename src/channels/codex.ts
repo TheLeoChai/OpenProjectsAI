@@ -6,7 +6,7 @@ import { WebSocket } from "ws";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { fitsCommandLine, spawnDirect } from "../cloud/exec.js";
 import { CODEX_CLOUD_NO_FOLLOWUP } from "../cloud/codex-cloud.js";
-import { hubSessionEnv } from "./provider-env.js";
+import { hubSessionEnv, vendorEnv } from "./provider-env.js";
 import type { SessionRecord } from "../session-db.js";
 import type { ChannelOp, ChannelOutcome, ChannelRequest, ControlRequest, ListingReport, ListingStatus, Op, ProviderChannels, TurnEnd } from "../wake.js";
 import { askModeRefusal, isHubStarted, resumePosture, unrecordedPostureNotice } from "./resume-posture.js";
@@ -92,7 +92,9 @@ function providerCodexHome(session: SessionRecord | undefined): string | undefin
 
 function codexEnv(opts: CodexChannelOptions, session?: SessionRecord): NodeJS.ProcessEnv {
   const home = opts.codexHome ?? providerCodexHome(session);
-  return home ? { ...process.env, CODEX_HOME: home } : { ...process.env };
+  // Without the daemon's AGENT_HUB_* (audit round 20, R20-3): the thread's MCP servers and hooks see the person's env.
+  const env = vendorEnv(process.env);
+  return home ? { ...env, CODEX_HOME: home } : env;
 }
 
 function appServerUrlOf(opts: CodexChannelOptions, s: SessionRecord): string | undefined {

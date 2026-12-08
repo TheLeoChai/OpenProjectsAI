@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnDirect } from "../cloud/exec.js";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
+import { vendorEnv } from "./provider-env.js";
 import type { ListingReport } from "../wake.js";
 
 /**
@@ -80,7 +81,8 @@ export function discoverProfiles(home = os.homedir()): ClaudeProfile[] {
 
 /** The environment `claude` runs under for a profile: the daemon's own CLAUDE_CONFIG_DIR must not leak into another account. */
 export function profileEnv(configDir: string | null, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env = { ...base };
+  // No AGENT_HUB_* of the daemon's (R20-3, provider-env.ts vendorEnv), AGENT_HUB_OWNED_SESSION included.
+  const env = vendorEnv(base);
   for (const k of [
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -89,8 +91,6 @@ export function profileEnv(configDir: string | null, base: NodeJS.ProcessEnv = p
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_CODE_SESSION_ATTENDED",
-    // A session this channel starts or resumes is reported by its hooks, even when the daemon itself runs under a hub agent.
-    "AGENT_HUB_OWNED_SESSION",
   ]) {
     delete env[k];
   }

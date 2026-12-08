@@ -62,7 +62,7 @@ import {
 import { setupState } from "./setup-state.js";
 import { defaultPolicyPath, evaluate, loadPolicy, type PolicyDecision } from "./policy/evaluate.js";
 import { OWNED_TOKEN_ENV, forgetOwned, newOwnedToken, recordOwned } from "./policy/owned.js";
-import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
+import { agyHome, agyLiveRefusal, agyStrictOnlyRead, claudeConfigDir, claudeProfileMcpServers, isAgyProvider, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -380,7 +380,26 @@ export class AgentRun {
     this.orchestration = opts.orchestration ?? false;
     this.worktree = opts.worktree;
     this.tools = opts.tools;
+    // agy over ACP applies neither the person's deny rules nor the workspace's agent-hub filtering itself (R20-1, R20-2).
+    if (opts.providerConfig && isAgyProvider(opts.provider, opts.providerConfig)) this.guardAgy(opts);
   }
+
+  /**
+   * Answer this worker's permission requests with agy's own rules (agyLiveRefusal). Chosen by the provider config, and
+   * again by what the adapter calls itself in `initialize` (agy 1.5.25: "Antigravity ACP Server"), so an agy started
+   * through a wrapper command under another provider name is guarded too (review of PR #14, L4).
+   */
+  private guardAgy(opts: StartOptions): void {
+    if (this.vendorRefusal) return;
+    const home = agyHome(opts.providerConfig?.env);
+    this.vendorRefusal = (tc) => agyLiveRefusal(home, opts.cwd, tc);
+    this.vendorDefaultAllows = (tc) => agyStrictOnlyRead(opts.cwd, tc);
+  }
+
+  /** Why the vendor's own rules refuse a permission request the adapter asks the hub about, in every permission mode. */
+  private vendorRefusal?: (toolCall: unknown) => string | null;
+  /** A request the vendor asks about only because the hub made it ask (agy `strict`), and its default allowed. */
+  private vendorDefaultAllows?: (toolCall: unknown) => boolean;
 
   // ---------------------------------------------------------------- lifecycle
 
@@ -499,6 +518,7 @@ export class AgentRun {
           } as never)) as Record<string, any>;
 
           this.agentInfo = init.agentInfo ?? {};
+          if (/antigravity/i.test(String(this.agentInfo?.name ?? ""))) this.guardAgy(opts);
           this.agentCapabilities = init.agentCapabilities ?? {};
           this.agentMeta = init._meta ?? {};
           this.authMethods = (init.authMethods ?? []).map((m: any) => ({
@@ -1353,6 +1373,18 @@ export class AgentRun {
   // --------------------------------------------------------------- internals
 
   private emitTurnEnd(turn: Turn) {
+    // agy ends its turn when the hub refuses a call (seen live on 1.5.25), often with no text: the reply, the wait result
+    // and the done notice then say what was refused instead of being empty (audit of PR #14, B3; the promise src/wake.ts
+    // makes for resumed turns). A turn that wrote some text first keeps it, and the note follows it, so a partial answer
+    // is never read as the whole one (round 2 review, L3).
+    if (turn.hubRefusals?.length) {
+      const n = turn.hubRefusals.length;
+      const calls = n === 1 ? "a tool call" : `${n} tool calls`;
+      const list = turn.hubRefusals.map((r) => `- ${r}`).join("\n");
+      turn.text = turn.text.trim()
+        ? `${turn.text.replace(/\s+$/, "")}\n\n[agent-hub] The hub refused ${calls} of this agent in this turn:\n${list}`
+        : `[agent-hub] The hub refused ${calls} of this agent, and it ended its turn without an answer:\n${list}`;
+    }
     // Before waking anyone, so a caller's next turn finds the session already free. A turn the adapter's own structured
     // data says a usage limit stopped releases its claim too: whether or not it ran, the hub never sends its prompt
     // again by itself, and what follows is a new message (an orchestrator's, or the retry's "check what you did, then
@@ -1680,6 +1712,12 @@ export class AgentRun {
   }
 
   /** The policy's class for an ACP tool request. An unreadable policy file parks the call (stricter, never looser). */
+  /** Record a call the hub refused in the running turn, so the turn's reply and done notice say so (emitTurnEnd). */
+  private noteRefusal(title: string, why: string): void {
+    const turn = this.activeTurn;
+    if (turn) (turn.hubRefusals ??= []).push(redactSecrets(`${title}: refused because ${why}`).slice(0, 500));
+  }
+
   private policyDecision(toolCall: any, title: string, kind: string): PolicyDecision {
     try {
       const raw = toolCall?.rawInput && typeof toolCall.rawInput === "object" ? toolCall.rawInput : {};
@@ -1704,6 +1742,29 @@ export class AgentRun {
     const title = toolCall?.title ?? "tool call";
 
     const kind: string = toolCall?.kind ?? "other";
+    const refused = this.vendorRefusal?.(toolCall);
+    if (refused) {
+      this.push("permission_denied", `${title} (${refused})`, params);
+      this.noteRefusal(title, refused);
+      const reject = options.find((o) => o.kind === "reject_once") ?? options.find((o) => o.kind === "reject_always");
+      return Promise.resolve((reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } }) as RequestPermissionResponse);
+    }
+    // A workspace read agy asks about only under the hub's `strict`: answered as agy's default did, in every mode, after
+    // the policy's `refuse` rules, which apply to it in every mode too (round 2 review of PR #14, L4). Before strict the
+    // hub never saw these reads, so the policy's approval classes do not park them.
+    const allowRead = this.vendorDefaultAllows?.(toolCall) ? (options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind === "allow_always")) : undefined;
+    if (allowRead) {
+      if (this.policyFile) {
+        const d = this.policyDecision(toolCall, title, kind);
+        if (d.decision === "refuse") {
+          this.push("permission_denied", `${title} (policy${d.rule ? ` rule ${d.rule}` : ""}: ${d.reason})`, params);
+          this.noteRefusal(title, `the hub's policy${d.rule ? ` rule ${d.rule}` : ""} refuses it: ${d.reason}`);
+          return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
+        }
+      }
+      this.push("permission_auto_allow", `${title} -> ${allowRead.optionId} (a workspace read agy allows by default)`, params);
+      return Promise.resolve({ outcome: { outcome: "selected", optionId: allowRead.optionId } } as RequestPermissionResponse);
+    }
     if (this.tools && !this.tools.includes(kind as ToolKind)) {
       this.push("permission_denied", `${title} (kind=${kind} not in allowlist)`, params);
       return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
@@ -1717,6 +1778,7 @@ export class AgentRun {
       const d = this.policyDecision(toolCall, title, kind);
       if (d.decision === "refuse") {
         this.push("permission_denied", `${title} (policy${d.rule ? ` rule ${d.rule}` : ""}: ${d.reason})`, params);
+        this.noteRefusal(title, `the hub's policy${d.rule ? ` rule ${d.rule}` : ""} refuses it: ${d.reason}`);
         return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
       }
       if (d.decision !== "allow") {
