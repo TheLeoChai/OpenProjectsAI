@@ -92,8 +92,8 @@ An agent seems stuck
 `... was dispatched with permission_mode "ask", and a ... resumed by the daemon runs headless, where its permission requests cannot be parked for agent_permission; it was not resumed`
 : The agent is stopped and asks before every tool. While the hub that dispatched it runs, the message waits: call `agent_resume` there. Otherwise dispatch it again with another `permission_mode`, then send again. See [Resume permissions](../reference.md#resume-permissions).
 
-`agy --conversation ... was stopped before it could act: agy would not run it in plan mode, which this agent's permissions need`
-: The agent was dispatched with `deny` or a `tools` allowlist, and agy will not run plan mode for this account. Nothing in that turn ran. Resume it with `agent_resume` in a running hub, or dispatch it again.
+`agy --conversation ... was killed: agy would not run it in plan mode, which this agent's permissions need`
+: The agent resumes in plan mode (it was dispatched with `deny`, a `tools` allowlist or `chat_mode`, was registered before the hub recorded its permissions, or was registered by another agent's session), and agy will not run plan mode for this account. The process was killed and has exited. The notice says whether agy reported any tool step first: if it did, part of that turn may have run; if not, a step started just before the kill could still have run. Check the workspace before sending the work again. Then resume it with `agent_resume` in a running hub, or dispatch it again.
 
 `claude refused or ignored --permission-mode dontAsk for this account (...); this agent's permissions (deny, or a tool allowlist) need that mode, so it was not resumed`
 : The same for a Claude agent. A session Claude started anyway was stopped. Resume it with `agent_resume` in a running hub, or dispatch it again.

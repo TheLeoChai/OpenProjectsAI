@@ -528,7 +528,7 @@ test("R19-5: stderr is redacted before it is cut, so a cut inside a token leaves
 test("R19-7: a plan-mode resume killed on agy's --mode warning is reported only once its process has exited", async (t) => {
   const dir = tempDir(t, "agent-hub-r19-modekill-");
   const log = path.join(dir, "agy.log");
-  const env = { FAKE_AGY_LOG: log, FAKE_AGY_SIGNED_IN: "1", USERPROFILE: dir, HOME: dir, FAKE_AGY_MODE: "modewarn", FAKE_AGY_TURN_MS: "1500", FAKE_AGY_ACT_FILE: path.join(dir, "acted.txt") };
+  const env = { FAKE_AGY_LOG: log, FAKE_AGY_SIGNED_IN: "1", USERPROFILE: dir, HOME: dir, FAKE_AGY_MODE: "modewarn", FAKE_AGY_TURN_MS: "20000", FAKE_AGY_ACT_FILE: path.join(dir, "acted.txt") };
   const deny = { session_id: "mw", provider_session_id: "c-mw", cwd: dir, channel_endpoint: { hub_permission_mode: "deny" } };
   const alive = (pid) => {
     try {
@@ -545,7 +545,8 @@ test("R19-7: a plan-mode resume killed on agy's --mode warning is reported only 
   const after = await createAntigravityChannels({ launch: { command: process.execPath, args: [fakeAgy] }, env: { ...env, FAKE_AGY_WARN_AFTER_OUTPUT: "1" }, resumeStartTimeoutMs: 10_000 }).ops.resume.run({ session: deny, message: {}, envelope: "x", mode: "queue" });
   assert.equal(after.ok, true, after.detail);
   const end = await after.reply;
-  assert.match(end.notice, /Nothing in that turn ran/);
+  assert.match(end.notice, /exited without reporting any tool step/);
+  assert.doesNotMatch(end.notice, /Nothing in that turn ran/);
   assert.equal(alive(pidOf()), false, "gone when the turn is treated as ended");
   await new Promise((r) => setTimeout(r, 2000));
   assert.equal(fs.existsSync(env.FAKE_AGY_ACT_FILE), false);

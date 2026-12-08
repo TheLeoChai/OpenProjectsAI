@@ -23,7 +23,7 @@ import {
 } from "./agy-remote-api.js";
 import { agyCommand } from "./antigravity-remote.js";
 import { parseCodexCloudList, parseCodexCloudStatus, type CodexTaskState } from "./codex-cloud.js";
-import { brief, runCli, type CliRunner, type RunResult } from "./exec.js";
+import { brief, runCliOffThread, type CliRunner, type RunResult } from "./exec.js";
 import { defaultConfigPath, remoteEnabled } from "../remote/callers.js";
 import { setupState } from "../setup-state.js";
 
@@ -66,7 +66,7 @@ import { setupState } from "../setup-state.js";
 
 /** What the Codex reader needs; tests replace the CLI. */
 export interface CodexPollerOptions {
-  /** Runs `codex`. Default: runCli. */
+  /** Runs `codex`. Default: runCliOffThread (off the event loop). */
   run?: CliRunner;
 }
 
@@ -153,7 +153,7 @@ export class CloudPoller {
     this.now = opts.now ?? Date.now;
     this.warn = opts.warn ?? ((m) => console.error(`[cloud-poller] ${m}`));
     this.dirs = opts.accountDirs ?? (() => claudeAccountDirs());
-    this.codexRun = opts.codex?.run ?? runCli;
+    this.codexRun = opts.codex?.run ?? runCliOffThread;
   }
 
   start(): this {
@@ -640,11 +640,11 @@ export function agentIdOf(row: SessionRecord): string {
 
 /** `agy usage`: read-only, and it refreshes agy's stored token (audit agy-pull). Its output is not read or logged. */
 export async function defaultAgyRefresh(): Promise<void> {
-  await runCli(agyCommand(), ["usage"], { timeoutMs: 30_000 });
+  await runCliOffThread(agyCommand(), ["usage"], { timeoutMs: 30_000 });
 }
 
 export async function defaultAgyVersion(): Promise<string | null> {
-  const r = await runCli(agyCommand(), ["--version"], { timeoutMs: 15_000 });
+  const r = await runCliOffThread(agyCommand(), ["--version"], { timeoutMs: 15_000 });
   return /\d+\.\d+\.\d+/.exec(r.stdout)?.[0] ?? null;
 }
 

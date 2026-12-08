@@ -295,15 +295,24 @@ test("Codex: the per-session override (the fallback) turns each agent-hub off an
 test("agy: a mirror of ~/.gemini whose mcp_config.json leaves agent-hub out, everything else linked to the real folder", (t) => {
   const real = tmp(t, "profile-mcp-gemini-");
   const hubHome = tmp(t, "profile-mcp-hubhome-");
-  // Nothing to filter: agy starts exactly as before.
-  assert.equal(agyGeminiDir(real, hubHome), null);
+  // Nothing to filter, still a copy: it carries the worker's own settings (review of PR #14, B2), toolPermission strict
+  // over the person's own settings.
+  fs.mkdirSync(path.join(real, "antigravity-cli"), { recursive: true });
+  fs.writeFileSync(path.join(real, "antigravity-cli", "settings.json"), '{ // own\n "model": "m", "toolPermission": "always-proceed" }');
+  const bare = agyGeminiDir(real, hubHome);
+  assert.ok(bare);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(bare, "config", "mcp_config.json"), "utf8")), { mcpServers: {} });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(bare, "agent-hub-cli", "settings.json"), "utf8")), { model: "m", toolPermission: "strict" });
+  assert.equal(fs.readFileSync(path.join(real, "antigravity-cli", "settings.json"), "utf8").includes("always-proceed"), true, "the person's own file is untouched");
+  assert.equal(agyGeminiDir(path.join(real, "missing"), hubHome), null, "no .gemini at all: nothing to copy");
+  fs.rmSync(path.join(real, "antigravity-cli"), { recursive: true, force: true });
   fs.mkdirSync(path.join(real, "config"));
   fs.mkdirSync(path.join(real, "antigravity-cli", "conversations"), { recursive: true });
   fs.writeFileSync(path.join(real, "antigravity-cli", "conversations", "c1.db"), "conversation");
   fs.writeFileSync(path.join(real, "projects.json"), "{}");
   fs.writeFileSync(path.join(real, "config", "hooks.json"), '{"hooks":{}}');
   fs.writeFileSync(path.join(real, "config", "mcp_config.json"), "");
-  assert.equal(agyGeminiDir(real, hubHome), null, "an empty mcp_config.json names no agent-hub");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(agyGeminiDir(real, hubHome), "config", "mcp_config.json"), "utf8")), { mcpServers: {} }, "an empty mcp_config.json names no agent-hub");
   // agy accepts comments and trailing commas in this file.
   fs.writeFileSync(
     path.join(real, "config", "mcp_config.json"),
@@ -1587,9 +1596,12 @@ test("audit 18 R18-1: agy's mirror is built from the provider's own home, never 
   assert.deepEqual(Object.keys(cfg.mcpServers), ["own-probe"], "the provider's own servers, without its agent-hub");
   assert.equal(fs.readFileSync(path.join(args[2], "own-probe.txt"), "utf8"), "own-probe", "linked to the provider's own .gemini");
   assert.equal(fs.existsSync(path.join(args[2], "decoy-probe.txt")), false, "nothing of the hub's home");
-  // A provider home whose profile names no agent-hub starts as it is, even when the hub's own does.
+  assert.deepEqual(args.slice(3), ["--cli_dir_name", path.join("..", "agent-hub-cli")], "the worker's own settings beside the copy");
+  // A provider home whose profile names no agent-hub still starts on its own copy (for the worker's settings), with
+  // every server of its own and nothing of the hub's home.
   write(own, "own-probe", false);
-  assert.deepEqual(run({ USERPROFILE: own, HOME: own }), ["acp"]);
+  const noHub = run({ USERPROFILE: own, HOME: own });
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(noHub[2], "config", "mcp_config.json"), "utf8")).mcpServers), ["own-probe"]);
   // No env: the hub's own home, as before.
   const plain = run(undefined);
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(plain[2], "config", "mcp_config.json"), "utf8")).mcpServers), ["decoy-probe"]);

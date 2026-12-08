@@ -2,6 +2,20 @@ import fs from "node:fs";
 import { defaultConfigPath } from "../remote/callers.js";
 
 /**
+ * The daemon's environment for a vendor process it starts to resume or reach a session (`claude --bg`, `codex exec
+ * resume`, `agy --conversation`), without the hub's own `AGENT_HUB_*` settings (audit round 20, R20-3). Those name this
+ * daemon's port, token file, database, config and state dir. `claude --bg` starts Claude's background daemon when none
+ * runs for the profile, and that daemon hosts every later `--bg` session of the profile, the person's own included, so
+ * its profile agent-hub (and hooks) would start against this daemon's state, or a test hub's that is long gone. What a
+ * resumed session needs from the hub is passed explicitly: its uplink in `--mcp-config`, the agy marker below.
+ */
+export function vendorEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const k of Object.keys(env)) if (/^AGENT_HUB_/i.test(k)) delete env[k];
+  return env;
+}
+
+/**
  * The `env` the hub's config gives a session's provider (`providers.codex-b.env`, `providers.agy-b.env`), so a channel
  * that resumes or wakes the session runs it in the home it was started in: a second account's CODEX_HOME, its
  * CLAUDE_CONFIG_DIR, or the USERPROFILE/HOME whose `.gemini` holds an agy account (audit round 16 O3, round 17). Only

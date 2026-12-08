@@ -563,27 +563,35 @@ test("a resumed-turn notice is redacted: a credential in a denied command or the
 });
 
 // PR #9 re-review: agy does not fail on a --mode it cannot use for the account; it warns and runs in its default mode,
-// which writes workspace files. A resume pinned to plan mode is killed on that warning, before its turn acts.
+// which writes workspace files. A resume pinned to plan mode is killed on that warning, and reported only once its
+// process has closed. The fake acts 20 s in, far past the kill, so the outcome does not depend on how fast taskkill is
+// (audit round 20, R20-5: with 1.5 s it acted in 2 of 3 runs).
 test("a plan-mode resume that agy would run in its default mode instead is killed before it acts, and the sender is told", async (t) => {
   const sb = sandbox(t, true);
   const act = path.join(sb.dir, "acted.txt");
-  const env = { ...sb.opts.env, FAKE_AGY_MODE: "modewarn", FAKE_AGY_TURN_MS: "1500", FAKE_AGY_ACT_FILE: act };
+  const env = { ...sb.opts.env, FAKE_AGY_MODE: "modewarn", FAKE_AGY_TURN_MS: "20000", FAKE_AGY_ACT_FILE: act };
   const deny = { session_id: "agy:mw", name: "w-mw", provider_session_id: "c-mw", cwd: sb.dir, channel_endpoint: { hub_permission_mode: "deny" } };
   // The warning before any output: the resume fails at once, finally.
   const before = await createAntigravityChannels({ ...sb.opts, env }).ops.resume.run({ session: deny, message: {}, envelope: "x", mode: "queue" });
   assert.equal(before.ok, false);
   assert.equal(before.permanent, true);
-  assert.match(before.detail, /stopped before it could act: agy would not run it in plan mode, .*--mode plan is not available for this account/);
+  assert.match(before.detail, /was killed: agy would not run it in plan mode, .*--mode plan is not available for this account.*exited without reporting any tool step/);
+  assert.equal(fs.existsSync(act), false, "the first run did not act");
   // The warning after the first output line: already counted as delivered, so the reply carries the notice.
   const after = await createAntigravityChannels({ ...sb.opts, env: { ...env, FAKE_AGY_WARN_AFTER_OUTPUT: "1" } }).ops.resume.run({ session: deny, message: {}, envelope: "x", mode: "queue" });
   assert.equal(after.ok, true, after.detail);
   const end = await after.reply;
   assert.equal(end.text, null);
-  assert.match(end.notice, /stopped before it could act.*Nothing in that turn ran/);
-  await new Promise((r) => setTimeout(r, 2500));
-  assert.equal(fs.existsSync(act), false, "neither run got to act");
+  assert.match(end.notice, /was killed.*exited without reporting any tool step.*check the workspace/);
+  assert.doesNotMatch(end.notice, /Nothing in that turn ran/);
+  assert.equal(fs.existsSync(act), false, "the second run did not act");
+  // A turn that acted before the warning: the sender is told it may have run, never that nothing ran.
+  const acted = await createAntigravityChannels({ ...sb.opts, env: { ...env, FAKE_AGY_ACT_BEFORE_WARN: "1" } }).ops.resume.run({ session: deny, message: {}, envelope: "x", mode: "queue" });
+  const said = acted.ok ? (await acted.reply).notice : acted.detail;
+  assert.match(said, /already reported tool steps \(write_file\).*may have run/i);
+  assert.equal(fs.existsSync(act), true);
   // A full-posture resume passes no --mode, so the same agy runs normally.
-  const auto = await createAntigravityChannels({ ...sb.opts, env }).ops.resume.run({ session: { ...deny, channel_endpoint: { hub_permission_mode: "auto" } }, message: {}, envelope: "x", mode: "queue" });
+  const auto = await createAntigravityChannels({ ...sb.opts, env: { ...env, FAKE_AGY_TURN_MS: "300" } }).ops.resume.run({ session: { ...deny, channel_endpoint: { hub_permission_mode: "auto" } }, message: {}, envelope: "x", mode: "queue" });
   assert.equal(auto.ok, true);
   assert.equal((await auto.reply).text.trim(), "ok");
 });
