@@ -348,6 +348,7 @@ export class AgentRegistry {
       worktree,
       tools: opts.tools,
       permissionMode,
+      ...(this.config.policyFile !== undefined ? { policyFile: this.config.policyFile } : {}),
       maxEvents: this.config.maxEvents,
       name: opts.name,
       runId: opts.runId,

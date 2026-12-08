@@ -147,6 +147,11 @@ export interface HubConfig {
    * (example's example 4). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
    */
   memory?: boolean;
+  /**
+   * The policy file hub-started agents are checked against (docs/design/next-phase.md, section 1). Unset: the policy
+   * step decides (`node dist/setup.js policy`); null: no policy whatever the setup says. Tests set it.
+   */
+  policyFile?: string | null;
   /** Optional bearer token for the event bus. */
   eventsToken?: string;
   /** Check npm for newer provider adapters at startup. Off means never phone home. */

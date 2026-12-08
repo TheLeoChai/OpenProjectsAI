@@ -189,6 +189,18 @@ async function askPermissions(sessionId, text) {
     });
     outcomes.push(`${kind}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
   }
+  // `RUN:<command>` (to the end of its line): an execute call with that command as its raw input, as Claude's adapter sends.
+  for (const [, command] of text.matchAll(/RUN:([^\n]+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_run_${outcomes.length}`, title: command.trim(), kind: "execute", rawInput: { command: command.trim() } },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "reject", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    outcomes.push(`run=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
   return outcomes.length ? ` [${outcomes.join(" ")}]` : "";
 }
 
