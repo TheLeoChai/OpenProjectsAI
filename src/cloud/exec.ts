@@ -318,7 +318,7 @@ export const runInPty: CliRunner = async (command, args, opts = {}) => {
       const why = `${command} could not be started: its command line is longer than the system allows (32,767 characters)`;
       return { code: 126, stdout: "", stderr: why, timedOut: false, notFound: false, spawnError: why, refused: true };
     }
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-pty-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `agent-hub-pty-${process.pid}-`));
     const tag = randomBytes(4).toString("hex");
     const argvFile = path.join(dir, `argv-${tag}.json`);
     const outFile = path.join(dir, `out-${tag}.txt`);

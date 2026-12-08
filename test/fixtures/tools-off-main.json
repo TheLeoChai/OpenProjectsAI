@@ -746,6 +746,49 @@
         }
       },
       {
+        "name": "hub_housekeeping",
+        "title": "Reap idle agents, clean up old worktrees and files",
+        "description": "The hub stops an idle agent's process after idleReapMs (default 30 minutes) to free memory; the agent keeps its history and agent_send or agent_resume brings it back. The daemon removes old worktrees, profile mirrors, temp files and turn logs at start and every few hours. This tool runs either by hand. action='cleanup' runs the file cleanup (dry_run lists what would go and what is kept, and why); action='reap' runs the idle reaper now (dry_run lists who would be stopped), and also ends adapters whose agent this hub no longer holds; action='keep_alive' sets or clears keep_alive on an agent so the reaper never stops it. A worktree is removed only when its agent is stopped and it has no uncommitted changes and no commits missing from a remote.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "cleanup",
+                "reap",
+                "keep_alive"
+              ],
+              "description": "cleanup = files; reap = idle agents; keep_alive = set the flag."
+            },
+            "dry_run": {
+              "type": "boolean",
+              "default": true,
+              "description": "List only, change nothing. Default true: pass false to act."
+            },
+            "agent": {
+              "type": "string",
+              "description": "For keep_alive: the agent's name or id."
+            },
+            "on": {
+              "type": "boolean",
+              "default": true,
+              "description": "For keep_alive: true sets it, false clears it."
+            },
+            "idle_minutes": {
+              "type": "number",
+              "minimum": 0,
+              "description": "For reap: the idle limit for this run, instead of the configured one."
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+      },
+      {
         "name": "hub_version",
         "title": "Which hub build is running",
         "description": "Report the build this hub process is running — version, git commit, build time — and whether it is stale: a newer build is in dist/ than the one loaded, or its commit is behind origin/main. Use it to check that a feature has been deployed before relying on it. Also reports what the startup self-update did (startup_update). A stale hub picks up the new build when the client reconnects the MCP server.",

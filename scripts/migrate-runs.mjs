@@ -5,9 +5,13 @@
  *
  * Safety invariants:
  *   1. Never touches any agent_id currently listed in <stateDir>/adapters/*.json whose
- *      hub_pid or adapter_pid is alive.
- *   2. Never deletes a worktree unless git confirms 0 commits beyond base AND a completely
- *      clean working tree (no modified or untracked files).
+ *      hub_pid or adapter_pid is alive, nor an agent the idle reaper stopped (reaped_at without
+ *      stopped_at), which is resumable.
+ *   2. Never deletes a worktree. Removing old worktrees is the session daemon's cleanup
+ *      (src/housekeeping.ts); this script only moves them to the archive, and never copies a tree
+ *      that holds a symlink or junction across volumes. An archived worktree is locked
+ *      (`git worktree lock`), so its registration survives while the archive drive is away;
+ *      `--restore <agent_id> --apply` unlocks it and moves it back.
  *   3. Cross-drive worktree moves use `git worktree move` (or robocopy /MOVE + `git worktree repair`)
  *      so git back-pointers remain valid, and atomically rewrite `agents.json`.
  */
@@ -49,7 +53,25 @@ function replaceFileSync(file, data) {
   }
 }
 
-/** Cross-volume directory move (falls back to robocopy on Windows or cp+rm on POSIX). */
+/** The first symlink or junction under `dir`, found with lstat (never followed), or null. */
+export function firstLinkIn(dir) {
+  for (const name of fs.readdirSync(dir)) {
+    const p = path.join(dir, name);
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink()) return p;
+    if (st.isDirectory()) {
+      const inner = firstLinkIn(p);
+      if (inner) return inner;
+    }
+  }
+  return null;
+}
+
+/**
+ * Cross-volume directory move (falls back to robocopy on Windows or cp+rm on POSIX). A rename moves links as links; a
+ * copy does not (robocopy /MOVE follows a junction and deletes what it points at), so a tree holding a symlink or
+ * junction is refused rather than copied (review of PR #12, F1 and F8).
+ */
 function moveDirCrossVolume(src, dst) {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   try {
@@ -58,12 +80,14 @@ function moveDirCrossVolume(src, dst) {
   } catch (e) {
     if (e?.code !== "EXDEV" && e?.code !== "EPERM") throw e;
   }
+  const link = firstLinkIn(src);
+  if (link) throw new Error(`not moved: ${link} is a symlink or junction, and a copy across volumes would follow it`);
   if (process.platform === "win32") {
     fs.mkdirSync(dst, { recursive: true });
     try {
       execFileSync(
         "robocopy",
-        [src, dst, "/E", "/MOVE", "/MT:16", "/R:2", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"],
+        [src, dst, "/E", "/MOVE", "/XJ", "/MT:16", "/R:2", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"],
         { windowsHide: true, stdio: "ignore" },
       );
     } catch (e) {
@@ -132,9 +156,7 @@ export function migrateRuns(opts = {}) {
   const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
   const archiveDir = opts.archiveDir ?? "example\example";
   const apply = Boolean(opts.apply);
-  const pruneCleanWorktrees = Boolean(opts.pruneCleanWorktrees);
   const worktreeAgeHours = opts.worktreeAgeHours ?? 24;
-  const cleanWorktreeAgeDays = opts.cleanWorktreeAgeDays ?? 30;
   const runAgeDays = opts.runAgeDays ?? 7;
   const onlyAgent = opts.onlyAgent ?? null;
   const now = opts.now ?? Date.now();
@@ -144,7 +166,10 @@ export function migrateRuns(opts = {}) {
     stateDir,
     archiveDir,
     liveProtectedAgents: [],
+    // Deleting worktrees belongs to the daemon's cleanup (src/housekeeping.ts), which alone has the full rule set:
+    // stopped agents only, untracked and unpushed work counted, links never followed. This script only archives.
     worktrees: { pruned: [], moved: [], skipped: [], errors: [] },
+    ...(opts.pruneCleanWorktrees ? { note: "--prune-clean-worktrees is retired: the session daemon's cleanup removes old worktrees (node dist/cleanup.js --dry-run lists them)" } : {}),
     scratch: { moved: [], skipped: [], errors: [] },
     runs: { archived: [], skipped: [], errors: [] },
     agentsJsonUpdated: false,
@@ -169,6 +194,12 @@ export function migrateRuns(opts = {}) {
       byWorktreeBase.set(path.basename(a.worktree.path), a);
     }
   }
+
+  // An agent the idle reaper stopped is resumable, not finished: its tree and turn files stay where the hub expects them.
+  for (const a of agents) {
+    if (a?.agent_id && a.reaped_at && !a.stopped_at) liveSet.add(a.agent_id);
+  }
+  report.liveProtectedAgents = [...liveSet];
 
   let agentsDirty = false;
   const liveWorktreeDirs = new Set();
@@ -207,32 +238,6 @@ export function migrateRuns(opts = {}) {
       const branch = record?.worktree?.branch ?? null;
       const inspected = inspectWorktreeGit(wtPath, base);
 
-      const isOldEnoughToPrune = Boolean(onlyAgent || record?.stopped_at || ageDays >= cleanWorktreeAgeDays);
-      if (pruneCleanWorktrees && isOldEnoughToPrune && inspected.ok && inspected.commits === 0 && !inspected.dirty && repo && fs.existsSync(repo)) {
-        if (apply) {
-          try {
-            git(repo, ["worktree", "remove", "--force", wtPath]);
-            if (branch) {
-              try {
-                git(repo, ["branch", "-D", branch]);
-              } catch {
-                // Branch may already be gone or checked out elsewhere.
-              }
-            }
-            if (record && !record.stopped_at) {
-              record.stopped_at = new Date(now).toISOString();
-              agentsDirty = true;
-            }
-            report.worktrees.pruned.push({ shortId, repo, branch, agent_id: record?.agent_id ?? null });
-          } catch (e) {
-            report.worktrees.errors.push({ shortId, action: "prune", error: e instanceof Error ? e.message : String(e) });
-          }
-        } else {
-          report.worktrees.pruned.push({ shortId, repo, branch, agent_id: record?.agent_id ?? null });
-        }
-        continue;
-      }
-
       // Preserve by migrating to archiveDir/worktrees/<shortId>
       const dst = path.join(archiveDir, "worktrees", record ? shortId : path.join("orphaned", shortId));
       if (apply) {
@@ -257,6 +262,11 @@ export function migrateRuns(opts = {}) {
               }
             }
           }
+          // The archive may be a drive that is not always mounted. Git's own advice for such a worktree is to lock it,
+          // so that nothing (a `git worktree prune`, by a person or a tool) drops its index, HEAD and reflog while the
+          // drive is away (git-worktree: "If a linked working tree is stored on a portable device or network share
+          // which is not always mounted, you can prevent its administrative files from being pruned").
+          if (repo && fs.existsSync(repo)) lockArchived(repo, dst);
           if (record?.worktree) {
             const oldWt = record.worktree.path;
             record.worktree.path = dst;
@@ -368,6 +378,185 @@ export function migrateRuns(opts = {}) {
   return report;
 }
 
+export const ARCHIVE_LOCK_REASON = "archived by agent-hub migrate-runs; restore with migrate-runs --restore <agent_id>";
+
+function lockArchived(repo, dst) {
+  try {
+    git(repo, ["worktree", "lock", "--reason", ARCHIVE_LOCK_REASON, dst]);
+  } catch (e) {
+    // Already locked is fine; anything else is reported by the caller's next inspection.
+    if (!/already locked/i.test(String(e?.stderr ?? e?.message ?? e))) throw e;
+  }
+}
+
+/**
+ * Bring an archived worktree back into `<stateDir>/worktrees`: unlock it, move it (a rename, or a copy of a tree with no
+ * links), repair git's back-pointers, and point the agent's record at it again. On failure the archived tree is locked
+ * again and left where it was.
+ */
+export async function restoreWorktree(opts) {
+  const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
+  const agentsFile = path.join(stateDir, "agents.json");
+  const data = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
+  const record = (data.agents ?? []).find((a) => a.agent_id === opts.agentId);
+  if (!record?.worktree?.path) throw new Error(`no recorded worktree for agent ${opts.agentId}`);
+  const src = record.worktree.path;
+  const repo = record.worktree.repo;
+  const dst = path.join(stateDir, "worktrees", path.basename(src));
+  if (path.resolve(src).toLowerCase() === path.resolve(dst).toLowerCase()) return { agent_id: opts.agentId, path: dst, restored: false, note: "already in place" };
+  if (fs.existsSync(dst)) throw new Error(`${dst} already exists`);
+  // Review of PR #12, round 3, N3-2: never move a tree an agent may be using. On Windows a running process's cwd makes
+  // the move fail; on Linux and macOS a rename succeeds under it, so the checks below are the guard on every system.
+  const refuse = (users) =>
+    new Error(
+      `not restored: agent ${record.name ?? opts.agentId} may be using ${src}: ${users.join("; ")}. ` +
+        "Stop it first (agent_stop), or wait until it is idle and its hub has exited, then run --restore again. Nothing was moved.",
+    );
+  const users = await treeUsers({ stateDir, agentId: opts.agentId, tree: src, sessionsDb: opts.sessionsDb });
+  if (users.length) throw refuse(users);
+  if (!opts.apply) return { agent_id: opts.agentId, from: src, to: dst, restored: false, note: "dry run" };
+  // Review round 4, L1: the tree's lock, the one a hub takes before it resumes an agent in the tree (src/worktree.ts), is
+  // held from before the last check until the record names the new place. A hub resuming meanwhile waits for it instead
+  // of starting in a tree that is being moved; on Linux and macOS nothing else would stop it.
+  const lock = takeTreeLock(src);
+  if (!lock) throw refuse([`another process holds the tree's lock (${src}.lock)`]);
+  try {
+    const again = await treeUsers({ stateDir, agentId: opts.agentId, tree: src, sessionsDb: opts.sessionsDb, ownLock: lock.nonce });
+    if (again.length) throw refuse(again);
+    await opts.beforeMove?.();
+    return moveBack();
+  } finally {
+    lock.release();
+  }
+
+  function moveBack() {
+  git(repo, ["worktree", "unlock", src]);
+  try {
+    let moved = false;
+    try {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      git(repo, ["worktree", "move", src, dst]);
+      moved = true;
+    } catch {
+      // Across volumes: the guarded copy below.
+    }
+    if (!moved) {
+      moveDirCrossVolume(src, dst);
+      git(repo, ["worktree", "repair", dst]);
+    }
+  } catch (e) {
+    if (fs.existsSync(src)) lockArchived(repo, src);
+    throw e;
+  }
+  const latest = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
+  for (const r of latest.agents ?? []) {
+    if (r.agent_id !== opts.agentId || !r.worktree) continue;
+    if (r.cwd && r.cwd.toLowerCase().startsWith(src.toLowerCase())) r.cwd = dst + r.cwd.slice(src.length);
+    r.worktree.path = dst;
+  }
+  replaceFileSync(agentsFile, JSON.stringify(latest, null, 2));
+  return { agent_id: opts.agentId, from: src, to: dst, restored: true };
+  }
+}
+
+/**
+ * Take `<tree>.lock` as a cleanup holder, the same file and format the hub uses (src/worktree.ts), created exclusively.
+ * A lock whose holder process is gone is stale and taken over. Null when a live process holds it.
+ */
+function takeTreeLock(tree) {
+  const file = `${path.resolve(tree)}.lock`;
+  const nonce = `${process.pid}-${Date.now()}-restore`;
+  const body = JSON.stringify({ pid: process.pid, kind: "cleanup", at: new Date().toISOString(), nonce });
+  for (let tries = 0; tries < 3; tries++) {
+    try {
+      fs.writeFileSync(file, body, { flag: "wx" });
+      return {
+        nonce,
+        release: () => {
+          try {
+            if (JSON.parse(fs.readFileSync(file, "utf8")).nonce === nonce) fs.rmSync(file, { force: true });
+          } catch {
+            // Gone already.
+          }
+        },
+      };
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+    }
+    let holder = null;
+    try {
+      holder = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      return null;
+    }
+    if (pidAlive(holder?.pid)) return null;
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Every sign that an agent may be working in `tree`, as readable lines; empty when there is none. Read only, and the
+ * same on every OS:
+ *  1. a live adapter ownership record of the agent, or of a hub still running that recorded it (`<stateDir>/adapters`);
+ *  2. the hub's worktree lock beside the tree (`<tree>.lock`), held by a process that is still running;
+ *  3. a turn recorded as running: an `in_flight` claim of the agent in `<stateDir>/claims`;
+ *  4. the session daemon's row for the agent: running or waiting for input, or not stopped while its hub still runs.
+ * A sessions database that exists but cannot be read counts as a sign: nothing proves the agent idle.
+ */
+export async function treeUsers({ stateDir, agentId, tree, sessionsDb, ownLock }) {
+  const users = [];
+  if (liveAdapterAgentIds(stateDir).has(agentId)) users.push("an adapter of it, or the hub that started one, is still running (adapters record)");
+  const lockFile = `${path.resolve(tree)}.lock`;
+  if (fs.existsSync(lockFile)) {
+    try {
+      const holder = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+      if (!(ownLock && holder?.nonce === ownLock) && pidAlive(holder?.pid)) users.push(`process ${holder.pid} holds the tree's lock (${holder.kind ?? "unknown"})`);
+    } catch {
+      users.push(`its lock file ${lockFile} cannot be read`);
+    }
+  }
+  const claims = path.join(stateDir, "claims");
+  if (fs.existsSync(claims)) {
+    for (const name of fs.readdirSync(claims)) {
+      if (!name.endsWith(".claim")) continue;
+      try {
+        const c = JSON.parse(fs.readFileSync(path.join(claims, name), "utf8"));
+        if (c?.agent_id === agentId && c.status === "in_flight") users.push(`turn ${c.turn_index ?? "?"} is recorded as running (claim ${c.claim_id}, hub pid ${c.pid})`);
+      } catch {
+        // A claim being written: the next one is read.
+      }
+    }
+  }
+  const db = sessionsDb ?? process.env.AGENT_HUB_SESSIONS_DB ?? path.join(path.dirname(stateDir), "sessions.db");
+  if (fs.existsSync(db)) {
+    try {
+      const { DatabaseSync } = await import("node:sqlite");
+      const conn = new DatabaseSync(db, { readOnly: true });
+      try {
+        const rows = conn.prepare("SELECT session_id, status, hub_pid FROM sessions WHERE agent_id = ? OR session_id = ?").all(agentId, agentId);
+        for (const r of rows) {
+          const ended = ["stopped", "archived", "crashed", "cloud_finished", "cloud_failed"].includes(r.status);
+          if (r.status === "running" || r.status === "waiting_input" || r.status === "starting") {
+            users.push(`the session daemon has it ${r.status} (session ${r.session_id})`);
+          } else if (!ended && r.hub_pid && pidAlive(r.hub_pid)) {
+            users.push(`the session daemon lists it ${r.status} under hub pid ${r.hub_pid}, which is still running`);
+          }
+        }
+      } finally {
+        conn.close();
+      }
+    } catch (e) {
+      users.push(`the session daemon's database ${db} could not be read (${e instanceof Error ? e.message : String(e)})`);
+    }
+  }
+  return users;
+}
+
 // CLI entrypoint
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const argv = process.argv.slice(2);
@@ -378,13 +567,22 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   };
 
   const apply = flag("--apply") && !flag("--dry-run");
+  const restore = opt("--restore", null);
+  if (restore) {
+    try {
+      console.log(JSON.stringify(await restoreWorktree({ stateDir: opt("--state-dir", undefined), agentId: restore, apply, sessionsDb: opt("--sessions-db", undefined) }), null, 2));
+      process.exit(0);
+    } catch (e) {
+      console.error(e instanceof Error ? e.message : String(e));
+      process.exit(1);
+    }
+  }
   const result = migrateRuns({
     apply,
-    pruneCleanWorktrees: flag("--prune-clean-worktrees"),
+    pruneCleanWorktrees: flag("--prune-clean-worktrees"), // retired: reported, nothing pruned
     stateDir: opt("--state-dir", undefined),
     archiveDir: opt("--archive-dir", "example\example"),
     worktreeAgeHours: Number(opt("--worktree-age-hours", "24")),
-    cleanWorktreeAgeDays: Number(opt("--clean-worktree-age-days", "30")),
     runAgeDays: Number(opt("--run-age-days", "7")),
     onlyAgent: opt("--only-agent", null),
   });

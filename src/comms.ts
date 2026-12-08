@@ -263,7 +263,8 @@ export class HubInbox {
   accepted = 0;
 
   constructor(
-    private readonly getRun: (id: string) => AgentRun | undefined,
+    /** May resume an agent the idle reaper stopped, hence the promise. */
+    private readonly getRun: (id: string) => AgentRun | undefined | Promise<AgentRun | undefined>,
     private readonly log: (m: string) => void = () => undefined,
   ) {}
 
@@ -310,7 +311,7 @@ export class HubInbox {
     } catch {
       return this.reply(res, 400, { error: "bad json" });
     }
-    const run = body.to_session_id ? this.getRun(body.to_session_id) : undefined;
+    const run = body.to_session_id && typeof body.envelope === "string" ? await this.getRun(body.to_session_id) : undefined;
     if (!run || typeof body.envelope !== "string") {
       return this.reply(res, 404, { error: "this hub holds no such agent" });
     }

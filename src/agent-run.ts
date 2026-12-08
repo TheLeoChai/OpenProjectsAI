@@ -24,6 +24,7 @@ import type {
 } from "./types.js";
 import type { WorktreeInfo } from "./worktree.js";
 import { killTree, treeSpawnOptions } from "./process-tree.js";
+import { descendantsOf, listProcesses, type ProcessTable } from "./process-table.js";
 import { cmdInvocation, cmdLine } from "./win-cmd.js";
 import {
   ASYNC_TASKS_CLIENT_META,
@@ -345,6 +346,14 @@ export class AgentRun {
   private bgTimer: NodeJS.Timeout | null = null;
   /** The turn the adapter started on its own and has not yet reported finished. */
   private selfTurn: Turn | null = null;
+  /**
+   * Set when a tool call started background work (`run_in_background`) that the hub cannot follow to its end, because
+   * the adapter's task reports are off (comms off). The idle reaper then keeps the agent for the life of this adapter:
+   * the hub cannot tell when the work is done (review of PR #12, F3).
+   */
+  private untrackedBackground: string | null = null;
+  /** The adapter's descendants right after it started (`pid:identity`): its CLI and MCP servers, not work. */
+  private processBaseline: Set<string> | null = null;
   private readonly followUp: boolean;
   private readonly confirmRateLimit?: StartOptions["confirmRateLimit"];
   private readonly rlRetry: { fallbackMs: number; maxAttempts: number; graceMs: number } | null;
@@ -726,7 +735,7 @@ export class AgentRun {
    * would strand its own children before the kill could reach them. The kill there is
    * forceful anyway (no SIGTERM to handle), so the close bought nothing but that race.
    */
-  async stop(): Promise<void> {
+  async stop(opts: { waitMs?: number } = {}): Promise<void> {
     this.state = "stopped";
     if (this.bgTimer) clearTimeout(this.bgTimer);
     this.bgTimer = null;
@@ -746,10 +755,12 @@ export class AgentRun {
       this.flushWaiters(null);
       this.pumpQueue();
       if (this.proc) {
-        const pid = this.proc.pid;
-        await killTree(this.proc, this.stopTimeoutMs);
-        // The tree is gone, so there is nothing for a later hub to recover.
-        this.owners?.release(this.id, pid);
+        await killTree(this.proc, opts.waitMs ?? this.stopTimeoutMs);
+        // A caller that can wait (the reaper, agent_stop of a worktree agent) waits for the exit itself, up to waitMs.
+        for (const end = Date.now() + (opts.waitMs ?? 0); !this.exited && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
+        // Review of PR #12, F7: the record goes only once the adapter has exited (the exit handler drops it then). One
+        // that outlived the wait keeps it, so the stale adapter sweep can still end it.
+        if (this.exited) this.owners?.release(this.id, this.proc.pid);
       }
       this.closeConnection?.();
     }
@@ -1181,6 +1192,85 @@ export class AgentRun {
   }
 
   /**
+   * Why the idle reaper must leave this agent's adapter running, or null when it may stop it. Anything that a stop
+   * would cut short counts: a turn (the orchestrator's or one the adapter started itself), a permission request parked
+   * for a person, a caller blocked in agent_wait, a background task the hub will wake the agent for, a steer between
+   * its cancel and its new turn.
+   */
+  idleBlocker(): string | null {
+    // `rate_limited` and `failed` are resumable from the record like `idle` (review round 4, M2): kept only while a
+    // retry is scheduled (checked below), never for the state alone.
+    if (this.state !== "idle" && this.state !== "rate_limited" && this.state !== "failed") return `it is ${this.state}`;
+    if (this.activeTurn || this.selfTurn) return "a turn is running";
+    if (this.pendingPermissions.size > 0) return "a permission request is parked";
+    if (this.waiters.length > 0) return "a caller is waiting on it";
+    if (this.cancelReserved > 0) return "a steer is in progress";
+    if (this.background.active > 0) return `${this.background.active} background task(s) it started are still running`;
+    if (this.firingWake || this.bgTimer || this.background.hasPending()) return "a background task will wake it";
+    if (this.untrackedBackground) return this.untrackedBackground;
+    if (this.sendQueue.length > 0) return `${this.sendQueue.length} send(s) are queued for it`;
+    if (this.cancelRateLimitRetry || this.firingRateLimitRetry) return "a retry after its rate limit is scheduled";
+    // A tool call of its last turn the adapter has not reported finished (agy's only background signal). An update that
+    // arrives after the turn end closes it (handleSessionUpdate), so this keeps the agent only while the call is open.
+    const last = this.turns.at(-1);
+    const open = last?.toolCalls.filter((tc) => tc.status === "pending" || tc.status === "in_progress") ?? [];
+    if (open.length) return `a tool call of its last turn never reported finished (${open[0].title ?? open[0].id})`;
+    return null;
+  }
+
+  /**
+   * Record the adapter's process tree as it stands right after start: the CLI and the MCP servers it launched. Anything
+   * a shell runs later and leaves running is work (a background build, a Codex background terminal), which the idle
+   * reaper must not kill. Best effort: until it is recorded, the reaper keeps the agent.
+   */
+  async recordProcessBaseline(table?: ProcessTable | null): Promise<void> {
+    const pid = this.adapterPid;
+    if (pid === undefined) return;
+    const t = table ?? (await listProcesses());
+    if (!t) return;
+    this.processBaseline = new Set(descendantsOf(t, pid).map((p) => `${p.pid}:${p.identity}`));
+  }
+
+  /**
+   * Processes under the adapter that are background work: a shell (and whatever runs under it) that was not there
+   * when the adapter started. Null when the hub cannot tell: no baseline yet, or the adapter is not running.
+   */
+  backgroundProcesses(table: ProcessTable): string[] | null {
+    const pid = this.adapterPid;
+    if (pid === undefined || !this.processBaseline) return null;
+    const busy: string[] = [];
+    const below = descendantsOf(table, pid);
+    const shells = new Set<number>();
+    for (const p of below) {
+      if (this.processBaseline.has(`${p.pid}:${p.identity}`)) continue;
+      if (isShellCommand(p.command)) shells.add(p.pid);
+    }
+    for (const p of below) {
+      if (this.processBaseline.has(`${p.pid}:${p.identity}`)) continue;
+      // A shell, or anything with a new shell above it.
+      let q: number | undefined = p.pid;
+      for (let hops = 0; q !== undefined && q !== pid && hops < 64; hops++) {
+        if (shells.has(q)) {
+          busy.push(`${p.pid} ${programOf(p.command)}`);
+          break;
+        }
+        q = table.get(q)?.ppid;
+      }
+    }
+    return busy;
+  }
+
+  /** Whether the adapter process has exited. */
+  get exited(): boolean {
+    return !this.proc || this.proc.exitCode !== null || this.proc.signalCode !== null;
+  }
+
+  /** The adapter's pid while it runs; undefined before the spawn and after the stop. */
+  get adapterPid(): number | undefined {
+    return this.proc && this.proc.exitCode === null && this.proc.signalCode === null ? this.proc.pid : undefined;
+  }
+
+  /**
    * The turn in flight when no orchestrator asked for it: one the adapter started by itself (Claude's turn after a
    * background job ends), or one the hub sent (a wake, a follow-up, a rate-limit retry). Undefined otherwise.
    */
@@ -1535,6 +1625,8 @@ export class AgentRun {
    * background-wake.ts). One that stops while no turn is in flight wakes the agent with its result.
    */
   private onAsyncTask(sig: AsyncTaskSignal) {
+    // The adapter reports its background work: BackgroundTasks follows it from here, so the mark is no longer needed.
+    if (sig.kind === "spawned" && !isAutonomousTurn(sig.id)) this.untrackedBackground = null;
     if (isAutonomousTurn(sig.id)) {
       if (sig.kind === "spawned") this.beginSelfStartedTurn(sig.description ?? sig.name);
       else if (isTerminalState(sig.state)) this.endSelfStartedTurn(sig.state);
@@ -1664,6 +1756,21 @@ export class AgentRun {
     }
   }
 
+  /**
+   * A tool call that leaves work running after it returns: Claude's Bash or Agent with `run_in_background`. The adapter
+   * normally reports such work as a background task (async_task_spawned), and BackgroundTasks then follows it to its
+   * end. Until it does, the hub cannot tell when that work ends, so the agent is marked and the idle reaper keeps it; an
+   * adapter that never reports the task keeps the mark for the life of the adapter.
+   */
+  private noteBackgroundStart(u: { rawInput?: unknown; title?: string }): void {
+    if (this.untrackedBackground) return;
+    const input = u.rawInput as Record<string, unknown> | undefined;
+    if (input && typeof input === "object" && input.run_in_background === true) {
+      this.untrackedBackground =
+        `it started background work (${u.title ?? "a tool call"}) that its adapter has not reported as a task, so the hub cannot see it end; it is kept until it does or until agent_stop`;
+    }
+  }
+
   private handleSessionUpdate(params: SessionNotification) {
     this.turnActivity += 1;
     const u = params.update as any;
@@ -1686,13 +1793,17 @@ export class AgentRun {
         break;
       }
       case "tool_call": {
+        this.noteBackgroundStart(u);
         const tc = { id: u.toolCallId, title: u.title, kind: u.kind, status: u.status ?? "pending" };
         if (turn) turn.toolCalls.push(tc);
         this.push(kind, `${u.kind ?? "tool"}: ${u.title}`, u);
         break;
       }
       case "tool_call_update": {
-        const tc = turn?.toolCalls.find((t) => t.id === u.toolCallId);
+        this.noteBackgroundStart(u);
+        // A call can finish after its turn ended (a Codex background terminal, an agy command left running): its update
+        // is applied to the last turn, so that turn no longer shows it open (review of PR #12, round 4, M1).
+        const tc = (turn ?? this.turns.at(-1))?.toolCalls.find((t) => t.id === u.toolCallId);
         if (tc && u.status) tc.status = u.status;
         if (tc && u.kind && !tc.kind) tc.kind = u.kind;
         this.push(kind, `${u.toolCallId} -> ${u.status ?? "?"}`, u);
@@ -1850,4 +1961,18 @@ function contentText(content: unknown): string {
   const c = content as any;
   if (c.type === "text" && typeof c.text === "string") return c.text;
   return "";
+}
+
+/** A shell, by the program its command line starts. Command runners are what background work runs in. */
+const SHELL = /^(cmd|bash|sh|zsh|dash|ksh|fish|pwsh|powershell|wsl|busybox)(\.exe)?$/i;
+
+function programOf(command: string | null): string {
+  if (!command) return "?";
+  const c = command.trim();
+  const first = c.startsWith('"') ? c.slice(1, c.indexOf('"', 1) > 0 ? c.indexOf('"', 1) : undefined) : c.split(/\s+/)[0];
+  return first.split(/[\\/]/).pop() ?? first;
+}
+
+export function isShellCommand(command: string | null): boolean {
+  return SHELL.test(programOf(command));
 }
