@@ -29,6 +29,8 @@ import { createChannelRegistry, type ChannelRegistry, type ProviderChannels, typ
 import { uplinkMcpServer } from "./nesting.js";
 import { HUB_POSTURE_KEYS } from "./channels/resume-posture.js";
 import { evaluate, hookReason, hookVerdict, loadPolicy } from "./policy/evaluate.js";
+import { sweepOwned, verifyOwned, type VerifyOptions } from "./policy/owned.js";
+import { stopAncestry, warmAncestry } from "./policy/ancestry.js";
 
 export const DEFAULT_DAEMON_PORT = 8786;
 
@@ -170,6 +172,8 @@ export interface SessionDaemonOptions {
    * not set up and the route answers 404 (example 3).
    */
   policyFile?: string | null;
+  /** How `hub_owned` claims are checked (src/policy/owned.ts): the records' folder and the process table. Tests set it. */
+  owned?: VerifyOptions;
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
   /**
    * Remote access (cloud lanes, the GitHub relay): a module mounted in front of the daemon's own routes.
@@ -232,6 +236,7 @@ export class SessionDaemon {
     this.sendWaitMs = opts.sendWaitMs ?? 3000;
     this.webhookAllow = new Set(opts.webhookAllow ?? []);
     this.policyFile = opts.policyFile ?? null;
+    this.owned = opts.owned ?? {};
     this.db = new SessionDb(opts.dbPath);
     if (opts.extension) {
       this.extension = opts.extension({
@@ -313,6 +318,12 @@ export class SessionDaemon {
   }
 
   async start(): Promise<void> {
+    if (this.policyFile) {
+      // The ownership proof reads a hook's ancestor chain through a worker whose startup is paid here, not in a hook's
+      // wait; and records left by adapters that died with their hub are dropped (review of PR #15, T1 and T3).
+      if (!this.owned.lookup) warmAncestry();
+      sweepOwned(this.owned.dir);
+    }
     const server = http.createServer((req, res) => void this.handle(req, res));
     this.server = server;
     const wss = new WebSocketServer({ server, path: "/v1/events" });
@@ -374,6 +385,7 @@ export class SessionDaemon {
   }
 
   async stop(): Promise<void> {
+    stopAncestry();
     for (const set of this.replyWaiters.values()) {
       for (const w of set) {
         clearTimeout(w.timer);
@@ -396,6 +408,7 @@ export class SessionDaemon {
   private readonly callers = new WeakMap<http.IncomingMessage, Caller>();
   private readonly webhookAllow: Set<string>;
   private readonly policyFile: string | null;
+  private readonly owned: VerifyOptions;
 
   /** An admin registered this session with a channel URL: that origin is trusted for as long as the session lives. */
   private trustChannel(sessionId: string, endpoint: Record<string, unknown> | null | undefined): void {
@@ -535,7 +548,13 @@ export class SessionDaemon {
     const d = evaluate(policy, { cli, tool: body.tool_name, input: body.tool_input, ...(cwd ? { cwd } : {}) });
     // Codex cannot ask, so a call that needs approval is denied in a hand-started Codex session (hookReason says why).
     // A hub-started session (hub_owned) has the hub's ACP permission path behind it, which parks what needs approval.
-    const hubOwned = body.hub_owned === true;
+    // The claim only changes a Codex verdict, and is believed only when proved: the adapter's token and the hook's place
+    // in the process tree (src/policy/owned.ts). A Codex an agent runs by hand inherits the env var, not the proof.
+    const approval = d.decision === "needs_supervisor" || d.decision === "needs_human";
+    const hubOwned =
+      cli === "codex" && approval && body.hub_owned === true
+        ? await verifyOwned(body.hub_owned_token, body.hook_pid, cli, this.owned)
+        : body.hub_owned === true && cli !== "codex";
     this.sendJson(res, 200, { decision: hookVerdict(d, cli, hubOwned), class: d.decision, rule: d.rule, reason: hookReason(d, cli, hubOwned), fail_closed: d.fail_closed });
   }
 

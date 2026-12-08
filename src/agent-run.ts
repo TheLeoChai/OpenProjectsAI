@@ -61,6 +61,7 @@ import {
 } from "./provider-errors.js";
 import { setupState } from "./setup-state.js";
 import { defaultPolicyPath, evaluate, loadPolicy, type PolicyDecision } from "./policy/evaluate.js";
+import { OWNED_TOKEN_ENV, forgetOwned, newOwnedToken, recordOwned } from "./policy/owned.js";
 import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
@@ -141,6 +142,8 @@ export interface StartOptions {
    * its tool calls here, and `auto` approves only what the policy allows.
    */
   policyFile?: string | null;
+  /** The CLI behind the provider (`codex` for `codex-b`), recorded with the adapter's ownership token. */
+  vendor?: string;
   maxEvents: number;
   name?: string;
   /** Caller-chosen id of the run (plan) this agent belongs to. */
@@ -407,12 +410,17 @@ export class AgentRun {
       ? cmdInvocation(cmdLine(launch.command, launch.args))
       : { command: launch.command, args: launch.args, options: {} };
 
+    // With a policy, the adapter gets a token that proves to the daemon that a hook runs in this hub-started session
+    // (src/policy/owned.ts): the inherited AGENT_HUB_OWNED_SESSION=1 alone also reaches a CLI the agent runs by hand.
+    const ownedToken = this.policyFile ? newOwnedToken() : null;
+    const env = buildEnv(launch);
+    if (ownedToken) env[OWNED_TOKEN_ENV] = ownedToken;
     let proc: ReturnType<typeof spawn>;
     try {
       proc = spawn(invocation.command, invocation.args, {
         cwd: opts.cwd,
         stdio: ["pipe", "pipe", "pipe"],
-        env: buildEnv(launch),
+        env,
         windowsHide: true,
         ...invocation.options,
         ...treeSpawnOptions,
@@ -423,6 +431,15 @@ export class AgentRun {
     }
     this.proc = proc;
     this.owners = opts.owners;
+    if (ownedToken && proc.pid !== undefined) {
+      try {
+        recordOwned(ownedToken, proc.pid, opts.vendor ?? opts.provider);
+        proc.once("exit", () => forgetOwned(ownedToken));
+      } catch (e) {
+        // Without the record the daemon treats the session as not hub-owned: stricter, never looser.
+        this.push("config_failed", `ownership record: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
     // Recorded before anything can go wrong with the session: the record is what a later hub
     // uses to end this process if this one is killed outright (example-210).
     this.owners?.record(this.id, proc.pid, [invocation.command, ...invocation.args].join(" "));
@@ -1716,10 +1733,11 @@ export class AgentRun {
     }
 
     if (this.permissionMode === "auto" && !policyParks) {
-      const pick =
-        options.find((o) => o.kind === "allow_always") ??
-        options.find((o) => o.kind === "allow_once") ??
-        options[0];
+      // With a policy, never "allow always": Codex turns it into a stored rule (`accept_execpolicy_amendment`) and later
+      // calls of that prefix would no longer reach the hub at all. Allow once, so every call is checked.
+      const pick = this.policyFile
+        ? (options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind !== "allow_always" && !/^reject/.test(o.kind)) ?? options.find((o) => o.kind === "allow_always") ?? options[0])
+        : (options.find((o) => o.kind === "allow_always") ?? options.find((o) => o.kind === "allow_once") ?? options[0]);
       this.push("permission_auto_allow", `${title} -> ${pick?.optionId ?? "none"}`, params);
       return Promise.resolve(
         (pick

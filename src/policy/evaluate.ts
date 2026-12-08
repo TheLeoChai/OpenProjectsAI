@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { defaultConfigPath } from "../remote/callers.js";
-import { analyzeShell } from "./shell-parse.js";
+import { analyzeShell, normalizePath } from "./shell-parse.js";
 
 /**
  * The policy (docs/design/next-phase.md, section 1): ordered rules in `~/.agent-hub/policy.json` that classify a tool
@@ -78,6 +78,8 @@ export function defaultPolicyPath(env: NodeJS.ProcessEnv = process.env): string 
 /** A user's home folder however a command spells it: `~`, `$HOME`, `%USERPROFILE%`, `$env:USERPROFILE`, `C:\Users\x`, `/home/x`. */
 const HOME = String.raw`(?:~|\$\{?HOME\}?|\$env:(?:USERPROFILE|HOME)|%USERPROFILE%|%HOMEDRIVE%%HOMEPATH%|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"']+|/(?:[a-z]|mnt/[a-z])/Users/[^/\s"']+|/home/[^/\s"']+|/Users/[^/\s"']+|/root)`;
 const END = String.raw`(?:[\\/]|$|[\s"'])`;
+/** The home folder or the folder that holds every home folder (`C:\Users`, `/home`, `/Users`): a search there reads login files. */
+const HOME_OR_PARENT = String.raw`(?:${HOME}|[A-Za-z]:[\\/]+Users|/(?:[a-z]|mnt/[a-z])/Users|/home|/Users)`;
 /**
  * Credentials: the Azure CLI's folder in the home folder (not a project's own `.azure/`, which azd keeps in the repo),
  * the CLIs' login files wherever their folder is, and the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a
@@ -103,27 +105,45 @@ export const DEFAULT_POLICY: PolicyFile = {
       decision: "refuse",
       tools: ["shell", "read", "edit"],
       path: SECRETS,
-      reason: "reads a credential (an Azure token, ~/.azure, a CLI's login file); agents never read credentials",
+      // The credential rules fail closed: with the hub down or not serving the policy, the hook still refuses them.
+      fail_closed: true,
+      reason: "reads or writes a credential (an Azure token, ~/.azure, a CLI's login file); agents never touch credentials",
     },
     {
       id: "secrets-token",
       decision: "refuse",
       tools: ["shell"],
       command: String.raw`^az\s+account\s+get-access-token\b`,
+      fail_closed: true,
       reason: "prints an Azure access token; agents never read credentials",
+    },
+    {
+      // Review of PR #15, T2: the hub's own credentials. The daemon token is the admin credential of the session daemon,
+      // and the ownership records prove a hub-started session; an agent that could write one could claim to be hub-started.
+      id: "hub-secrets",
+      decision: "refuse",
+      tools: ["shell", "read", "edit"],
+      path: String.raw`\.agent-hub[\\/]+(?:owned(?:[\\/]|$)|(?:daemon|approvals)\.token$)|\.agent-hub[\\/]*$`,
+      fail_closed: true,
+      reason: "touches the hub's own credentials (its daemon token or its ownership records); agents never do",
     },
     {
       id: "secrets-home-search",
       decision: "refuse",
       tools: ["shell"],
-      command: String.raw`^(rg|grep|egrep|fgrep|ag|ack|findstr|select-string|sls)\b.*\s${HOME}[\\/]*(\s|$)`,
+      // A search program whose path is the home folder or its parent, however written: `rg token ~`, `rg token .` in the
+      // home folder (paths are resolved against the session's folder), `grep -r token C:/Users`.
+      command: String.raw`^(rg|grep|egrep|fgrep|ag|ack|findstr|select-string|sls)\b`,
+      path: String.raw`^${HOME_OR_PARENT}[\\/]*(?:\*(?:\.\*)?)?$`,
+      fail_closed: true,
       reason: "searches the whole home folder, login files included; search a narrower folder",
     },
     {
       id: "secrets-home-search-tool",
       decision: "refuse",
       tools: ["read"],
-      path: String.raw`^${HOME}[\\/]*$`,
+      path: String.raw`^${HOME_OR_PARENT}[\\/]*(?:\*(?:\.\*)?)?$`,
+      fail_closed: true,
       reason: "searches the whole home folder, login files included; search a narrower folder",
     },
     {
@@ -171,7 +191,7 @@ export const DEFAULT_POLICY: PolicyFile = {
       id: "api-repo-delete",
       decision: "needs_human",
       tools: ["shell"],
-      command: String.raw`^gh\s+api\b(?=.*(\s-X|\s--method)[\s=]*DELETE\b)(?=.*\s/?repos/[^\s/]+/[^\s/]+/?(\s|$))`,
+      command: String.raw`^gh\s+api\b(?=.*(\s-X|\s--method)[\s=]*DELETE\b)(?=.*\s(?:https?://\S*?/)?/?repos/[^\s/]+/[^\s/]+/?(\s|$))`,
       reason: "deleting a repository needs example",
     },
     {
@@ -259,7 +279,8 @@ const str = (v: unknown): string | undefined => (typeof v === "string" ? v : und
 
 function commandText(v: unknown): string | undefined {
   if (typeof v === "string") return v;
-  if (Array.isArray(v) && v.every((x) => typeof x === "string")) return v.join(" ");
+  // An argv array: words with spaces keep their quotes, so `C:\Program Files\...\git.exe` stays one program.
+  if (Array.isArray(v) && v.every((x) => typeof x === "string")) return v.map((x) => (/\s/.test(x) && !/^".*"$/.test(x) ? `"${x}"` : x)).join(" ");
   return undefined;
 }
 
@@ -301,7 +322,11 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
 
   if (a.cli === "acp") {
     const k = (a.kind ?? "other").toLowerCase();
-    if (k === "execute") {
+    // codex-acp sends its command approvals with no `kind`: a title and `rawInput.command` (a string such as
+    // `"C:\Program Files\PowerShell\7\pwsh.exe" -Command 'git push origin feat'`). A request that carries a command is
+    // read as one, whatever its kind, or the hub's own check would allow it unread.
+    const carriesCommand = commandText(input.command) !== undefined || commandText(input.cmd) !== undefined;
+    if (k === "execute" || (carriesCommand && k !== "edit" && k !== "read" && k !== "search" && k !== "delete" && k !== "move")) {
       kind = "shell";
       line = commandText(input.command) ?? commandText(input.cmd) ?? (tool || undefined);
       if (Array.isArray(input.command) && input.command.length >= 3 && /^(bash|sh|pwsh|powershell|cmd)/i.test(String(input.command[0]))) {
@@ -347,7 +372,8 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
     paths = pathsIn(input);
   }
   const shell = line ? analyzeShell(line, cwd) : { commands: [], paths: [] };
-  const resolved = cwd ? paths.filter((p) => !/^([A-Za-z]:[\\/]|[\\/]|~|\$|%)/.test(p)).map((p) => `${cwd.replace(/[\\/]+$/, "")}/${p}`) : [];
+  const base = cwd?.replace(/[\\/]+$/, "");
+  const resolved = base ? paths.filter((p) => !/^([A-Za-z]:[\\/]|[\\/]|~|\$|%)/.test(p)).map((p) => normalizePath(`${base}/${p}`)) : [];
   const commands = line ? [line, ...shell.commands] : [];
   return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...paths, ...resolved, ...shell.paths])], ...(mcp ? { mcp } : {}) };
 }
