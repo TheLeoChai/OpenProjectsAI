@@ -31,8 +31,8 @@ The audit rounds are independent runs against a fresh clone. Their reports are k
 | C4 | Custom compaction, fresh session seeded from memory | Designed, not built |
 | D1 | Directives propagate to every worker and orchestrator | Not started |
 | E1 | Risky actions escalate up to example | Not started |
-| E2 | Azure read everywhere, dev changes with example's OK, prod never | Not started |
-| E3 | Cloud MCP exposes named tools only | Built, not tested live for the hub's own remote tools. Azure: not started |
+| E2 | Azure read everywhere, dev changes with example's OK, prod never | Built (example 9), covered by tests; one live read and one parked and declined write on example's login. Not audited |
+| E3 | Cloud MCP exposes named tools only | Built, not tested through the tunnel. The read-only mcp-db tools are offered to cloud lanes (example 10); Azure is not offered remotely |
 | F1 | Slash command moves a session to the cloud | Designed, not built |
 | G1 | Simple mode for orchestrating only | Built: eight simple tools until a setup step. Not audited |
 | G2 | Help people learn it | Built, not tested with a new user |
@@ -188,13 +188,15 @@ Status: partly built (step 0 of `docs/design/next-phase.md`, not yet audited). A
 
 Azure: read access to all resources. Dev instances: orchestrators may change things only with example's example. Prod: never any change access.
 
-Status: not started.
+Status: built as example 9 asks, covered by tests, not audited.
+
+Evidence: the classifier `src/azure/classify.ts` sorts an `az` or `az devops` call into read, write, prod or refuse; the gate `src/azure/gate.ts` (stdio server `dist/azure/gate-server.js`, tool `az`) runs reads with the configured identity (example's own login by default, or a dedicated login in its own `AZURE_CONFIG_DIR`), runs a write only under a standing approval or a one-time grant that a person's `agent_permission` approval leaves (`src/azure/store.ts`, written in `resolvePermission`, `src/agent-run.ts`), and never runs prod or login changes; a prod refusal ends with the `! az ...` line for example. The policy rule `azure` (`classifier: "azure"` in `src/policy/evaluate.ts`) applies the same classes to shell `az` commands and to the gate tool, so a hub-started agent's write is parked and a hand-started Claude or agy session asks through its hook. The dev subscription list is a setup value (`node dist/setup.js azure --dev-subscription ...`), empty until example gives it; a write on an unlisted subscription always needs a person. Tests: `test/azure-gate.test.mjs`. Details: `docs/reference.md`, "Azure gate (example 9)".
 
 ### E3
 
 A cloud MCP server exposes named tools only, never a terminal. The existing MCP db is the baseline; Azure is added with access control (for example only reading logs).
 
-Status: the hub's own remote MCP endpoint is built, not tested live. Azure tools: not started.
+Status: the hub's own remote MCP endpoint is built, not tested through the tunnel. The read-only mcp-db tools are offered to cloud lanes granted `db_read` (example 10, `src/remote/db-proxy.ts`), with every write and schema tool hidden, and Routines to a caller granted `routine_start` and `routine_list` (Routines example, `src/cloud/routines.ts`). Azure is not offered remotely.
 
 Evidence: `src/remote/mcp-http.ts:177` to `:300` registers five named tools (`session_whoami`, `parent_message`, `parent_inbox`, `agent_send`, `agent_status`), each only when the caller's token allows it, and nothing that runs a command. Access control, audit log and kill switch: `src/remote/callers.ts`, `src/remote/audit.ts`, `src/remote/kill.ts`. It needs a public URL; the Cloudflare Tunnel in `docs/cloudflare-setup.md` has not been run end to end. The MCP db server is a separate project kept outside this repository.
 
@@ -254,9 +256,10 @@ example's answers to the decisions raised in PR #2, as the orchestrator recorded
 | 6 | Forced compaction: the hub saves memories and starts a fresh seeded session, but our compaction must be better than each CLI's own, with a benchmark to prove it; CLI compaction stays available as a fallback. | C3, C4 | Not started |
 | 7 | Directives are enforced on all sessions as context. Also a central enforcer agent that oversees things and decides (like taking over the auto setting), default OFF and experimental. | D1 | Designed (`docs/design/next-phase.md`, R7). Its shared step 0 (policy, hook pack, asking mode) is built; directives and the enforcer are not |
 | 8 | Approvals: worker, then orchestrator, then manager, then manual human approval. Separate "needs human approval" from "needs orchestrator/manager approval". A localhost approvals page: links to each worker session to talk, approve and decline buttons with optional text, a UI matching the type of question raised. | E1 | Step 0 built (the classes `needs_supervisor` and `needs_human` in the policy, see E1); the store, chain and page are not |
-| 9 | Azure: agents use example's own login, gated by an MCP so they only have read access; any write needs human approval. | E2 | Designed (R9), not built; step 0, which it needs, is built. Only the azure-devops MCP exists today |
-| 10 | Cloud MCP tools run on example's machine behind the tunnel. | E3 | The hub's remote endpoint already does; not tested live |
+| 9 | Azure: "use my login in the future we may just provide a login for agents to use." Reads pass; DevOps and Azure writes need example's approval, which can be long standing for a service or category; never any change access to prod, and example gets `!` commands to run himself. | E2 | Built, not audited (E2) |
+| 10 | Cloud MCP tools run on example's machine behind the tunnel; "cloud lanes should get the read only queries". | E3 | Built: the read-only mcp-db tools for cloud lanes (E3). Not tested through the tunnel |
 | 11 | Host handoff: OK to create the `example` repo; the other PR #41 items as recommended. | F1 | Not started |
+| 11 (Routines) | "cloud manager should be allowed to start routines and without daily cap (could optionally set)". Recorded as example 11 in the build brief for rulings 9 to 11, which reuses the number of the host handoff example above. | E3 | Built: `routine_start` and `routine_list` on the remote endpoint, no cap unless `cloud.routines.daily_cap` is set. One Routine started and listed live |
 
 ## Compliance
 

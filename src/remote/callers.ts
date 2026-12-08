@@ -13,7 +13,7 @@ import { trustedFileTiers } from "../setup-stamp.js";
  */
 
 /** Tools a remote caller may be granted. `agent_dispatch` and `agent_ask` are deliberately absent: not built remotely yet. */
-export const REMOTE_TOOLS = ["parent_message", "parent_inbox", "session_whoami", "agent_send", "agent_status"] as const;
+export const REMOTE_TOOLS = ["parent_message", "parent_inbox", "session_whoami", "agent_send", "agent_status", "db_read", "routine_start", "routine_list"] as const;
 export type RemoteTool = (typeof REMOTE_TOOLS)[number];
 
 /** Named in the contract (4.1) but not offered by this build; a config that asks for them is refused, not ignored. */

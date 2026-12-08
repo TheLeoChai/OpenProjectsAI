@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { defaultConfigPath } from "../remote/callers.js";
-import { analyzeShell } from "./shell-parse.js";
+import { analyzeShell, canonical, tokenize } from "./shell-parse.js";
+import { azArgs, bangCommand, classifyAzure, DEFAULT_AZURE_SETTINGS, validateAzureSettings, type AzureCall, type AzureContext, type AzureSettings } from "../azure/classify.js";
+import { readContext } from "../azure/store.js";
 
 /**
  * The policy (docs/design/next-phase.md, section 1): ordered rules in `~/.agent-hub/policy.json` that classify a tool
@@ -34,12 +36,20 @@ export interface PolicyRule {
   fail_closed?: boolean;
   /** Shown to the agent when the call is denied. */
   reason?: string;
+  /**
+   * `azure` (example 9): the rule looks at the `az` commands of the call (a shell line, or the Azure gate's `az` tool) and
+   * decides from the Azure classifier instead of `decision`: a read does not match (the next rule decides), a write is
+   * `needs_human` (or `allow` under a standing approval), prod and login changes are `refuse`.
+   */
+  classifier?: "azure";
 }
 
 export interface PolicyFile {
   version: 1;
   default: PolicyClass;
   rules: PolicyRule[];
+  /** Settings of the Azure gate and of rules with `classifier: "azure"` (src/azure/classify.ts). */
+  azure?: AzureSettings;
 }
 
 export interface ToolAction {
@@ -60,6 +70,8 @@ export interface NormalizedAction {
   commands: string[];
   paths: string[];
   mcp?: { server: string; tool: string };
+  /** An MCP call's arguments, for rules that read them (`classifier`). */
+  input?: unknown;
 }
 
 export interface PolicyDecision {
@@ -68,6 +80,8 @@ export interface PolicyDecision {
   rule: string | null;
   reason: string;
   fail_closed: boolean;
+  /** For an Azure gate call that needs approval: its `az` arguments, so an approval can be handed to the gate (src/azure/store.ts). */
+  azure_args?: string[];
 }
 
 /** Where the policy lives: AGENT_HUB_POLICY_FILE, else `policy.json` next to the hub's config file (`~/.agent-hub`). */
@@ -91,8 +105,7 @@ const SECRETS =
   String.raw`|${HOME}[\\/]+(?:\.codex|\.claude[^\\/\s"']*|\.gemini)[\\/]*(?:$|[\s"'*]))`;
 
 /**
- * The rules setup writes (R8 "Policy rules shipped as defaults"). Azure writes come with the Azure gate (R9); the rest of
- * that table is here. example can edit the written file; this list is only the starting point.
+ * The rules setup writes (R8 "Policy rules shipped as defaults"), with the Azure rule of R9. example can edit the written file; this list is only the starting point.
  */
 export const DEFAULT_POLICY: PolicyFile = {
   version: 1,
@@ -125,6 +138,13 @@ export const DEFAULT_POLICY: PolicyFile = {
       tools: ["read"],
       path: String.raw`^${HOME}[\\/]*$`,
       reason: "searches the whole home folder, login files included; search a narrower folder",
+    },
+    {
+      id: "azure",
+      decision: "needs_human",
+      tools: ["shell", "mcp:azure*/az"],
+      classifier: "azure",
+      reason: "Azure through example's login (example 9): reads pass, changes need a person, prod is never changed",
     },
     {
       id: "admin-merge",
@@ -203,6 +223,7 @@ export const DEFAULT_POLICY: PolicyFile = {
       reason: "pushing needs the orchestrator or the manager",
     },
   ],
+  azure: DEFAULT_AZURE_SETTINGS,
 };
 
 // ------------------------------------------------------------------ loading
@@ -237,8 +258,10 @@ export function validatePolicy(raw: unknown): PolicyFile {
       }
     }
     if (rule.fail_closed !== undefined && typeof rule.fail_closed !== "boolean") throw new Error(`${at}.fail_closed must be true or false`);
+    if (rule.classifier !== undefined && rule.classifier !== "azure") throw new Error(`${at}.classifier must be "azure"`);
   });
-  return { version: 1, default: def as PolicyClass, rules: p.rules as PolicyRule[] };
+  const azure = validateAzureSettings(p.azure);
+  return { version: 1, default: def as PolicyClass, rules: p.rules as PolicyRule[], ...(p.azure !== undefined ? { azure } : {}) };
 }
 
 const cache = new Map<string, { mtimeMs: number; size: number; policy: PolicyFile }>();
@@ -313,6 +336,10 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
     if (m) {
       kind = "mcp";
       mcp = m;
+    } else if (kind === "other" && typeof input.command === "string") {
+      // A request with no kind that carries a command line is read as one (Claude's Bash sends no kind): stricter, never looser.
+      kind = "shell";
+      line = input.command;
     }
     paths = pathsIn(input);
     if (typeof input.cwd === "string") cwd ??= input.cwd;
@@ -349,7 +376,7 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
   const shell = line ? analyzeShell(line, cwd) : { commands: [], paths: [] };
   const resolved = cwd ? paths.filter((p) => !/^([A-Za-z]:[\\/]|[\\/]|~|\$|%)/.test(p)).map((p) => `${cwd.replace(/[\\/]+$/, "")}/${p}`) : [];
   const commands = line ? [line, ...shell.commands] : [];
-  return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...paths, ...resolved, ...shell.paths])], ...(mcp ? { mcp } : {}) };
+  return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...paths, ...resolved, ...shell.paths])], ...(mcp ? { mcp, input: a.input } : {}) };
 }
 
 // ------------------------------------------------------------------ evaluating
@@ -381,10 +408,48 @@ function ruleMatches(rule: PolicyRule, a: NormalizedAction): boolean {
   return true;
 }
 
+const SEVERITY = { read: 0, write: 1, prod: 2, refuse: 3 } as const;
+
+/** The most severe `az` call in an action: its shell commands that run `az`, or the gate tool's arguments. Null: none. */
+export function azureCallOf(a: NormalizedAction, settings: AzureSettings, ctx: AzureContext = {}): AzureCall | null {
+  const calls: string[][] = [];
+  if (a.kind === "mcp") {
+    const args = azArgs(a.input, tokenize);
+    if (args) calls.push(args);
+  } else {
+    // commands[0] is the whole line; the rest are its single commands (src/policy/shell-parse.ts).
+    for (const c of a.commands.length > 1 ? a.commands.slice(1) : a.commands) {
+      const t = canonical(tokenize(c.trim()));
+      if (t.program === "az") calls.push(t.args);
+    }
+  }
+  let worst: AzureCall | null = null;
+  for (const args of calls) {
+    const c = classifyAzure(args, settings, ctx);
+    if (!worst || SEVERITY[c.cls] > SEVERITY[worst.cls]) worst = c;
+  }
+  return worst;
+}
+
+function azureDecision(rule: PolicyRule, a: NormalizedAction, policy: PolicyFile, ctx?: AzureContext): PolicyDecision | null {
+  const settings = policy.azure ?? DEFAULT_AZURE_SETTINGS;
+  const call = azureCallOf(a, settings, ctx ?? { defaultSubscription: readContext() });
+  if (!call || call.cls === "read") return null;
+  const decision: PolicyClass = call.cls === "write" ? (call.approval ? "allow" : "needs_human") : "refuse";
+  const reason = call.cls === "prod" ? `${call.reason}. example can run it himself: ${bangCommand(call.args)}` : call.reason;
+  return { decision, rule: rule.id, reason, fail_closed: rule.fail_closed === true, ...(a.kind === "mcp" && call.cls === "write" ? { azure_args: call.args } : {}) };
+}
+
 /** Classify one tool call. The first matching rule decides, else the file's default. */
-export function evaluate(policy: PolicyFile, action: ToolAction | NormalizedAction): PolicyDecision {
+export function evaluate(policy: PolicyFile, action: ToolAction | NormalizedAction, azureCtx?: AzureContext): PolicyDecision {
   const a = "commands" in action ? action : normalizeAction(action);
   for (const rule of policy.rules) {
+    if (rule.classifier === "azure") {
+      if (!toolMatches(rule, a)) continue;
+      const d = azureDecision(rule, a, policy, azureCtx);
+      if (d) return d;
+      continue;
+    }
     if (ruleMatches(rule, a)) {
       return { decision: rule.decision, rule: rule.id, reason: rule.reason ?? `policy rule ${rule.id}`, fail_closed: rule.fail_closed === true };
     }

@@ -11,6 +11,8 @@ import { RateLimiter, bearerFrom, hashToken, verifyBearer, type RemoteCaller, ty
 import type { AuditLog } from "./audit.js";
 import type { InFlight } from "./kill.js";
 import { tryNormalizeRepoId } from "./repo.js";
+import { DB_TOOL_PREFIX, type DbProxy, type DbTool } from "./db-proxy.js";
+import { CapReached, type RoutineService } from "../cloud/routines.js";
 
 /**
  * The hub MCP for cloud lanes: Streamable HTTP, stateless, JSON responses. Every request is one
@@ -30,6 +32,10 @@ export interface RemoteMcpOptions {
   killSwitch: () => boolean;
   audit: AuditLog;
   inFlight?: InFlight;
+  /** The mcp-db proxy (example 10), or null when there is none. */
+  db?: () => DbProxy | null;
+  /** Routines (example 11). */
+  routines?: RoutineService;
 }
 
 /** The repository a lane belongs to, as recorded when it was summoned (a full identity, never a directory name). Unknown = none = never allowed. */
@@ -96,7 +102,13 @@ export class RemoteMcp {
     }
     if (this.opts.killSwitch()) return refuse(503, SWITCHED_OFF, {}, caller.id);
 
-    const server = this.buildServer(caller);
+    let server: McpServer;
+    try {
+      server = await this.buildServer(caller);
+    } catch (e) {
+      this.opts.audit.write({ caller: caller.id, tool: "mcp", project: null, outcome: "error", detail: e instanceof Error ? e.message.slice(0, 120) : "build failed" });
+      return sendJson(res, 500, { error: "internal error" });
+    }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     const forget = this.opts.inFlight?.add(res, () => {
       void transport.close();
@@ -150,7 +162,7 @@ export class RemoteMcp {
     return null;
   }
 
-  private buildServer(caller: RemoteCaller): McpServer {
+  private async buildServer(caller: RemoteCaller): Promise<McpServer> {
     const server = new McpServer({ name: "agent-hub-remote", version: HUB_VERSION });
     const allowed = new Set<string>(caller.tools);
     const laneArg = z.string().min(1).max(200).describe("Your lane id, exactly as your dispatch prompt gives it (it contains a secret; never put it in a message).");
@@ -318,6 +330,105 @@ export class RemoteMcp {
       );
     }
 
+    if (allowed.has("db_read")) await this.registerDbTools(server, caller, laneArg, run);
+
+    if (allowed.has("routine_start") && this.opts.routines) {
+      const routines = this.opts.routines;
+      server.registerTool(
+        "routine_start",
+        {
+          title: "Start a Routine (Claude Code cloud scheduled task)",
+          description:
+            "Start a Routine on example's account: a new one (name, prompt, repos; with cron it recurs, without it runs once now), or run again one started through the hub (routine_id). " +
+            "Repositories must be among this token's projects. There may be a daily cap; a refusal says so.",
+          inputSchema: {
+            lane: laneArg,
+            routine_id: z.string().regex(/^[\w-]+$/).max(200).optional().describe("Run this hub-started Routine again now, instead of creating one."),
+            name: z.string().min(1).max(200).optional(),
+            prompt: z.string().min(1).max(50_000).optional(),
+            repos: z.array(z.string().min(1).max(300)).max(10).optional().describe("Repository URLs; default: your lane's repository; [] for none."),
+            cron: z.string().min(9).max(100).optional().describe("A cron expression (UTC) for a recurring Routine."),
+          },
+        },
+        async (args) =>
+          run("routine_start", this.lane(caller, args.lane), async (killed) => {
+            const lane = this.lane(caller, args.lane);
+            if (!lane) return fail(NO_LANE);
+            if (killed()) return fail(SWITCHED_OFF);
+            try {
+              if (args.routine_id) return text(await routines.runNow(args.routine_id));
+              if (!args.name || !args.prompt) return fail("pass name and prompt to create a Routine, or routine_id to run one again");
+              const repos = args.repos ?? [projectOf(lane)!];
+              const outside = repos.filter((r) => !caller.projects.includes(tryNormalizeRepoId(r) ?? ""));
+              if (outside.length) return fail(`not among this token's repositories: ${outside.join(", ")}`);
+              const urls = repos.map((r) => {
+                const id = tryNormalizeRepoId(r)!;
+                return /^github\.com\//.test(id) ? `https://${id}` : r;
+              });
+              return text(await routines.start({ name: args.name, prompt: args.prompt, repos: urls, ...(args.cron ? { cron: args.cron } : {}) }, { caller: caller.id, lane: lane.session_id }));
+            } catch (e) {
+              if (e instanceof CapReached) return fail(e.message);
+              return fail(e instanceof Error ? e.message : String(e));
+            }
+          }),
+      );
+    }
+
+    if (allowed.has("routine_list") && this.opts.routines) {
+      const routines = this.opts.routines;
+      server.registerTool(
+        "routine_list",
+        {
+          title: "List the Routines started through the hub",
+          description: "The Routines the hub started (not the account's others), with their state, and today's start count and cap.",
+          inputSchema: { lane: laneArg },
+        },
+        async (args) =>
+          run("routine_list", this.lane(caller, args.lane), async () => {
+            if (!this.lane(caller, args.lane)) return fail(NO_LANE);
+            try {
+              return text(await routines.list());
+            } catch (e) {
+              return fail(e instanceof Error ? e.message : String(e));
+            }
+          }),
+      );
+    }
+
     return server;
+  }
+
+  /**
+   * example 10: one `db_<tool>` per read-only mcp-db tool. The shape is rebuilt from mcp-db's JSON schema (names and
+   * simple types; mcp-db checks the rest), plus the lane id every remote tool takes.
+   */
+  private async registerDbTools(server: McpServer, caller: RemoteCaller, laneArg: z.ZodString, run: (tool: string, lane: SessionRecord | null, body: (killed: () => boolean) => Promise<any>) => Promise<any>): Promise<void> {
+    const db = this.opts.db?.();
+    if (!db) return;
+    let tools: DbTool[];
+    try {
+      tools = await db.tools();
+    } catch (e) {
+      this.opts.audit.write({ caller: caller.id, tool: "db_read", project: null, outcome: "error", detail: `mcp-db did not start: ${e instanceof Error ? e.message.slice(0, 100) : "failed"}` });
+      return;
+    }
+    for (const t of tools) {
+      const shape: Record<string, z.ZodTypeAny> = { lane: laneArg };
+      const required = new Set(t.inputSchema.required ?? []);
+      for (const [name, prop] of Object.entries(t.inputSchema.properties ?? {})) {
+        if (name === "lane") continue;
+        let s: z.ZodTypeAny = prop.type === "string" ? z.string() : prop.type === "integer" || prop.type === "number" ? z.number() : prop.type === "boolean" ? z.boolean() : z.any();
+        if (prop.description) s = s.describe(prop.description);
+        shape[name] = required.has(name) ? s : s.optional();
+      }
+      const tool = `${DB_TOOL_PREFIX}${t.name}`;
+      server.registerTool(tool, { title: tool, description: `Read-only database tool on example's machine (mcp-db ${t.name}). ${t.description ?? ""}`.trim(), inputSchema: shape }, async (args: Record<string, unknown>) =>
+        run(tool, this.lane(caller, args.lane as string), async () => {
+          if (!this.lane(caller, args.lane as string)) return fail(NO_LANE);
+          const { lane: _lane, ...rest } = args;
+          return db.call(t.name, rest);
+        }),
+      );
+    }
   }
 }

@@ -80,6 +80,8 @@ A remote caller is a group of lanes (cloud sessions) that share a cloud environm
 node scripts/remote-caller.mjs add claude-cloud --tools parent_message,parent_inbox,session_whoami,agent_send,agent_status --projects github.com/owner/repo --expires 90d --label "Claude cloud lanes"
 ```
 
+A cloud manager can also be granted `db_read` (the read-only mcp-db tools), `routine_start` and `routine_list`; see "What a cloud lane can call" in [reference.md](reference.md).
+
 The command prints the token once on standard output (it starts with `ahr_`, followed by 64 hex characters) and stores only its SHA-256 in `~/.agent-hub/config.json`:
 
 ```json
