@@ -1138,3 +1138,64 @@ describe("after merging PR #11: its turn states keep an agent", () => {
     assert.deepEqual(report.reaped.map((e) => e.name), ["agyish"]);
   });
 });
+
+describe("review round 4: the keep rules never keep an idle agent forever", () => {
+  for (const [vendor, closing] of [
+    // codex-acp closes a background terminal's exec call with its output when the command ends.
+    ["Codex", { sessionUpdate: "tool_call_update", toolCallId: "exec-7", status: "completed", rawOutput: { exit_code: 0, stdout: "done" } }],
+    // agy reports the end of a command it left running as a failed or completed update with content.
+    ["agy", { sessionUpdate: "tool_call_update", toolCallId: "exec-7", status: "failed", content: [{ type: "content", content: { type: "text", text: "exit 1" } }] }],
+  ]) {
+    test(`M1 (${vendor} shape): a tool call that finishes after its turn ended no longer keeps the agent`, async (t) => {
+      const dir = tmp(t, `m1${vendor}`);
+      const reg = new AgentRegistry(hubConfig(dir));
+      t.after(() => reg.shutdown());
+      const run = await reg.spawn({ name: `bg-${vendor}` });
+      await ask(run, "x");
+      run.turns.at(-1).toolCalls.push({ id: "exec-7", title: "npm run build", kind: "execute", status: "in_progress" });
+      let report = await reapNow(reg, later());
+      assert.match(report.kept[0].reason, /never reported finished \(npm run build\)/);
+      // The update arrives with no turn in flight.
+      run["handleSessionUpdate"]({ sessionId: run.sessionId, update: closing });
+      assert.equal(run.turns.at(-1).toolCalls.at(-1).status, closing.status, "applied to the last turn");
+      report = await reapNow(reg, later());
+      assert.deepEqual(report.reaped.map((e) => e.name), [`bg-${vendor}`]);
+    });
+  }
+
+  test("M2: a rate_limited agent is reaped after the idle period, and kept only while a retry is scheduled", async (t) => {
+    const dir = tmp(t, "m2rl");
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const run = await reg.spawn({ name: "limited" });
+    await ask(run, "x");
+    run.state = "rate_limited";
+    run["cancelRateLimitRetry"] = () => undefined;
+    let report = await reapNow(reg, later());
+    assert.match(report.kept[0].reason, /a retry after its rate limit is scheduled/);
+    run["cancelRateLimitRetry"] = null;
+    report = await reapNow(reg, later());
+    assert.deepEqual(report.reaped.map((e) => e.name), ["limited"]);
+    assert.ok(reg.store.find("limited").reaped_at, "resumable from its record");
+  });
+
+  test("M2: a failed agent is reaped, with its adapter alive or already gone", async (t) => {
+    const dir = tmp(t, "m2f");
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const alive = await reg.spawn({ name: "failedlive" });
+    await ask(alive, "x");
+    alive.state = "failed";
+    const dead = await reg.spawn({ name: "faileddead" });
+    await ask(dead, "y");
+    process.kill(dead.adapterPid);
+    for (const end = Date.now() + 20_000; !dead.exited && Date.now() < end; ) await sleep(50);
+    assert.equal(dead.state, "failed", "its adapter died, so the run failed");
+    const report = await reapNow(reg, later());
+    assert.deepEqual(report.reaped.map((e) => e.name).sort(), ["faileddead", "failedlive"]);
+    assert.deepEqual(report.kept, []);
+    // Resumable from the record.
+    const back = await reg.resolve("faileddead");
+    assert.equal(back.state, "idle");
+  });
+});

@@ -1158,7 +1158,9 @@ export class AgentRun {
    * its cancel and its new turn.
    */
   idleBlocker(): string | null {
-    if (this.state !== "idle") return `it is ${this.state}`;
+    // `rate_limited` and `failed` are resumable from the record like `idle` (review round 4, M2): kept only while a
+    // retry is scheduled (checked below), never for the state alone.
+    if (this.state !== "idle" && this.state !== "rate_limited" && this.state !== "failed") return `it is ${this.state}`;
     if (this.activeTurn || this.selfTurn) return "a turn is running";
     if (this.pendingPermissions.size > 0) return "a permission request is parked";
     if (this.waiters.length > 0) return "a caller is waiting on it";
@@ -1168,8 +1170,8 @@ export class AgentRun {
     if (this.untrackedBackground) return this.untrackedBackground;
     if (this.sendQueue.length > 0) return `${this.sendQueue.length} send(s) are queued for it`;
     if (this.cancelRateLimitRetry || this.firingRateLimitRetry) return "a retry after its rate limit is scheduled";
-    // A tool call of its last turn the adapter never reported finished (agy's only background signal): updates after a
-    // turn end are not tracked, so the hub cannot see that work end either.
+    // A tool call of its last turn the adapter has not reported finished (agy's only background signal). An update that
+    // arrives after the turn end closes it (handleSessionUpdate), so this keeps the agent only while the call is open.
     const last = this.turns.at(-1);
     const open = last?.toolCalls.filter((tc) => tc.status === "pending" || tc.status === "in_progress") ?? [];
     if (open.length) return `a tool call of its last turn never reported finished (${open[0].title ?? open[0].id})`;
@@ -1743,7 +1745,9 @@ export class AgentRun {
       }
       case "tool_call_update": {
         this.noteBackgroundStart(u);
-        const tc = turn?.toolCalls.find((t) => t.id === u.toolCallId);
+        // A call can finish after its turn ended (a Codex background terminal, an agy command left running): its update
+        // is applied to the last turn, so that turn no longer shows it open (review of PR #12, round 4, M1).
+        const tc = (turn ?? this.turns.at(-1))?.toolCalls.find((t) => t.id === u.toolCallId);
         if (tc && u.status) tc.status = u.status;
         this.push(kind, `${u.toolCallId} -> ${u.status ?? "?"}`, u);
         break;

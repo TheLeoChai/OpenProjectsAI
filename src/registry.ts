@@ -782,8 +782,9 @@ export class AgentRegistry {
       }
       // Review F3: work a shell left running under the adapter (a background build, a Codex background terminal), which
       // the hub sees in no other way. Read once per pass; unreadable means the hub cannot tell, so it keeps the agent.
-      if (table === undefined) table = await listProcesses(3);
-      const bg = table ? run.backgroundProcesses(table) : null;
+      // An adapter that has already exited (a run that failed when it died) has no tree left to look at.
+      if (table === undefined && !run.exited) table = await listProcesses(3);
+      const bg = run.exited ? [] : table ? run.backgroundProcesses(table) : null;
       if (bg === null) {
         kept(table ? "its process tree has not been recorded yet, so background work cannot be ruled out" : "the process table could not be read, so background work cannot be ruled out");
         continue;

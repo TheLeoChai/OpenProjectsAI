@@ -407,14 +407,29 @@ export async function restoreWorktree(opts) {
   if (fs.existsSync(dst)) throw new Error(`${dst} already exists`);
   // Review of PR #12, round 3, N3-2: never move a tree an agent may be using. On Windows a running process's cwd makes
   // the move fail; on Linux and macOS a rename succeeds under it, so the checks below are the guard on every system.
-  const users = await treeUsers({ stateDir, agentId: opts.agentId, tree: src, sessionsDb: opts.sessionsDb });
-  if (users.length) {
-    throw new Error(
+  const refuse = (users) =>
+    new Error(
       `not restored: agent ${record.name ?? opts.agentId} may be using ${src}: ${users.join("; ")}. ` +
         "Stop it first (agent_stop), or wait until it is idle and its hub has exited, then run --restore again. Nothing was moved.",
     );
-  }
+  const users = await treeUsers({ stateDir, agentId: opts.agentId, tree: src, sessionsDb: opts.sessionsDb });
+  if (users.length) throw refuse(users);
   if (!opts.apply) return { agent_id: opts.agentId, from: src, to: dst, restored: false, note: "dry run" };
+  // Review round 4, L1: the tree's lock, the one a hub takes before it resumes an agent in the tree (src/worktree.ts), is
+  // held from before the last check until the record names the new place. A hub resuming meanwhile waits for it instead
+  // of starting in a tree that is being moved; on Linux and macOS nothing else would stop it.
+  const lock = takeTreeLock(src);
+  if (!lock) throw refuse([`another process holds the tree's lock (${src}.lock)`]);
+  try {
+    const again = await treeUsers({ stateDir, agentId: opts.agentId, tree: src, sessionsDb: opts.sessionsDb, ownLock: lock.nonce });
+    if (again.length) throw refuse(again);
+    await opts.beforeMove?.();
+    return moveBack();
+  } finally {
+    lock.release();
+  }
+
+  function moveBack() {
   git(repo, ["worktree", "unlock", src]);
   try {
     let moved = false;
@@ -441,6 +456,47 @@ export async function restoreWorktree(opts) {
   }
   replaceFileSync(agentsFile, JSON.stringify(latest, null, 2));
   return { agent_id: opts.agentId, from: src, to: dst, restored: true };
+  }
+}
+
+/**
+ * Take `<tree>.lock` as a cleanup holder, the same file and format the hub uses (src/worktree.ts), created exclusively.
+ * A lock whose holder process is gone is stale and taken over. Null when a live process holds it.
+ */
+function takeTreeLock(tree) {
+  const file = `${path.resolve(tree)}.lock`;
+  const nonce = `${process.pid}-${Date.now()}-restore`;
+  const body = JSON.stringify({ pid: process.pid, kind: "cleanup", at: new Date().toISOString(), nonce });
+  for (let tries = 0; tries < 3; tries++) {
+    try {
+      fs.writeFileSync(file, body, { flag: "wx" });
+      return {
+        nonce,
+        release: () => {
+          try {
+            if (JSON.parse(fs.readFileSync(file, "utf8")).nonce === nonce) fs.rmSync(file, { force: true });
+          } catch {
+            // Gone already.
+          }
+        },
+      };
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+    }
+    let holder = null;
+    try {
+      holder = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      return null;
+    }
+    if (pidAlive(holder?.pid)) return null;
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -452,14 +508,14 @@ export async function restoreWorktree(opts) {
  *  4. the session daemon's row for the agent: running or waiting for input, or not stopped while its hub still runs.
  * A sessions database that exists but cannot be read counts as a sign: nothing proves the agent idle.
  */
-export async function treeUsers({ stateDir, agentId, tree, sessionsDb }) {
+export async function treeUsers({ stateDir, agentId, tree, sessionsDb, ownLock }) {
   const users = [];
   if (liveAdapterAgentIds(stateDir).has(agentId)) users.push("an adapter of it, or the hub that started one, is still running (adapters record)");
   const lockFile = `${path.resolve(tree)}.lock`;
   if (fs.existsSync(lockFile)) {
     try {
       const holder = JSON.parse(fs.readFileSync(lockFile, "utf8"));
-      if (pidAlive(holder?.pid)) users.push(`process ${holder.pid} holds the tree's lock (${holder.kind ?? "unknown"})`);
+      if (!(ownLock && holder?.nonce === ownLock) && pidAlive(holder?.pid)) users.push(`process ${holder.pid} holds the tree's lock (${holder.kind ?? "unknown"})`);
     } catch {
       users.push(`its lock file ${lockFile} cannot be read`);
     }

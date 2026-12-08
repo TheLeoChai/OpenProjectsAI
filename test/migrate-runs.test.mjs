@@ -281,3 +281,44 @@ test("--restore refuses while anything may be using the archived tree, on every 
   assert.equal(back.restored, true);
   assert.ok(fs.existsSync(path.join(stateDir, "worktrees", "eeee5555", "work.txt")));
 });
+
+test("--restore holds the tree's lock while it moves, so a hub resuming the agent waits (round 4, L1)", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-migrate-lock-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const repo = path.join(tmp, "repo");
+  const base = initRepo(repo);
+  const stateDir = path.join(tmp, "runs");
+  const wt = path.join(stateDir, "worktrees", "ffff6666");
+  fs.mkdirSync(path.dirname(wt), { recursive: true });
+  git(repo, ["worktree", "add", "-b", "agent-hub/lock-ffff6666", wt, base]);
+  fs.writeFileSync(path.join(wt, "work.txt"), "work\n");
+  const id = "66666666-6666-4666-8666-666666666666";
+  const old = new Date(Date.now() - 40 * 86_400_000).toISOString();
+  fs.writeFileSync(path.join(stateDir, "agents.json"), JSON.stringify({ agents: [{ agent_id: id, name: "locky", provider: "fake", session_id: "s6", cwd: wt, permission_mode: "auto", worktree: { path: wt, branch: "agent-hub/lock-ffff6666", base, repo }, created_at: old, updated_at: old, stopped_at: old }] }));
+  migrateRuns({ stateDir, archiveDir: path.join(tmp, "archive"), apply: true, onlyAgent: id });
+  const archived = path.join(tmp, "archive", "worktrees", "ffff6666");
+  const { holdWorktree, tryWorktreeLock } = await import("../dist/worktree.js");
+  let seen = null;
+  let hubWaited = null;
+  const back = await restoreWorktree({
+    stateDir,
+    agentId: id,
+    apply: true,
+    sessionsDb: path.join(tmp, "none.db"),
+    beforeMove: async () => {
+      // What a hub resuming the agent right now would find.
+      seen = await tryWorktreeLock({ path: archived }, "hub");
+      hubWaited = await holdWorktree({ path: archived }, 1_000).then(
+        (release) => (release(), "took it"),
+        (e) => e.message,
+      );
+    },
+  });
+  assert.ok(seen && !("release" in seen), "the lock was held during the move");
+  assert.equal(seen.heldBy.kind, "cleanup");
+  assert.equal(seen.heldBy.pid, process.pid);
+  assert.match(hubWaited, /being cleaned up by process \d+; try again/);
+  assert.equal(back.restored, true);
+  assert.ok(!fs.existsSync(`${archived}.lock`), "released after the move");
+  assert.ok(fs.existsSync(path.join(stateDir, "worktrees", "ffff6666", "work.txt")));
+});
