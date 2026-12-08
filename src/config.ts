@@ -183,6 +183,8 @@ export function loadConfig(): HubConfig {
     stopTimeoutMs: parseDepth(process.env.AGENT_HUB_STOP_TIMEOUT_MS, 500),
     stallAfterMs: parseDepth(process.env.AGENT_HUB_STALL_AFTER_MS, 120_000),
     messageFileMaxBytes: parseDepth(process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES, DEFAULT_MESSAGE_FILE_MAX_BYTES),
+    backgroundJobsFollowUp: process.env.AGENT_HUB_BACKGROUND_FOLLOW_UP === "1",
+    rateLimitRetry: process.env.AGENT_HUB_RATE_LIMIT_RETRY === "1",
     archiveDir: process.env.AGENT_HUB_ARCHIVE_DIR,
     archiveOnStop:
       process.env.AGENT_HUB_ARCHIVE_ON_STOP !== undefined
@@ -231,6 +233,12 @@ export function loadConfig(): HubConfig {
     }
     if (raw.stallAfterMs !== undefined && process.env.AGENT_HUB_STALL_AFTER_MS === undefined) {
       base.stallAfterMs = raw.stallAfterMs;
+    }
+    if (raw.backgroundJobsFollowUp !== undefined && process.env.AGENT_HUB_BACKGROUND_FOLLOW_UP === undefined) {
+      base.backgroundJobsFollowUp = raw.backgroundJobsFollowUp === true;
+    }
+    if (raw.rateLimitRetry !== undefined && process.env.AGENT_HUB_RATE_LIMIT_RETRY === undefined) {
+      base.rateLimitRetry = raw.rateLimitRetry;
     }
     if (raw.messageFileMaxBytes !== undefined && process.env.AGENT_HUB_MESSAGE_FILE_MAX_BYTES === undefined) {
       base.messageFileMaxBytes = raw.messageFileMaxBytes;
