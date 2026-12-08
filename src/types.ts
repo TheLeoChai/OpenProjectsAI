@@ -181,6 +181,23 @@ export interface HubConfig {
    */
   stallAfterMs?: number;
   /**
+   * How long a live agent may sit idle (no turn, no adapter output) before the hub stops its adapter to free memory.
+   * The agent stays resumable: a message or agent_resume brings it back with its history. Default 30 minutes; 0 turns
+   * the reaper off. AGENT_HUB_IDLE_REAP_MS or `idleReapMs` in the config file.
+   */
+  idleReapMs?: number;
+  /**
+   * How often the daemon runs file cleanup (worktrees, mirrors, temp files, old turn logs). Default 6 hours; 0 runs it
+   * only at daemon start. AGENT_HUB_CLEANUP_INTERVAL_MS or `cleanupIntervalMs`.
+   */
+  cleanupIntervalMs?: number;
+  /**
+   * Days a file the hub made is kept after it was last used before cleanup may remove it: turn logs of stopped agents,
+   * unused profile mirrors, resume configs, spilled messages. Default 14. AGENT_HUB_FILE_RETENTION_DAYS or
+   * `fileRetentionDays`.
+   */
+  fileRetentionDays?: number;
+  /**
    * When a turn ends normally while the agent left background work running, send it one follow-up turn asking it to
    * wait for that work in the foreground and report, instead of reporting the turn end with a
    * `background_jobs_running` warning. Off by default. AGENT_HUB_BACKGROUND_FOLLOW_UP=1 or the config file.

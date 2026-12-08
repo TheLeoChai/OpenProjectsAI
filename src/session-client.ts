@@ -43,7 +43,7 @@ export interface SessionStatusReport {
 
 /** A hook or relay report for POST /v1/notify. */
 export interface NotifyReport {
-  event: "turn_start" | "turn_end" | "waiting_input" | "completed" | "failed";
+  event: "turn_start" | "turn_end" | "waiting_input" | "completed" | "failed" | "reaped";
   session_id?: string;
   provider?: string;
   provider_session_id?: string;
@@ -258,6 +258,12 @@ export class SessionClient {
 
   ackMessage(msgId: string): Promise<SessionMessage> {
     return this.request("POST", `/v1/messages/${encodeURIComponent(msgId)}/ack`);
+  }
+
+  /** How many wait_for_reply calls the daemon holds for a reply to or from this session (the idle reaper's check). */
+  async replyWaits(sessionId: string): Promise<number> {
+    const r = await this.request<{ waits: number }>("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/reply-waits`, undefined, 5_000);
+    return r.waits;
   }
 
   waitForReply(msgId: string, timeoutS = 300): Promise<{ timed_out: boolean; reply: SessionMessage | null }> {

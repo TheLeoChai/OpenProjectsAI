@@ -50,6 +50,14 @@ export interface AgentRecord {
   rate_limited?: { at: string; resets_at?: string; message: string };
   /** Set by agent_stop. A stopped agent is only brought back by an explicit agent_resume. */
   stopped_at?: string;
+  /** Never stopped by the idle reaper (src/housekeeping.ts). Set at dispatch or with hub_housekeeping. */
+  keep_alive?: boolean;
+  /**
+   * Set when the idle reaper stopped the adapter to free memory. The agent is not stopped: any tool or message that
+   * names it resumes it with its history, and the next spawn writes the record without these two fields.
+   */
+  reaped_at?: string;
+  reap_reason?: string;
 }
 
 /**
@@ -77,6 +85,14 @@ export class AgentStore {
       }
     }
     return records;
+  }
+
+  /** Read the table again, so a change another process made (keep_alive set from the CLI) is seen. */
+  reload(): void {
+    const records = this.read();
+    if (!records) return;
+    for (const [id, record] of this.unpersisted) records.set(id, record);
+    this.records = records;
   }
 
   list(): AgentRecord[] {
@@ -114,6 +130,26 @@ export class AgentStore {
 
   upsert(record: AgentRecord): void {
     this.edit((records) => records.set(record.agent_id, record), [record.agent_id]);
+  }
+
+  /** Record why the idle reaper took this agent's adapter away, leaving it resumable. */
+  markReaped(agentId: string, reason: string): void {
+    this.edit((records) => {
+      const r = records.get(agentId) ?? this.records.get(agentId);
+      if (r) records.set(agentId, { ...r, reaped_at: new Date().toISOString(), reap_reason: reason });
+    }, [agentId]);
+  }
+
+  setKeepAlive(agentId: string, on: boolean): boolean {
+    let found = false;
+    this.edit((records) => {
+      const r = records.get(agentId) ?? this.records.get(agentId);
+      if (!r) return;
+      found = true;
+      const { keep_alive: _, ...rest } = r;
+      records.set(agentId, on ? { ...rest, keep_alive: true } : rest);
+    }, [agentId]);
+    return found;
   }
 
   markStopped(agentId: string): void {

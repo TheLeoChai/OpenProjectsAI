@@ -79,6 +79,15 @@ export class AdapterOwners {
    */
   private readonly starts = new Map<number, Date>();
   private identityPending: Promise<void> | null = null;
+  /**
+   * Records this hub dropped (`release`) by `<agent_id>.<pid>`. The identity completion reads the process table for
+   * about 1.7 s after the record is first written; an adapter that exits in that time is released first, and the late
+   * write must not bring its record back (review of PR #12, round 3, N3-1): a live hub's record of a dead adapter makes
+   * migrate-runs treat the agent as live until the 10 minute sweep.
+   */
+  private readonly released = new Set<string>();
+  /** Identity completions still running, so a caller (a test, shutdown) can wait for them. */
+  private readonly completing = new Set<Promise<void>>();
 
   constructor(stateDir: string) {
     this.dir = path.join(stateDir, "adapters");
@@ -106,13 +115,22 @@ export class AdapterOwners {
       host: os.hostname(),
       recorded_at: new Date().toISOString(),
     };
+    this.released.delete(`${agentId}.${pid}`);
     this.write(record);
-    void this.completeIdentities(record);
+    const done = this.completeIdentities(record).finally(() => this.completing.delete(done));
+    this.completing.add(done);
+  }
+
+  /** Resolves once every identity completion started so far has finished (or given up). */
+  async settled(): Promise<void> {
+    while (this.completing.size) await Promise.allSettled([...this.completing]);
   }
 
   /** Forget an adapter this hub has stopped; there is nothing left to recover. */
   release(agentId: string, pid: number | undefined): void {
     if (pid === undefined) return;
+    this.released.add(`${agentId}.${pid}`);
+    if (this.released.size > 1000) this.released.delete(this.released.values().next().value as string);
     this.starts.delete(pid);
     fs.rmSync(this.file(agentId, pid), { force: true });
   }
@@ -162,6 +180,8 @@ export class AdapterOwners {
       }
       return;
     }
+    // Released while the table was read (the adapter exited, or was stopped): nothing to complete, and nothing to write.
+    if (this.released.has(`${record.agent_id}.${record.adapter_pid}`)) return;
     if (adapter.startedAt) this.starts.set(record.adapter_pid, adapter.startedAt);
     this.write({
       ...record,
@@ -264,6 +284,75 @@ export class AdapterOwners {
           });
         }
       }
+      fs.rmSync(file, { force: true });
+    }
+    return out;
+  }
+
+  /**
+   * The periodic sweep (src/housekeeping.ts): adapters this hub started whose agent it no longer holds (the agent was
+   * stopped, reaped or replaced, and its adapter outlived the stop), and adapters of hubs that have since exited.
+   *
+   * `heldPid` answers the pid of the adapter this hub runs for an agent now, if any. A record of this hub whose agent
+   * holds that very pid is live bookkeeping. Everything else is judged on the process table exactly as at startup: the
+   * adapter is killed only when its recorded start identity matches, so a reused pid is never touched. The table is read
+   * only when some record is a candidate, so a hub whose records are all live pays nothing.
+   */
+  async sweepStale(heldPid: (agentId: string) => number | undefined): Promise<RecoveryOutcome> {
+    const out = emptyRecovery();
+    const host = os.hostname();
+    const candidates = this.read().filter(({ record }) => {
+      if (record.host !== host) return false;
+      if (record.hub_pid === process.pid) return heldPid(record.agent_id) !== record.adapter_pid;
+      // Another hub's record is looked at only once that hub's pid is gone; a live sibling keeps its adapters.
+      return !pidAlive(record.hub_pid);
+    });
+    if (!candidates.length) return out;
+    const table = await listProcesses();
+    if (!table) {
+      for (const { record } of candidates) {
+        out.unproven.push({ agent_id: record.agent_id, pid: record.adapter_pid, reason: "the process table could not be read" });
+      }
+      return out;
+    }
+    this.hubIdentity ??= table.get(process.pid)?.identity ?? null;
+    for (const { record, file } of candidates) {
+      // Checked again now that the table has been read: a spawn may have finished in the meantime.
+      if (record.hub_pid === process.pid && heldPid(record.agent_id) === record.adapter_pid) continue;
+      const adapter = table.get(record.adapter_pid);
+      if (!adapter) {
+        out.gone.push({ agent_id: record.agent_id, pid: record.adapter_pid, reason: "exited" });
+        fs.rmSync(file, { force: true });
+        continue;
+      }
+      if (record.adapter_identity === null) {
+        out.unproven.push({
+          agent_id: record.agent_id,
+          pid: record.adapter_pid,
+          reason: `pid ${record.adapter_pid} is in use but the record has no adapter identity, so it cannot be shown to be the adapter`,
+        });
+        continue;
+      }
+      if (adapter.identity !== record.adapter_identity) {
+        out.gone.push({ agent_id: record.agent_id, pid: record.adapter_pid, reason: "pid_reused" });
+        fs.rmSync(file, { force: true });
+        continue;
+      }
+      if (record.hub_pid !== process.pid) {
+        const verdict = this.judge(record, table);
+        if (verdict.kind === "sibling") {
+          out.owned_by_live_hub.push({ agent_id: record.agent_id, pid: record.adapter_pid, hub_pid: record.hub_pid });
+          continue;
+        }
+        if (verdict.kind === "unproven") {
+          out.unproven.push({ agent_id: record.agent_id, pid: record.adapter_pid, reason: verdict.reason });
+          continue;
+        }
+      }
+      const descendants = descendantsOf(table, record.adapter_pid);
+      await killPidTree(record.adapter_pid);
+      out.stopped.push({ agent_id: record.agent_id, pid: record.adapter_pid, descendants: descendants.length });
+      this.starts.delete(record.adapter_pid);
       fs.rmSync(file, { force: true });
     }
     return out;
