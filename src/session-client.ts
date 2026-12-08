@@ -160,7 +160,7 @@ export class SessionClient {
 
   /** Tell the daemon a hub-started adapter's ownership token (src/policy/owned.ts). Throws when the daemon refuses it. */
   async registerOwned(token: string, adapterPid: number, vendor: string): Promise<void> {
-    await this.request("POST", "/v1/hooks/owned", { token, adapter_pid: adapterPid, vendor }, 10_000);
+    await this.request("POST", "/v1/hooks/owned", { token, adapter_pid: adapterPid, vendor }, 25_000);
   }
 
   async forgetOwned(token: string): Promise<void> {

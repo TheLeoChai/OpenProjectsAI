@@ -115,6 +115,8 @@ interface WsSub {
   sessionId: string | null; // null = subscribe to all sessions
 }
 
+const REGISTER_BUDGET_MS = 10_000;
+
 export interface SessionDaemonOptions {
   port: number;
   host?: string;
@@ -605,8 +607,9 @@ export class SessionDaemon {
       this.ownedReg.forget(body.token);
       return this.sendJson(res, 200, { ok: true });
     }
-    const hub = await this.peerOf(req, 2000);
-    const ok = await this.ownedReg.register(body.token, body.adapter_pid, body.vendor, hub, this.owned);
+    // The hub is not waiting on a hook: a registration may take as long as a cold worker needs on a busy machine.
+    const hub = await this.peerOf(req, REGISTER_BUDGET_MS);
+    const ok = await this.ownedReg.register(body.token, body.adapter_pid, body.vendor, hub, { ...this.owned, timeoutMs: REGISTER_BUDGET_MS });
     this.sendJson(res, ok ? 200 : 422, ok ? { ok: true } : { error: "the adapter is not a live child of the connection's process, or the request is not valid" });
   }
 

@@ -467,7 +467,17 @@ export class AgentRun {
       // awaited: the CLI needs seconds to start, and a hook that runs first is only refused (a Codex approval call).
       const reg = opts.ownedRegistry;
       if (reg) {
-        void reg.register(ownedToken, proc.pid, opts.vendor ?? opts.provider).catch((e) => this.push("config_failed", `ownership registration: ${e instanceof Error ? e.message : String(e)}`));
+        // Retried: a daemon that has just started, on a busy machine, may not be ready to read process ids at once.
+        void (async () => {
+          for (let attempt = 1; ; attempt++) {
+            try {
+              return await reg.register(ownedToken, proc.pid!, opts.vendor ?? opts.provider);
+            } catch (e) {
+              if (attempt >= 3 || this.state === "stopped") return this.push("config_failed", `ownership registration: ${e instanceof Error ? e.message : String(e)}`);
+              await new Promise((r) => setTimeout(r, 3000));
+            }
+          }
+        })();
         proc.once("exit", () => void reg.forget(ownedToken).catch(() => undefined));
       }
     }

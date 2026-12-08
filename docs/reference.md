@@ -2193,7 +2193,7 @@ so a Codex that a hub-started agent runs by hand would claim it too. With the po
 - **The registration.** The hub gives each adapter it starts a random token (`AGENT_HUB_OWNED_TOKEN`) and registers it with
   the session daemon over the API (`POST /v1/hooks/owned`, daemon token only): the token, the adapter's pid and the
   vendor. The daemon keeps it in memory, never in a file. It takes the hub's pid from the registering connection (the
-  kernel's answer: `netstat -ano` on Windows, `/proc/net/tcp` on Linux, `lsof` elsewhere), checks the adapter is that
+  kernel's answer: the TCP table through the PowerShell worker on Windows, `/proc/net/tcp` on Linux, `lsof` elsewhere), checks the adapter is that
   process's live child, and keeps the pids and start times it read itself. The hub removes the registration when the adapter
   exits (`POST /v1/hooks/owned/forget`); registrations whose adapter or hub is gone are swept at each registration. A daemon
   restart forgets them, so the claims of adapters started before it are refused (the hook then gets the hand-started

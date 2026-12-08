@@ -35,8 +35,33 @@ const execFileP = promisify(execFile);
 const WORKER_SCRIPT = [
   "$ErrorActionPreference = 'SilentlyContinue'",
   "$hasParent = [bool]((Get-Process -Id $PID).PSObject.Properties['Parent'])",
+  // The owner of a loopback connection (peerPid): one call into the TCP table, ms even on a busy machine (netstat took 0.2 to 6.6 s).
+  "Add-Type -TypeDefinition @'",
+  "using System; using System.Runtime.InteropServices;",
+  "public static class AhTcp {",
+  "  [DllImport(\"iphlpapi.dll\")] static extern uint GetExtendedTcpTable(IntPtr p, ref int size, bool sort, int af, int cls, int reserved);",
+  "  static int Port(int v) { return ((v & 0xFF) << 8) | ((v >> 8) & 0xFF); }",
+  "  public static int Owner(int lport, int rport) {",
+  "    int size = 0; GetExtendedTcpTable(IntPtr.Zero, ref size, false, 2, 5, 0);",
+  "    IntPtr buf = Marshal.AllocHGlobal(size + 65536);",
+  "    try {",
+  "      size += 65536;",
+  "      if (GetExtendedTcpTable(buf, ref size, false, 2, 5, 0) != 0) return 0;",
+  "      int n = Marshal.ReadInt32(buf);",
+  "      for (int i = 0; i < n; i++) {",
+  "        IntPtr row = IntPtr.Add(buf, 4 + i * 24);",
+  "        if (Port(Marshal.ReadInt32(row, 8)) == lport && Port(Marshal.ReadInt32(row, 16)) == rport) return Marshal.ReadInt32(row, 20);",
+  "      }",
+  "    } finally { Marshal.FreeHGlobal(buf); }",
+  "    return 0;",
+  "  }",
+  "}",
+  "'@",
+  "[Console]::Out.WriteLine('<<READY>>'); [Console]::Out.Flush()",
   "while ($null -ne ($line = [Console]::In.ReadLine())) {",
-  "  $parts = $line.Split(' '); $id = [int]$parts[0]; $max = [int]$parts[1]",
+  "  $parts = $line.Split(' ')",
+  "  if ($parts[0] -eq 'P') { $o = [AhTcp]::Owner([int]$parts[1], [int]$parts[2]); [Console]::Out.WriteLine(\"$o`t0`tpeer`t\"); [Console]::Out.WriteLine('<<END>>'); [Console]::Out.Flush(); continue }",
+  "  $id = [int]$parts[0]; $max = [int]$parts[1]",
   "  $p = Get-Process -Id $id",
   "  for ($i = 0; $i -lt $max -and $p; $i++) {",
   "    if ($hasParent) { $q = $p.Parent; $ppid = if ($q) { $q.Id } else { 0 } }",
@@ -59,6 +84,8 @@ class WindowsWorker {
   /** Set by warm(): the worker stays up (no idle stop) and comes back if it dies (V3). Cleared by stop(). */
   private keep = false;
   private startedAt = 0;
+  /** The worker has compiled its helper and reads requests. A busy machine can take seconds to get there. */
+  private ready = false;
   private restart: NodeJS.Timeout | null = null;
 
   private start(): Worker {
@@ -66,6 +93,7 @@ class WindowsWorker {
     // The script goes in -EncodedCommand, so stdin carries only the requests the script reads.
     const encoded = Buffer.from(WORKER_SCRIPT, "utf16le").toString("base64");
     this.startedAt = Date.now();
+    this.ready = false;
     const proc = spawn(exe, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
     proc.stdout.setEncoding("utf8");
     proc.stdout.on("data", (d: string) => {
@@ -74,6 +102,10 @@ class WindowsWorker {
       while ((nl = this.buffer.indexOf("\n")) >= 0) {
         const line = this.buffer.slice(0, nl).replace(/\r$/, "");
         this.buffer = this.buffer.slice(nl + 1);
+        if (line === "<<READY>>") {
+          this.ready = true;
+          continue;
+        }
         const head = this.waiting[0];
         if (!head) continue;
         if (line === "<<END>>") {
@@ -103,21 +135,22 @@ class WindowsWorker {
   }
 
   /** One attempt; null when the worker died, did not answer in time, or could not start. */
-  private attempt(pid: number, max: number, timeoutMs: number): Promise<ProcRow[] | null> {
+  private attempt(request: string, timeoutMs: number): Promise<ProcRow[] | null> {
     const run = async () => {
       const proc = this.proc ?? this.start();
       if (this.idle) clearTimeout(this.idle);
       return new Promise<ProcRow[] | null>((resolve) => {
         const timer = setTimeout(() => {
-          // A worker that does not answer in time is ended, so the next lookup starts clean.
-          this.kill();
+          // A worker that is up and does not answer in time is ended, so the next lookup starts clean. One still starting is
+          // left to finish (ending it would restart the startup, and under load that never completes).
+          if (this.ready || Date.now() - this.startedAt > 30_000) this.kill();
           resolve(null);
         }, timeoutMs);
         // Held while the answer is pending (the caller awaits it); idle, the worker keeps nothing alive.
         const out = proc.stdout as unknown as { ref?: () => void; unref?: () => void };
         out.ref?.();
         this.waiting.push({ rows: [], resolve: (rows) => (clearTimeout(timer), out.unref?.(), resolve(rows)) });
-        proc.stdin.write(`${pid} ${max}\n`);
+        proc.stdin.write(`${request}\n`);
       }).finally(() => this.armIdle());
     };
     const p = this.chain.then(run, run);
@@ -125,12 +158,20 @@ class WindowsWorker {
     return p;
   }
 
-  /** A lookup whose worker died mid-call is tried once more, on a fresh worker, inside the same budget (V3). */
-  async lookup(pid: number, max: number, timeoutMs: number): Promise<ProcRow[] | null> {
+  /** A request whose worker died mid-call is tried once more, on a fresh worker, inside the same budget (V3). */
+  private async retrying(request: string, timeoutMs: number): Promise<ProcRow[] | null> {
     const deadline = Date.now() + timeoutMs;
-    const first = await this.attempt(pid, max, timeoutMs);
+    const first = await this.attempt(request, timeoutMs);
     const left = deadline - Date.now();
-    return first ?? (left > 300 ? this.attempt(pid, max, left) : null);
+    return first ?? (left > 300 ? this.attempt(request, left) : null);
+  }
+
+  lookup(pid: number, max: number, timeoutMs: number): Promise<ProcRow[] | null> {
+    return this.retrying(`${pid} ${max}`, timeoutMs);
+  }
+
+  async peer(clientPort: number, serverPort: number, timeoutMs: number): Promise<number | null> {
+    return (await this.retrying(`P ${clientPort} ${serverPort}`, timeoutMs))?.[0]?.pid || null;
   }
 
   private armIdle(): void {
@@ -271,17 +312,13 @@ export const lookupAncestors = (pid: number, max = 16, timeoutMs = 5000): Promis
  * The pid of the process on the other end of a local TCP connection (V1): the kernel's answer, so a hook or a hub cannot
  * name another process by writing a pid in a request. `clientPort` is the peer's port, `serverPort` the daemon's.
  * Null when it cannot be found in `timeoutMs`; the caller treats that as "not proved".
- * - Windows: `netstat -ano`. Linux: `/proc/net/tcp*` for the socket's inode, then the `/proc/<pid>/fd` that holds it.
+ * - Windows: the PowerShell worker reads the TCP table (`GetExtendedTcpTable`; `netstat` took 0.2 to 6.6 s under load). Linux: `/proc/net/tcp*` for the socket's inode, then the `/proc/<pid>/fd` that holds it.
  * - Others: `lsof` (UNVERIFIED: not run on macOS).
  */
 export async function peerPid(clientPort: number | undefined, serverPort: number | undefined, timeoutMs = 3000): Promise<number | null> {
   if (!clientPort || !serverPort) return null;
   try {
-    if (process.platform === "win32") {
-      const { stdout } = await execFileP("netstat", ["-ano", "-p", "tcp"], { timeout: timeoutMs, windowsHide: true, maxBuffer: 32 * 1024 * 1024 });
-      const re = new RegExp(String.raw`^\s*TCP\s+\S+:${clientPort}\s+\S+:${serverPort}\s+ESTABLISHED\s+(\d+)\s*$`, "im");
-      return Number(re.exec(stdout)?.[1]) || null;
-    }
+    if (worker) return await worker.peer(clientPort, serverPort, timeoutMs);
     if (process.platform === "linux") return linuxPeer(clientPort, serverPort);
     const { stdout } = await execFileP("lsof", ["-nP", `-iTCP:${clientPort}`, "-sTCP:ESTABLISHED", "-Fpn"], { timeout: timeoutMs });
     let pid = 0;
