@@ -51,6 +51,12 @@ export interface NotifyReport {
   pid?: number;
   last_assistant_message?: string;
   error?: string;
+  /** `background_jobs_running`: the turn ended with the agent's background work still running (src/agent-run.ts). */
+  warning?: string;
+  /** What `warning` is about: one line per job. */
+  background_jobs?: string[];
+  /** The turn was stopped by a usage or rate limit; the agent stays resumable on the same session. */
+  rate_limited?: { resets_at?: string; retry_at?: string; claim_released?: boolean };
   /** Makes a repeated report (a hook that retried) the same notice rather than a second one. */
   event_id?: string;
   /** Messages addressed to this session that it confirms it has read (what a cloud lane sends, as it can only reach /v1/notify). */

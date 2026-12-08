@@ -10,8 +10,10 @@
  * them and rewrites them into updates the SDK accepts. `AgentRun` then re-prompts the idle agent
  * with the result when a task stops, which is the same wake an interactive session gets.
  *
- * Off unless `AGENT_HUB_COMMS=1` (or `StartOptions.backgroundWake`), like the rest of the
- * communication contract.
+ * The wake is off unless `AGENT_HUB_COMMS=1` (or `StartOptions.backgroundWake`), like the rest of the
+ * communication contract. Tracking is always on: the hub advertises the capability to every adapter, so it can
+ * tell an orchestrator when a turn ended with the agent's background work still running
+ * (`background_jobs_running`, src/agent-run.ts). An adapter that does not know the capability ignores it.
  */
 
 /** Client capability that makes the adapter publish its background tasks. */
@@ -157,6 +159,11 @@ export class BackgroundTasks {
     return this.running.size;
   }
 
+  /** The tasks still running, oldest first. */
+  runningTasks(): { id: string; label: string; taskType?: string; outputFilePath?: string }[] {
+    return [...this.running.values()].map((t) => ({ ...t }));
+  }
+
   hasPending(): boolean {
     return this.pending.length > 0;
   }
@@ -179,7 +186,9 @@ export class BackgroundTasks {
     }
     const known = this.running.get(signal.id);
     if (!TERMINAL.has(signal.state)) {
-      if (!known) this.running.set(signal.id, { id: signal.id, label: signal.id, outputFilePath: signal.outputFilePath });
+      // A late progress update for a task already reported stopped is not a new task: re-adding it would show it as
+      // running forever (background_jobs_running on every later turn).
+      if (!known && !this.finished.has(signal.id)) this.running.set(signal.id, { id: signal.id, label: signal.id, outputFilePath: signal.outputFilePath });
       return null;
     }
     if (this.finished.has(signal.id)) return null;

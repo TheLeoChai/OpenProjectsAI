@@ -1804,7 +1804,14 @@ export function agyGeminiDir(realDir = path.join(agyHome(), ".gemini"), profileD
     // No MCP config: the copy gets an empty one, which is the same thing.
   }
   const parsed = text.trim() ? parseJsonc(text) : {};
-  if (!parsed) return null;
+  // A file the hub cannot read refuses the launch: started without the copy, agy would run without the worker's
+  // settings (no `strict`, so workspace reads unasked) and with every agent-hub entry (round 2 review of PR #14, L1).
+  if (!parsed) throw new LaunchRefused(`agy worker not started: ${configFile} could not be parsed, so the hub cannot leave its agent-hub entries out; fix its syntax (agy accepts comments and trailing commas), then dispatch again.`);
+  try {
+    agyOwnSettings("", realDir);
+  } catch (e) {
+    throw new LaunchRefused(`agy worker not started: ${e instanceof Error ? e.message : String(e)}. The worker runs with that file's settings and deny rules under the hub's guard, so it is not started without them; fix the file, then dispatch again.`);
+  }
   const servers = (parsed.mcpServers ?? {}) as Record<string, unknown>;
   const hubs = Object.keys(servers).filter((n) => isAgentHubServer(n, servers[n]));
   const kept = Object.fromEntries(Object.entries(servers).filter(([n]) => !hubs.includes(n)));

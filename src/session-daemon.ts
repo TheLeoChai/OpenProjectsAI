@@ -28,6 +28,7 @@ import type { LivenessDeps } from "./delivery/liveness.js";
 import { createChannelRegistry, type ChannelRegistry, type ProviderChannels, type StdioServerSpec } from "./wake.js";
 import { uplinkMcpServer } from "./nesting.js";
 import { HUB_POSTURE_KEYS } from "./channels/resume-posture.js";
+import { evaluate, hookReason, hookVerdict, loadPolicy } from "./policy/evaluate.js";
 
 export const DEFAULT_DAEMON_PORT = 8786;
 
@@ -57,6 +58,38 @@ const HOOK_EVENTS: Record<string, SessionStatus> = {
   completed: "idle",
   failed: "idle",
 };
+
+/**
+ * The notice text for each turn-level event of a POST /v1/notify report. A turn that ended with the agent's background
+ * work still running says so first, so its watcher knows the reply is not the result and can send the agent back; a
+ * turn a usage limit stopped says when it resets and that the same agent can be continued.
+ */
+export function noticeTexts(who: string, body: Record<string, unknown>): Record<string, string> {
+  const str = (k: string) => (typeof body[k] === "string" && body[k] ? (body[k] as string) : null);
+  const jobs = Array.isArray(body.background_jobs) ? body.background_jobs.filter((j): j is string => typeof j === "string") : [];
+  const background =
+    str("warning") === "background_jobs_running"
+      ? ` Warning (background_jobs_running): its turn ended while background work it started is still running${jobs.length ? `: ${jobs.slice(0, 5).join(", ")}${jobs.length > 5 ? `, and ${jobs.length - 5} more` : ""}` : ""}. ` +
+        "Its reply may not be the real result; send it back to wait for that work and report."
+      : "";
+  const rl = body.rate_limited !== null && typeof body.rate_limited === "object" ? (body.rate_limited as Record<string, unknown>) : null;
+  const resets = rl && typeof rl.resets_at === "string" ? rl.resets_at : null;
+  const retry = rl && typeof rl.retry_at === "string" ? rl.retry_at : null;
+  const failed = rl
+    ? `Agent ${who} was stopped by a usage or rate limit${resets ? ` that resets at ${resets}` : " (no reset time given)"}. ` +
+      (rl.claim_released === false
+        ? "It is kept as rate_limited on the same session, but only the error text says it was a limit, so its claim is kept: " +
+          "check what it did, release it with agent_release_claim, then agent_send to it."
+        : "It is kept as rate_limited on the same session, with no pending claim: agent_send to it after the reset continues it" +
+          (retry ? `; the hub will retry it by itself at ${retry}.` : "."))
+    : `Agent ${who} failed${str("error") ? `: ${str("error")}` : ""}.`;
+  return {
+    turn_end: `Agent ${who} finished a turn.${background}`,
+    completed: `Agent ${who} completed.${background}`,
+    failed,
+    waiting_input: `Agent ${who} is waiting for input.`,
+  };
+}
 
 interface ReplyWaiter {
   resolve: (msg: SessionMessage | null) => void;
@@ -132,6 +165,11 @@ export interface SessionDaemonOptions {
    * registered a channel for (the hub's own inbox). Default none.
    */
   webhookAllow?: string[];
+  /**
+   * The policy file `POST /v1/hooks/decide` evaluates (docs/design/next-phase.md, section 1). Unset: the policy step is
+   * not set up and the route answers 404 (example 3).
+   */
+  policyFile?: string | null;
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
   /**
    * Remote access (cloud lanes, the GitHub relay): a module mounted in front of the daemon's own routes.
@@ -193,6 +231,7 @@ export class SessionDaemon {
     this.comms = opts.comms === true;
     this.sendWaitMs = opts.sendWaitMs ?? 3000;
     this.webhookAllow = new Set(opts.webhookAllow ?? []);
+    this.policyFile = opts.policyFile ?? null;
     this.db = new SessionDb(opts.dbPath);
     if (opts.extension) {
       this.extension = opts.extension({
@@ -356,6 +395,7 @@ export class SessionDaemon {
 
   private readonly callers = new WeakMap<http.IncomingMessage, Caller>();
   private readonly webhookAllow: Set<string>;
+  private readonly policyFile: string | null;
 
   /** An admin registered this session with a channel URL: that origin is trusted for as long as the session lives. */
   private trustChannel(sessionId: string, endpoint: Record<string, unknown> | null | undefined): void {
@@ -445,7 +485,7 @@ export class SessionDaemon {
     const own = (raw: string) => decodeURIComponent(raw) === self;
     const deny = `this credential belongs to session ${self} and cannot do that`;
     if (method === "GET" && pathname === "/v1/resolve") return null;
-    if (method === "POST" && ["/v1/messages", "/v1/sessions/register", "/v1/subscriptions", "/v1/notify"].includes(pathname)) return null;
+    if (method === "POST" && ["/v1/messages", "/v1/sessions/register", "/v1/subscriptions", "/v1/notify", "/v1/hooks/decide"].includes(pathname)) return null;
     if (method === "GET" && pathname === "/v1/subscriptions") return url.searchParams.get("subscriber") === self ? null : deny;
     if (method === "GET" && pathname === "/v1/messages/inbox") return url.searchParams.get("session_id") === self ? null : deny;
     let m: RegExpExecArray | null;
@@ -463,6 +503,40 @@ export class SessionDaemon {
     if ((m = /^\/v1\/sessions\/([^/]+)\/(drain|tree)$/.exec(pathname))) return own(m[1]) ? null : deny;
     if ((method === "GET" || method === "PATCH") && (m = /^\/v1\/sessions\/([^/]+)$/.exec(pathname))) return own(m[1]) ? null : deny;
     return deny;
+  }
+
+  /**
+   * `POST /v1/hooks/decide`: the policy's decision on one tool call, for the PreToolUse policy hook of every CLI. Answers
+   * from the policy alone (no waiting on anyone), so it is fast; a call that needs approval is `ask` until the approvals
+   * store (R8) parks it. 404 while the policy step is not set up; 500 when policy.json is unreadable or invalid, which
+   * the hook treats like an unreachable hub.
+   */
+  private async handleDecide(method: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (!this.policyFile) return this.sendJson(res, 404, { error: "the policy is not set up (node dist/setup.js policy)" });
+    if (method !== "POST") return this.sendJson(res, 405, { error: "use POST" });
+    let body: Record<string, unknown>;
+    try {
+      const raw = await this.readJson(req);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("body must be a JSON object");
+      body = raw as Record<string, unknown>;
+    } catch (e) {
+      return this.sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
+    }
+    const cli = body.cli;
+    if (cli !== "claude" && cli !== "codex" && cli !== "agy") return this.sendJson(res, 400, { error: 'cli must be "claude", "codex" or "agy"' });
+    if (typeof body.tool_name !== "string" || !body.tool_name) return this.sendJson(res, 400, { error: "tool_name is required" });
+    let policy;
+    try {
+      policy = loadPolicy(this.policyFile);
+    } catch (e) {
+      return this.sendJson(res, 500, { error: `policy file ${this.policyFile}: ${e instanceof Error ? e.message : String(e)}` });
+    }
+    const cwd = typeof body.cwd === "string" && body.cwd ? body.cwd : undefined;
+    const d = evaluate(policy, { cli, tool: body.tool_name, input: body.tool_input, ...(cwd ? { cwd } : {}) });
+    // Codex cannot ask, so a call that needs approval is denied in a hand-started Codex session (hookReason says why).
+    // A hub-started session (hub_owned) has the hub's ACP permission path behind it, which parks what needs approval.
+    const hubOwned = body.hub_owned === true;
+    this.sendJson(res, 200, { decision: hookVerdict(d, cli, hubOwned), class: d.decision, rule: d.rule, reason: hookReason(d, cli, hubOwned), fail_closed: d.fail_closed });
   }
 
   private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -898,15 +972,12 @@ export class SessionDaemon {
       provider: providerKey(updated),
       preview,
       ...(str("error") ? { error: str("error") } : {}),
+      ...(str("warning") ? { warning: str("warning"), background_jobs: body.background_jobs } : {}),
+      ...(body.rate_limited && typeof body.rate_limited === "object" ? { rate_limited: body.rate_limited } : {}),
     });
 
     const who = `${updated.name ?? updated.session_id} (${providerKey(updated)}/${updated.account ?? "main"})`;
-    const text: Record<string, string> = {
-      turn_end: `Agent ${who} finished a turn.`,
-      completed: `Agent ${who} completed.`,
-      failed: `Agent ${who} failed${str("error") ? `: ${str("error")}` : ""}.`,
-      waiting_input: `Agent ${who} is waiting for input.`,
-    };
+    const text = noticeTexts(who, body);
     // Requests for input within one turn are one notice, then one summary with the count when the turn ends:
     // a turn with fifteen permission prompts is not fifteen paid turns for its watcher, and none is lost.
     let waitingSummary = 0;
@@ -1154,6 +1225,8 @@ export class SessionDaemon {
         return;
       }
     }
+
+    if (pathname === "/v1/hooks/decide") return this.handleDecide(method, req, res);
 
     try {
       if (this.comms) {

@@ -20,6 +20,8 @@ export interface FileTiers {
   comms: boolean;
   advanced: boolean;
   cloud: boolean;
+  /** The policy step (docs/design/next-phase.md, section 1): `policy.enabled: true`. */
+  policy: boolean;
 }
 
 export interface TrustedTiers extends FileTiers {
@@ -29,18 +31,21 @@ export interface TrustedTiers extends FileTiers {
   pinned: boolean;
 }
 
-const KEYS: (keyof FileTiers)[] = ["comms", "cloud", "advanced"];
+const KEYS: (keyof FileTiers)[] = ["comms", "cloud", "advanced", "policy"];
 
 function fileTiers(raw: Record<string, unknown>): FileTiers {
   return {
     comms: raw.comms === true,
     advanced: raw.advancedTools === true,
     cloud: (raw.remoteMcp as { enabled?: unknown } | undefined)?.enabled === true,
+    policy: (raw.policy as { enabled?: unknown } | undefined)?.enabled === true,
   };
 }
 
 function hashOf(t: FileTiers): string {
-  return createHash("sha256").update(`agent-hub setup v1|comms=${t.comms}|cloud=${t.cloud}|advanced=${t.advanced}`).digest("hex");
+  // `policy` joins the hashed text only when it is on, so every stamp written before the step existed stays valid.
+  const policy = t.policy ? "|policy=true" : "";
+  return createHash("sha256").update(`agent-hub setup v1|comms=${t.comms}|cloud=${t.cloud}|advanced=${t.advanced}${policy}`).digest("hex");
 }
 
 /** What setup.js recorded, or null when there is no valid stamp. */
@@ -48,16 +53,17 @@ function stamped(raw: Record<string, unknown>): FileTiers | null {
   const s = raw.setupStamp as Record<string, unknown> | undefined;
   if (!s || typeof s !== "object") return null;
   if (typeof s.comms !== "boolean" || typeof s.cloud !== "boolean" || typeof s.advanced !== "boolean") return null;
-  const t = { comms: s.comms, cloud: s.cloud, advanced: s.advanced };
+  if (s.policy !== undefined && typeof s.policy !== "boolean") return null;
+  const t = { comms: s.comms, cloud: s.cloud, advanced: s.advanced, policy: s.policy === true };
   return s.sha256 === hashOf(t) ? t : null;
 }
 
 /** The steps the file may turn on: each one on in the file and in setup.js's stamp. Env overrides are applied by the caller. */
 export function trustedFileTiers(raw: Record<string, unknown>, env: NodeJS.ProcessEnv = process.env): TrustedTiers {
-  if (env[PINNED_ENV] === "1") return { comms: false, advanced: false, cloud: false, ignored: [], pinned: true };
+  if (env[PINNED_ENV] === "1") return { comms: false, advanced: false, cloud: false, policy: false, ignored: [], pinned: true };
   const file = fileTiers(raw);
   const stamp = stamped(raw);
-  const out: TrustedTiers = { comms: false, advanced: false, cloud: false, ignored: [], pinned: false };
+  const out: TrustedTiers = { comms: false, advanced: false, cloud: false, policy: false, ignored: [], pinned: false };
   for (const k of KEYS) {
     out[k] = file[k] && stamp?.[k] === true;
     if (file[k] && !out[k]) out.ignored.push(k);

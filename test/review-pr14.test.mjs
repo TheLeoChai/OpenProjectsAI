@@ -129,3 +129,50 @@ test("B3, L4: an agy behind a wrapper under another provider name is guarded, an
   const p = await plain.call("agent_dispatch", { name: "p", prompt: "MCP:prod-db", wait: true, timeout_s: 60 });
   assert.match(p.reply, /mcp:prod-db=allow/);
 });
+
+// Round 2 of the review (head 4344855).
+test("round 2, L4: a policy refuse rule still stops an agy workspace read, in every mode; other workspace reads are allowed", async (t) => {
+  const { dir, home, ws } = agyHome(t, []);
+  const policyFile = path.join(dir, "policy.json");
+  fs.writeFileSync(policyFile, JSON.stringify({ version: 1, default: "allow", rules: [{ id: "no-env", decision: "refuse", path: "\.env$", reason: "secrets" }] }));
+  for (const mode of ["auto", "ask", "deny"]) {
+    const run = new AgentRun({ provider: "antigravity", providerConfig: { command: "agy", args: ["acp"], env: { USERPROFILE: home, HOME: home } }, cwd: ws, permissionMode: mode, maxEvents: 100, backgroundWake: false, policyFile });
+    assert.deepEqual(await run.handlePermission({ sessionId: "s", toolCall: read(path.join(ws, ".env")), options }), { outcome: { outcome: "cancelled" } }, `${mode}: the policy refuses it`);
+    assert.match(run.events.at(-1).text, /policy rule no-env: secrets/);
+    assert.deepEqual(await run.handlePermission({ sessionId: "s", toolCall: read(path.join(ws, "a.txt")), options }), { outcome: { outcome: "selected", optionId: "allow" } }, `${mode}: an ordinary read`);
+    assert.equal(run.state, "starting", `${mode}: nothing parked`);
+  }
+  // A policy refusal is told like the hub's other refusals: an empty turn's reply says what was refused.
+  const run = new AgentRun({ provider: "antigravity", providerConfig: { command: "agy", args: ["acp"], env: { USERPROFILE: home, HOME: home } }, cwd: ws, permissionMode: "auto", maxEvents: 100, backgroundWake: false, policyFile });
+  const turn = { index: 0, prompt: "p", startedAt: new Date().toISOString(), text: "", thought: "", toolCalls: [] };
+  run.activeTurn = turn;
+  await run.handlePermission({ sessionId: "s", toolCall: read(path.join(ws, ".env")), options });
+  run.emitTurnEnd(turn);
+  assert.match(turn.text, /^\[agent-hub\] The hub refused a tool call of this agent, and it ended its turn without an answer:\n- File .*\.env: refused because the hub's policy rule no-env refuses it: secrets$/);
+});
+
+test("round 2, L1: a broken agy settings.json or mcp_config.json refuses the launch with a clear message", async (t) => {
+  const { LaunchRefused } = await import("../dist/profile-mcp.js");
+  const { dir, home } = agyHome(t, []);
+  const state = path.join(dir, "state");
+  const launch = () => workerLaunchConfig("antigravity", { command: "agy", args: ["acp"], env: { USERPROFILE: home, HOME: home } }, undefined, [], state);
+  const settings = path.join(home, ".gemini", "antigravity-cli", "settings.json");
+  fs.writeFileSync(settings, '{ "permissions": { "deny": ["read_file(private)"] ');
+  assert.throws(launch, (e) => e instanceof LaunchRefused && /agy worker not started: .*settings\.json could not be parsed.*fix the file, then dispatch again/.test(e.message));
+  fs.writeFileSync(settings, "{}");
+  fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), '{ "mcpServers": { ');
+  assert.throws(launch, (e) => e instanceof LaunchRefused && /mcp_config\.json could not be parsed/.test(e.message));
+  fs.writeFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), '{ "mcpServers": {} }');
+  assert.ok(launch().args.includes("--gemini-dir"), "fixed: it starts on the copy");
+});
+
+test("round 2, L3: a turn that wrote text and then hit a refusal keeps its text and says a call was refused", async (t) => {
+  const { home } = agyHome(t, ["mcp(prod-db/*)"]);
+  const hub = await startHub(t, { providers: { "gemini-ide": { FAKE_ACP_AGENT_NAME: "Antigravity ACP Server", USERPROFILE: home, HOME: home } } });
+  const d = await hub.call("agent_dispatch", { name: "w", prompt: "step one MCP:prod-db", wait: true, timeout_s: 60 });
+  assert.match(d.reply, /^heard 1: step one MCP:prod-db \[mcp:prod-db=deny\]\n\n\[agent-hub\] The hub refused a tool call of this agent in this turn:\n- MCP Tool probe_ping: refused because it matches your agy deny rule mcp\(prod-db\/\*\)$/);
+  // The turn's text is what the done notice's last message is built from (src/registry.ts onTurnEnd).
+  const tr = await hub.call("agent_transcript", { agent_id: "w", mode: "latest" });
+  assert.match(JSON.stringify(tr), /The hub refused a tool call of this agent in this turn/);
+});

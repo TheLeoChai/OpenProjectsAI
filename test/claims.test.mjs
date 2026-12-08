@@ -265,8 +265,12 @@ test("a usage-limit error is never released by its text, however immediate; the 
   const [claim] = readClaims(hub);
   assert.equal(claim.status, "unknown");
   assert.equal(claim.error_kind, "rate_limited");
-  // The limit left the adapter intact, so the agent is idle and the next send reaches the claim.
-  assert.equal((await hub.call("agent_status", { agent_id: "rev" })).state, "idle");
+  // The limit left the adapter intact, so the agent is rate_limited (not failed) and the next send reaches the claim,
+  // which a limit read only from the error text keeps (a structured one releases it: turn-end-and-rate-limit.test.mjs).
+  const status = await hub.call("agent_status", { agent_id: "rev" });
+  assert.equal(status.state, "rate_limited");
+  assert.equal(status.rate_limited.source, "text");
+  assert.match(status.rate_limited.how_to_continue, /claim is kept/);
 
   const refused = await hub.call("agent_send", { agent_id: "rev", mode: "turn", message: "again", wait: true });
   assert.equal(code(refused), "claim_pending");

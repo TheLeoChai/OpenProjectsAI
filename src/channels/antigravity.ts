@@ -122,12 +122,19 @@ export function agyUsageVerdict(output: string, exitCode: number | null): { sign
  * `agy acp --login` is a person's job, never this module's. `checked: false` means the command did not answer (it
  * timed out or could not run): that says nothing about the sign-in, so it must not be reported as signed out.
  */
-export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ signedIn: boolean; checked: boolean; detail: string; refused?: boolean }> {
+export async function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ signedIn: boolean; checked: boolean; detail: string; refused?: boolean }> {
+  const ran = await runAgyUsage(opts);
+  if ("failed" in ran) return { signedIn: false, checked: false, detail: ran.failed, ...(ran.refused !== undefined ? { refused: ran.refused } : {}) };
+  return agyUsageVerdict(ran.output, ran.code);
+}
+
+/** One `agy usage` run: its output and exit code, or why it did not answer. Read-only; it starts no session. */
+function runAgyUsage(opts: AntigravityChannelOptions): Promise<{ output: string; code: number | null } | { failed: string; refused?: boolean }> {
   const launch = opts.launch ?? resolveAgyLaunch();
   return new Promise((resolve) => {
     const started = spawnDirect(launch.command, [...launch.args, "usage"], { env: agyEnv(opts), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     // `refused`: the binary is refused for good (a .cmd that is not an npm shim). No retry can change that.
-    if ("refused" in started) return resolve({ signedIn: false, checked: false, detail: started.refused, refused: started.final });
+    if ("refused" in started) return resolve({ failed: started.refused, refused: started.final });
     const { child } = started;
     let out = "";
     child.stdout.on("data", (d) => (out += d));
@@ -135,17 +142,56 @@ export function agySignedIn(opts: AntigravityChannelOptions = {}): Promise<{ sig
     const ms = opts.usageTimeoutMs ?? 30_000;
     const timer = setTimeout(() => {
       void killTree(child, 500);
-      resolve({ signedIn: false, checked: false, detail: `agy usage did not answer within ${Math.round(ms / 1000)} s` });
+      resolve({ failed: `agy usage did not answer within ${Math.round(ms / 1000)} s` });
     }, ms);
     child.on("error", (e) => {
       clearTimeout(timer);
-      resolve({ signedIn: false, checked: false, detail: `agy not runnable: ${e.message}` });
+      resolve({ failed: `agy not runnable: ${e.message}` });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve(agyUsageVerdict(out, code));
+      resolve({ output: out, code });
     });
   });
+}
+
+/**
+ * Whether `agy usage` output says the agent's model group has no quota left. agy 1.5.25 prints one tab-separated row
+ * per model group and window: `Gemini Models<TAB>Five Hour Limit Remaining<TAB>0%<TAB>2026-12-08T01:27:56Z`. The group is
+ * matched by the model id's first word ("gemini-4-argon-high" is the "Gemini Models" group). Exhausted only when a
+ * window of that group shows 0% remaining with a reset still ahead; `resetsAt` is the latest such reset (the one that
+ * holds the agent back). Anything else (no row for the group, a model the hub does not know, a percentage above 0, a
+ * reset in the past, output it cannot read) is not exhausted.
+ */
+export function agyQuotaExhausted(output: string, model: string | undefined, nowMs = Date.now()): { exhausted: boolean; resetsAt?: string; detail: string } {
+  const family = model?.trim().toLowerCase().split(/[-_\s/]/)[0];
+  if (!family) return { exhausted: false, detail: "the agent's model is not known, so its quota group cannot be told" };
+  let found = false;
+  let resetsAt: number | undefined;
+  for (const line of output.split(/\r?\n/)) {
+    const cols = line.split("\t").map((c) => c.trim());
+    if (cols.length < 4 || !cols[0].toLowerCase().startsWith(family)) continue;
+    found = true;
+    const pct = /^(\d+(?:\.\d+)?)%$/.exec(cols[2]);
+    const reset = Date.parse(cols[3]);
+    if (pct && Number(pct[1]) === 0 && Number.isFinite(reset) && reset > nowMs) resetsAt = Math.max(resetsAt ?? 0, reset);
+  }
+  if (!found) return { exhausted: false, detail: `agy usage lists no quota group for model ${model}` };
+  if (resetsAt === undefined) return { exhausted: false, detail: `agy usage shows quota left (or no future reset) for model ${model}` };
+  return { exhausted: true, resetsAt: new Date(resetsAt).toISOString(), detail: `agy usage shows 0% left for model ${model} until ${new Date(resetsAt).toISOString()}` };
+}
+
+/**
+ * Confirm a usage limit an agy turn's error text reported, from agy itself: `agy usage` must show the agent's model
+ * group at 0% with a future reset. The error text alone can echo the prompt and proves nothing; this output cannot be
+ * shaped by the prompt. A failed or slow check confirms nothing.
+ */
+export async function confirmAgyRateLimit(model: string | undefined, opts: AntigravityChannelOptions = {}): Promise<{ confirmed: boolean; resetsAt?: string; detail: string }> {
+  const ran = await runAgyUsage({ usageTimeoutMs: 15_000, ...opts });
+  if ("failed" in ran) return { confirmed: false, detail: ran.failed };
+  if (ran.code !== 0) return { confirmed: false, detail: `agy usage exited ${ran.code}` };
+  const q = agyQuotaExhausted(ran.output, model);
+  return { confirmed: q.exhausted, ...(q.resetsAt ? { resetsAt: q.resetsAt } : {}), detail: q.detail };
 }
 
 /**

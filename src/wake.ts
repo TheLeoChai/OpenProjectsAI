@@ -264,6 +264,13 @@ function renderPrompt(event: AgentEvent): string {
     `[agent-hub] Agent ${who} finished turn ${event.turn_index} (${event.stop_reason ?? "done"}).`,
   ];
   if (event.error) lines.push(`It errored: ${event.error}`);
+  if (event.warning === "background_jobs_running") {
+    const jobs = Array.isArray(event.background_jobs) ? event.background_jobs.map(String).join(", ") : "";
+    lines.push(
+      `Warning (background_jobs_running): the turn ended while background work it started is still running${jobs ? `: ${jobs}` : ""}. ` +
+        "Its reply may not be the real result; send it back to wait for that work and report.",
+    );
+  }
   if (event.preview) lines.push("", "Reply preview:", String(event.preview));
   lines.push(
     "",

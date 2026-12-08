@@ -765,7 +765,132 @@ steered into a running turn is reported in the call's result but not recorded on
 
 ```
 starting → idle → running → awaiting_permission → completed | failed | stopped
+                     ↓  ↑
+                 rate_limited
 ```
+
+`rate_limited` means the provider's usage or rate limit stopped the last turn. The adapter and the session are intact,
+so the agent takes a new turn like an idle one (see [Usage and rate limits](#usage-and-rate-limits)).
+
+### Background work left running at a turn end
+
+A worker can end its turn while a background job it started is still running (a `run_in_background` shell, a
+background subagent, a dev server), so its reply is not the real result. When the hub can see such work at the end
+of a turn that ended normally, it marks the turn:
+
+- `agent_wait`, and `agent_dispatch`, `agent_send` and `agent_ask` with `wait`, return `warning:
+  "background_jobs_running"`, a `background_jobs` list (`id`, `label`, `type`, `source`, `outputFilePath` when known)
+  and a one-line `warning_detail`. `agent_status` shows the same under `last_turn`.
+- The turn-end event on the event bus and in `turn-<n>.json` carries `warning` and `background_jobs`; a wake pushed by
+  `agent_wake` says it in its text.
+- With comms on, the daemon's turn-end and done notices begin with "Warning (background_jobs_running)" and name the
+  jobs, so the orchestrator knows to send the agent back.
+
+The agent's state does not change: it is a warning, not a failure. To have the hub send the agent back itself, set
+`backgroundJobsFollowUp: true` in the config file (or `AGENT_HUB_BACKGROUND_FOLLOW_UP=1`). Off by default. Then a turn
+that ends with work still running is followed by one hub turn asking the agent to wait for that work in the foreground
+and report; waiters, notices and turn-end hooks hear only the end of that follow-up turn, which carries `follow_up_of`
+(the index of the turn that left the work running) and, in `agent_wait`, `earlier_reply`. The hub sends one follow-up
+only: if the follow-up also ends with work running, it is reported with the warning. A structured (`output_schema`)
+exchange is not followed up. A follow-up is a turn the hub sends without an orchestrator, so it counts toward the
+same cap as the background wake and the adapter's own turns (`backgroundWake.maxChain`, default 3 in a row with no
+turn from an orchestrator) and does not reset it; at the cap it is skipped with a `background_follow_up_capped` event
+and the turn end is reported with the warning. Without this an agent that starts new background work on every wake or
+follow-up would loop.
+
+A send that arrives while the agent is in a turn no orchestrator asked for (the Claude adapter's own turn after a
+background job ends, a wake, a follow-up, a rate-limit retry), or while other sends are queued or a queued send's turn
+is running, is not refused as `busy`: `agent_send` with mode `turn` joins a queue. Queued sends are started first
+in, first out, one turn each, each once the turn before it has ended, and before any wake, follow-up or retry the hub
+would send on its own.
+
+- Without `wait` the call returns at once with `outcome: "queued"`, `send_id`, `queue_position` and
+  `queued_behind_turn`. `agent_status` and `agent_wait` list the sends still waiting under `queued_sends`.
+- `agent_wait` waits through the agent's own turn and every queued send, so the turn it returns is the reply to the
+  last queued message.
+- With `wait` the call returns `outcome: "startedAfterAgentTurn"` and `waited_for_turns`. The whole call, queue and
+  reply together, blocks for at most `timeout_s`. A caller that stops waiting (its MCP request is cancelled) takes the
+  message out of the queue, and nothing is sent later.
+- A queued send that cannot be delivered is never dropped silently. That is a send still queued `timeout_s` after it
+  was queued (code `timeout`), one whose own turn it waited for failed (`own_turn_failed`, every send queued behind
+  it), one whose agent failed or was stopped (`agent_unavailable`), and a pinned send that no longer matches when its
+  time comes (`refused`; the next queued send still goes). It is listed under `undelivered_sends` in `agent_status`
+  and `agent_wait` (the last 20, with the code, reason and the first 200 characters), published as
+  `queued_send_failed` on the event bus, and, with comms on, sent to the sending hub's session as a `blocker` message
+  from the agent ("Your message to agent ... was not delivered: ..."). A `wait` caller learns it from the call's error
+  instead.
+
+A turn an orchestrator started directly, with nothing queued, still refuses a new turn as `busy`.
+
+What each vendor lets the hub see. The hub tracks two signals for every agent, in shared code, so a new provider gets
+both without code:
+
+1. Background tasks the adapter reports through the `asyncTasks` capability (`async_task_*` updates). The hub now
+   advertises the capability to every adapter, with or without comms; an adapter that does not know it ignores it.
+2. A tool call of the turn that the adapter reported started and never reported finished (`pending` or `in_progress`
+   at the turn end).
+
+| Vendor | What the hub can see | What it cannot see |
+|---|---|---|
+| Claude (`claude`, `example`, any `claude-agent-acp` provider) | Signal 1: a Bash `run_in_background` shell, a background subagent, a `Monitor` (type `monitor`), each until the adapter reports it stopped. Checked live. | Work started outside Claude Code's task system, such as a process a foreground command detached (`nohup`, `Start-Process`) and then returned. |
+| Codex (`codex-acp` 2.13.0) | Both signals: codex-acp also implements the `asyncTasks` extension and reports a command still running in a background terminal as a `shell` task, and the exec tool call stays `in_progress` at the turn end. The two are listed once, by the call's id. Checked live (a `Start-Sleep -Seconds 60` left running). | Its full background list (`state_update.background`, including background subagents) comes only over ACP v2, which the hub does not speak. A process a finished command detached is not seen. |
+| Antigravity (`agy acp`, 1.5.25) | Signal 2 only: a command agy started and reports `in_progress` when its turn ends. Checked live: `ping -n 40` asked to run in the background was an `execute` call still `in_progress` at the turn end and was reported. In the review's run of the same request agy kept its turn open until the command ended, so nothing was left running and no warning was right. | agy publishes no background task list over ACP that the hub knows of, so a process its command detached and reported finished is not seen. |
+| Cursor, Gemini, OpenCode, any other ACP provider | Signal 2 only, and signal 1 if the adapter implements the `asyncTasks` extension. | Anything the adapter does not report. |
+
+### Usage and rate limits
+
+When a provider's usage cap or rate limit stops a turn, the agent goes to `rate_limited`, not `failed`:
+
+- The reset time is read from the adapter's structured error data first: Claude's adapter sends `errorKind:
+  "rate_limit"` with `rateLimit.resetsAt` (from the turn's last `rate_limit_event`), Codex's sends `codexErrorInfo:
+  "usageLimitExceeded"` (or `rateLimitExceeded`, or an HTTP 429). Then from the text: an ISO time, Claude's
+  `usage limit reached|<epoch>`, or a relative "try again in 2 hours 5 minutes" / "resets in 3h 20m" (for Codex this
+  text is in the error's `data.message`), or a clock time the way Claude Code writes it: "resets 5pm", "resets
+  5:30pm", "resets Dec 9, 5pm", "resets Dec 9", each with an optional zone in brackets ("(America/New_York)"), and
+  Codex's "try again at 5:05 PM". The zone in brackets is used when the runtime knows it; otherwise the time is read in
+  this machine's zone, where the CLI that wrote it formatted it. A time with no date is the next one to come. Other
+  vendors: the error text is classified as before, and any `resetsAt`, `resets_at`, `retry_after` or similar field
+  in the data is read. Claude Code itself tags its usage-limit message with `error: "rate_limit"` (in the bundled
+  `claude.exe`, the 429 path returns `error:"rate_limit"` with the rate limit info), so claude-agent-acp sends
+  `errorKind: "rate_limit"` for a real subscription limit, which makes it `structured`.
+- `agent_status`, `agent_wait` and the `wait` results show `state: "rate_limited"` and `rate_limited: {since,
+  resets_at, retry_at, automatic_retries, source, how_to_continue}`; the turn carries `rate_limit`. `source` is `structured` when the
+  adapter's data said so, `text` when only the message reads that way.
+- When the adapter's structured data says it was a limit (`source: "structured"`, Claude and Codex), the session's
+  claim is released. Whether or not the turn ran, the hub never sends its prompt again by itself, and what follows is a
+  new message, so there is no `claim_pending` and no `agent_release_claim` to run. When only the error text reads as a
+  limit (`source: "text"`), the claim is kept as before, because that text can echo the prompt: the agent is still
+  `rate_limited` under the same name and id, `how_to_continue` and the notice say so, and the refusal of the next send
+  carries the exact `agent_release_claim` call. No automatic retry is scheduled for it. (A claim left by a hub from
+  before this change is also released by hand.)
+- agy reports a limit only as text. For an agy provider the hub then runs `agy usage` in the provider's own home (read
+  only; it starts no session, and its output cannot be shaped by the prompt). Only when the agent's model group (its
+  model id's first word: `gemini-4-argon-high` is "Gemini Models") shows 0% remaining in a window with a reset still
+  ahead does the limit count as confirmed: `source: "provider_check"`, `resets_at` from that row, the claim released
+  and a retry scheduled like a structured limit. Anything else keeps the claim: no row for the group, a model the hub
+  does not know, quota above 0%, a reset already past, or a check that fails or takes over 15 s. The turn ends once the
+  check has answered, so the turn end and its notice already say which it was. A `rate_limit_check` event records
+  what `agy usage` said.
+- The agent row in `<stateDir>/agents.json` keeps `rate_limited: {at, resets_at, message}` until a turn succeeds, so
+  after a hub restart `agent_status` lists it under `resumable` with that field, and `agent_send` or `agent_resume` by
+  the same name or id resumes the same provider session.
+- `agent_send`, `agent_ask` and a message delivered by name continue the same session at once; send after the reset,
+  or the turn is limited again. `agent_resume` on a live `rate_limited` agent says so and changes nothing.
+- With comms on, the daemon sends the agent's watchers (subscribed to `failed`, the default for `agent_send(to)`) a
+  notice: "Agent ... was stopped by a usage or rate limit that resets at ...", that it is kept on the same session with
+  no pending claim, and when the hub will retry it if a retry is scheduled. The event bus `turn_end` event carries
+  `rate_limited: {resets_at, retry_at}`.
+
+Automatic retry: `rateLimitRetry: true` in the config file (or `AGENT_HUB_RATE_LIMIT_RETRY=1`), off by default. The hub
+then sends one continuation turn on the same session after the reset ("your previous turn was stopped by a usage or
+rate limit ... check what you had already done in that turn, then continue the task and report"), at `resets_at` plus
+a minute, or after 15 minutes when the provider gave no reset time. A retry that is limited again schedules another,
+up to 3 in a row; then a `rate_limit_retry_capped` event is recorded and the agent waits for an orchestrator. Any turn
+sent to the agent cancels a scheduled retry. A message sent before the reset time (a peer's message, say) is most
+likely limited again; it reschedules the retry but keeps `automatic_retries`, so it cannot buy a fresh set of
+retries. A send after the reset, or when no reset time is known, starts the count over. The object form `rateLimitRetry: {graceMs, fallbackMs, maxAttempts}`
+changes the minute, the 15 minutes and the 3. The retry timer lives in the hub that holds the agent: after a hub
+restart the agent is `resumable` with its reset time, and nothing retries it until it is sent a message.
 
 ### Permission modes
 
@@ -780,6 +905,9 @@ starting → idle → running → awaiting_permission → completed | failed | s
   outside the workspace or using the network). The user profile is not changed. Antigravity asks by default
   and is left alone. Allow rules in a Claude profile's `permissions.allow` still apply, so a command they allow
   is not asked about.
+- With the `policy` step set up, `auto` agents are put in that same asking mode and each call is checked against
+  `policy.json` first: allowed calls are approved, refused ones cancelled, and calls that need approval are parked
+  as under `ask`. See [Tool-call policy](#tool-call-policy-setup-step-policy).
 
 ### Nested orchestration
 
@@ -963,7 +1091,7 @@ running that word's script or bin: at worst a server is dropped, never a hub kep
 |---|---|
 | Claude (every account, `claude`, `example`, ...) | The hub keeps `_meta.claudeCode.options.strictMcpConfig: true` on `session/new`, `session/resume` and `session/load`, so Claude Code adds nothing on its own, and passes the profile's servers itself as `_meta.claudeCode.options.mcpServers`: the user scope `mcpServers` of the profile's `.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`) and the local scope of the worker's folder (`projects["<cwd>"].mcpServers`, which wins on a shared name), without the ones `/mcp` disabled for that folder. A resumed session (`claude --bg --resume`) gets the same servers in its `--mcp-config` file beside the uplink. Not read: a project's `.mcp.json`, plugin servers, and claude.ai connectors, which need the account's own sign-in |
 | Codex | Codex loads `config.toml` (`$CODEX_HOME` or `~/.codex`) itself. When it names an agent-hub, the hub starts `codex-acp` with `CODEX_HOME` set to a mirror, `<stateDir>/profiles/codex/<id>`, whose `config.toml` is the real one without the agent-hub tables, sub-tables, inline tables and dotted keys (every other line kept as it was). Every other entry of the real home is linked: folders as junctions or symlinks, files as hard links and never copies, so a refreshed sign-in in `auth.json` reaches both (Codex rewrites `auth.json` in place: `login/src/auth/storage.rs`, `save`). What the hub linked is listed in the mirror's `.agent-hub-mirror.json`; at each launch a linked entry whose real one is gone (a deleted `AGENTS.md`, an `auth.json` removed by `codex logout`) is unlinked, anything Codex wrote inside the mirror itself is kept, and a folder of its own that the real home later also has is renamed aside (`<name>.mirror-only-<time>`), never deleted. Should the mirror's `auth.json` ever be its own file and newer than the real one, the launch stops there and falls back rather than replace it. The hub logs which entries it left out. `sessions`, `archived_sessions`, `skills`, `plugins`, `history.jsonl` and `session_index.jsonl` are created in the real home first if missing, so they are linked too: a skill or plugin a worker installs reaches the person's own Codex. Per-install state Codex makes on its first run (`.sandbox`, `.sandbox_migration`, `installation_id`, `cache`, `tmp`, `thread-writer-locks`) is not created in the real home, so on a home that lacks it (a fresh Codex user whose first run is a hub worker) it stays in the mirror: a second `installation_id`, and with `sandbox = "elevated"` a Windows sandbox set up per mirror (audit round 16, R16-5). A home Codex has already run in has them and the mirror links them. The mirror's `auth.json` link lasts only while a Codex worker runs on it: each worker holds a lease in the mirror's `.agent-hub-leases` folder (named by the hub's pid, so every hub on the same state dir sees it), the last worker to exit removes the link, a hub that exits removes the links its workers held, and each hub start removes the link of every mirror no live hub has a worker on (left by a hub that was killed). A mirror `auth.json` that may hold a sign-in Codex refreshed in the mirror alone is never removed: one that is its own file and newer than the real one, and, for a mirror made before this change (no `.agent-hub-home` naming its real home), one that is not still a hard link (link count 1) (audit round 16, R16-6). Upgrade note: hubs older than this change take no lease, so while one still runs a Codex worker, a new hub's start can remove that mirror's link under it (see the PR's promotion steps). The SQLite databases are not linked (SQLite keeps its WAL beside the file, so two folders would split it): the launch sets `CODEX_SQLITE_HOME` to the real home unless you set one or `config.toml` names its own `sqlite_home`. The reader also takes a top-level `mcp_servers = { ... }` table, which the mirror rewrites without the hub members. Why not `CODEX_CONFIG` with `enabled = false`: codex-acp gives `CODEX_CONFIG` only to the threads it opens for the session (`thread/start` `config`), and opens a thread of its own to write the session title (`SessionTitleGenerator`, an ephemeral `thread/start` with no `config`). That thread reads the plain `config.toml`, so Codex started the agent-hub entry about 1.5 s into every first turn (audit round 15, F1). With no agent-hub left in the mirror, an orchestrator's own `agent-hub` server is added by codex-acp as passed. Hubs that share a state dir build a mirror one at a time (audit round 17, R17-1: before this, about one build in four failed when hubs started Codex workers at the same moment). The build holds `<mirror>.lock`, a folder made under a temp name with an `owner` file (`<pid> <nonce> <time>`) and renamed into place, so it never exists without its owner. A lock is stale when its pid is gone, when it is older than 20 s (no build takes that long, so a live pid that kept it is a reused pid), or when it has no owner file and is older than 5 s; a hub that finds it stale renames it aside to a name of its own and only then removes it, so of several hubs that find it stale only the one whose rename succeeds goes on, and a hub removes the lock at the end only while it still holds its own nonce. After its rename it checks that the folder it moved holds the owner it judged stale; if another hub made a fresh lock in between, the folder is put back and this hub waits. A hub that shuts down while a worker waits for the lock starts no adapter for it: the registry stops runs that are still starting, and a start that sees the stop gives its lease back and spawns nothing. The hub's own launches wait for a busy lock without blocking its event loop (one try, then a timer) for up to `AGENT_HUB_MIRROR_LOCK_MS` (15 s); a direct synchronous caller blocks for at most 2 s. Renames are retried for about 0.2 s while Windows reports `EPERM` or `EBUSY`, each writer uses its own temp name, and a file error is retried three times. What is still failing then refuses that worker's launch with the cause in words: another hub building the same copy (try again in a moment), a file held open by another process, or permission denied on a named path (check that folder's permissions or ACL, or point `AGENT_HUB_STATE_DIR` at a folder this user owns). It never starts Codex on the plain profile, whose agent-hub the title thread would start. The same holds for agy. Fallback, only for a lasting cause: when no mirror can be made because the sign-in is in the keyring (`cli_auth_credentials_store = "keyring"` or `"auto"`, which Codex files under a hash of the `CODEX_HOME` path) or `auth.json` cannot be hard linked (the state dir is on another volume), the hub logs why and uses the per-session `CODEX_CONFIG` override as before, which hides the tools but does not stop the title thread from starting the process. Side effects of the mirror: an edit Codex makes to `config.toml` during a worker stays in the mirror, a file Codex replaces by renaming (`session_index.jsonl` when a thread is deleted) is not written back to the real home, and codex-acp's watch for session-list changes falls back to its 30 s check. Project `.codex/config.toml` files are not read |
-| Antigravity | `agy acp` loads `<home>/.gemini/config/mcp_config.json` and has no per-session switch for it. `<home>` is the provider's own home: its `env.USERPROFILE` on Windows (`HOME` elsewhere), the same env its resume runs with, else the hub's own home, so a second account (`agy-b` with `env.USERPROFILE`) gets a mirror of its own `.gemini`, never the hub user's (audit round 18, R18-1). The hub starts `agy acp --gemini-dir <mirror>` (since the review of PR #14 always, not only when that file names an agent-hub), where the mirror (`<stateDir>/profiles/agy/<id>`, the hub's own state dir, so a sandboxed hub never writes under the real `~/.agent-hub`) links every entry of `~/.gemini` to the real one (folders as junctions or symlinks, files as hard links, else copies) except `config/mcp_config.json`, which is written without the agent-hub entries. Entries the real folder dropped are unlinked from the mirror, and one agy made inside the mirror is renamed aside rather than deleted, as for Codex. Conversations stay in the real `~/.gemini/antigravity-cli` (a top-level folder agy creates later, one that `~/.gemini` did not have when the mirror was built, stays in the mirror). An entry already right is left alone at the next launch, and one a running agy holds open is skipped, so parallel agy workers keep the filtered config. Checked live with the installed agy: `--gemini-dir` loads the mirror's MCP servers, sign-in is unaffected (agy keeps it in the Windows Credential Manager), and the session opens. A `--gemini-dir` you put in the provider's `args` is kept. A file agy replaces by renaming inside the mirror is not written back to `~/.gemini`. The build takes the same lock and the same three tries as Codex's, and a passing failure refuses the launch the same way. For a lasting cause (any error other than those, a full disk for one) the hub logs `could not leave the profile's agent-hub out for <provider>: <cause>` and starts agy on its plain profile, agent-hub included, because agy has no per-session switch to fall back to. agy also loads `<workspace>/.agents/mcp_config.json`, which the copy cannot filter, and over ACP it does not apply the person's own `permissions.deny` itself (checked live on 1.5.25 in a sandbox home: with `read_file(private)`, `write_file(secret)` and `mcp(agy-userdeny/*)` denied in `settings.json`, `agy acp` read the file without asking anyone, and asked its client about the edit and the MCP call and ran both once allowed), and `agy acp` takes no `--settings`. So every hub-started `agy acp` runs on the copy, agent-hub or not, with `--cli_dir_name ../agent-hub-cli` ("Subdirectory under app_data_dir for CLI settings and logs", `agy acp --help`): agy joins it to `<copy>/antigravity-cli` lexically, so it reads its settings from `<copy>/agent-hub-cli/settings.json`, in the hub's state dir, while its conversations stay in the real `antigravity-cli` (checked live; an absolute path there is ignored by agy). That file is the person's whole `settings.json` with `toolPermission` set to `strict` ("prompts before every tool action, including file reads"), which agy over ACP does honour: it then asks the hub before workspace reads too. The person's own file is never changed. The hub answers every request itself, in every permission mode, before `auto` approves or `ask` parks anything (audit round 20, R20-1 and R20-2; review of PR #14): it refuses a call to an agent-hub entry of the home or workspace file, and a call one of the person's deny rules matches ([agy permissions](https://antigravity.google/docs/permissions): "Deny rules in your permissions block an action in every mode"). Enforced live: `mcp(server/tool)`, `mcp(server/*)` (agy's `call_mcp_tool` and MCP resource tools); `read_file(path)` (agy's `read_file`, workspace reads included); `write_file(path)` (agy's `write_file` and `edit_file`, one edit or several, and any other tool with a `Path` whose kind is not `read`; a `read_file` rule also refuses writes there); paths relative to the workspace, with `.` and `..` resolved and `/` and `\` alike on both sides; `command(prefix)` and `command(regex:…)` (agy's `run_command`, which is also how agy deletes or moves a file: it has no tool of its own for either); and `*` for a whole kind. Commands are matched both ways agy documents, so the hub refuses at least what agy would on any OS: each `&&`, `||`, `;` or `|` part of the line from its start, a prefix word by word and a regex token by token (each token an anchored `^(?:token)$`), as on POSIX shells; and the whole line, a prefix rule as the whole line and a regex across it, as on Windows. A workspace `read_file` that agy asks about only because of `strict` is answered as agy's default answered it: allowed, in every mode, once no rule denies it. Files are read at each request; one that cannot be read or parsed, after one retry, refuses the request. A refused call ends agy's turn (seen live); when the turn then has no text, its reply, the `agent_wait` result and the done notice say what the hub refused and why instead of being empty. Not enforced by the hub: `read_url`, `execute_url` and `unsandboxed` rules; a `read_file` or `write_file` rule against what a shell command does (`Get-Content`, `cat`, `Remove-Item` read and change files through `run_command`, which only `command(...)` rules cover, as in agy itself); permission rules of agy's Project and Shared scopes (only the person's global `settings.json` is read); and an agy whose launch the hub does not shape (a `--gemini-dir` of the provider's own, or a wrapper command): the guard still answers its requests, chosen by the name the adapter gives itself in ACP `initialize` ("Antigravity ACP Server"), but without `strict` its workspace reads are not asked about. The entry's process itself still starts |
+| Antigravity | `agy acp` loads `<home>/.gemini/config/mcp_config.json` and has no per-session switch for it. `<home>` is the provider's own home: its `env.USERPROFILE` on Windows (`HOME` elsewhere), the same env its resume runs with, else the hub's own home, so a second account (`agy-b` with `env.USERPROFILE`) gets a mirror of its own `.gemini`, never the hub user's (audit round 18, R18-1). The hub starts `agy acp --gemini-dir <mirror>` (since the review of PR #14 always, not only when that file names an agent-hub), where the mirror (`<stateDir>/profiles/agy/<id>`, the hub's own state dir, so a sandboxed hub never writes under the real `~/.agent-hub`) links every entry of `~/.gemini` to the real one (folders as junctions or symlinks, files as hard links, else copies) except `config/mcp_config.json`, which is written without the agent-hub entries. Entries the real folder dropped are unlinked from the mirror, and one agy made inside the mirror is renamed aside rather than deleted, as for Codex. Conversations stay in the real `~/.gemini/antigravity-cli` (a top-level folder agy creates later, one that `~/.gemini` did not have when the mirror was built, stays in the mirror). An entry already right is left alone at the next launch, and one a running agy holds open is skipped, so parallel agy workers keep the filtered config. Checked live with the installed agy: `--gemini-dir` loads the mirror's MCP servers, sign-in is unaffected (agy keeps it in the Windows Credential Manager), and the session opens. A `--gemini-dir` you put in the provider's `args` is kept. A file agy replaces by renaming inside the mirror is not written back to `~/.gemini`. The build takes the same lock and the same three tries as Codex's, and a passing failure refuses the launch the same way. For a lasting cause (any error other than those, a full disk for one) the hub logs `could not leave the profile's agent-hub out for <provider>: <cause>` and starts agy on its plain profile, agent-hub included, because agy has no per-session switch to fall back to. agy also loads `<workspace>/.agents/mcp_config.json`, which the copy cannot filter, and over ACP it does not apply the person's own `permissions.deny` itself (checked live on 1.5.25 in a sandbox home: with `read_file(private)`, `write_file(secret)` and `mcp(agy-userdeny/*)` denied in `settings.json`, `agy acp` read the file without asking anyone, and asked its client about the edit and the MCP call and ran both once allowed), and `agy acp` takes no `--settings`. So every hub-started `agy acp` runs on the copy, agent-hub or not, with `--cli_dir_name ../agent-hub-cli` ("Subdirectory under app_data_dir for CLI settings and logs", `agy acp --help`): agy joins it to `<copy>/antigravity-cli` lexically, so it reads its settings from `<copy>/agent-hub-cli/settings.json`, in the hub's state dir, while its conversations stay in the real `antigravity-cli` (checked live; an absolute path there is ignored by agy). That file is the person's whole `settings.json` with `toolPermission` set to `strict` ("prompts before every tool action, including file reads"), which agy over ACP does honour: it then asks the hub before workspace reads too. The person's own file is never changed. The hub answers every request itself, in every permission mode, before `auto` approves or `ask` parks anything (audit round 20, R20-1 and R20-2; review of PR #14): it refuses a call to an agent-hub entry of the home or workspace file, and a call one of the person's deny rules matches ([agy permissions](https://antigravity.google/docs/permissions): "Deny rules in your permissions block an action in every mode"). Enforced live: `mcp(server/tool)`, `mcp(server/*)` (agy's `call_mcp_tool` and MCP resource tools); `read_file(path)` (agy's `read_file`, workspace reads included); `write_file(path)` (agy's `write_file` and `edit_file`, one edit or several, and any other tool with a `Path` whose kind is not `read`; a `read_file` rule also refuses writes there); paths relative to the workspace, with `.` and `..` resolved and `/` and `\` alike on both sides; `command(prefix)` and `command(regex:…)` (agy's `run_command`, which is also how agy deletes or moves a file: it has no tool of its own for either); and `*` for a whole kind. Commands are matched both ways agy documents, so the hub refuses at least what agy would on any OS: each `&&`, `||`, `;` or `|` part of the line from its start, a prefix word by word and a regex token by token (each token an anchored `^(?:token)$`), as on POSIX shells; and the whole line, a prefix rule as the whole line and a regex across it, as on Windows. A workspace `read_file` that agy asks about only because of `strict` is answered as agy's default answered it: allowed, in every mode, once no rule denies it and no `refuse` rule of the hub's policy (the `policy` setup step) matches it; the policy's approval classes do not park these reads, which the hub never saw before. Files are read at each request; one that cannot be read or parsed, after one retry, refuses the request. A refused call ends agy's turn (seen live); its reply, the `agent_wait` result and the done notice say what the hub refused and why: as the whole reply when the turn has no text, or after the text it wrote first (`[agent-hub] The hub refused a tool call of this agent in this turn:`). A `settings.json` or `mcp_config.json` that is there but cannot be parsed refuses the launch ("agy worker not started: <file> could not be parsed ...; fix the file, then dispatch again"), rather than starting agy without the copy, its settings and `strict`. Not enforced by the hub: `read_url`, `execute_url` and `unsandboxed` rules; a `read_file` or `write_file` rule against what a shell command does (`Get-Content`, `cat`, `Remove-Item` read and change files through `run_command`, which only `command(...)` rules cover, as in agy itself); permission rules of agy's Project and Shared scopes (only the person's global `settings.json` is read); and an agy whose launch the hub does not shape (a `--gemini-dir` of the provider's own, or a wrapper command): the guard still answers its requests, chosen by the name the adapter gives itself in ACP `initialize` ("Antigravity ACP Server"), but without `strict` its workspace reads are not asked about. The entry's process itself still starts |
 
 Resumes (audit round 19, R19-1). A stopped agent the hub started is resumed without the profile's agent-hub too, in
 every permission mode, since its resume may approve every call. The top-level `agy` (`agy --conversation <id>`, the
@@ -1291,7 +1419,7 @@ node scripts/sync-cli-configs.mjs --claude-hooks --uninstall --restore-backup --
 
 Every changed file is backed up first; `--restore-backup` replaces `settings.json` wholesale with the newest backup that has none of the hub's hooks (so anything you edited after the install is reverted; the file it replaced is kept as a new backup) and refuses (`no_clean_backup`) when there is none.
 
-**Waking a hub-run agent that is waiting for its own background task.** An agent run through the hub (ACP) that ends its turn saying it will continue when a background task finishes used to look dead: the adapter starts a turn on its own when the task stops, but the hub never recorded it or told the orchestrator, and an adapter that does not start one left it asleep. With `AGENT_HUB_COMMS=1` in the hub's environment (or `backgroundWake` in `StartOptions`), the hub advertises the adapter's `asyncTasks` capability, reads its `async_task_*` updates (the hub's SDK rejects them, so `src/background-wake.ts` rewrites them in order), records a turn the adapter starts by itself as a turn of the agent (`selfStarted: true`, so its end fires the orchestrator's turn-end wake like any other), and, if a task stops while the agent is idle and no turn follows within 3 s, prompts it with the result. A task counts once: a terminal state the adapter publishes again (it does, deliberately, to correct one) never wakes the agent a second time. Wake turns in a row are capped at 3 with no turn from an orchestrator between them (the hub's own re-prompts and the adapter's own turns both count; `backgroundWake: { maxChain }` changes it), so an agent that always starts more background work cannot loop; a capped wake is recorded as a `background_wake_capped` event. A wake the hub could not send (another hub holds the session) is tried again after 5 s, 15 s and 45 s, then dropped with a `background_wake_failed` event. Needs `claude-agent-acp` 0.114.0 or later. A task that stops while a turn is running is not woken: the adapter tells the model inside that turn. **Monitor:** the adapter reports a `Monitor` as a task of type `monitor` with a start and a stop, and does not report the individual events it emits. So a monitor that stops wakes the agent like any task (the prompt names it as a monitor), and an event that makes the adapter start a turn of its own is recorded like any such turn; an event that only queues for the model without starting a turn is not visible to the hub, and nothing wakes the agent for it. **With the switch off none of this runs**: a hub-run agent that ends its turn awaiting its own background task is not reported as woken, which is the gap this fixes.
+**Waking a hub-run agent that is waiting for its own background task.** An agent run through the hub (ACP) that ends its turn saying it will continue when a background task finishes used to look dead: the adapter starts a turn on its own when the task stops, but the hub never recorded it or told the orchestrator, and an adapter that does not start one left it asleep. With `AGENT_HUB_COMMS=1` in the hub's environment (or `backgroundWake` in `StartOptions`), the hub advertises the adapter's `asyncTasks` capability, reads its `async_task_*` updates (the hub's SDK rejects them, so `src/background-wake.ts` rewrites them in order), records a turn the adapter starts by itself as a turn of the agent (`selfStarted: true`, so its end fires the orchestrator's turn-end wake like any other), and, if a task stops while the agent is idle and no turn follows within 3 s, prompts it with the result. A task counts once: a terminal state the adapter publishes again (it does, deliberately, to correct one) never wakes the agent a second time. Wake turns in a row are capped at 3 with no turn from an orchestrator between them (the hub's own re-prompts and the adapter's own turns both count; `backgroundWake: { maxChain }` changes it), so an agent that always starts more background work cannot loop; a capped wake is recorded as a `background_wake_capped` event. A wake the hub could not send (another hub holds the session) is tried again after 5 s, 15 s and 45 s, then dropped with a `background_wake_failed` event. Needs `claude-agent-acp` 0.114.0 or later. A task that stops while a turn is running is not woken: the adapter tells the model inside that turn. **Monitor:** the adapter reports a `Monitor` as a task of type `monitor` with a start and a stop, and does not report the individual events it emits. So a monitor that stops wakes the agent like any task (the prompt names it as a monitor), and an event that makes the adapter start a turn of its own is recorded like any such turn; an event that only queues for the model without starting a turn is not visible to the hub, and nothing wakes the agent for it. **With the switch off the wake does not run**: a hub-run agent that ends its turn awaiting its own background task is not woken. The hub still advertises the capability and tracks the tasks for every agent, so a turn that ends with one running carries `background_jobs_running` either way ([Background work left running at a turn end](#background-work-left-running-at-a-turn-end)), and a turn the adapter starts by itself is recorded.
 
 **Testing it.** `npm test` runs the channel and hook tests (a stand-in `claude` and a stand-in inbox socket; nothing starts a session). The live tests start real background Claude sessions on a sandbox copy of the example profile and spend tokens, so they only run when asked:
 
@@ -1671,11 +1799,12 @@ rest appear once their setup step is recorded in the config file, and a restart 
 | comms | `node dist/setup.js comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
 | cloud | `node dist/setup.js cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Cloud sessions: `summon`, the reply poller and the remote MCP endpoint's five tools for cloud lanes. The hub itself has no cloud-only tools |
 | advanced | `node dist/setup.js advanced` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `agent_auth`, `agent_update`, `hub_version`, `agent_events`, `agent_wake`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
+| policy | `node dist/setup.js policy` (needs advanced first) | `"policy": { "enabled": true }` | No tool. Writes `policy.json` when absent, installs the PreToolUse policy hook in every Claude profile, Codex and agy, makes the daemon answer `POST /v1/hooks/decide`, and checks hub-started agents' tool calls against the policy. See [Tool-call policy](#tool-call-policy-setup-step-policy) |
 
 `node dist/setup.js` alone lists each step as set up or not, with the command for the rest; `node dist/setup.js off
 <step>` takes one back out (taking cloud out leaves comms). `agent_status` (no arguments) carries the same lines under
 `setup`, the hub's MCP instructions name the steps not set up, and `node dist/cloud/cli.js doctor` lists them too. The
-environment variables `AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE` and `AGENT_HUB_ADVANCED` still work, as overrides of the
+environment variables `AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE`, `AGENT_HUB_ADVANCED` and `AGENT_HUB_POLICY` still work, as overrides of the
 file: `1` turns a step on, and any other value, an empty one included, turns it off (`AGENT_HUB_REMOTE` keeps its own rule: `1` on, `0` off, anything else defers to the file). The installer sets no step up by itself: after its consent page, the install prompt asks
 which steps you want and runs `setup.js` for them.
 
@@ -1759,15 +1888,19 @@ or the adapter has failed. A stalled or failed agent's `agent_status` includes `
 stderr with credentials masked (private-key blocks, authorization and cookie headers, `*_KEY`/`*_TOKEN`/`*_SECRET`
 values, URL credentials, provider token formats, and long high-entropy strings next to key-like words);
 `agent_wait` leaves it out unless called with `include_adapter_stderr: true`. `last_error` and the kept stderr are
-cleared when a later turn succeeds. A turn that failed with a usage or rate limit leaves the agent `idle`, not
-`failed`: the adapter and session are fine.
+cleared when a later turn succeeds. A turn that failed with a usage or rate limit leaves the agent `rate_limited`, not
+`failed`: the adapter and session are fine, and its claim is released (see [Usage and rate limits](#usage-and-rate-limits)).
+`AGENT_HUB_BACKGROUND_FOLLOW_UP` (`backgroundJobsFollowUp`, default off) and `AGENT_HUB_RATE_LIMIT_RETRY`
+(`rateLimitRetry`, default off) are described in [Background work left running at a turn end](#background-work-left-running-at-a-turn-end)
+and [Usage and rate limits](#usage-and-rate-limits); `1` turns each on, any other value off, and the variable wins over the file.
 
 A failed turn's claim is released automatically only when it is provable the turn never ran: the adapter returned a
 malformed-request error (-32600 / -32602) or an error whose `data.reason` it documents as pre-turn (today
 `claude_subscription_not_supported`), and it had sent no session update or permission request for that turn. The error
 message is never read for this, and silence is not proof: a turn can run for seconds without a notification, and a usage
-limit or auth error can come from the middle of one. Every other failure, including a usage limit or an authentication
-error, leaves the claim `unknown`, so the next send is refused with `claim_pending`. That refusal names the likely
+limit or auth error can come from the middle of one. A usage or rate limit is released too, for a different reason: the
+hub never resends that prompt, and the agent is kept `rate_limited` to be continued by a new message. Every other
+failure, including an authentication error, leaves the claim `unknown`, so the next send is refused with `claim_pending`. That refusal names the likely
 cause (a reading of the error text) and carries the exact call, `agent_release_claim({"agent_id": ..., "claim_id": ...})`,
 to run once you have checked what the provider did.
 
@@ -1804,6 +1937,167 @@ Session daemon and archive settings (each also readable from `config.json` as `d
 `AGENT_HUB_DEPTH` is set by the hub itself when it spawns a copy inside a sub-orchestrator's
 session, and is not something to set by hand: a hub that sees it stays in the state directory its
 parent gave it and leaves the event bus, the update check and the self-update to the top-level hub.
+
+### Tool-call policy (setup step `policy`)
+
+Step 0 of `docs/design/next-phase.md` (section 1): the shared piece that directives' enforcer (R7), approvals (R8) and
+the Azure gate (R9) will build on. Inactive until set up (example 3): without the step nothing below runs, the route
+answers 404 and no hook is installed.
+
+```bash
+node dist/setup.js policy               # writes policy.json if absent, installs the hook in every CLI profile, records the step
+node dist/setup.js policy --dry-run     # shows what would change, writes nothing
+node dist/setup.js off policy           # puts every profile file back as it was; policy.json is kept
+```
+
+Options for a sandbox or a daemon elsewhere: `--home <dir>` (the home whose CLI profiles get the hook; it also moves the
+hub config, `policy.json` and the token file the hooks read to `<dir>/.agent-hub`, so a sandbox never touches your real
+`~/.agent-hub`), `--claude-profile <dir>` (repeatable; default every profile found), `--daemon-url <url>` and
+`--token-file <file>` (baked into the hook command).
+
+Second accounts get the hook too. Every provider in the hub config names its account's home in `env`: `CLAUDE_CONFIG_DIR`
+(`example`), `CODEX_HOME` (`codex-b`) and `USERPROFILE` or `HOME` (`agy-b`, whose `.gemini` holds the account). The
+step installs into each of those, into every `~/.claude-*` and `~/.codex-*` folder, and into the default homes.
+
+Before it first changes a profile file, the step keeps the file as it is, byte for byte, in
+`~/.agent-hub/policy-pristine/` (a second install keeps the first copy). `off policy` puts that copy back, or deletes the
+file (and a folder it created) when the install created it, such as agy's `~/.gemini/config/hooks.json`. If you changed
+the file yourself in between, `off` keeps your change and takes out only the hook (status
+`updated_changed_since_install`). No `.bak-*` files are taken for the policy hook. After setting it up, stop a running session daemon once so the next one serves the route, and restart the CLI
+you use the hub from. Codex asks you to trust a new hook once (`/hooks` in its TUI).
+
+**The policy file** is `policy.json` next to the hub config (`~/.agent-hub/policy.json`, or `AGENT_HUB_POLICY_FILE`):
+
+```json
+{ "version": 1, "default": "allow", "rules": [
+  { "id": "pr-merge", "decision": "needs_supervisor", "tools": ["shell"], "command": "^gh\\s+pr\\s+merge\\b", "reason": "..." }
+] }
+```
+
+Each rule has an `id`, a `decision` (`allow`, `needs_supervisor`, `needs_human` or `refuse`) and optionally `tools` (a
+kind: `shell`, `edit`, `read`, `mcp`, `other`; or `mcp:<server>/<tool>`; or `tool:<name as the CLI sends it>`; `*` is a
+wildcard), `command` (a case-insensitive regular expression one shell command of the call must match), `path` (the same
+for a path the call touches: the arguments of its commands and the paths in its input, but not message text such as
+`git commit -m`, `gh pr create --body` or what `echo` prints), `fail_closed` and `reason`. The first rule that matches decides; no
+match takes `default`. The file is re-read when it changes; a file that does not validate is refused by setup and
+answered with 500 by the daemon.
+
+How a shell line is read (`src/policy/shell-parse.ts`), so a rule written as `^git\s+push\b` matches the spellings agents
+produce:
+
+- It is split on `&&`, `||`, `;`, `|`, a single `&`, newlines, `( )`, `{ }`, `$( )` and backticks outside quotes.
+  `2>&1` and `&>` are redirections and do not split. `$( )` and backticks inside double quotes (`echo "$(git push)"`)
+  are read as commands too.
+- Each command gets a canonical form, and rules see both the raw text and the canonical one. Shell words before a
+  command (`if`, `then`, `elif`, `else`, `do`, `while`, `until`, `!`), leading `VAR=value` assignments, `env`, `sudo`,
+  `nohup`, `time`, `command`, `exec`, `nice`, `timeout`, `xargs` (with their options) and PowerShell's `&` and `.` are
+  dropped. So `for b in a; do git push origin $b; done` and `echo feat | xargs git push origin` read as `git push`. The
+  program becomes its lower-case base name without a path or `.exe`, `.cmd`, `.bat`, `.ps1` or `.com`. git's global
+  options (`-C <dir>`, `-c <k=v>`, `--git-dir`, `--work-tree`, `--no-pager` and the rest) and gh's `-R <repo>` are
+  skipped. So `GIT_TRACE=0 "C:\Program Files\Git\cmd\git.exe" -C /repo push` reads as `git push`.
+- Wrappers are unwrapped, recursively:
+  - sh, bash, zsh, dash and ksh with any short-option cluster holding `c` (`-c`, `-lc`, `-ic`).
+  - pwsh and powershell with `-Command` (or a prefix of it) after any other options, `-EncodedCommand` (decoded), or
+    a bare command.
+    PowerShell takes any unambiguous prefix of an option, so `-exec bypass`, `-ep` and `-ExecutionPolicy Bypass` are the
+    same option, and any order of options before `-c` or `-Command` is read.
+  - cmd with `/c` or `/k` after `/d`, `/s`, `/q` and the like.
+  - `eval`, `Invoke-Expression` and `iex` (with or without `-Command`), and `wsl`.
+  - Programs that start another: `find ... -exec` (and `-execdir`, `-ok`), PowerShell's `Start-Process` (`saps`) with
+    `-FilePath` and `-ArgumentList`, and cmd's `start`.
+  - A heredoc or here-string fed to a shell (`bash <<'EOF'`, `bash <<< '...'`, `pwsh -Command - <<EOF`) is a script.
+    A heredoc fed to anything else (`cat > notes.md <<'EOF'`) is data: its body is not read as commands.
+- `cd`, `pushd` and `Set-Location` are followed, so later relative paths are read where they point:
+  `cd ~/.codex && cat auth.json` reads `~/.codex/auth.json`. The session's folder (the hook's `cwd`, Codex's
+  `workdir`, agy's `Cwd`, a hub-started agent's folder) is where relative paths start.
+
+Known limits. The reader catches the spellings agents produce in ordinary work. It does not run a shell, so a
+deliberate evasion still passes, as V3 in the design already accepts for regex rules. Do not rely on it against an
+agent that is trying:
+
+- quoting or escaping inside a word: `g\it push`, `cmd /c g^it push`, `'gi''t' push`;
+- a command built at run time: `$(echo git) push`, `x=git; $x push`, `${env:G} push`;
+- a script piped or written to a shell: `echo "git push" | bash`, a script file written and then run;
+- globs and path tricks for files: `cat ~/.codex/au*`, `cat ~/.claude/.cred*`, `cat ~/.codex/./auth.json`,
+  `tar czf c.tgz -C ~ .codex`;
+- environment variable spellings of the home folder the rule does not list: PowerShell `${env:USERPROFILE}\.azure\...`,
+  `$env:HOMEDRIVE$env:HOMEPATH`;
+- a search of the home folder that names no path while the session's folder is the home folder (`rg token`).
+
+Hard boundaries come from elsewhere: Claude and agy deny rules, Codex's rules, and for Azure the gate of R9.
+
+The default rules (R8's table, without the Azure write rule, which comes with the Azure gate):
+
+| Rule | Decision | Matches |
+|---|---|---|
+| `secrets` | `refuse` | any path touching the Azure CLI's folder in the home folder (`~/.azure`, `$HOME`, `%USERPROFILE%`, `C:\Users\<name>`; a project's own `.azure/` folder, which azd keeps in the repo, is not matched), a Claude profile's `.credentials.json`, `.codex/auth.json` (or `$CODEX_HOME/auth.json`), `.gemini/oauth_creds.json`, or the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a search or listing there reads the login file with everything else) |
+| `secrets-token` | `refuse` | `az account get-access-token` |
+| `secrets-home-search` | `refuse` | `rg`, `grep`, `ag`, `ack`, `findstr` or `Select-String` over the whole home folder (`rg token ~`) |
+| `secrets-home-search-tool` | `refuse` | the Grep or Glob tool with the home folder as its path |
+| `admin-merge` | `needs_human` | `gh pr merge ... --admin` |
+| `force-push-default` | `needs_human` | `git push` with `--force`, `--force-with-lease`, a short-flag cluster holding `f` (`-f`, `-fu`) or a `+` refspec, to `main` or `master` (also as `HEAD:main` or `refs/heads/main`) |
+| `repo-delete` | `needs_human` | `gh repo delete` |
+| `push-default-delete` | `needs_human` | `git push --delete` (or `-d`) of `main` or `master`, or `git push origin :main` |
+| `push-mirror` | `needs_human` | `git push --mirror` |
+| `api-repo-delete` | `needs_human` | `gh api -X DELETE repos/<owner>/<repo>` |
+| `api-default-ref` | `needs_human` | `gh api` with PATCH, PUT or DELETE on `git/refs/heads/main` or `master` |
+| `linear-delete` | `needs_human` | a Linear MCP tool named `delete_*` |
+| `api-merge` | `needs_supervisor` | `gh api ... pulls/<n>/merge` |
+| `pr-merge` | `needs_supervisor` | `gh pr merge` |
+| `git-push` | `needs_supervisor` | `git push` |
+
+**`POST /v1/hooks/decide`** on the session daemon. Auth: the daemon token, or (comms on) a session credential. Body:
+`{ "cli": "claude" | "codex" | "agy", "tool_name": "...", "tool_input": {...}, "session_id"?, "cwd"?, "hub_owned"?,
+"attended"? }`. Answers 200 with `{ "decision": "allow" | "deny" | "ask", "class": <the rule's decision>, "rule": <id or
+null>, "reason": "...", "fail_closed": bool }` from the policy alone (no waiting); 400 for a body that is not a JSON
+object, a `cli` other than the three or a missing `tool_name`; 401 without a valid credential; 404 while the policy step
+is not set up; 405 for a method other than POST; 500 when `policy.json` cannot be read or is invalid. Until the approvals
+store (R8) exists, `refuse` is `deny` and `allow` is `allow`. The two approval classes are `ask` for Claude and agy, and
+`deny` in a hand-started Codex session, whose PreToolUse hook cannot ask (Codex ignores an `ask` and runs the call). The
+reason says so and what to do instead: run the command yourself outside the agent, or ask the hub to give the work to an
+agent it starts, whose calls it parks for approval (`agent_permission`). For a hub-started session (`hub_owned: true`,
+set by the hook from `AGENT_HUB_OWNED_SESSION=1`) Codex gets `allow` for the approval classes: the hub put that agent in
+its asking mode, so the call reaches the hub over ACP and is parked there for a supervisor. `refuse` is `deny` either
+way. Claude and agy hub-started sessions keep `ask`, which their adapter turns into the same ACP request.
+
+**The hook** (`hooks/claude/pre-tool-use.mjs`, `hooks/codex/pre-tool-use.mjs`, `hooks/antigravity/pre-tool-use.mjs`,
+sharing `hooks/policy/pre-tool-use.mjs`) is installed on PreToolUse for every tool, with a 10 s timeout: in each Claude
+profile's `settings.json` (exec form, marked `--agent-hub-hook`), in Codex's `hooks.json` and in agy's
+`~/.gemini/config/hooks.json` (matcher `*`). It runs in hub-owned sessions too (the registration hooks still skip them).
+What it prints:
+
+| Verdict | Claude | Codex | agy |
+|---|---|---|---|
+| `allow` | nothing: Claude's own permission rules decide | nothing | `{"decision":"allow"}`: agy's own rules decide |
+| `deny` | `hookSpecificOutput.permissionDecision: "deny"` with the reason | the same | `{"decision":"deny","reason":...}` |
+| `ask` | `permissionDecision: "ask"` | never sent for Codex (see above); one that arrives anyway is printed as a `deny` | `{"decision":"force_ask","reason":...}`: agy always prompts, its "Always Allow" list cannot skip it |
+
+`allow` never grants anything: a hook `allow` in Claude would skip its permission prompt, so the hook stays silent and
+the policy can only make a CLI stricter.
+
+**When the daemon cannot decide**, what the hook does depends on why:
+
+- It does not answer within 3 s (`AGENT_HUB_DECIDE_TIMEOUT_MS`), as on a loaded machine. The hook reads `policy.json`
+  itself, so nothing that needs approval passes silently: `refuse` is denied; the approval classes are `ask` for
+  Claude, `force_ask` for agy, and `deny` for a hand-started Codex session ("the hub did not answer within 3 s, so this
+  hook read policy.json itself: ... a Codex hook cannot ask, so it is refused; run it yourself, or try again when the hub
+  answers"). A hub-started Codex is left to the hub, which parks the call over ACP without the daemon. A wedged daemon
+  costs each call 3 s, not more.
+- It cannot be reached, it answers an error, or it answers 404 because it does not serve the policy (a daemon started
+  before `setup.js policy`, an older build, or `AGENT_HUB_POLICY=0` in its environment). The hook prints nothing and the
+  CLI decides as it would without the hub, except for a call that a rule marked `fail_closed` matches: that is denied,
+  with "the hub cannot be reached and rule X fails closed" or "the hub does not serve the policy (restart its session
+  daemon) and rule X fails closed". The hook evaluates those rules itself with the hub's
+evaluator (`dist/policy/evaluate.js`); if that cannot be loaded and the file has `fail_closed` rules, every call is
+denied. No default rule is `fail_closed`.
+
+**Hub-started agents.** With the step set up, an agent in `permission_mode: "auto"` is put in its adapter's asking mode,
+as `ask` does, so its tool calls reach the hub, and each permission request is checked before the mode applies: `allow`
+is approved as `auto` always did, `refuse` is cancelled (`permission_denied` names the rule), and the two approval
+classes are parked like `ask` (state `awaiting_permission`, a `policy_decision` event naming the class and rule,
+answered with `agent_permission`) until the approvals store of R8 takes them. `refuse` is cancelled in `ask` mode too.
+`deny` is unchanged. An unreadable policy file parks the call. `AGENT_HUB_POLICY` (`1` or anything else) overrides the
+file, like the other steps' variables, and nested hubs get it pinned.
 
 ---
 
