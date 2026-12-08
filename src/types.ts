@@ -6,6 +6,12 @@ export type AgentState =
   | "idle"
   | "running"
   | "awaiting_permission"
+  /**
+   * The last turn was stopped by the provider's usage or rate limit. The adapter and session are intact and the
+   * session's claim is released, so a new turn (agent_send, agent_ask, a delivered message) continues the same
+   * session once the limit clears. See AgentRun.rateLimit for when it resets.
+   */
+  | "rate_limited"
   | "completed"
   | "failed"
   | "stopped";
@@ -47,6 +53,43 @@ export interface Turn {
   promptSource?: PromptSource;
   /** The agent started this turn itself, for example when its background task finished (`prompt` says why). */
   selfStarted?: boolean;
+  /**
+   * Background work the agent left running when this turn ended (see `background_jobs_running` in agent_wait). Set
+   * only on a turn that ended normally while the hub could see work still running.
+   */
+  backgroundJobs?: BackgroundJob[];
+  /** Set on the hub's follow-up turn (backgroundJobsFollowUp): the index of the turn that left the jobs running. */
+  followUpOf?: number;
+  /** Set when this turn was stopped by a usage or rate limit. */
+  rateLimit?: RateLimitInfo;
+}
+
+/** One piece of background work an agent left running at the end of a turn. */
+export interface BackgroundJob {
+  id: string;
+  label: string;
+  /** What the adapter calls it: `shell`, `agent`, `monitor` for a background task; the tool kind for a tool call. */
+  type?: string;
+  /**
+   * How the hub saw it: `async_task` is a background task the adapter reported (claude-agent-acp's `async_task_*`
+   * updates, the Bash tool's `run_in_background`); `tool_call` is a tool call the adapter never reported finished.
+   */
+  source: "async_task" | "tool_call";
+  outputFilePath?: string;
+}
+
+/** A provider usage or rate limit that stopped a turn. */
+export interface RateLimitInfo {
+  /** When it was hit. */
+  at: string;
+  /** When the provider says it resets (ISO), if it says. */
+  resetsAt?: string;
+  /** Whether the adapter's structured error data said so, or only the error text reads that way. */
+  source: "structured" | "provider_check" | "text";
+  /** For `provider_check`: what the provider itself said (agy: `agy usage` showed the model group at 0%). */
+  check?: string;
+  /** The provider's own message, redacted. */
+  message: string;
 }
 
 export interface PendingPermission {
@@ -104,6 +147,11 @@ export interface HubConfig {
    * (example's example 4). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
    */
   memory?: boolean;
+  /**
+   * The policy file hub-started agents are checked against (docs/design/next-phase.md, section 1). Unset: the policy
+   * step decides (`node dist/setup.js policy`); null: no policy whatever the setup says. Tests set it.
+   */
+  policyFile?: string | null;
   /** Optional bearer token for the event bus. */
   eventsToken?: string;
   /** Check npm for newer provider adapters at startup. Off means never phone home. */
@@ -145,6 +193,18 @@ export interface HubConfig {
    * `fileRetentionDays`.
    */
   fileRetentionDays?: number;
+  /**
+   * When a turn ends normally while the agent left background work running, send it one follow-up turn asking it to
+   * wait for that work in the foreground and report, instead of reporting the turn end with a
+   * `background_jobs_running` warning. Off by default. AGENT_HUB_BACKGROUND_FOLLOW_UP=1 or the config file.
+   */
+  backgroundJobsFollowUp?: boolean;
+  /**
+   * When a turn is stopped by a usage or rate limit, start one continuation turn on the same session after the limit
+   * resets (its reset time plus a minute; `fallbackMs`, default 15 min, when the provider gives none), up to
+   * `maxAttempts` (default 3) limited turns in a row. Off by default. AGENT_HUB_RATE_LIMIT_RETRY=1 or the config file.
+   */
+  rateLimitRetry?: boolean | { fallbackMs?: number; maxAttempts?: number; graceMs?: number };
   /** Largest file message_file / prompt_file will send. Default 256 KiB. */
   messageFileMaxBytes?: number;
   /** Archive root (e.g. example\example) for offloaded runs and worktrees. */

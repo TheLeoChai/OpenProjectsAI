@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
 import { firstLinkIn, migrateRuns, restoreWorktree } from "../scripts/migrate-runs.mjs";
+import { spawn } from "node:child_process";
 
 function git(cwd, args) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", windowsHide: true }).trim();
@@ -21,7 +22,7 @@ function initRepo(dir) {
   return git(dir, ["rev-parse", "HEAD"]);
 }
 
-test("migrateRuns protects live adapters, never deletes a worktree (archives clean and dirty alike), and archives old runs", (t) => {
+test("migrateRuns protects live adapters, never deletes a worktree (archives clean and dirty alike), and archives old runs", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-migrate-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
@@ -161,7 +162,7 @@ test("migrateRuns protects live adapters, never deletes a worktree (archives cle
   assert.match(block, /locked archived by agent-hub migrate-runs/);
 
   // --restore unlocks it and brings it back where the hub expects it.
-  const back = restoreWorktree({ stateDir, agentId: dirtyId, apply: true });
+  const back = await restoreWorktree({ stateDir, agentId: dirtyId, apply: true });
   assert.equal(back.restored, true);
   const home = path.join(stateDir, "worktrees", "bbbb2222");
   assert.ok(fs.existsSync(path.join(home, "notes.txt")));
@@ -211,4 +212,72 @@ test("a tree holding a junction or symlink is found before any cross-volume copy
     fs.rmdirSync(tree);
   }
   assert.equal(firstLinkIn(path.join(tmp, "tree")), null);
+});
+
+test("--restore refuses while anything may be using the archived tree, on every OS, and moves nothing (round 3, N3-2)", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-migrate-restore-"));
+  const repo = path.join(tmp, "repo");
+  const base = initRepo(repo);
+  const stateDir = path.join(tmp, "runs");
+  const archiveDir = path.join(tmp, "archive");
+  const wt = path.join(stateDir, "worktrees", "eeee5555");
+  fs.mkdirSync(path.dirname(wt), { recursive: true });
+  git(repo, ["worktree", "add", "-b", "agent-hub/busy-eeee5555", wt, base]);
+  fs.writeFileSync(path.join(wt, "work.txt"), "work\n");
+  const id = "55555555-5555-4555-8555-555555555555";
+  const old = new Date(Date.now() - 40 * 86_400_000).toISOString();
+  fs.writeFileSync(path.join(stateDir, "agents.json"), JSON.stringify({ agents: [{ agent_id: id, name: "busy", provider: "fake", session_id: "s5", cwd: wt, permission_mode: "auto", worktree: { path: wt, branch: "agent-hub/busy-eeee5555", base, repo }, created_at: old, updated_at: old, stopped_at: old }] }));
+  migrateRuns({ stateDir, archiveDir, apply: true, onlyAgent: id });
+  const archived = path.join(archiveDir, "worktrees", "eeee5555");
+  assert.ok(fs.existsSync(path.join(archived, "work.txt")), "archived");
+  const live = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore", windowsHide: true });
+  t.after(() => {
+    live.kill();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const sessionsDb = path.join(tmp, "sessions.db");
+  const refused = async (sign) => {
+    await assert.rejects(restoreWorktree({ stateDir, agentId: id, apply: true, sessionsDb }), (e) => {
+      assert.match(e.message, /^not restored: agent busy may be using/);
+      assert.match(e.message, sign);
+      assert.match(e.message, /Nothing was moved\.$/);
+      return true;
+    });
+    assert.ok(fs.existsSync(path.join(archived, "work.txt")), "still in the archive");
+    assert.ok(!fs.existsSync(path.join(stateDir, "worktrees", "eeee5555")), "nothing at the destination");
+    const rec = JSON.parse(fs.readFileSync(path.join(stateDir, "agents.json"), "utf8")).agents[0];
+    assert.equal(rec.worktree.path, archived, "record unchanged");
+  };
+
+  // 1. A live adapter of the agent.
+  fs.mkdirSync(path.join(stateDir, "adapters"), { recursive: true });
+  const adapterRec = path.join(stateDir, "adapters", `${id}.${live.pid}.json`);
+  fs.writeFileSync(adapterRec, JSON.stringify({ agent_id: id, adapter_pid: live.pid, hub_pid: 999999 }));
+  await refused(/an adapter of it, or the hub that started one, is still running/);
+  fs.rmSync(adapterRec);
+  // 2. A hub holding the tree's lock.
+  fs.writeFileSync(`${archived}.lock`, JSON.stringify({ pid: live.pid, kind: "hub" }));
+  await refused(new RegExp(`process ${live.pid} holds the tree's lock \\(hub\\)`));
+  fs.rmSync(`${archived}.lock`);
+  // 3. A turn recorded as running.
+  fs.mkdirSync(path.join(stateDir, "claims"), { recursive: true });
+  const claim = path.join(stateDir, "claims", "abc.claim");
+  fs.writeFileSync(claim, JSON.stringify({ claim_id: "c1", session_id: "s5", agent_id: id, turn_index: 3, status: "in_flight", pid: 999999 }));
+  await refused(/turn 3 is recorded as running \(claim c1/);
+  fs.rmSync(claim);
+  // 4. The session daemon: running, then idle under a hub that still runs.
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(sessionsDb);
+  db.exec("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, agent_id TEXT, status TEXT, hub_pid INTEGER)");
+  db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?)").run(id, id, "running", null);
+  await refused(/the session daemon has it running/);
+  db.prepare("UPDATE sessions SET status = 'idle', hub_pid = ? WHERE session_id = ?").run(live.pid, id);
+  await refused(new RegExp(`lists it idle under hub pid ${live.pid}, which is still running`));
+  db.prepare("UPDATE sessions SET status = 'stopped' WHERE session_id = ?").run(id);
+  db.close();
+
+  // Nothing in use any more: restored.
+  const back = await restoreWorktree({ stateDir, agentId: id, apply: true, sessionsDb });
+  assert.equal(back.restored, true);
+  assert.ok(fs.existsSync(path.join(stateDir, "worktrees", "eeee5555", "work.txt")));
 });

@@ -15,8 +15,10 @@ import { PINNED_ENV, stampSetup, trustedFileTiers } from "./setup-stamp.js";
  * - cloud: `remoteMcp.enabled: true`, and comms with it, because cloud replies come back through the daemon's poller.
  * - advanced: `advancedTools: true`. The hub's other tools (presets, resume, permissions, claims, login, adapter
  *   updates, the build report, the event bus and wake-ups).
+ * - policy: `policy.enabled: true` (docs/design/next-phase.md, section 1). The policy file, the hook decide endpoint,
+ *   the PreToolUse policy hook in every CLI profile, and the asking mode for hub-started agents in `auto`.
  */
-export const SETUP_STEPS = ["comms", "cloud", "advanced"] as const;
+export const SETUP_STEPS = ["comms", "cloud", "advanced", "policy"] as const;
 export type SetupStep = (typeof SETUP_STEPS)[number];
 
 /** The beginner tools of README Part 1, registered whatever is set up. */
@@ -63,12 +65,14 @@ const ENV_OF: Record<SetupStep, string> = {
   comms: "AGENT_HUB_COMMS",
   cloud: "AGENT_HUB_REMOTE",
   advanced: "AGENT_HUB_ADVANCED",
+  policy: "AGENT_HUB_POLICY",
 };
 
 const WHAT: Record<SetupStep, string> = {
   comms: `messaging between agents and sessions (agent_send \`to\`, ${COMMS_TOOLS.join(", ")})`,
   cloud: "cloud sessions (summon, replies without a tunnel, the remote MCP endpoint); sets up comms too",
   advanced: `the other hub tools (${ADVANCED_TOOLS.join(", ")})`,
+  policy: "the tool-call policy (policy.json, the PreToolUse policy hook in Claude, Codex and agy, POST /v1/hooks/decide, and policy checks for hub-started agents)",
 };
 
 function readConfig(configPath: string): Record<string, unknown> {
@@ -188,6 +192,7 @@ export function writeSetup(step: SetupStep, on: boolean, configPath = defaultCon
     if (ignored === "comms") raw.comms = false;
     if (ignored === "advanced") raw.advancedTools = false;
     if (ignored === "cloud") raw.remoteMcp = { ...(raw.remoteMcp as Record<string, unknown>), enabled: false };
+    if (ignored === "policy") raw.policy = { ...(raw.policy as Record<string, unknown>), enabled: false };
   }
   if (step === "comms") raw.comms = on;
   if (step === "advanced") raw.advancedTools = on;
@@ -195,6 +200,10 @@ export function writeSetup(step: SetupStep, on: boolean, configPath = defaultCon
     const section = raw.remoteMcp && typeof raw.remoteMcp === "object" ? (raw.remoteMcp as Record<string, unknown>) : {};
     raw.remoteMcp = { ...section, enabled: on };
     if (on) raw.comms = true;
+  }
+  if (step === "policy") {
+    const section = raw.policy && typeof raw.policy === "object" ? (raw.policy as Record<string, unknown>) : {};
+    raw.policy = { ...section, enabled: on };
   }
   stampSetup(raw);
   fs.mkdirSync(path.dirname(configPath), { recursive: true });

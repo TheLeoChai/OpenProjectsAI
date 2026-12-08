@@ -22,6 +22,7 @@ import {
 } from "./worktree.js";
 import type { HubInbox } from "./comms.js";
 import { accountOfConfigDir } from "./channels/claude-cli.js";
+import { confirmAgyRateLimit } from "./channels/antigravity.js";
 import { claudeConfigDir, isAgyProvider, isClaudeProvider, isCodexProvider } from "./profile-mcp.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 import type { ToolKind } from "./tool-kinds.js";
@@ -398,6 +399,7 @@ export class AgentRegistry {
       worktree,
       tools: opts.tools,
       permissionMode,
+      ...(this.config.policyFile !== undefined ? { policyFile: this.config.policyFile } : {}),
       maxEvents: this.config.maxEvents,
       name: opts.name,
       runId: opts.runId,
@@ -409,6 +411,12 @@ export class AgentRegistry {
       stallAfterMs: this.config.stallAfterMs,
       owners: this.owners,
       profileDir: path.join(this.config.stateDir, "profiles"),
+      // Throwaway sessions (model listing, auth) take no turns worth following up or retrying.
+      ...(opts.ephemeral ? {} : { backgroundJobsFollowUp: this.config.backgroundJobsFollowUp, rateLimitRetry: this.config.rateLimitRetry }),
+      // agy reports a limit as text only; `agy usage` (read-only, in the provider's own home) confirms it (review of PR #11).
+      ...(!opts.ephemeral && isAgyProvider(key, cfg)
+        ? { confirmRateLimit: (model: string | undefined) => confirmAgyRateLimit(model, { launch: { command: cfg.command, args: [] }, env: cfg.env }) }
+        : {}),
     };
 
     const run = new AgentRun(start);
@@ -435,6 +443,15 @@ export class AgentRegistry {
         turns: run.totalTurns,
         run_id: opts.runId,
         ...(keepAlive ? { keep_alive: true } : {}),
+        ...(run.state === "rate_limited" && run.rateLimit
+          ? {
+              rate_limited: {
+                at: run.rateLimit.at,
+                ...(run.rateLimit.resetsAt ? { resets_at: run.rateLimit.resetsAt } : {}),
+                message: run.rateLimit.message,
+              },
+            }
+          : {}),
         ...(this.parentSessionId ? { parent_session_id: this.parentSessionId } : {}),
       });
     };
@@ -442,8 +459,17 @@ export class AgentRegistry {
     run.onTurnEnd = (payload) => {
       persist();
       // A correction turn's own text is the corrected object; keep the answer to what was asked.
-      const { correctionOf } = payload.turn;
+      const { correctionOf, followUpOf, backgroundJobs, rateLimit } = payload.turn;
       const original = correctionOf !== undefined ? run.turns.find((t) => t.index === correctionOf) : undefined;
+      const earlier = followUpOf !== undefined ? run.turns.find((t) => t.index === followUpOf) : undefined;
+      const jobs = backgroundJobs?.map((j) => `${j.type ? `${j.type} ` : ""}"${j.label}" (${j.source})`);
+      const limited = rateLimit && payload.state === "rate_limited"
+        ? {
+            ...(rateLimit.resetsAt ? { resets_at: rateLimit.resetsAt } : {}),
+            ...(run.rateLimit?.retryAt ? { retry_at: run.rateLimit.retryAt } : {}),
+            claim_released: rateLimit.source !== "text",
+          }
+        : undefined;
       const meta = {
         provider: run.provider,
         model: run.model,
@@ -451,6 +477,9 @@ export class AgentRegistry {
         name: run.name,
         ...(run.runId ? { run_id: run.runId } : {}),
         ...(original ? { correction_of: original.index, original_text: original.text } : {}),
+        ...(earlier ? { follow_up_of: earlier.index, earlier_text: earlier.text } : {}),
+        ...(jobs ? { warning: "background_jobs_running", background_jobs: jobs } : {}),
+        ...(limited ? { rate_limited: limited } : {}),
       };
       publishTurnEnd(this.config, payload, meta);
       this.bus?.publish({
@@ -463,6 +492,8 @@ export class AgentRegistry {
         // Enough of the reply to decide whether to wake up and act on it.
         preview: payload.turn.text.slice(0, 400),
         error: payload.turn.error,
+        ...(jobs ? { warning: "background_jobs_running", background_jobs: jobs } : {}),
+        ...(limited ? { rate_limited: limited } : {}),
       });
       if (this.comms) {
         // With the communication contract on, a hub-spawned agent's turn end also goes to the daemon:
@@ -475,6 +506,8 @@ export class AgentRegistry {
             agent_id: run.id,
             last_assistant_message: payload.turn.text.slice(0, 4000),
             ...(payload.turn.error ? { error: String(payload.turn.error) } : {}),
+            ...(jobs ? { warning: "background_jobs_running", background_jobs: jobs } : {}),
+            ...(limited ? { rate_limited: limited } : {}),
             event_id: `${run.id}:${payload.turn.index}`,
           })
           .catch(() => undefined);
@@ -485,6 +518,23 @@ export class AgentRegistry {
       run.onTurnStart = () => this.reportTurnStart(run);
       run.onLifecycle = (e) => this.reportLifecycle(run, e.event, e.detail);
     }
+    // A message agent_send queued and the hub could not deliver: its sender was told "queued", so it is told this too.
+    run.onSendUndelivered = (u) => {
+      this.bus?.publish({ type: "queued_send_failed", agent_id: run.id, name: run.name, ...u });
+      if (this.sessionClient && this.parentSessionId) {
+        void this.sessionClient
+          .sendMessage({
+            msg_id: `undelivered-${u.send_id}`,
+            from_session_id: run.id,
+            to_session_id: this.parentSessionId,
+            kind: "blocker",
+            body:
+              `Your message to agent ${run.name ?? run.id} (send ${u.send_id}, queued ${u.queued_at}) was not delivered: ${u.reason}. ` +
+              `Nothing of it was sent to the agent. It began: "${u.message_preview.slice(0, 120)}"`,
+          })
+          .catch(() => undefined);
+      }
+    };
 
     // A run still starting (waiting for another hub's mirror, or for its adapter) is stopped by shutdown too.
     this.starting.add(run);
@@ -674,7 +724,7 @@ export class AgentRegistry {
    * resumes it with its history. Never reaped: an agent with a turn running, a parked permission, a caller in
    * agent_wait, a background task to wake it for, a pending wait_for_reply, or keep_alive set. One pass at a time.
    */
-  reapIdle(opts: { dryRun?: boolean; now?: number; limitMs?: number } = {}): Promise<ReapReport> {
+  reapIdle(opts: { dryRun?: boolean; now?: number; limitMs?: number; table?: ProcessTable } = {}): Promise<ReapReport> {
     if (this.reapPass && !opts.dryRun) return this.reapPass;
     const pass = this.reapIdleOnce(opts);
     if (opts.dryRun) return pass;
@@ -682,13 +732,14 @@ export class AgentRegistry {
     return this.reapPass;
   }
 
-  private async reapIdleOnce(opts: { dryRun?: boolean; now?: number; limitMs?: number }): Promise<ReapReport> {
+  private async reapIdleOnce(opts: { dryRun?: boolean; now?: number; limitMs?: number; table?: ProcessTable }): Promise<ReapReport> {
     const limitMs = opts.limitMs ?? this.config.idleReapMs ?? 0;
     const report: ReapReport = { idle_limit_minutes: Math.round(limitMs / 6000) / 10, dry_run: Boolean(opts.dryRun), reaped: [], kept: [] };
     if (limitMs <= 0) return report;
     // keep_alive may have been set by another process (the CLI, a sibling hub).
     this.store.reload();
-    let table: ProcessTable | null | undefined;
+    // A caller that has just read the process table passes it; otherwise it is read once, when first needed.
+    let table: ProcessTable | null | undefined = opts.table;
     for (const run of this.list()) {
       if (run.state === "stopped") continue;
       const now = opts.now ?? Date.now();

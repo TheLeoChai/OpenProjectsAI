@@ -34,22 +34,22 @@ test("tool surface: nothing set up is the simple tools only; comms adds the mess
   const nothing = await dumpTools(repoRoot);
   assert.deepEqual(names(nothing), sorted(SIMPLE_TOOLS));
   assert.deepEqual(names(nothing).length, 8);
-  assert.match(nothing.hub.instructions, /Not set up yet: comms, cloud, advanced\./);
+  assert.match(nothing.hub.instructions, /Not set up yet: comms, cloud, advanced, policy./);
 
   const comms = await dumpTools(repoRoot, { comms: true });
   assert.deepEqual(names(comms), sorted(SIMPLE_TOOLS, COMMS_TOOLS));
   const send = comms.hub.tools.find((x) => x.name === "agent_send");
   assert.ok(send.inputSchema.properties.to, "agent_send gains `to` with comms");
-  assert.match(comms.hub.instructions, /Not set up yet: cloud, advanced\./);
+  assert.match(comms.hub.instructions, /Not set up yet: cloud, advanced, policy./);
 
   // Cloud as `node dist/setup.js cloud` records it: remoteMcp.enabled and comms.
   const cloud = await dumpTools(repoRoot, { comms: true, remoteMcp: { enabled: true } });
   assert.deepEqual(names(cloud), sorted(SIMPLE_TOOLS, COMMS_TOOLS), "the hub has no cloud-only tools; cloud's tools are the remote endpoint's");
-  assert.match(cloud.hub.instructions, /Not set up yet: advanced\./);
+  assert.match(cloud.hub.instructions, /Not set up yet: advanced, policy./);
 
-  const all = await dumpTools(repoRoot, { comms: true, remoteMcp: { enabled: true }, advancedTools: true });
+  const all = await dumpTools(repoRoot, { comms: true, remoteMcp: { enabled: true }, advancedTools: true, policy: { enabled: true } });
   assert.deepEqual(names(all), sorted(SIMPLE_TOOLS, COMMS_TOOLS, ADVANCED_TOOLS));
-  assert.equal(names(all).length, 24, "everything main had, plus agent_notify and hub_housekeeping");
+  assert.equal(names(all).length, 24, "everything main had, plus agent_notify and hub_housekeeping; the policy step adds no tool");
   assert.doesNotMatch(all.hub.instructions, /Not set up yet/);
 
   // The env vars still work, as overrides of the file.
@@ -61,7 +61,7 @@ test("setupState: the file decides, an env var overrides it both ways, and each 
   const dir = tmp(t, "setup-state-");
   const file = path.join(dir, "config.json");
   const none = setupState(file, {});
-  assert.deepEqual(none, { comms: { on: false, source: "none" }, cloud: { on: false, source: "none" }, advanced: { on: false, source: "none" } });
+  assert.deepEqual(none, { comms: { on: false, source: "none" }, cloud: { on: false, source: "none" }, advanced: { on: false, source: "none" }, policy: { on: false, source: "none" } });
   const lines = describeSetup(none);
   for (const step of ["comms", "cloud", "advanced"]) assert.match(lines[step], new RegExp(`^not set up\\. .*Set it up with: node ".*setup\\.js" ${step}$`));
 
@@ -233,7 +233,7 @@ test("F2: the top hub ignores a step turned on in the config without setup.js, a
 
   const dump = await dumpTools(repoRoot, { comms: true, advancedTools: true }, {}, { stamp: { comms: true } });
   assert.deepEqual(names(dump), sorted(SIMPLE_TOOLS, COMMS_TOOLS), "a hand-added advancedTools registers no advanced tool");
-  assert.match(dump.hub.instructions, /Not set up yet: cloud, advanced\./);
+  assert.match(dump.hub.instructions, /Not set up yet: cloud, advanced, policy./);
 
   const hub = await startHub(t, { setup: { comms: true, advancedTools: true }, stamp: { comms: true } });
   const status = await hub.call("agent_status", {});

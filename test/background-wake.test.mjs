@@ -82,15 +82,18 @@ test("a turn the adapter starts itself is recorded as a turn, and the hub does n
   }
 });
 
-test("no wake and no new capability when the switch is off", async () => {
+test("no wake when the switch is off, though the tasks are still tracked for background_jobs_running", async () => {
   const { run, ends, done } = await started({ backgroundWake: false });
   try {
     run.startTurn("start the build BGTASK:100:the build");
     await until(() => ends.length === 1);
     await new Promise((r) => setTimeout(r, 600));
-    assert.equal(ends.length, 1, "the fake only reports tasks to a client that asked, and the hub did not ask");
+    assert.equal(ends.length, 1, "no wake turn");
     assert.equal(run.turns.length, 1);
-    assert.ok(!run.events.some((e) => e.kind === "background_task_started"));
+    // The capability is advertised to every adapter now, so the task is seen and the turn is marked.
+    assert.ok(run.events.some((e) => e.kind === "background_task_started"));
+    assert.equal(ends[0].turn.backgroundJobs?.[0]?.label, "the build");
+    assert.ok(!run.events.some((e) => e.kind === "background_wake"));
   } finally {
     await done();
   }

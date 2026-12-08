@@ -394,7 +394,7 @@ function lockArchived(repo, dst) {
  * links), repair git's back-pointers, and point the agent's record at it again. On failure the archived tree is locked
  * again and left where it was.
  */
-export function restoreWorktree(opts) {
+export async function restoreWorktree(opts) {
   const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
   const agentsFile = path.join(stateDir, "agents.json");
   const data = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
@@ -405,6 +405,15 @@ export function restoreWorktree(opts) {
   const dst = path.join(stateDir, "worktrees", path.basename(src));
   if (path.resolve(src).toLowerCase() === path.resolve(dst).toLowerCase()) return { agent_id: opts.agentId, path: dst, restored: false, note: "already in place" };
   if (fs.existsSync(dst)) throw new Error(`${dst} already exists`);
+  // Review of PR #12, round 3, N3-2: never move a tree an agent may be using. On Windows a running process's cwd makes
+  // the move fail; on Linux and macOS a rename succeeds under it, so the checks below are the guard on every system.
+  const users = await treeUsers({ stateDir, agentId: opts.agentId, tree: src, sessionsDb: opts.sessionsDb });
+  if (users.length) {
+    throw new Error(
+      `not restored: agent ${record.name ?? opts.agentId} may be using ${src}: ${users.join("; ")}. ` +
+        "Stop it first (agent_stop), or wait until it is idle and its hub has exited, then run --restore again. Nothing was moved.",
+    );
+  }
   if (!opts.apply) return { agent_id: opts.agentId, from: src, to: dst, restored: false, note: "dry run" };
   git(repo, ["worktree", "unlock", src]);
   try {
@@ -434,6 +443,64 @@ export function restoreWorktree(opts) {
   return { agent_id: opts.agentId, from: src, to: dst, restored: true };
 }
 
+/**
+ * Every sign that an agent may be working in `tree`, as readable lines; empty when there is none. Read only, and the
+ * same on every OS:
+ *  1. a live adapter ownership record of the agent, or of a hub still running that recorded it (`<stateDir>/adapters`);
+ *  2. the hub's worktree lock beside the tree (`<tree>.lock`), held by a process that is still running;
+ *  3. a turn recorded as running: an `in_flight` claim of the agent in `<stateDir>/claims`;
+ *  4. the session daemon's row for the agent: running or waiting for input, or not stopped while its hub still runs.
+ * A sessions database that exists but cannot be read counts as a sign: nothing proves the agent idle.
+ */
+export async function treeUsers({ stateDir, agentId, tree, sessionsDb }) {
+  const users = [];
+  if (liveAdapterAgentIds(stateDir).has(agentId)) users.push("an adapter of it, or the hub that started one, is still running (adapters record)");
+  const lockFile = `${path.resolve(tree)}.lock`;
+  if (fs.existsSync(lockFile)) {
+    try {
+      const holder = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+      if (pidAlive(holder?.pid)) users.push(`process ${holder.pid} holds the tree's lock (${holder.kind ?? "unknown"})`);
+    } catch {
+      users.push(`its lock file ${lockFile} cannot be read`);
+    }
+  }
+  const claims = path.join(stateDir, "claims");
+  if (fs.existsSync(claims)) {
+    for (const name of fs.readdirSync(claims)) {
+      if (!name.endsWith(".claim")) continue;
+      try {
+        const c = JSON.parse(fs.readFileSync(path.join(claims, name), "utf8"));
+        if (c?.agent_id === agentId && c.status === "in_flight") users.push(`turn ${c.turn_index ?? "?"} is recorded as running (claim ${c.claim_id}, hub pid ${c.pid})`);
+      } catch {
+        // A claim being written: the next one is read.
+      }
+    }
+  }
+  const db = sessionsDb ?? process.env.AGENT_HUB_SESSIONS_DB ?? path.join(path.dirname(stateDir), "sessions.db");
+  if (fs.existsSync(db)) {
+    try {
+      const { DatabaseSync } = await import("node:sqlite");
+      const conn = new DatabaseSync(db, { readOnly: true });
+      try {
+        const rows = conn.prepare("SELECT session_id, status, hub_pid FROM sessions WHERE agent_id = ? OR session_id = ?").all(agentId, agentId);
+        for (const r of rows) {
+          const ended = ["stopped", "archived", "crashed", "cloud_finished", "cloud_failed"].includes(r.status);
+          if (r.status === "running" || r.status === "waiting_input" || r.status === "starting") {
+            users.push(`the session daemon has it ${r.status} (session ${r.session_id})`);
+          } else if (!ended && r.hub_pid && pidAlive(r.hub_pid)) {
+            users.push(`the session daemon lists it ${r.status} under hub pid ${r.hub_pid}, which is still running`);
+          }
+        }
+      } finally {
+        conn.close();
+      }
+    } catch (e) {
+      users.push(`the session daemon's database ${db} could not be read (${e instanceof Error ? e.message : String(e)})`);
+    }
+  }
+  return users;
+}
+
 // CLI entrypoint
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const argv = process.argv.slice(2);
@@ -447,7 +514,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   const restore = opt("--restore", null);
   if (restore) {
     try {
-      console.log(JSON.stringify(restoreWorktree({ stateDir: opt("--state-dir", undefined), agentId: restore, apply }), null, 2));
+      console.log(JSON.stringify(await restoreWorktree({ stateDir: opt("--state-dir", undefined), agentId: restore, apply, sessionsDb: opt("--sessions-db", undefined) }), null, 2));
       process.exit(0);
     } catch (e) {
       console.error(e instanceof Error ? e.message : String(e));

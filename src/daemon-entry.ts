@@ -13,6 +13,7 @@ import { processIdentity } from "./process-table.js";
 import { sweepAgyResumeHomes } from "./profile-mcp.js";
 import { describeCleanup, hubHomeFor, runCleanup } from "./housekeeping.js";
 import { DEFAULT_CLEANUP_INTERVAL_MS, DEFAULT_FILE_RETENTION_DAYS, loadConfig } from "./config.js";
+import { defaultPolicyPath } from "./policy/evaluate.js";
 
 const baseDir = path.join(os.homedir(), ".agent-hub");
 const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
@@ -60,6 +61,8 @@ const daemon = new SessionDaemon({
   ...(maxChainMessages > 0 ? { maxChainMessages } : {}),
   ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000, hourly: pairRateHourly > 0 ? pairRateHourly : Infinity, daily: pairRateDaily > 0 ? pairRateDaily : Infinity } } : {}),
   webhookAllow,
+  // POST /v1/hooks/decide answers only once the policy step is set up (example 3).
+  policyFile: setupState().policy.on ? defaultPolicyPath() : null,
 });
 
 /**

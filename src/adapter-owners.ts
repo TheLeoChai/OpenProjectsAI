@@ -79,6 +79,15 @@ export class AdapterOwners {
    */
   private readonly starts = new Map<number, Date>();
   private identityPending: Promise<void> | null = null;
+  /**
+   * Records this hub dropped (`release`) by `<agent_id>.<pid>`. The identity completion reads the process table for
+   * about 1.7 s after the record is first written; an adapter that exits in that time is released first, and the late
+   * write must not bring its record back (review of PR #12, round 3, N3-1): a live hub's record of a dead adapter makes
+   * migrate-runs treat the agent as live until the 10 minute sweep.
+   */
+  private readonly released = new Set<string>();
+  /** Identity completions still running, so a caller (a test, shutdown) can wait for them. */
+  private readonly completing = new Set<Promise<void>>();
 
   constructor(stateDir: string) {
     this.dir = path.join(stateDir, "adapters");
@@ -106,13 +115,22 @@ export class AdapterOwners {
       host: os.hostname(),
       recorded_at: new Date().toISOString(),
     };
+    this.released.delete(`${agentId}.${pid}`);
     this.write(record);
-    void this.completeIdentities(record);
+    const done = this.completeIdentities(record).finally(() => this.completing.delete(done));
+    this.completing.add(done);
+  }
+
+  /** Resolves once every identity completion started so far has finished (or given up). */
+  async settled(): Promise<void> {
+    while (this.completing.size) await Promise.allSettled([...this.completing]);
   }
 
   /** Forget an adapter this hub has stopped; there is nothing left to recover. */
   release(agentId: string, pid: number | undefined): void {
     if (pid === undefined) return;
+    this.released.add(`${agentId}.${pid}`);
+    if (this.released.size > 1000) this.released.delete(this.released.values().next().value as string);
     this.starts.delete(pid);
     fs.rmSync(this.file(agentId, pid), { force: true });
   }
@@ -162,6 +180,8 @@ export class AdapterOwners {
       }
       return;
     }
+    // Released while the table was read (the adapter exited, or was stopped): nothing to complete, and nothing to write.
+    if (this.released.has(`${record.agent_id}.${record.adapter_pid}`)) return;
     if (adapter.startedAt) this.starts.set(record.adapter_pid, adapter.startedAt);
     this.write({
       ...record,

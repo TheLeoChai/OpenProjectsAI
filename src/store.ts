@@ -43,6 +43,11 @@ export interface AgentRecord {
   parent_session_id?: string;
   created_at: string;
   updated_at: string;
+  /**
+   * Set while the agent is held by a usage or rate limit: its session is intact and its claim released, so it is
+   * resumed and continued on the same session (agent_send or agent_resume by name or id) once the limit resets.
+   */
+  rate_limited?: { at: string; resets_at?: string; message: string };
   /** Set by agent_stop. A stopped agent is only brought back by an explicit agent_resume. */
   stopped_at?: string;
   /** Never stopped by the idle reaper (src/housekeeping.ts). Set at dispatch or with hub_housekeeping. */

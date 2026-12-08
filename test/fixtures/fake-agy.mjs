@@ -8,7 +8,9 @@ const args = process.argv.slice(2);
 if (args[0] === "usage") {
   // FAKE_AGY_USAGE_MODE=hang: `agy usage` that does not answer (a busy machine), which says nothing about the sign-in.
   if (process.env.FAKE_AGY_USAGE_MODE === "hang") await new Promise((r) => setTimeout(r, 60_000));
-  if (process.env.FAKE_AGY_SIGNED_IN === "1") console.log("Quota: 100% remaining");
+  // FAKE_AGY_USAGE_TEXT: the quota rows to print, as agy 1.5.25 does (tab-separated; `\t` and `\n` written literally).
+  if (process.env.FAKE_AGY_USAGE_TEXT) console.log(process.env.FAKE_AGY_USAGE_TEXT.replace(/\\t/g, "\t").replace(/\\n/g, "\n"));
+  else if (process.env.FAKE_AGY_SIGNED_IN === "1") console.log("Quota: 100% remaining");
   else console.log("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.");
 } else {
   // `--input-format stream-json`: the prompt is the `message.content` of the one `{"event":"user",...}` line on stdin,

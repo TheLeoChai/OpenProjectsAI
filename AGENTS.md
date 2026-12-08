@@ -27,7 +27,7 @@ Two different things can live in this file, and it is worth keeping them apart:
   The token-free unit suites are `test/*.test.mjs` (bundled-adapters, claims, context,
   cursor-lookup, daemon-exit-log, definitions, delivery, fs-retry, housekeeping, hub-tools, install-settings, message-file, migrate-runs, model-window, nesting, orphan-recovery, profile-mcp,
   registry, run, self-update, session-daemon, setup-tiers, shutdown, structured, tools, update-bounds,
-  uplink, wait, wake, wake-lifecycle, wake-retry, win-cmd, worktree). `npm test` runs them
+  turn-end-and-rate-limit, uplink, wait, wake, wake-lifecycle, wake-retry, win-cmd, worktree). `npm test` runs them
   all through `test/run-tests.mjs`; pass file paths to run just some.
 - **Test harnesses must pass `env: process.env`** to `StdioClientTransport`. Its default
   forwards only a 12-variable allowlist, which starves the spawned adapters of their

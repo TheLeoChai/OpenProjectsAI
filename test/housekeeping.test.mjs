@@ -75,8 +75,13 @@ async function gone(pid, ms = 10_000) {
 
 /** The hub records each adapter's process tree right after spawn; the tests wait for it before a reap pass. */
 async function reapNow(reg, opts) {
-  for (const run of reg.list()) await run.recordProcessBaseline();
-  return reg.reapIdle(opts);
+  // One process table for the baseline and the pass, read until it answers: under load a single read can fail, and
+  // the reaper then rightly keeps every agent, which is not what these tests are about.
+  let table = null;
+  for (let i = 0; i < 10 && !table; i++) table = await listProcesses(3);
+  assert.ok(table, "the process table could be read");
+  for (const run of reg.list()) await run.recordProcessBaseline(table);
+  return reg.reapIdle({ ...opts, table });
 }
 
 /** A reap pass that sees every agent as idle for an hour. */
@@ -159,12 +164,13 @@ describe("idle reaper", () => {
     const reg = new AgentRegistry(hubConfig(dir));
     t.after(() => reg.shutdown());
     const run = await reg.spawn({ name: "busy" });
-    run.startTurn("SLEEP:3000 working");
+    // Long enough to outlast the pass on a loaded machine (recording the process tree takes seconds there).
+    run.startTurn("SLEEP:60000 working");
     const report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
     assert.match(report.kept[0].reason, /it is running|a turn is running/);
     assert.equal(reg.held(run.id), run);
-    await run.wait(10_000);
+    await run.cancel();
   });
 
   test("never reaped: a parked permission request", async (t) => {
@@ -842,7 +848,7 @@ describe("review F3 and F4: background work and a sub-orchestrator's children ke
       else process.env.AGENT_HUB_COMMS = was;
     }
     t.after(() => reg.shutdown());
-    await ask(run, "BGTASK:20000:long build");
+    await ask(run, "BGTASK:120000:long build");
     const report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
     assert.match(report.kept[0].reason, /background task\(s\) it started are still running/);
@@ -857,7 +863,14 @@ describe("review F3 and F4: background work and a sub-orchestrator's children ke
     run["handleSessionUpdate"]({ sessionId: run.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "b1", title: "Bash", kind: "execute", rawInput: { command: "npm test", run_in_background: true } } });
     const report = await reapNow(reg, later());
     assert.deepEqual(report.reaped, []);
-    assert.match(report.kept[0].reason, /cannot see with comms off/);
+    assert.match(report.kept[0].reason, /has not reported as a task/);
+    // Once the adapter reports the task, its own tracking takes over: kept while it runs, reapable after it stops.
+    run["onAsyncTask"]({ kind: "spawned", id: "task-1", description: "npm test" });
+    let again = await reapNow(reg, later());
+    assert.match(again.kept[0].reason, /1 background task\(s\) it started are still running/);
+    run["onAsyncTask"]({ kind: "state", id: "task-1", state: "completed" });
+    again = await reapNow(reg, later());
+    assert.deepEqual(again.reaped.map((e) => e.name), ["bgoff"]);
   });
 
   test("a shell left running under the adapter keeps it; one from its start, or a non-shell, does not", async (t) => {
@@ -1081,5 +1094,47 @@ describe("review round 2, live finding: a resume after a restore", () => {
     await assert.rejects(ensureWorktree(stale), /is checked out at/);
     assert.ok(!fs.existsSync(run.worktree.path));
     assert.ok(fs.existsSync(path.join(moved, "wip.txt")));
+  });
+});
+
+describe("review round 3, N3-1: an ownership record never outlives its release", () => {
+  test("a record released while its start identity was being read is not written back", async (t) => {
+    const dir = tmp(t, "n31");
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore", windowsHide: true });
+    t.after(() => child.kill());
+    const owners = new AdapterOwners(dir);
+    const file = path.join(dir, "adapters", `gone.${child.pid}.json`);
+    owners.record("gone", child.pid, "node -e sleep");
+    assert.ok(fs.existsSync(file), "written at once");
+    // The adapter exits and is released while the process table is still being read.
+    owners.release("gone", child.pid);
+    await owners.settled();
+    assert.ok(!fs.existsSync(file), "not brought back by the identity completion");
+    // Control: a record that is not released gets its identity.
+    const kept = path.join(dir, "adapters", `kept.${child.pid}.json`);
+    owners.record("kept", child.pid, "node -e sleep");
+    await owners.settled();
+    assert.ok(fs.existsSync(kept));
+    assert.notEqual(JSON.parse(fs.readFileSync(kept, "utf8")).adapter_identity, null);
+  });
+});
+
+describe("after merging PR #11: its turn states keep an agent", () => {
+  test("a tool call of the last turn that never reported finished keeps it; queued sends keep it", async (t) => {
+    const dir = tmp(t, "pr11");
+    const reg = new AgentRegistry(hubConfig(dir));
+    t.after(() => reg.shutdown());
+    const run = await reg.spawn({ name: "agyish" });
+    await ask(run, "x");
+    run.turns.at(-1).toolCalls.push({ id: "call-9", title: "ping -n 40", kind: "execute", status: "in_progress" });
+    let report = await reapNow(reg, later());
+    assert.match(report.kept[0].reason, /never reported finished \(ping -n 40\)/);
+    run.turns.at(-1).toolCalls.at(-1).status = "completed";
+    run["sendQueue"].push({ id: "q1" });
+    report = await reapNow(reg, later());
+    assert.match(report.kept[0].reason, /1 send\(s\) are queued for it/);
+    run["sendQueue"].length = 0;
+    report = await reapNow(reg, later());
+    assert.deepEqual(report.reaped.map((e) => e.name), ["agyish"]);
   });
 });
