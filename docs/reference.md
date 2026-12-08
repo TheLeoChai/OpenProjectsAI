@@ -1970,7 +1970,13 @@ Before it first changes a profile file, the step keeps the file as it is, byte f
 `~/.agent-hub/policy-pristine/` (a second install keeps the first copy). `off policy` puts that copy back, or deletes the
 file (and a folder it created) when the install created it, such as agy's `~/.gemini/config/hooks.json`. If you changed
 the file yourself in between, `off` keeps your change and takes out only the hook (status
-`updated_changed_since_install`). No `.bak-*` files are taken for the policy hook. After setting it up, stop a running session daemon once so the next one serves the route, and restart the CLI
+`updated_changed_since_install`). No `.bak-*` files are taken for the policy hook.
+
+The install is all or nothing. Every profile is read first; if one is not valid JSON the step stops with "Nothing was
+changed: fix the file(s) above", before any profile, `policy.json` or the config is written. A write that fails part way
+(a file held open by a running app) is undone from the pristine copies, and the step is not recorded. When an existing
+`policy.json` lacks the fail-closed credential rules of the current defaults (an older file), the step prints a warning
+naming them and how to add them; it never rewrites your rules. After setting it up, stop a running session daemon once so the next one serves the route, and restart the CLI
 you use the hub from. Codex asks you to trust a new hook once (`/hooks` in its TUI).
 
 **The policy file** is `policy.json` next to the hub config (`~/.agent-hub/policy.json`, or `AGENT_HUB_POLICY_FILE`):
@@ -1993,12 +1999,17 @@ How a shell line is read (`src/policy/shell-parse.ts`), so a rule written as `^g
 produce:
 
 - It is split on `&&`, `||`, `;`, `|`, a single `&`, newlines, `( )`, `{ }`, `$( )` and backticks outside quotes.
-  `2>&1` and `&>` are redirections and do not split. `$( )` and backticks inside double quotes (`echo "$(git push)"`)
-  are read as commands too.
+  `2>&1` and `&>` are redirections and do not split. `$( )`, `@( )` and backticks inside double quotes
+  (`echo "it's $(git push)"`) are read as commands too.
+- The file a redirection names is a path whatever the program: `echo x > ~/.codex/auth.json`, `>>`, `2>`, `<`. What
+  `echo`, `printf` or `Write-Output` prints is a message, not a path, unless it is piped into a program that reads the
+  names it is given (`xargs`, `cat`, `Get-Content`, a shell): `echo ~/.codex/auth.json | xargs cat` is a read, while
+  `echo "never cat ~/.codex/auth.json" | tee notes.txt` and `... | gh pr comment 5 --body-file -` are messages.
 - Each command gets a canonical form, and rules see both the raw text and the canonical one. Shell words before a
   command (`if`, `then`, `elif`, `else`, `do`, `while`, `until`, `!`), leading `VAR=value` assignments, `env`, `sudo`,
-  `nohup`, `time`, `command`, `exec`, `nice`, `timeout`, `xargs` (with their options) and PowerShell's `&` and `.` are
-  dropped. So `for b in a; do git push origin $b; done` and `echo feat | xargs git push origin` read as `git push`. The
+  `nohup`, `time`, `command`, `exec`, `nice`, `timeout`, `ionice`, `watch`, `parallel`, `xargs` (with their options),
+  PowerShell's `&` and `.`, and a PowerShell assignment or cast (`$out = git push`, `$x += ...`, `[string]$r = ...`,
+  `$out=git push`, `[void](git push)`) are dropped. So `for b in a; do git push origin $b; done` and `echo feat | xargs git push origin` read as `git push`. The
   program becomes its lower-case base name without a path or `.exe`, `.cmd`, `.bat`, `.ps1` or `.com`. git's global
   options (`-C <dir>`, `-c <k=v>`, `--git-dir`, `--work-tree`, `--no-pager` and the rest) and gh's `-R <repo>` are
   skipped. So `GIT_TRACE=0 "C:\Program Files\Git\cmd\git.exe" -C /repo push` reads as `git push`.
@@ -2011,12 +2022,14 @@ produce:
   - cmd with `/c` or `/k` after `/d`, `/s`, `/q` and the like.
   - `eval`, `Invoke-Expression` and `iex` (with or without `-Command`), and `wsl`.
   - Programs that start another: `find ... -exec` (and `-execdir`, `-ok`), PowerShell's `Start-Process` (`saps`) with
-    `-FilePath` and `-ArgumentList`, and cmd's `start`.
-  - A heredoc or here-string fed to a shell (`bash <<'EOF'`, `bash <<< '...'`, `pwsh -Command - <<EOF`) is a script.
+    `-FilePath` and `-ArgumentList` (a list or an `@( )` array), and cmd's `start`.
+  - A heredoc or here-string fed to a shell (`bash <<'EOF'`, `bash <<< '...'`, `pwsh -Command - <<EOF`, and
+    `cat <<'EOF' | bash`) is a script.
     A heredoc fed to anything else (`cat > notes.md <<'EOF'`) is data: its body is not read as commands.
 - `cd`, `pushd` and `Set-Location` are followed, so later relative paths are read where they point:
   `cd ~/.codex && cat auth.json` reads `~/.codex/auth.json`. The session's folder (the hook's `cwd`, Codex's
-  `workdir`, agy's `Cwd`, a hub-started agent's folder) is where relative paths start.
+  `workdir`, agy's `Cwd`, a hub-started agent's folder) is where relative paths start, and `.` and `..` are resolved
+  (`rg token ..` from `~/proj` searches the home folder).
 
 Known limits. The reader catches the spellings agents produce in ordinary work. It does not run a shell, so a
 deliberate evasion still passes, as V3 in the design already accepts for regex rules. Do not rely on it against an
@@ -2029,7 +2042,10 @@ agent that is trying:
   `tar czf c.tgz -C ~ .codex`;
 - environment variable spellings of the home folder the rule does not list: PowerShell `${env:USERPROFILE}\.azure\...`,
   `$env:HOMEDRIVE$env:HOMEPATH`;
-- a search of the home folder that names no path while the session's folder is the home folder (`rg token`).
+- a search of the home folder that names no path while the session's folder is the home folder (`rg token`; `rg token .`
+  there is caught);
+- the ownership proof trusts the `hook_pid` the hook reports. A process that could also write an ownership record (the
+  `hub-secrets` rule refuses that) and build a two-level chain of its own under a live hub could pass the shape check.
 
 Hard boundaries come from elsewhere: Claude and agy deny rules, Codex's rules, and for Azure the gate of R9.
 
@@ -2037,10 +2053,11 @@ The default rules (R8's table, with the Azure rule of R9):
 
 | Rule | Decision | Matches |
 |---|---|---|
-| `secrets` | `refuse` | any path touching the Azure CLI's folder in the home folder (`~/.azure`, `$HOME`, `%USERPROFILE%`, `C:\Users\<name>`; a project's own `.azure/` folder, which azd keeps in the repo, is not matched), a Claude profile's `.credentials.json`, `.codex/auth.json` (or `$CODEX_HOME/auth.json`), `.gemini/oauth_creds.json`, or the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a search or listing there reads the login file with everything else) |
-| `secrets-token` | `refuse` | `az account get-access-token` |
-| `secrets-home-search` | `refuse` | `rg`, `grep`, `ag`, `ack`, `findstr` or `Select-String` over the whole home folder (`rg token ~`) |
-| `secrets-home-search-tool` | `refuse` | the Grep or Glob tool with the home folder as its path |
+| `secrets` | `refuse`, fails closed | any path, read or written, touching the Azure CLI's folder in the home folder (`~/.azure`, `$HOME`, `%USERPROFILE%`, `C:\Users\<name>`; a project's own `.azure/` folder, which azd keeps in the repo, is not matched), a Claude profile's `.credentials.json`, `.codex/auth.json` (or `$CODEX_HOME/auth.json`), `.gemini/oauth_creds.json`, or the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a search or listing there reads the login file with everything else) |
+| `secrets-token` | `refuse`, fails closed | `az account get-access-token` |
+| `hub-secrets` | `refuse`, fails closed | any path under `~/.agent-hub/owned/`, `~/.agent-hub/daemon.token`, `~/.agent-hub/approvals.token`, or the bare `~/.agent-hub` folder (a search there reads the token) |
+| `secrets-home-search` | `refuse`, fails closed | `rg`, `grep`, `ag`, `ack`, `findstr` or `Select-String` over the whole home folder or the folder that holds the homes (`rg token ~`, `rg token .` in the home folder, `rg token ..` from a project in it, `grep -r token /home`, `C:\Users`, `findstr /s token C:\Users\<name>\*`) |
+| `secrets-home-search-tool` | `refuse`, fails closed | the Grep or Glob tool with the home folder, or the folder that holds the homes, as its path |
 | `azure` | from the Azure classifier | a shell `az` command or the Azure gate's `az` tool: a read does not match (the next rule decides), a change is `needs_human` (`allow` under a standing approval), prod and login changes are `refuse`. See [Azure gate](#azure-gate-example-9) |
 | `admin-merge` | `needs_human` | `gh pr merge ... --admin` |
 | `force-push-default` | `needs_human` | `git push` with `--force`, `--force-with-lease`, a short-flag cluster holding `f` (`-f`, `-fu`) or a `+` refspec, to `main` or `master` (also as `HEAD:main` or `refs/heads/main`) |
@@ -2063,10 +2080,52 @@ is not set up; 405 for a method other than POST; 500 when `policy.json` cannot b
 store (R8) exists, `refuse` is `deny` and `allow` is `allow`. The two approval classes are `ask` for Claude and agy, and
 `deny` in a hand-started Codex session, whose PreToolUse hook cannot ask (Codex ignores an `ask` and runs the call). The
 reason says so and what to do instead: run the command yourself outside the agent, or ask the hub to give the work to an
-agent it starts, whose calls it parks for approval (`agent_permission`). For a hub-started session (`hub_owned: true`,
-set by the hook from `AGENT_HUB_OWNED_SESSION=1`) Codex gets `allow` for the approval classes: the hub put that agent in
-its asking mode, so the call reaches the hub over ACP and is parked there for a supervisor. `refuse` is `deny` either
-way. Claude and agy hub-started sessions keep `ask`, which their adapter turns into the same ACP request.
+agent it starts, whose calls it parks for approval (`agent_permission`). A hub-started Codex gets `allow` for the approval
+classes, because the hub put that agent in its asking mode and parks the call over ACP. `refuse` is `deny` either way.
+Claude and agy hub-started sessions keep `ask`, which their adapter turns into the same ACP request.
+
+Being hub-started has to be proved, not claimed. `AGENT_HUB_OWNED_SESSION=1` reaches everything an agent's shell starts,
+so a Codex that a hub-started agent runs by hand would claim it too. With the policy set up:
+
+- **The record.** The hub gives each adapter it starts a random token (`AGENT_HUB_OWNED_TOKEN`). It writes a record named
+  by the token's hash in `~/.agent-hub/owned/`: the adapter's pid and start time, the hub's pid and start time, the
+  vendor. The record is removed when the adapter exits. Records whose adapter or hub is gone are swept when the daemon
+  starts and whenever the hub starts another adapter.
+- **No forging.** Agents may not write or read that folder, or `~/.agent-hub/daemon.token` (the `hub-secrets` default
+  rule, fail closed).
+- **The proof.** The hook sends the token and its own pid. The daemon reads the record, checks the vendor is the hook's
+  CLI, then reads only the hook's ancestor chain and checks its shape:
+  `hook <- [at most 2 shells: the one the CLI runs the hook in] <- the CLI <- [only cmd or node launchers] <- adapter <- hub`.
+  The adapter's parent must be the recorded hub, alive, and both must have the recorded start times, so a later process
+  on a reused pid fails.
+- **A Codex run by hand fails.** It sits under the agent's tool shell, or under the agent's own CLI. Neither is a
+  launcher, so the shape fails whatever the executables are called.
+- **Unknown means no.** No record, a chain that cannot be read in time, or a pid that is gone all mean "not
+  hub-started", and the call gets the hand-started `deny`.
+- **Timing.** On Windows the chain comes from a long-lived PowerShell 7 worker that walks `Get-Process`'s `.Parent`, not
+  WMI. The daemon starts the worker when it starts, a lookup then takes 5 to 10 ms, and the worker stops after a quiet
+  minute. The daemon may spend up to 6 s on a proof. The hook waits up to 8 s when it makes a claim (3 s otherwise).
+  The installed hook entry allows 10 s.
+
+**Hub-started Codex, as checked live (Codex 0.165.0 under codex-acp 2.13.0):**
+
+- **The hook needs Codex's trust.** Codex's app server runs the user's `hooks.json` in a hub-started session only once the
+  hook is trusted. Codex shows "Hooks need review" at startup, and `/hooks` in its TUI does the same; the trust is stored
+  as a `trusted_hash` under `[hooks.state]` in `config.toml`. Untrusted, the hook does not run, and Codex does not offer
+  hook trust over ACP.
+- **Trusted, it runs.** With the hook trusted, a hub-started `git push` went through the hook. The ownership proof passed
+  under 8 CPU burners (`codex Bash "git push origin feat" -> allow`), Codex asked the hub over ACP, and the hub parked
+  the call (`needs_supervisor (rule git-push)`). Allow let it land; deny refused it.
+- **What protects hub-started Codex is the hub's own check.** That check in `handlePermission` runs on every request
+  codex-acp sends, whether the hook is trusted or not. codex-acp sends command approvals without a `kind`, so the check
+  reads any request that carries `rawInput.command` as a shell call. Before this change it read only `kind: execute`,
+  so such a push was allowed.
+- **Allow once, never always.** With a policy, `auto` answers a request the policy allows with "allow once", never
+  "allow always". Codex turns "allow always" into a stored `prefix_rule(..., decision="allow")`, and later calls of
+  that prefix would not reach the hub at all.
+- **A trade-off.** Codex sends a call to the hub only when its own sandbox needs approval for it, as a push to a remote
+  does under `workspace-write`. A call Codex would run inside its sandbox without asking is not parked. With the hook
+  trusted, the hook still covers `refuse` for it.
 
 **The hook** (`hooks/claude/pre-tool-use.mjs`, `hooks/codex/pre-tool-use.mjs`, `hooks/antigravity/pre-tool-use.mjs`,
 sharing `hooks/policy/pre-tool-use.mjs`) is installed on PreToolUse for every tool, with a 10 s timeout: in each Claude
@@ -2089,15 +2148,18 @@ the policy can only make a CLI stricter.
   itself, so nothing that needs approval passes silently: `refuse` is denied; the approval classes are `ask` for
   Claude, `force_ask` for agy, and `deny` for a hand-started Codex session ("the hub did not answer within 3 s, so this
   hook read policy.json itself: ... a Codex hook cannot ask, so it is refused; run it yourself, or try again when the hub
-  answers"). A hub-started Codex is left to the hub, which parks the call over ACP without the daemon. A wedged daemon
-  costs each call 3 s, not more.
+  answers"). A Codex that claims to be hub-started gets the same `deny`: without the daemon the claim cannot be proved.
+  A wedged daemon costs each call 3 s, not more.
 - It cannot be reached, it answers an error, or it answers 404 because it does not serve the policy (a daemon started
   before `setup.js policy`, an older build, or `AGENT_HUB_POLICY=0` in its environment). The hook prints nothing and the
   CLI decides as it would without the hub, except for a call that a rule marked `fail_closed` matches: that is denied,
   with "the hub cannot be reached and rule X fails closed" or "the hub does not serve the policy (restart its session
   daemon) and rule X fails closed". The hook evaluates those rules itself with the hub's
 evaluator (`dist/policy/evaluate.js`); if that cannot be loaded and the file has `fail_closed` rules, every call is
-denied. No default rule is `fail_closed`.
+denied. The default credential rules (`secrets`, `secrets-token`, `secrets-home-search`, `secrets-home-search-tool`,
+`hub-secrets`) are `fail_closed`, so they hold with the hub down too; the approval rules are not. A `policy.json` written
+before this change keeps its rules as they were, and `setup.js policy` warns about it: add `"fail_closed": true` to those
+rules (and copy `hub-secrets` from the defaults), or delete the file and run `node dist/setup.js policy` again.
 
 **Hub-started agents.** With the step set up, an agent in `permission_mode: "auto"` is put in its adapter's asking mode,
 as `ask` does, so its tool calls reach the hub, and each permission request is checked before the mode applies: `allow`

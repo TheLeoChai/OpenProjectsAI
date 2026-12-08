@@ -189,8 +189,22 @@ async function askPermissions(sessionId, text) {
     });
     outcomes.push(`${kind}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
   }
+  // `CODEXRUN:<command>` (to the end of its line): a command approval as codex-acp sends it: no `kind`, the command in a
+  // PowerShell wrapper string, and an "allow always" option that would become a stored rule.
+  for (const [, command] of text.matchAll(/CODEXRUN:([^\n]+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_codex_${outcomes.length}`, title: command.trim(), rawInput: { command: `"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command '${command.trim()}'`, cwd: "C:\\w" } },
+      options: [
+        { optionId: "allow_once", name: "Yes", kind: "allow_once" },
+        { optionId: "accept_execpolicy_amendment", name: "Yes, and don't ask again", kind: "allow_always" },
+        { optionId: "cancel", name: "No", kind: "reject_once" },
+      ],
+    });
+    outcomes.push(`codexrun=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
   // `RUN:<command>` (to the end of its line): an execute call with that command as its raw input, as Claude's adapter sends.
-  for (const [, command] of text.matchAll(/RUN:([^\n]+)/g)) {
+  for (const [, command] of text.matchAll(/(?<![A-Z])RUN:([^\n]+)/g)) {
     const res = await request("session/request_permission", {
       sessionId,
       toolCall: { toolCallId: `call_run_${outcomes.length}`, title: command.trim(), kind: "execute", rawInput: { command: command.trim() } },
