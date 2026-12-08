@@ -172,20 +172,22 @@ test("R20-6: a resumed Claude --bg session is stopped once its turn is over and 
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, "");
   const state = path.join(dir, "fake-claude.json");
-  const bg = (status) => ({ pid: 0, sessionId: sid, id: "st000001", kind: "background", status, name: sid, cwd: dir });
+  const bg = (status, id = "st000001") => ({ pid: 0, sessionId: sid, id, kind: "background", status, name: sid, cwd: dir });
+  // Another background session of the same conversation (one the person resumed by hand), idle all along: never stopped.
+  const other = bg("idle", "hand0001");
   const set = (patch) => fs.writeFileSync(state, JSON.stringify({ ...(fs.existsSync(state) ? JSON.parse(fs.readFileSync(state, "utf8")) : {}), ...patch }));
-  set({ listing: [bg("busy")], short: "st000001", transcript, reply: "ANSWER" });
+  set({ listing: [other, bg("busy")], short: "st000001", transcript, reply: "ANSWER" });
   const stops = () => (fs.existsSync(`${state}.calls`) ? fs.readFileSync(`${state}.calls`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((c) => c.args[0] === "stop") : []);
   const ch = createClaudeChannels({ command: { command: process.execPath, args: [fakeClaude, state] }, profiles: () => [{ account: "main", configDir: null }], pidWaitMs: 100, home, idleStopPollMs: 100, replyWaitMs: 15_000, onWarning: () => undefined });
   const out = await ch.ops.resume.run({ session: { session_id: "w", name: "w", cli_type: "acp-claude", provider: "claude", provider_session_id: sid, cwd: dir, channel_endpoint: { hub_permission_mode: "auto", transcript_path: transcript } }, message: { msg_id: "m-r20", kind: "question", body: "x", from_session_id: "A" }, envelope: "[msg_id=m-r20] x", mode: "queue" });
   assert.equal(out.ok, true, out.detail);
   // Busy when the turn's reply is read (a message reached it over its socket): not stopped until it is idle.
-  set({ listing: [bg("busy")] });
+  set({ listing: [other, bg("busy")] });
   const end = await out.reply;
   assert.equal(end.text, "ANSWER");
   await new Promise((r) => setTimeout(r, 400));
   assert.equal(stops().length, 0, "a busy session is never stopped");
-  set({ listing: [bg("idle")] });
+  set({ listing: [other, bg("idle")] });
   for (let i = 0; i < 50 && stops().length === 0; i++) await new Promise((r) => setTimeout(r, 50));
   assert.deepEqual(stops().map((c) => c.args), [["stop", "st000001"]]);
 });

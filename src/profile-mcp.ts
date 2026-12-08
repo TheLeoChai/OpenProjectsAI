@@ -1784,19 +1784,29 @@ export function agyHome(env?: Record<string, string | undefined>): string {
   return pick || os.homedir();
 }
 
+function isDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export function agyGeminiDir(realDir = path.join(agyHome(), ".gemini"), profileDir = defaultProfileDir(), lockWait?: number): string | null {
+  // Every hub-started `agy acp` runs on the copy, agent-hub or not: the copy also carries the worker's own settings
+  // (AGY_WORKER_CLI_DIR), which make agy ask the hub before every tool action (review of PR #14, B2).
+  if (!isDir(realDir)) return null;
   const configFile = path.join(realDir, "config", "mcp_config.json");
-  let text: string;
+  let text = "";
   try {
     text = fs.readFileSync(configFile, "utf8");
   } catch {
-    return null;
+    // No MCP config: the copy gets an empty one, which is the same thing.
   }
-  if (!text.trim()) return null;
-  const parsed = parseJsonc(text);
-  const servers = (parsed?.mcpServers ?? {}) as Record<string, unknown>;
+  const parsed = text.trim() ? parseJsonc(text) : {};
+  if (!parsed) return null;
+  const servers = (parsed.mcpServers ?? {}) as Record<string, unknown>;
   const hubs = Object.keys(servers).filter((n) => isAgentHubServer(n, servers[n]));
-  if (!parsed || hubs.length === 0) return null;
   const kept = Object.fromEntries(Object.entries(servers).filter(([n]) => !hubs.includes(n)));
   const id = createHash("sha256").update(path.resolve(realDir)).digest("hex").slice(0, 12);
   const alt = path.join(profileDir, "agy", id);
@@ -1877,8 +1887,8 @@ export function agyResumeSettings(realHome: string, cwd: string | null | undefin
  * rules (a `deny` written as one string counts as a list holding it). Empty when the file is absent or empty; throws when
  * it is there but cannot be read or parsed.
  */
-function agyOwnSettings(realHome: string): { own: Record<string, any>; perms: Record<string, unknown>; deny: string[] } {
-  const file = path.join(realHome, ".gemini", "antigravity-cli", "settings.json");
+function agyOwnSettings(realHome: string, geminiDir = path.join(realHome, ".gemini")): { own: Record<string, any>; perms: Record<string, unknown>; deny: string[] } {
+  const file = path.join(geminiDir, "antigravity-cli", "settings.json");
   let own: Record<string, any> = {};
   try {
     const text = fs.readFileSync(file, "utf8");
@@ -1896,41 +1906,53 @@ function agyOwnSettings(realHome: string): { own: Record<string, any>; perms: Re
 }
 
 /**
- * Why the hub refuses a live hub-started agy worker's permission request, or null (audit round 20, R20-1 and R20-2).
- * Over ACP agy asks its client about every tool call, an MCP call included (seen live on 1.5.25:
- * `session/request_permission` with `name: "call_mcp_tool"` and `rawInput: { ServerName, ToolName }`), and it does not
- * apply the person's `permissions.deny` itself: under `auto` the hub's approval was the only answer. `agy acp` takes no
- * `--settings`, and the `--gemini-dir` copy only filters the home `config/mcp_config.json`, while agy also loads
- * `<workspace>/.agents/mcp_config.json`. So the hub refuses, in every permission mode, a call to an agent-hub entry of
- * either file, and a call one of the person's own deny rules matches, as the resumed turn's agy does (agyResumeSettings).
- * Read on each request, so a rule or entry added while the worker runs counts. A file that cannot be read or parsed
- * refuses the request: an unknown rule set must not be approved.
+ * Why the hub refuses a live hub-started agy worker's permission request, or null (audit round 20, R20-1 and R20-2;
+ * review of PR #14, B1, B2, L1, L2). Over ACP agy does not apply the person's `permissions.deny` itself: it asks its
+ * client, and under `auto` the hub's approval was the only answer. The worker runs with `toolPermission: "strict"`
+ * (writeAgyWorkerSettings), so agy asks about every tool action, workspace reads included. Seen live on 1.5.25, the
+ * requests name the resource agy's own rules name (`action(target)`, antigravity.google/docs/permissions):
+ * `call_mcp_tool` (and MCP resource tools) with `rawInput.ServerName`/`ToolName` for `mcp(...)`; `run_command` with
+ * `rawInput.CommandLine` for `command(...)`; `read_file` with `rawInput.Path` for `read_file(...)`; `write_file` and
+ * `edit_file` (one edit or several in `Edits`) with `rawInput.Path` for `write_file(...)`, which agy's own refusal of an
+ * edit names. Any other tool that carries a `Path` counts as a read when its kind is `read`, else as a write. agy has no
+ * delete or move tool: those go through `run_command`, so `command(...)` rules apply to them. The hub also refuses a call
+ * to an agent-hub entry of the home or workspace (`<workspace>/.agents/mcp_config.json`) MCP file, which the `--gemini-dir`
+ * copy cannot filter for the workspace. Files are read on each request, so a rule or entry added while the worker runs
+ * counts; a file that cannot be read or parsed (after one retry, for a save in progress) refuses the request.
  */
 export function agyLiveRefusal(realHome: string, cwd: string | null | undefined, toolCall: unknown): string | null {
   const tc = (toolCall ?? {}) as { name?: unknown; kind?: unknown; rawInput?: Record<string, unknown> | null };
-  let hubs: string[];
-  let deny: string[];
-  try {
-    hubs = [
-      ...agyHubNamesIn(path.join(realHome, ".gemini", "config", "mcp_config.json")),
-      ...(cwd ? agyHubNamesIn(path.join(cwd, ".agents", "mcp_config.json")) : []),
-    ];
-    deny = agyOwnSettings(realHome).deny;
-  } catch (e) {
-    return `agy's settings or MCP configuration could not be read, so the hub cannot tell whether this is allowed (${e instanceof Error ? e.message : String(e)})`;
+  let hubs: string[] = [];
+  let deny: string[] = [];
+  for (let attempt = 1; ; attempt++) {
+    try {
+      hubs = [
+        ...agyHubNamesIn(path.join(realHome, ".gemini", "config", "mcp_config.json")),
+        ...(cwd ? agyHubNamesIn(path.join(cwd, ".agents", "mcp_config.json")) : []),
+      ];
+      deny = agyOwnSettings(realHome).deny;
+      break;
+    } catch (e) {
+      if (attempt < 2) {
+        sleepSync(150);
+        continue;
+      }
+      return `agy's settings or MCP configuration could not be read, so the hub cannot tell whether this is allowed (${e instanceof Error ? e.message : String(e)})`;
+    }
   }
   const raw = tc.rawInput && typeof tc.rawInput === "object" ? tc.rawInput : {};
   const str = (v: unknown) => (typeof v === "string" ? v : undefined);
   const server = str(raw.ServerName);
   if (server !== undefined && hubs.includes(server)) return `"${server}" is an agent-hub server in agy's MCP configuration, and a worker a hub started never calls one`;
-  // The resource agy's own rules name, `action(target)` (antigravity.google/docs/permissions, CLI tab).
   const checks: [string, string][] = [];
   if (server !== undefined) checks.push(["mcp", `${server}/${str(raw.ToolName) ?? ""}`]);
-  if (tc.name === "run_command" && str(raw.CommandLine) !== undefined) checks.push(["command", str(raw.CommandLine)!]);
-  if ((tc.name === "read_file" || tc.name === "write_file") && str(raw.Path) !== undefined) {
-    checks.push(["read_file", str(raw.Path)!]);
+  const commandLine = str(raw.CommandLine);
+  if (commandLine !== undefined) checks.push(["command", commandLine]);
+  const file = str(raw.Path);
+  if (file !== undefined) {
     // "Deny read implies deny write" (same page): a write is refused by a read_file deny rule too.
-    if (tc.name === "write_file") checks.push(["write_file", str(raw.Path)!]);
+    checks.push(["read_file", file]);
+    if (tc.name !== "read_file" && tc.kind !== "read") checks.push(["write_file", file]);
   }
   for (const [action, target] of checks) {
     const rule = deny.find((r) => agyRuleMatches(r, action, target, cwd));
@@ -1939,18 +1961,71 @@ export function agyLiveRefusal(realHome: string, cwd: string | null | undefined,
   return null;
 }
 
-/** A path as agy compares it on Windows: no drive letter, forward slashes, no trailing slash, case folded. */
-function agyPathKey(p: string): string {
-  const s = p.replace(/\\/g, "/").replace(/^[A-Za-z]:/, "").replace(/\/+$/, "");
-  return process.platform === "win32" ? s.toLowerCase() : s;
+/**
+ * Whether a request is one agy asks about only because the worker runs under `strict`: a `read_file` inside the
+ * workspace, which agy's default reads without asking (seen live on 1.5.25). The hub answers it as agy's default did,
+ * allowed, in every permission mode, once agyLiveRefusal found no rule against it.
+ */
+export function agyStrictOnlyRead(cwd: string | null | undefined, toolCall: unknown): boolean {
+  const tc = (toolCall ?? {}) as { name?: unknown; rawInput?: Record<string, unknown> | null };
+  const file = tc.rawInput && typeof tc.rawInput.Path === "string" ? tc.rawInput.Path : undefined;
+  if (tc.name !== "read_file" || !file || !cwd) return false;
+  const root = agyPathKey(cwd);
+  const t = agyPathKey(path.isAbsolute(file) || /^[A-Za-z]:/.test(file) ? file : path.join(cwd, file));
+  return t === root || t.startsWith(`${root}/`);
 }
 
 /**
- * Whether one of agy's permission rules (`action(target)`) covers `target` for `action`. Rule forms (agy docs, CLI tab):
- * `mcp(server/tool)`, `mcp(server/*)`; `command(prefix)`, `command(regex:pattern)`; `read_file(path)`, `write_file(path)`
- * (the path and everything under it, relative paths from the workspace); `*` as the whole target matches every target.
- * A command prefix is matched word by word, as agy does on POSIX shells; agy's Windows rule (the whole line exactly) is
- * narrower, so a deny rule here refuses at least what agy would. A rule that cannot be parsed is ignored, as agy does.
+ * A path as agy compares it (CLI tab: on Windows it strips the drive letter and turns backslashes into slashes): `.` and
+ * `..` resolved first, so `<ws>\sub\..\secret` is `<ws>/secret`, then no drive, forward slashes, no trailing slash, and
+ * case folded on Windows.
+ */
+function agyPathKey(p: string): string {
+  const s = path.resolve(p.replace(/[\\/]+/g, path.sep)).replace(/\\/g, "/").replace(/^[A-Za-z]:/, "").replace(/\/+$/, "");
+  return process.platform === "win32" ? s.toLowerCase() : s;
+}
+
+/** The parts of a command line agy matches one by one: split at `&&`, `||`, `;` and `|`, outside quotes. */
+function commandSegments(line: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      cur += c;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      cur += c;
+      continue;
+    }
+    if (c === ";" || c === "|" || (c === "&" && line[i + 1] === "&")) {
+      if (c !== ";" && line[i + 1] === c) i++;
+      out.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += c;
+  }
+  out.push(cur);
+  return out.map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * Whether one of agy's permission rules (`action(target)`) covers `target` for `action` (antigravity.google/docs/permissions).
+ * `mcp(server/tool)`, `mcp(server/*)`; `read_file(path)`, `write_file(path)` (the path and everything under it, relative
+ * paths from the workspace, `..` resolved on both sides); `*` as the whole target matches every target. Commands, as the
+ * docs describe them for each OS, and a deny rule here refuses when either reading covers the line, so the hub refuses
+ * at least what agy would on any OS:
+ * - POSIX: the line is split into its `&&`, `||`, `;` and `|` parts and each part is matched: `command(prefix)` word by
+ *   word from its start; `command(regex:pattern)` with each whitespace-separated token of the pattern an anchored
+ *   regular expression `^(?:token)$` against the part's tokens in order, from its start.
+ * - Windows (PowerShell, cmd): "all commands require a full-line exact match by default", and `regex:` is matched
+ *   "across the full command line": the whole line against `^(?:pattern)$`, and a prefix rule against the whole line.
+ * A rule that cannot be parsed is ignored, as agy does.
  */
 export function agyRuleMatches(rule: string, action: string, target: string, cwd?: string | null): boolean {
   const m = /^([a-z_]+)\(([\s\S]*)\)$/.exec(rule.trim());
@@ -1958,27 +2033,43 @@ export function agyRuleMatches(rule: string, action: string, target: string, cwd
   const want = m[2];
   if (want === "*") return true;
   if (action === "mcp") {
-    const [server, tool] = [want.slice(0, want.indexOf("/")), want.slice(want.indexOf("/") + 1)];
     if (!want.includes("/")) return false;
+    const server = want.slice(0, want.indexOf("/"));
+    const tool = want.slice(want.indexOf("/") + 1);
     return target.startsWith(`${server}/`) && (tool === "*" || target === want);
   }
   if (action === "command") {
     const line = target.trim();
     if (want.startsWith("regex:")) {
+      const pattern = want.slice(6);
       try {
-        return new RegExp(`^(?:${want.slice(6)})$`).test(line);
+        if (new RegExp(`^(?:${pattern})$`).test(line)) return true;
+      } catch {
+        // Not a regular expression over the whole line; the token form may still be one.
+      }
+      let tokens: RegExp[];
+      try {
+        tokens = pattern.trim().split(/\s+/).filter(Boolean).map((t) => new RegExp(`^(?:${t})$`));
       } catch {
         return false;
       }
+      return tokens.length > 0 && commandSegments(line).some((seg) => {
+        const got = seg.split(/\s+/);
+        return tokens.every((re, i) => got[i] !== undefined && re.test(got[i]));
+      });
     }
     const words = want.trim().split(/\s+/).filter(Boolean);
-    const got = line.split(/\s+/);
-    return words.length > 0 && words.every((w, i) => got[i] === w);
+    if (!words.length) return false;
+    if (line === words.join(" ")) return true;
+    return commandSegments(line).some((seg) => {
+      const got = seg.split(/\s+/);
+      return words.every((w, i) => got[i] === w);
+    });
   }
   if (action === "read_file" || action === "write_file") {
     const base = path.isAbsolute(want) || /^[A-Za-z]:/.test(want) || !cwd ? want : path.join(cwd, want);
     const r = agyPathKey(base);
-    const t = agyPathKey(target);
+    const t = agyPathKey(path.isAbsolute(target) || /^[A-Za-z]:/.test(target) || !cwd ? target : path.join(cwd, target));
     return t === r || t.startsWith(`${r}/`);
   }
   return false;
@@ -2038,8 +2129,8 @@ function buildAgyMirror(realDir: string, alt: string, parsed: Record<string, unk
     // Only the filtered mcp_config.json must be right for the launch to use the mirror. An entry that cannot be linked
     // (a file another agy holds open, say) is skipped rather than sending the worker back to the unfiltered profile.
     const leave = () => undefined;
-    linkAll(realDir, alt, (e) => e === "config", true, leave);
-    linkAll(path.join(realDir, "config"), path.join(alt, "config"), (e) => e === "mcp_config.json", true, leave);
+    linkAll(realDir, alt, (e) => e === "config" || e === "agent-hub-cli", true, leave);
+    if (isDir(path.join(realDir, "config"))) linkAll(path.join(realDir, "config"), path.join(alt, "config"), (e) => e === "mcp_config.json", true, leave);
     const target = path.join(alt, "config", "mcp_config.json");
     const body = JSON.stringify({ ...parsed, mcpServers: kept }, null, 2) + "\n";
     let current: string | null = null;
@@ -2053,8 +2144,43 @@ function buildAgyMirror(realDir: string, alt: string, parsed: Record<string, unk
       fs.writeFileSync(tmp, body);
       renameRetry(tmp, target);
     }
+    writeAgyWorkerSettings(realDir, alt);
     return alt;
   }, lockWait);
+}
+
+/**
+ * The folder, relative to agy's app data dir (`<gemini dir>/antigravity-cli`), where a hub-started `agy acp` reads its
+ * settings: `--cli_dir_name` ("Subdirectory under app_data_dir for CLI settings and logs", `agy acp --help`). agy joins
+ * it lexically, so `../agent-hub-cli` is `<mirror>/agent-hub-cli`, in the hub's state dir and never in the person's real
+ * `~/.gemini` (checked live on 1.5.25: settings, cache and log went there, conversations stayed in `antigravity-cli`).
+ * An absolute path is ignored by agy.
+ */
+export const AGY_WORKER_CLI_DIR = path.join("..", "agent-hub-cli");
+
+/**
+ * Write `<mirror>/agent-hub-cli/settings.json`: the person's whole `antigravity-cli/settings.json` with `toolPermission`
+ * set to `strict`. Over ACP agy does not apply `permissions.deny` itself, and it reads workspace files without asking
+ * its client (both seen live on 1.5.25, review of PR #14, B2). Under `strict` ("prompts before every tool action,
+ * including file reads", agy CLI reference) it asks the hub about every read too (checked live), so the hub can apply
+ * every deny rule (agyLiveRefusal); a read agy would not have asked about (a `read_file` inside the workspace) is then
+ * answered as agy's default answered it, allowed, once no deny rule matches.
+ */
+function writeAgyWorkerSettings(realDir: string, alt: string): void {
+  const dir = path.join(alt, "antigravity-cli", AGY_WORKER_CLI_DIR);
+  fs.mkdirSync(dir, { recursive: true });
+  const body = JSON.stringify({ ...agyOwnSettings("", realDir).own, toolPermission: "strict" }, null, 2) + "\n";
+  const target = path.join(dir, "settings.json");
+  let current: string | null = null;
+  try {
+    current = fs.readFileSync(target, "utf8");
+  } catch {
+    // First launch.
+  }
+  if (current === body) return;
+  const tmp = tmpName(target);
+  fs.writeFileSync(tmp, body);
+  renameRetry(tmp, target);
 }
 
 /**
@@ -2344,7 +2470,9 @@ export function workerLaunchConfig(
     if (isAgyProvider(provider, cfg) && (cfg.args ?? [])[0] === "acp" && !(cfg.args ?? []).some((a) => /^--gemini[-_]dir/.test(a))) {
       // The provider's own home (`providers.agy-b.env.USERPROFILE`), the one its resume runs in, never the hub's (R18-1).
       const alt = agyGeminiDir(path.join(agyHome(cfg.env), ".gemini"), profileDir, opts.lockWaitMs);
-      return alt ? { ...cfg, args: [...(cfg.args ?? []), "--gemini-dir", alt] } : cfg;
+      if (!alt) return cfg;
+      const ownCliDir = (cfg.args ?? []).some((a) => /^--cli[-_]dir[-_]name/.test(a));
+      return { ...cfg, args: [...(cfg.args ?? []), "--gemini-dir", alt, ...(ownCliDir ? [] : ["--cli_dir_name", AGY_WORKER_CLI_DIR])] };
     }
   } catch (e) {
     if (e instanceof LaunchRefused) throw e;

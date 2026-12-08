@@ -189,6 +189,25 @@ async function askPermissions(sessionId, text) {
     });
     outcomes.push(`${kind}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
   }
+  // MCP:<server> asks about an MCP call, and PATH:<tool>:<path> about a file tool, in the shapes agy 1.5.25 sends.
+  for (const [, server] of text.matchAll(/MCP:([\w-]+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_mcp_${server}`, title: "MCP Tool probe_ping", kind: "execute", name: "call_mcp_tool", rawInput: { Arguments: {}, ServerName: server, ToolName: "probe_ping" } },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    });
+    outcomes.push(`mcp:${server}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
+  for (const [, tool, file] of text.matchAll(/PATH:(\w+):(\S+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_${tool}`, title: `File ${file}`, kind: tool === "read_file" ? "read" : "edit", name: tool, rawInput: { Path: file } },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    });
+    outcomes.push(`${tool}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
+  // FAKE_ACP_SILENT_REJECT: like agy, a refused call ends the turn with no text.
+  if (process.env.FAKE_ACP_SILENT_REJECT === "1" && outcomes.some((o) => /=(deny|reject|cancelled)$/.test(o))) return null;
   return outcomes.length ? ` [${outcomes.join(" ")}]` : "";
 }
 
@@ -216,6 +235,7 @@ rl?.on("line", async (line) => {
           promptCapabilities: { embeddedContext: process.env.FAKE_ACP_EMBEDDED === "1" },
         },
         authMethods: [],
+        ...(process.env.FAKE_ACP_AGENT_NAME ? { agentInfo: { name: process.env.FAKE_ACP_AGENT_NAME, version: "0" } } : {}),
       };
       break;
     case "session/new": {
@@ -300,7 +320,7 @@ rl?.on("line", async (line) => {
       const scripted = /REPLIES:(.*)$/m.exec(text);
       if (scripted) s.queue = JSON.parse(scripted[1]);
       const reply = s.queue?.length ? s.queue.shift() : `heard ${s.history.length}: ${s.history.join(" | ")}${permissions}`;
-      send({
+      if (permissions !== null) send({
         method: "session/update",
         params: {
           sessionId: params.sessionId,

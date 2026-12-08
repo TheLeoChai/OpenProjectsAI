@@ -238,14 +238,15 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
    * or waiting one (a message reached it over its socket, or it asks a person) is looked at again every idleStopPollMs, for
    * up to idleStopMaxMs; one no longer listed is already gone. The next message resumes it again.
    */
-  const stopWhenIdle = (sid: string, configDir: string | null): void => {
+  const stopWhenIdle = (sid: string, configDir: string | null, shortId: string): void => {
     const until = Date.now() + idleStopMaxMs;
     const look = async (): Promise<void> => {
       let entry: AgentEntry | undefined;
       try {
-        entry = (await listAgents(cmd, configDir)).find((e) => e.sessionId === sid);
+        // Only the background session this resume started, by the id `claude --bg` printed: never another session of the
+        // same conversation, such as one the person resumed by hand after this one ended (review of PR #14, L3).
+        entry = (await listAgents(cmd, configDir)).find((e) => e.id === shortId && e.sessionId === sid);
       } catch {
-        entry = undefined;
         if (Date.now() < until) return void setTimeout(() => void look(), idleStopPollMs).unref?.();
         return;
       }
@@ -255,9 +256,9 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         else warn(`the resumed background session ${entry.id} (${sid}) was still ${toReport(entry).state} ${Math.round(idleStopMaxMs / 60_000)} min after its turn ended; it was left running`);
         return;
       }
-      const r = await runClaude(cmd, ["stop", entry.id ?? sid], { env: profileEnv(configDir), timeoutMs: 20_000 });
+      const r = await runClaude(cmd, ["stop", shortId], { env: profileEnv(configDir), timeoutMs: 20_000 });
       if (r.code === 0) hints.delete(sid);
-      else warn(`claude stop ${entry.id} failed after its resumed turn ended: ${redactSecrets((r.stderr || r.stdout).trim()).slice(0, 200)}`);
+      else warn(`claude stop ${shortId} failed after its resumed turn ended: ${redactSecrets((r.stderr || r.stdout).trim()).slice(0, 200)}`);
     };
     void look();
   };
@@ -570,7 +571,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
         ).then((end) => {
           // The turn it was resumed for is over (or no longer watched): the background session is stopped once idle, not
           // left running with its MCP servers (R20-6).
-          stopWhenIdle(sid, configDir);
+          stopWhenIdle(sid, configDir, out.shortId!);
           // A hub-started session with no recorded posture resumes in dontAsk, and the sender is told why (R19-2).
           const notice = [unrecordedPostureNotice(req.session, "Claude's dontAsk mode, --permission-mode dontAsk"), modeNotice].filter(Boolean).join(". ");
           return notice ? { ...end, notice } : end;

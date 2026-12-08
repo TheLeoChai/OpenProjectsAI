@@ -47,6 +47,8 @@ export interface Turn {
   promptSource?: PromptSource;
   /** The agent started this turn itself, for example when its background task finished (`prompt` says why). */
   selfStarted?: boolean;
+  /** Tool calls the hub refused in this turn for the vendor's own rules (agy deny rules, a profile agent-hub), and why. */
+  hubRefusals?: string[];
 }
 
 export interface PendingPermission {
