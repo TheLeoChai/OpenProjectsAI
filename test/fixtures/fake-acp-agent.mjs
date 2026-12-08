@@ -215,6 +215,33 @@ async function askPermissions(sessionId, text) {
     });
     outcomes.push(`run=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
   }
+  // `CLAUDECALL:<command>`: as claude-agent-acp really sends a Bash call: a tool_call update with the kind, then a
+  // permission request with no kind. `BARECALL:<command>`: the request alone, no kind anywhere.
+  for (const [, how, command] of text.matchAll(/(CLAUDE|BARE)CALL:([^\n]+)/g)) {
+    const toolCallId = `call_claude_${outcomes.length}`;
+    if (how === "CLAUDE") send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId, title: command.trim(), kind: "execute", status: "pending", rawInput: { command: command.trim() } } } });
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId, title: command.trim(), rawInput: { command: command.trim(), description: "run it" } },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "reject", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    outcomes.push(`${how.toLowerCase()}=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
+  // `MCPAZ:<command>`: a call of the Azure gate's MCP tool, as Claude's adapter names an MCP tool.
+  for (const [, command] of text.matchAll(/MCPAZ:([^\n]+)/g)) {
+    const res = await request("session/request_permission", {
+      sessionId,
+      toolCall: { toolCallId: `call_az_${outcomes.length}`, title: "mcp__azure__az", kind: "other", rawInput: { command: command.trim() } },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "reject", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    outcomes.push(`az=${res.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"}`);
+  }
   // MCP:<server> asks about an MCP call, and PATH:<tool>:<path> about a file tool, in the shapes agy 1.5.25 sends.
   for (const [, server] of text.matchAll(/MCP:([\w-]+)/g)) {
     const res = await request("session/request_permission", {

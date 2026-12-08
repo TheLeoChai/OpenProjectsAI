@@ -582,7 +582,7 @@ function noted(ep: Record<string, unknown>, st: RowState): boolean {
   return ep.cloud === true && (ep.reply_path_note !== undefined || [...st.warned].some((k) => k.startsWith("unavailable:")));
 }
 
-function readToken(dir: string): string | null {
+export function readToken(dir: string): string | null {
   try {
     const t = (JSON.parse(fs.readFileSync(path.join(dir, ".credentials.json"), "utf8")) as { claudeAiOauth?: { accessToken?: unknown } }).claudeAiOauth?.accessToken;
     return typeof t === "string" && t ? t : null;
@@ -591,7 +591,7 @@ function readToken(dir: string): string | null {
   }
 }
 
-function readOrg(dir: string): string | null {
+export function readOrg(dir: string): string | null {
   try {
     const o = (JSON.parse(fs.readFileSync(claudeStateFile(dir), "utf8")) as { oauthAccount?: { organizationUuid?: unknown } }).oauthAccount?.organizationUuid;
     return typeof o === "string" && o ? o : null;

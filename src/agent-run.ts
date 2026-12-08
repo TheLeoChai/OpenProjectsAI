@@ -61,6 +61,7 @@ import {
 } from "./provider-errors.js";
 import { setupState } from "./setup-state.js";
 import { defaultPolicyPath, evaluate, loadPolicy, type PolicyDecision } from "./policy/evaluate.js";
+import { writeGrant } from "./azure/store.js";
 import { OWNED_TOKEN_ENV, forgetOwned, newOwnedToken, recordOwned } from "./policy/owned.js";
 import { agyHome, agyLiveRefusal, agyStrictOnlyRead, claudeConfigDir, claudeProfileMcpServers, isAgyProvider, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
@@ -1348,6 +1349,10 @@ export class AgentRun {
     const p = this.pendingPermissions.get(requestId);
     if (!p) return false;
     this.pendingPermissions.delete(requestId);
+    // An approved Azure gate call: the gate runs a write only with a one-time grant for exactly these arguments.
+    if (p.azureArgs && optionId && p.options.find((o) => o.optionId === optionId)?.kind?.startsWith("allow")) {
+      writeGrant(p.azureArgs, `agent_permission on agent ${this.id}`);
+    }
     p.resolve(optionId);
     if (this.pendingPermissions.size === 0 && this.state === "awaiting_permission") {
       this.state = "running";
@@ -1687,6 +1692,7 @@ export class AgentRun {
       case "tool_call_update": {
         const tc = turn?.toolCalls.find((t) => t.id === u.toolCallId);
         if (tc && u.status) tc.status = u.status;
+        if (tc && u.kind && !tc.kind) tc.kind = u.kind;
         this.push(kind, `${u.toolCallId} -> ${u.status ?? "?"}`, u);
         break;
       }
@@ -1741,7 +1747,10 @@ export class AgentRun {
     const toolCall = (params as any).toolCall;
     const title = toolCall?.title ?? "tool call";
 
-    const kind: string = toolCall?.kind ?? "other";
+    // Claude's adapter sends the permission request without the tool's kind (seen live, claude-agent-acp 0.114, 7 Dec
+    // 2026): the kind came in the turn's tool_call update for the same id, so it is taken from there.
+    const kind: string =
+      toolCall?.kind ?? this.activeTurn?.toolCalls.find((t) => t.id === toolCall?.toolCallId)?.kind ?? "other";
     const refused = this.vendorRefusal?.(toolCall);
     if (refused) {
       this.push("permission_denied", `${title} (${refused})`, params);
@@ -1774,6 +1783,7 @@ export class AgentRun {
     // in `auto` only what it allows is approved; the approval classes are parked like `ask` until the approvals store
     // (R8) takes them.
     let policyParks = false;
+    let azureArgs: string[] | undefined;
     if (this.policyFile && this.permissionMode !== "deny") {
       const d = this.policyDecision(toolCall, title, kind);
       if (d.decision === "refuse") {
@@ -1783,6 +1793,7 @@ export class AgentRun {
       }
       if (d.decision !== "allow") {
         policyParks = true;
+        azureArgs = d.azure_args;
         this.push("policy_decision", `${title}: ${d.decision}${d.rule ? ` (rule ${d.rule})` : ""}: ${d.reason}`, params);
       }
     }
@@ -1818,6 +1829,7 @@ export class AgentRun {
         requestId,
         toolCall,
         options,
+        ...(azureArgs ? { azureArgs } : {}),
         resolve: (optionId) =>
           resolve(
             (optionId

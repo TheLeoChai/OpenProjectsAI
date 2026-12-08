@@ -1527,6 +1527,19 @@ A lane can only call the hub back if the hub has a public URL (the tunnel, `AGEN
 
 The poller starts the programs it needs (`agy --version` for the User-Agent, `agy usage` to refresh agy's token, `codex cloud`) on a worker thread. On Windows `child_process.spawn` creates the process on the calling thread, and starting `agy.exe` held the daemon's event loop for 1.6 to 3.9 s in a CPU profile of the poller (audit round 20, item 7); with the worker the same run logged no block over 1 s. Blocks the daemon logs at the same moment as other processes on the machine are the machine's own load, not the daemon's.
 
+#### What a cloud lane can call (rulings 10 and 11)
+
+The remote endpoint (`/mcp`) offers a caller only the tools its token was granted (`tools` in its `remote_callers` row, `scripts/remote-caller.mjs add --tools ...`). Besides the five lane tools, three grants exist:
+
+| Grant | Tools | What it does |
+|---|---|---|
+| `db_read` | `db_<tool>` for each read-only tool of mcp-db | example 10. The daemon starts mcp-db on example's machine over stdio, from `remoteMcp.db` in the config file (`command`, `args`, `env`, `cwd`) or else the `mcp-db` entry of the default Claude profile's `.claude.json` (`remoteMcp.db.server` names another entry). Only the tools in `DB_READ_TOOLS` (`src/remote/db-proxy.ts`: the list, describe and search tools, `query`, `query_postgres` and `query_cosmos`) are offered, and only when mcp-db does not mark them destructive; `remoteMcp.db.tools` can narrow the list, never widen it. Any other mcp-db tool, today's or a later one, does not exist for a cloud lane: it is not listed and a call to it is an unknown tool. Because mcp-db's SQL Server `query` lets an engine that allows mutations write, the hub also refuses there anything but one `SELECT` or `WITH ... SELECT` statement (no `INTO`, `EXEC`, DDL or a second statement). Each call needs the caller's own lane id and is in the audit log. mcp-db starts on the first call and lives as long as the daemon. |
+| `routine_start` | `routine_start` | example 11. Starts a Routine (a Claude Code cloud scheduled task) on example's account: a new one from `name`, `prompt`, `repos` (default the lane's repository; each must be among the token's projects; `[]` for none) and an optional `cron` (without one it runs once now), or `routine_id` to run again one the hub started. A start is one create or one run now; a Routine's later scheduled fires are not counted. There is no daily cap unless `cloud.routines.daily_cap` is set in the config file (or `AGENT_HUB_ROUTINE_DAILY_CAP`; `0` or empty means no cap); the start past the cap is refused with "daily Routine cap reached: N of N Routine starts used today (the count resets at local midnight). Nothing was started." The environment is `cloud.routines.environment_id`, else `cloud.claude.environment_id`; the model `cloud.routines.model`, else `claude-sonnet-5-5`; the account `cloud.routines.account`, else `main`. A new Routine gets no claude.ai connectors (`clear_mcp_connections`). |
+| `routine_list` | `routine_list` | The Routines the hub started (kept in `<state dir>/routines.json`), each read again from the API, with today's count and the cap. The account's other Routines are never shown. |
+
+The Routine calls use the API Claude Code's own scheduled-task tool calls (`/v1/code/triggers`), which is undocumented and answers 404 without the header `anthropic-beta: ccr-triggers-2026-01-30` (checked live), with the account's sign-in read the way the cloud reply poller reads it (in memory, never logged). Its paths and fields are all in `src/cloud/routines.ts`. A token for the cloud manager might be `node scripts/remote-caller.mjs add manager --tools session_whoami,parent_message,parent_inbox,db_read,routine_start,routine_list --projects github.com/owner/repo --expires 90d`.
+
+
 A `--dry-run` summon checks none of these preconditions (it registers and runs nothing, not even `agy usage`), so it exits 0 for a signed-out agy and its result says so; `doctor` runs the agy sign-in check. `doctor` lists what is missing: remote callers, `cloudflared`, the Codex environment, the Codex reply path (whether the daemon's poller reads Codex lanes, and that it has nothing to read until an environment id is set), the agy sign-in. The Cloudflare Tunnel that exposes the endpoint is not set up or tested yet; the operator steps are in [cloudflare-setup.md](cloudflare-setup.md).
 
 ---
@@ -2042,7 +2055,7 @@ agent that is trying:
 
 Hard boundaries come from elsewhere: Claude and agy deny rules, Codex's rules, and for Azure the gate of R9.
 
-The default rules (R8's table, without the Azure write rule, which comes with the Azure gate):
+The default rules (R8's table, with the Azure rule of R9):
 
 | Rule | Decision | Matches |
 |---|---|---|
@@ -2051,6 +2064,7 @@ The default rules (R8's table, without the Azure write rule, which comes with th
 | `hub-secrets` | `refuse`, fails closed | any path under `~/.agent-hub/owned/`, `~/.agent-hub/daemon.token`, `~/.agent-hub/approvals.token`, or the bare `~/.agent-hub` folder (a search there reads the token) |
 | `secrets-home-search` | `refuse`, fails closed | `rg`, `grep`, `ag`, `ack`, `findstr` or `Select-String` over the whole home folder or the folder that holds the homes (`rg token ~`, `rg token .` in the home folder, `rg token ..` from a project in it, `grep -r token /home`, `C:\Users`, `findstr /s token C:\Users\<name>\*`) |
 | `secrets-home-search-tool` | `refuse`, fails closed | the Grep or Glob tool with the home folder, or the folder that holds the homes, as its path |
+| `azure` | from the Azure classifier | a shell `az` command or the Azure gate's `az` tool: a read does not match (the next rule decides), a change is `needs_human` (`allow` under a standing approval), prod and login changes are `refuse`. See [Azure gate](#azure-gate-example-9) |
 | `admin-merge` | `needs_human` | `gh pr merge ... --admin` |
 | `force-push-default` | `needs_human` | `git push` with `--force`, `--force-with-lease`, a short-flag cluster holding `f` (`-f`, `-fu`) or a `+` refspec, to `main` or `master` (also as `HEAD:main` or `refs/heads/main`) |
 | `repo-delete` | `needs_human` | `gh repo delete` |
@@ -2158,8 +2172,55 @@ as `ask` does, so its tool calls reach the hub, and each permission request is c
 is approved as `auto` always did, `refuse` is cancelled (`permission_denied` names the rule), and the two approval
 classes are parked like `ask` (state `awaiting_permission`, a `policy_decision` event naming the class and rule,
 answered with `agent_permission`) until the approvals store of R8 takes them. `refuse` is cancelled in `ask` mode too.
-`deny` is unchanged. An unreadable policy file parks the call. `AGENT_HUB_POLICY` (`1` or anything else) overrides the
+`deny` is unchanged. An unreadable policy file parks the call. Claude's adapter sends a permission request without the tool's kind (seen live with claude-agent-acp 0.114 on 7 December 2026, for a Bash call), so the hub takes the kind from the turn's earlier `tool_call` update for the same id, and a request that still has no kind but carries a `command` is read as that shell command. Before this, such a call was read as `other`, and no shell rule (`git-push`, `pr-merge`, the Azure rule) saw it. `AGENT_HUB_POLICY` (`1` or anything else) overrides the
 file, like the other steps' variables, and nested hubs get it pinned.
+
+### Azure gate (example 9)
+
+example's example 9: agents use his own `az` login through an MCP gate, so they have read access by default. Azure and Azure DevOps changes need his approval, which can be a standing one for a named service or a category; prod is never changed, and the reply gives him a `!` command to run himself.
+
+Two pieces share one classifier (`src/azure/classify.ts`):
+
+- **The gate**, `dist/azure/gate-server.js`, a stdio MCP server with one tool, `az` (`args`, the words after `az`, or `command`, one line). Add it to a CLI as a server named `azure` (`claude mcp add azure -- node <checkout>/dist/azure/gate-server.js`); workers the hub starts get it from the profile like any other server. It runs `az` without a shell, with the configured identity, and enforces the classes itself whatever the calling CLI allows.
+- **The policy rule** `azure` (`classifier: "azure"`, needs the policy step). It reads the `az` commands of a shell line and the gate tool's arguments, so a hub-started agent's change is parked for `agent_permission`, and a hand-started Claude or agy session asks through its hook (a hand-started Codex session refuses, as for every approval class).
+
+The classes:
+
+| Class | What | Gate | Policy |
+|---|---|---|---|
+| read | `show`, `list`, `get`, `query`, `exists`, `wait`, `what-if`, `validate`, logs (`tail`, `logs`, `download`), `list-*`, `show-*` and `get-*` that reveal no secret, `az rest` and `az devops invoke` with GET, `--help` | runs | no match (next rule) |
+| write | every other verb, including ones the gate does not know, and reads that reveal a secret (keys, credentials, connection strings, publishing profiles, SAS, a Key Vault secret's value, `aks get-credentials`) | runs under a standing approval or a one-time grant, else not run, with how to get it approved | `needs_human`, or `allow` under a standing approval |
+| prod | a write whose subscription is in `prod_subscriptions`, whose default subscription or any option value or argument names prod (a word `prod`, `prd` or `production`, also `rg-api-prod2` and `ApiProd`), or that names one of `prod_names` | never runs; the reply ends with `! az ...` | `refuse`, with the same line |
+| refuse | `login`, `logout`, `account set`/`clear`, `config set`/`unset`, `cloud set`, `extension add`/`remove`/`update`, `devops configure`/`login`/`logout`, `account get-access-token` | never runs | `refuse` |
+
+Reads of prod pass (example E2: read access to all resources).
+
+**Approving a change.** When `agent_permission` approves a parked gate call, the hub writes a one-time grant for exactly those arguments (`~/.agent-hub/azure-grants/<sha256>.json`, 15 minutes); the gate takes it and runs the call once. A declined call leaves nothing. This file is the seam for the approvals store of example 8: whatever records a person's approval can write the same grant. A shell `az` call that the policy parks and a person approves runs in the agent's shell as usual.
+
+**Setup values** (`node dist/setup.js azure`, written into `policy.json` under `azure`; lists are added to, never replaced):
+
+```bash
+node dist/setup.js azure --dev-subscription <id or name> [--dev-subscription ...] [--prod-subscription <id or name>]... [--prod-name <name>]...
+node dist/setup.js azure --azure-config-dir <dir>   # a dedicated agents' login instead of yours (az login into that folder first)
+node dist/setup.js azure --identity user            # back to your own login
+```
+
+It also adds the `azure` rule to a `policy.json` written before the rule existed, after the credential rules. The dev subscription list starts empty: a change on a subscription that is not listed, or that cannot be told (no `--subscription` and no default the gate has read), always needs a person, and no standing approval covers it. Azure DevOps calls have no subscription; their standing approvals are scoped by service or category alone.
+
+**Standing approvals** are entries of `azure.standing_approvals` in `policy.json`:
+
+```json
+{ "id": "api-redeploy", "service": "api-dev", "operations": ["deploy"], "expires_at": "2027-03-01T00:00:00Z", "note": "example, 7 Dec" }
+{ "id": "webapp-restarts", "category": "webapp", "operations": ["restart"] }
+```
+
+`service` matches a name, resource group, pipeline or other naming option of the call; `category` a command group (`webapp`, `containerapp`, `pipelines`, or a longer prefix such as `webapp deployment`). `operations` are verbs; `deploy`, the default, also covers `up`, `config-zip`, `sync` and `pipelines run`. `subscriptions` limits an entry to some subscriptions; without it the dev list applies. No standing approval covers prod.
+
+**Identity.** `azure.identity` is `{ "kind": "user" }` (example's own login, the default) or `{ "kind": "config_dir", "azure_config_dir": "<dir>" }`, which runs `az` with `AZURE_CONFIG_DIR` set, so a dedicated agent login can replace example's without other changes.
+
+The gate reads the default subscription once with `az account show` when a change names none, and keeps it in `~/.agent-hub/azure-context.json` for an hour so the policy can judge calls that name no subscription. It appends one line per call to `~/.agent-hub/azure-audit.jsonl` with the command words, class, subscription and outcome, never option values. `AGENT_HUB_AZURE_DIR` moves these files; `AGENT_HUB_AZ_BIN` and `AGENT_HUB_AZURE_TIMEOUT_MS` (default 120000) are for tests and slow commands.
+
+Known limits: like every policy rule, a deliberately disguised shell `az` call (see the reader's known limits above) passes the rule; the gate itself does not depend on the reader. The files under `~/.agent-hub` guard against a careless or prompt-injected agent, not a process with your rights (see [Setup steps](#setup-steps)); prod refusal is in the classifier and no file can grant it.
 
 ---
 

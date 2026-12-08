@@ -99,6 +99,8 @@ export interface PendingPermission {
   toolCall: unknown;
   options: { optionId: string; name: string; kind: string }[];
   resolve: (optionId: string | null) => void;
+  /** An Azure gate call the policy parked: approving it hands the gate a one-time grant for these arguments. */
+  azureArgs?: string[];
 }
 
 export type PermissionMode = "auto" | "deny" | "ask";
