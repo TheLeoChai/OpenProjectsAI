@@ -1733,10 +1733,11 @@ export class AgentRun {
     }
 
     if (this.permissionMode === "auto" && !policyParks) {
-      const pick =
-        options.find((o) => o.kind === "allow_always") ??
-        options.find((o) => o.kind === "allow_once") ??
-        options[0];
+      // With a policy, never "allow always": Codex turns it into a stored rule (`accept_execpolicy_amendment`) and later
+      // calls of that prefix would no longer reach the hub at all. Allow once, so every call is checked.
+      const pick = this.policyFile
+        ? (options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind !== "allow_always" && !/^reject/.test(o.kind)) ?? options.find((o) => o.kind === "allow_always") ?? options[0])
+        : (options.find((o) => o.kind === "allow_always") ?? options.find((o) => o.kind === "allow_once") ?? options[0]);
       this.push("permission_auto_allow", `${title} -> ${pick?.optionId ?? "none"}`, params);
       return Promise.resolve(
         (pick

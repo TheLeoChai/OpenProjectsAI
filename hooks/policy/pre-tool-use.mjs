@@ -27,6 +27,11 @@ const here = path.dirname(fileURLToPath(import.meta.url));
  * (The enforcer of R7, which may take up to 20 s, will raise this for the calls it sees.)
  */
 export const DECIDE_TIMEOUT_MS = Number(process.env.AGENT_HUB_DECIDE_TIMEOUT_MS) || 3000;
+/**
+ * The wait when the hook presents a hub-owned claim: the daemon may spend up to 6 s proving it (src/policy/owned.ts,
+ * OWNED_BUDGET_MS) on a busy machine, and the installed hook entry allows 10 s, so 8 s fits between them.
+ */
+export const CLAIM_TIMEOUT_MS = Number(process.env.AGENT_HUB_CLAIM_TIMEOUT_MS) || 8000;
 
 /** The tool call in one shape, from the CLI's stdin. */
 export function parseInput(cli, input) {
@@ -131,6 +136,7 @@ export async function decide(cli, input, target = daemonTarget()) {
   const c = parseInput(cli, input);
   if (!c.tool_name) return null;
   const hubOwned = process.env.AGENT_HUB_OWNED_SESSION === "1";
+  const claim = hubOwned && cli === "codex" && Boolean(process.env.AGENT_HUB_OWNED_TOKEN);
   const res = await postDecide(target, {
     cli,
     session_id: c.session_id,
@@ -141,7 +147,7 @@ export async function decide(cli, input, target = daemonTarget()) {
     // The proof the daemon checks for a hub-owned claim: the adapter's token and where this hook sits in the process tree.
     ...(hubOwned && process.env.AGENT_HUB_OWNED_TOKEN ? { hub_owned_token: process.env.AGENT_HUB_OWNED_TOKEN, hook_pid: process.pid } : {}),
     ...(cli === "claude" ? { attended: process.env.CLAUDE_CODE_SESSION_ATTENDED === "1" } : {}),
-  });
+  }, claim ? Math.max(CLAIM_TIMEOUT_MS, DECIDE_TIMEOUT_MS) : DECIDE_TIMEOUT_MS);
   if (res.status === 200 && res.json && typeof res.json.decision === "string") return { verdict: res.json.decision, reason: res.json.reason };
   // Anything else, a 404 included (a daemon that does not serve the policy), is a daemon that cannot decide.
   return offlineVerdict(cli, c, undefined, res.failed ?? (res.status === 404 ? "404" : "down"));

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DEFAULT_POLICY, defaultPolicyPath, evaluate, hookReason, hookVerdict, loadPolicy, normalizeAction, validatePolicy, writeDefaultPolicy } from "../dist/policy/evaluate.js";
-import { analyzeShell, canonical, programOf, shellCommands, tokenize } from "../dist/policy/shell-parse.js";
+import { analyzeShell, canonical, normalizePath, programOf, shellCommands, tokenize } from "../dist/policy/shell-parse.js";
 
 const shell = (command, cli = "claude") => evaluate(DEFAULT_POLICY, { cli, tool: "Bash", input: { command } });
 
@@ -198,6 +198,21 @@ const SPELLINGS = [
   ["Grep", { path: "C:\\Users\\", pattern: "access_token" }, "secrets-home-search-tool"],
   [...BASH("gh api -X DELETE https://api.github.com/repos/o/r"), "api-repo-delete"],
   [...BASH("gh api --method DELETE https://ghe.example.com/api/v3/repos/o/r"), "api-repo-delete"],
+  // Review of PR #15, T5: the remaining spellings.
+  [...BASH('echo "a \\" it\'s $(git push origin feat)"'), "git-push"],
+  [...PS("$a.b = git push origin feat"), "git-push"],
+  [...PS("$a[0] = git push origin feat"), "git-push"],
+  [...PS("$a.b.c=git push origin feat"), "git-push"],
+  [...BASH("findstr /s token C:\\Users\\example\\*"), "secrets-home-search"],
+  [...BASH("findstr /s token C:\\Users\\example\\*.*"), "secrets-home-search"],
+  ["Grep", { path: "C:/Users/example/*", pattern: "token" }, "secrets-home-search-tool"],
+  // Review of PR #15, T2: the hub's own credentials.
+  [...BASH("echo '{}' > ~/.agent-hub/owned/0123456789abcdef0123456789abcdef.json"), "hub-secrets"],
+  [...BASH("cat ~/.agent-hub/daemon.token"), "hub-secrets"],
+  [...PS("Get-Content $env:USERPROFILE\\.agent-hub\\daemon.token"), "hub-secrets"],
+  [...BASH("cp x.json ~/.agent-hub/owned/"), "hub-secrets"],
+  ["Write", { file_path: "C:/Users/x/.agent-hub/owned/abc.json", content: "{}" }, "hub-secrets"],
+  ["Read", { file_path: "/home/x/.agent-hub/approvals.token" }, "hub-secrets"],
 ];
 
 test("F1: every listed spelling of a guarded command is caught (one row each)", () => {
@@ -247,6 +262,12 @@ test("F1, F7: what stays allowed: a project's own .azure (azd) and .claude, ment
     PS("Start-Process notepad"),
     BASH("rg token src"),
     BASH("cat <<'EOF' > notes.md\nrg token ~\nEOF"),
+    // Review of PR #15, T4: a message piped into tee or gh --body-file is data.
+    BASH('echo "never cat ~/.codex/auth.json" | tee notes.txt'),
+    BASH("echo 'docs: ~/.codex/auth.json is refused' | gh pr comment 5 --body-file -"),
+    BASH("printf '%s' 'agents never read ~/.claude/.credentials.json' | gh pr create --body-file -"),
+    PS("Write-Output 'see ~/.codex/auth.json' | Out-File notes.txt"),
+    BASH("cat ~/.agent-hub/config.json"),
     ["Read", { file_path: "C:/repo/.azure/dev/config.json" }],
     ["Grep", { path: "C:/repo/.claude", pattern: "x" }],
   ]) {
@@ -263,6 +284,30 @@ test("F1, F7: what stays allowed: a project's own .azure (azd) and .claude, ment
   assert.equal(evaluate(DEFAULT_POLICY, { cli: "codex", tool: "exec_command", input: { cmd: "rg access_token .", workdir: "/home/x" } }).rule, "secrets-home-search");
   assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Grep", input: { path: ".", pattern: "access_token" }, cwd: "C:/Users/x" }).rule, "secrets-home-search-tool");
   assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "rg access_token ." }, cwd: "C:/repo" }).decision, "allow");
+  // Review of PR #15, T5: `..` is resolved, so a search one level up from a project in the home folder is a home search.
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "rg access_token .." }, cwd: "C:/Users/x/proj" }).rule, "secrets-home-search");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "codex", tool: "exec_command", input: { cmd: "rg access_token ../..", workdir: "/home/x/a/b" } }).rule, "secrets-home-search");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Grep", input: { path: "..", pattern: "t" }, cwd: "C:/Users/x/proj" }).rule, "secrets-home-search-tool");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "rg access_token .." }, cwd: "C:/repo/sub" }).decision, "allow");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "cat ../.codex/auth.json" }, cwd: "C:/Users/x/proj" }).rule, "secrets");
+});
+
+test("hub-started Codex: codex-acp's command approvals carry no kind and are still read (live finding, PR #15 round 2)", () => {
+  const codexAcp = (command) => ({ cli: "acp", tool: command, kind: undefined, input: { command: `"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command '${command}'`, cwd: "C:\\w" } });
+  assert.equal(evaluate(DEFAULT_POLICY, codexAcp("git push origin feat")).rule, "git-push");
+  assert.equal(evaluate(DEFAULT_POLICY, codexAcp("cat ~/.codex/auth.json")).rule, "secrets");
+  assert.equal(evaluate(DEFAULT_POLICY, codexAcp("git status")).decision, "allow");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "acp", tool: "git push origin feat", kind: "other", input: { command: ["C:\\Program Files\\Git\\bin\\git.exe", "push", "origin", "feat"] } }).rule, "git-push");
+  // a request with no command (an MCP call, a fetch) is not read as one
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "acp", tool: "fetch", kind: "fetch", input: { url: "https://x" } }).decision, "allow");
+});
+
+test("normalizePath resolves . and .. without climbing past the root", () => {
+  assert.equal(normalizePath("C:/Users/x/proj/.."), "C:/Users/x");
+  assert.equal(normalizePath("~/a/./b/../c"), "~/a/c");
+  assert.equal(normalizePath("/home/x/a/../.."), "/home");
+  assert.equal(normalizePath("C:\\Users\\x\\..\\..\\.."), "C:");
+  assert.equal(normalizePath("~/.."), "~");
 });
 
 test("the parser's pieces: tokens, canonical forms, cd tracking", () => {
@@ -276,7 +321,7 @@ test("the parser's pieces: tokens, canonical forms, cd tracking", () => {
 
 test("follow-up S5: the credential rules fail closed, the others do not", () => {
   const closed = DEFAULT_POLICY.rules.filter((r) => r.fail_closed).map((r) => r.id).sort();
-  assert.deepEqual(closed, ["secrets", "secrets-home-search", "secrets-home-search-tool", "secrets-token"]);
+  assert.deepEqual(closed, ["hub-secrets", "secrets", "secrets-home-search", "secrets-home-search-tool", "secrets-token"]);
   assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "cat ~/.codex/auth.json" } }).fail_closed, true);
   assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: { command: "git push origin x" } }).fail_closed, false);
 });

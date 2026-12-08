@@ -142,7 +142,7 @@ function programName(token: string): string {
 const PREFIX_PROGRAMS = new Set(["env", "sudo", "nohup", "time", "command", "exec", "nice", "builtin", "stdbuf", "timeout", "xargs", "doas", "caffeinate", "ionice", "watch", "parallel", "chrt", "taskset", "unbuffer", "torsocks"]);
 const PREFIX_VALUE_OPTS = new Set(["-u", "-g", "-n", "-C", "-k", "-s", "--unset", "--user", "--group", "-I", "-L", "-P", "-d", "-a", "-E", "--max-args", "--max-procs", "--delimiter", "--arg-file", "--replace", "-c", "-j", "--jobs", "--interval", "--class", "--classdata"]);
 /** A PowerShell assignment or cast before a command: `$out =`, `$x +=`, `[string]$x =`, `$null =`, `[void]`. */
-const PS_TARGET = /^(\[[^\]]+\])*\$[\w:{}?]+$/;
+const PS_TARGET = /^(\[[^\]]+\])*\$[\w:{}?]+(?:\.[\w]+|\[[^\]]*\])*$/;
 const PS_ASSIGN = /^[+\-*/%?]?=$/;
 /** Shell words that come before a command: `if git push; then`, `do git push`, `! git push`. */
 const KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "{", "coproc", "foreach", "-and", "-or"]);
@@ -185,7 +185,7 @@ function stripPrefixes(tokens: string[]): string[] {
       t.splice(0, 2);
       continue;
     }
-    const glued = /^(?:\[[^\]]+\])*\$[\w:{}?]+[+\-*/%?]?=(.*)$/.exec(t[0]);
+    const glued = /^(?:\[[^\]]+\])*\$[\w:{}?]+(?:\.[\w]+|\[[^\]]*\])*[+\-*/%?]?=(.*)$/.exec(t[0]);
     if (glued && t.length > 1) {
       // `$out=git push` or `$out= git push`: what follows the = is the command.
       if (glued[1]) t[0] = glued[1];
@@ -329,6 +329,13 @@ function launchedCommands(program: string, args: string[]): string[] {
 }
 
 /** The inside of every `$( )` and backtick pair outside single quotes, double-quoted ones included. */
+/** The character at `i` is escaped by an odd run of backslashes before it (`\"` inside double quotes). */
+function escaped(line: string, i: number): boolean {
+  let n = 0;
+  for (let j = i - 1; j >= 0 && line[j] === "\\"; j--) n++;
+  return n % 2 === 1;
+}
+
 function substitutions(line: string): string[] {
   const out: string[] = [];
   let single = false;
@@ -338,7 +345,7 @@ function substitutions(line: string): string[] {
     // An apostrophe inside double quotes (`"it's $(git push)"`) is a letter, not a quote.
     if (c === "'" && !double) single = !single;
     if (single) continue;
-    if (c === '"') double = !double;
+    if (c === '"' && !escaped(line, i)) double = !double;
     if ((c === "$" || c === "@") && line[i + 1] === "(") {
       let depth = 1;
       let j = i + 2;
@@ -390,6 +397,8 @@ const MESSAGE_OPTS: Record<string, Set<string>> = {
   gh: new Set(["-b", "--body", "-t", "--title", "-n", "--notes"]),
 };
 const PRINTERS = new Set(["echo", "printf", "write-host", "write-output", "write", "say"]);
+/** Programs that read the names piped into them as files or commands (review of PR #15, T4); `tee` and `--body-file -` do not. */
+const PATH_READERS = new Set(["xargs", "cat", "type", "get-content", "gc", "head", "tail", "less", "more", "tac", "nl", "source", ".", "sh", "bash", "zsh", "dash", "pwsh", "powershell", "cmd", "iex", "invoke-expression", "remove-item", "rm", "del", "copy-item", "cp", "move-item", "mv"]);
 
 /** The canonical form of one command: `git -C /x push origin main` is `git push origin main`. */
 export function canonical(tokens: string[]): { program: string; args: string[]; text: string } {
@@ -403,10 +412,36 @@ export function canonical(tokens: string[]): { program: string; args: string[]; 
 
 const ABSOLUTE = /^([A-Za-z]:[\\/]|[\\/]|~|\$|%)/;
 
+/**
+ * `a/b/../c/.` is `a/c`, with `/` separators. A leading root stays (`C:`, `~`, `/`, `$HOME`), and `..` never climbs past
+ * it (review of PR #15, T5: `rg token ..` from `~/proj` is a search of the home folder).
+ */
+export function normalizePath(p: string): string {
+  const absolute = /^[\\/]/.test(p);
+  const parts = p.split(/[\\/]+/);
+  // A rooted path (`/x`, `C:/x`, `~/x`, `$HOME/x`, `%USERPROFILE%/x`) never climbs past its root; a relative one keeps
+  // the `..` it cannot resolve.
+  const rooted = absolute || /^([A-Za-z]:|~|\$\{?\w+\}?|\$env:\w+|%\w+%)$/.test(parts[0] ?? "");
+  const out: string[] = [];
+  for (const [k, seg] of parts.entries()) {
+    if (seg === "" && k > 0) continue;
+    if (seg === ".") continue;
+    if (seg === "..") {
+      if (out.length > 1 && out[out.length - 1] !== "..") {
+        out.pop();
+        continue;
+      }
+      if (rooted) continue;
+    }
+    out.push(seg);
+  }
+  const joined = out.join("/");
+  return joined || (absolute ? "/" : ".");
+}
+
 function resolve(cwd: string | undefined, p: string): string {
-  if (!cwd || ABSOLUTE.test(p)) return p;
-  if (p === "." || p === "./" || p === ".\\") return cwd.replace(/[\\/]+$/, "");
-  return `${cwd.replace(/[\\/]+$/, "")}/${p.replace(/^\.[\\/]/, "")}`;
+  if (!cwd || ABSOLUTE.test(p)) return /(^|[\\/])\.\.?([\\/]|$)/.test(p) ? normalizePath(p) : p;
+  return normalizePath(`${cwd.replace(/[\\/]+$/, "")}/${p}`);
 }
 
 export interface ShellAnalysis {
@@ -424,7 +459,11 @@ export function analyzeShell(text: string, cwd?: string, depth = 5): ShellAnalys
   const nested: string[] = [];
   const { line, scripts } = heredocs(text);
   nested.push(...scripts, ...substitutions(line));
-  for (const { text: piece, piped } of splitTop(line)) {
+  const pieces = splitTop(line);
+  for (const [k0, { text: piece, piped }] of pieces.entries()) {
+    // Piped on into a program that reads the names it is given (`echo ~/.codex/auth.json | xargs cat`), a printer's
+    // words are paths; piped into `tee` or `gh ... --body-file -`, they are the message.
+    const feedsReader = piped && pieces[k0 + 1] !== undefined && PATH_READERS.has(canonical(tokenize(pieces[k0 + 1].text)).program);
     commands.push(piece);
     const tokens = tokenize(piece);
     // A redirection names a file whatever the program: `echo x > ~/.codex/auth.json` writes it. Glued (`>out`,
@@ -459,7 +498,7 @@ export function analyzeShell(text: string, cwd?: string, depth = 5): ShellAnalys
     for (let i = 0; i < c.args.length; i++) {
       const arg = c.args[i];
       // What a printer prints is a message, unless it is piped on (`echo ~/.codex/auth.json | xargs cat`).
-      if (PRINTERS.has(c.program) && !piped) break;
+      if (PRINTERS.has(c.program) && !feedsReader) break;
       if (/^(\d|&)?(<|>>?|>\|)(&\d)?$/.test(arg)) {
         i++;
         continue;

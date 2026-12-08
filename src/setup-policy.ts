@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { defaultPolicyPath, loadPolicy, writeDefaultPolicy } from "./policy/evaluate.js";
+import { DEFAULT_POLICY, defaultPolicyPath, loadPolicy, writeDefaultPolicy, type PolicyFile } from "./policy/evaluate.js";
 
 /**
  * The policy step's work besides its config key (docs/design/next-phase.md, section 1; example 3): write the default
@@ -42,6 +42,30 @@ export function policyPrerequisites(root = packageRoot): string[] {
   return need.filter((f) => !fs.existsSync(f)).map((f) => `missing ${f} (run npm run build in ${root})`);
 }
 
+/**
+ * The default rules that fail closed (the credential rules) and that an existing policy.json does not fail closed, or
+ * lacks (review of PR #15, T6). Setup never rewrites the user's rules, so it says what to add instead.
+ */
+export function failClosedWarning(p: PolicyFile, file: string): string[] {
+  const own = new Map(p.rules.map((r) => [r.id, r]));
+  const open = DEFAULT_POLICY.rules.filter((r) => r.fail_closed && own.get(r.id) && own.get(r.id)!.fail_closed !== true).map((r) => r.id);
+  const missing = DEFAULT_POLICY.rules.filter((r) => r.fail_closed && !own.has(r.id)).map((r) => r.id);
+  const out: string[] = [];
+  if (open.length) {
+    out.push(
+      `warning: in ${file} the credential rules ${open.join(", ")} do not fail closed, so with the hub down they do not apply. ` +
+        'Add "fail_closed": true to each of them, or delete the file and run this step again to get the current defaults. Your rules were not changed.',
+    );
+  }
+  if (missing.length) {
+    out.push(
+      `warning: ${file} has no rule ${missing.join(", ")} of the current defaults (they fail closed). ` +
+        "Copy them from the defaults (docs/reference.md, Tool-call policy), or delete the file and run this step again. Your rules were not changed.",
+    );
+  }
+  return out;
+}
+
 export async function setupPolicyHooks(on: boolean, opts: PolicySetupOptions = {}): Promise<PolicySetupResult> {
   const lines: string[] = [];
   const missing = policyPrerequisites();
@@ -54,6 +78,7 @@ export async function setupPolicyHooks(on: boolean, opts: PolicySetupOptions = {
       try {
         const p = loadPolicy(policyFile);
         lines.push(`kept the existing policy ${policyFile} (${p.rules.length} rules)`);
+        lines.push(...failClosedWarning(p, policyFile));
       } catch (e) {
         return { ok: false, lines: [`${policyFile} is not a valid policy, so nothing was changed: ${e instanceof Error ? e.message : String(e)}`], results: [] };
       }

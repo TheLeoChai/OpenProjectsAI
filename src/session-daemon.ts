@@ -29,7 +29,8 @@ import { createChannelRegistry, type ChannelRegistry, type ProviderChannels, typ
 import { uplinkMcpServer } from "./nesting.js";
 import { HUB_POSTURE_KEYS } from "./channels/resume-posture.js";
 import { evaluate, hookReason, hookVerdict, loadPolicy } from "./policy/evaluate.js";
-import { verifyOwned, type VerifyOptions } from "./policy/owned.js";
+import { sweepOwned, verifyOwned, type VerifyOptions } from "./policy/owned.js";
+import { stopAncestry, warmAncestry } from "./policy/ancestry.js";
 
 export const DEFAULT_DAEMON_PORT = 8786;
 
@@ -317,6 +318,12 @@ export class SessionDaemon {
   }
 
   async start(): Promise<void> {
+    if (this.policyFile) {
+      // The ownership proof reads a hook's ancestor chain through a worker whose startup is paid here, not in a hook's
+      // wait; and records left by adapters that died with their hub are dropped (review of PR #15, T1 and T3).
+      if (!this.owned.lookup) warmAncestry();
+      sweepOwned(this.owned.dir);
+    }
     const server = http.createServer((req, res) => void this.handle(req, res));
     this.server = server;
     const wss = new WebSocketServer({ server, path: "/v1/events" });
@@ -378,6 +385,7 @@ export class SessionDaemon {
   }
 
   async stop(): Promise<void> {
+    stopAncestry();
     for (const set of this.replyWaiters.values()) {
       for (const w of set) {
         clearTimeout(w.timer);
