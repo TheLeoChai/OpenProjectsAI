@@ -763,7 +763,132 @@ steered into a running turn is reported in the call's result but not recorded on
 
 ```
 starting → idle → running → awaiting_permission → completed | failed | stopped
+                     ↓  ↑
+                 rate_limited
 ```
+
+`rate_limited` means the provider's usage or rate limit stopped the last turn. The adapter and the session are intact,
+so the agent takes a new turn like an idle one (see [Usage and rate limits](#usage-and-rate-limits)).
+
+### Background work left running at a turn end
+
+A worker can end its turn while a background job it started is still running (a `run_in_background` shell, a
+background subagent, a dev server), so its reply is not the real result. When the hub can see such work at the end
+of a turn that ended normally, it marks the turn:
+
+- `agent_wait`, and `agent_dispatch`, `agent_send` and `agent_ask` with `wait`, return `warning:
+  "background_jobs_running"`, a `background_jobs` list (`id`, `label`, `type`, `source`, `outputFilePath` when known)
+  and a one-line `warning_detail`. `agent_status` shows the same under `last_turn`.
+- The turn-end event on the event bus and in `turn-<n>.json` carries `warning` and `background_jobs`; a wake pushed by
+  `agent_wake` says it in its text.
+- With comms on, the daemon's turn-end and done notices begin with "Warning (background_jobs_running)" and name the
+  jobs, so the orchestrator knows to send the agent back.
+
+The agent's state does not change: it is a warning, not a failure. To have the hub send the agent back itself, set
+`backgroundJobsFollowUp: true` in the config file (or `AGENT_HUB_BACKGROUND_FOLLOW_UP=1`). Off by default. Then a turn
+that ends with work still running is followed by one hub turn asking the agent to wait for that work in the foreground
+and report; waiters, notices and turn-end hooks hear only the end of that follow-up turn, which carries `follow_up_of`
+(the index of the turn that left the work running) and, in `agent_wait`, `earlier_reply`. The hub sends one follow-up
+only: if the follow-up also ends with work running, it is reported with the warning. A structured (`output_schema`)
+exchange is not followed up. A follow-up is a turn the hub sends without an orchestrator, so it counts toward the
+same cap as the background wake and the adapter's own turns (`backgroundWake.maxChain`, default 3 in a row with no
+turn from an orchestrator) and does not reset it; at the cap it is skipped with a `background_follow_up_capped` event
+and the turn end is reported with the warning. Without this an agent that starts new background work on every wake or
+follow-up would loop.
+
+A send that arrives while the agent is in a turn no orchestrator asked for (the Claude adapter's own turn after a
+background job ends, a wake, a follow-up, a rate-limit retry), or while other sends are queued or a queued send's turn
+is running, is not refused as `busy`: `agent_send` with mode `turn` joins a queue. Queued sends are started first
+in, first out, one turn each, each once the turn before it has ended, and before any wake, follow-up or retry the hub
+would send on its own.
+
+- Without `wait` the call returns at once with `outcome: "queued"`, `send_id`, `queue_position` and
+  `queued_behind_turn`. `agent_status` and `agent_wait` list the sends still waiting under `queued_sends`.
+- `agent_wait` waits through the agent's own turn and every queued send, so the turn it returns is the reply to the
+  last queued message.
+- With `wait` the call returns `outcome: "startedAfterAgentTurn"` and `waited_for_turns`. The whole call, queue and
+  reply together, blocks for at most `timeout_s`. A caller that stops waiting (its MCP request is cancelled) takes the
+  message out of the queue, and nothing is sent later.
+- A queued send that cannot be delivered is never dropped silently. That is a send still queued `timeout_s` after it
+  was queued (code `timeout`), one whose own turn it waited for failed (`own_turn_failed`, every send queued behind
+  it), one whose agent failed or was stopped (`agent_unavailable`), and a pinned send that no longer matches when its
+  time comes (`refused`; the next queued send still goes). It is listed under `undelivered_sends` in `agent_status`
+  and `agent_wait` (the last 20, with the code, reason and the first 200 characters), published as
+  `queued_send_failed` on the event bus, and, with comms on, sent to the sending hub's session as a `blocker` message
+  from the agent ("Your message to agent ... was not delivered: ..."). A `wait` caller learns it from the call's error
+  instead.
+
+A turn an orchestrator started directly, with nothing queued, still refuses a new turn as `busy`.
+
+What each vendor lets the hub see. The hub tracks two signals for every agent, in shared code, so a new provider gets
+both without code:
+
+1. Background tasks the adapter reports through the `asyncTasks` capability (`async_task_*` updates). The hub now
+   advertises the capability to every adapter, with or without comms; an adapter that does not know it ignores it.
+2. A tool call of the turn that the adapter reported started and never reported finished (`pending` or `in_progress`
+   at the turn end).
+
+| Vendor | What the hub can see | What it cannot see |
+|---|---|---|
+| Claude (`claude`, `example`, any `claude-agent-acp` provider) | Signal 1: a Bash `run_in_background` shell, a background subagent, a `Monitor` (type `monitor`), each until the adapter reports it stopped. Checked live. | Work started outside Claude Code's task system, such as a process a foreground command detached (`nohup`, `Start-Process`) and then returned. |
+| Codex (`codex-acp` 2.13.0) | Both signals: codex-acp also implements the `asyncTasks` extension and reports a command still running in a background terminal as a `shell` task, and the exec tool call stays `in_progress` at the turn end. The two are listed once, by the call's id. Checked live (a `Start-Sleep -Seconds 60` left running). | Its full background list (`state_update.background`, including background subagents) comes only over ACP v2, which the hub does not speak. A process a finished command detached is not seen. |
+| Antigravity (`agy acp`, 1.5.25) | Signal 2 only: a command agy started and reports `in_progress` when its turn ends. Checked live: `ping -n 40` asked to run in the background was an `execute` call still `in_progress` at the turn end and was reported. In the review's run of the same request agy kept its turn open until the command ended, so nothing was left running and no warning was right. | agy publishes no background task list over ACP that the hub knows of, so a process its command detached and reported finished is not seen. |
+| Cursor, Gemini, OpenCode, any other ACP provider | Signal 2 only, and signal 1 if the adapter implements the `asyncTasks` extension. | Anything the adapter does not report. |
+
+### Usage and rate limits
+
+When a provider's usage cap or rate limit stops a turn, the agent goes to `rate_limited`, not `failed`:
+
+- The reset time is read from the adapter's structured error data first: Claude's adapter sends `errorKind:
+  "rate_limit"` with `rateLimit.resetsAt` (from the turn's last `rate_limit_event`), Codex's sends `codexErrorInfo:
+  "usageLimitExceeded"` (or `rateLimitExceeded`, or an HTTP 429). Then from the text: an ISO time, Claude's
+  `usage limit reached|<epoch>`, or a relative "try again in 2 hours 5 minutes" / "resets in 3h 20m" (for Codex this
+  text is in the error's `data.message`), or a clock time the way Claude Code writes it: "resets 5pm", "resets
+  5:30pm", "resets Dec 9, 5pm", "resets Dec 9", each with an optional zone in brackets ("(America/New_York)"), and
+  Codex's "try again at 5:05 PM". The zone in brackets is used when the runtime knows it; otherwise the time is read in
+  this machine's zone, where the CLI that wrote it formatted it. A time with no date is the next one to come. Other
+  vendors: the error text is classified as before, and any `resetsAt`, `resets_at`, `retry_after` or similar field
+  in the data is read. Claude Code itself tags its usage-limit message with `error: "rate_limit"` (in the bundled
+  `claude.exe`, the 429 path returns `error:"rate_limit"` with the rate limit info), so claude-agent-acp sends
+  `errorKind: "rate_limit"` for a real subscription limit, which makes it `structured`.
+- `agent_status`, `agent_wait` and the `wait` results show `state: "rate_limited"` and `rate_limited: {since,
+  resets_at, retry_at, automatic_retries, source, how_to_continue}`; the turn carries `rate_limit`. `source` is `structured` when the
+  adapter's data said so, `text` when only the message reads that way.
+- When the adapter's structured data says it was a limit (`source: "structured"`, Claude and Codex), the session's
+  claim is released. Whether or not the turn ran, the hub never sends its prompt again by itself, and what follows is a
+  new message, so there is no `claim_pending` and no `agent_release_claim` to run. When only the error text reads as a
+  limit (`source: "text"`), the claim is kept as before, because that text can echo the prompt: the agent is still
+  `rate_limited` under the same name and id, `how_to_continue` and the notice say so, and the refusal of the next send
+  carries the exact `agent_release_claim` call. No automatic retry is scheduled for it. (A claim left by a hub from
+  before this change is also released by hand.)
+- agy reports a limit only as text. For an agy provider the hub then runs `agy usage` in the provider's own home (read
+  only; it starts no session, and its output cannot be shaped by the prompt). Only when the agent's model group (its
+  model id's first word: `gemini-4-argon-high` is "Gemini Models") shows 0% remaining in a window with a reset still
+  ahead does the limit count as confirmed: `source: "provider_check"`, `resets_at` from that row, the claim released
+  and a retry scheduled like a structured limit. Anything else keeps the claim: no row for the group, a model the hub
+  does not know, quota above 0%, a reset already past, or a check that fails or takes over 15 s. The turn ends once the
+  check has answered, so the turn end and its notice already say which it was. A `rate_limit_check` event records
+  what `agy usage` said.
+- The agent row in `<stateDir>/agents.json` keeps `rate_limited: {at, resets_at, message}` until a turn succeeds, so
+  after a hub restart `agent_status` lists it under `resumable` with that field, and `agent_send` or `agent_resume` by
+  the same name or id resumes the same provider session.
+- `agent_send`, `agent_ask` and a message delivered by name continue the same session at once; send after the reset,
+  or the turn is limited again. `agent_resume` on a live `rate_limited` agent says so and changes nothing.
+- With comms on, the daemon sends the agent's watchers (subscribed to `failed`, the default for `agent_send(to)`) a
+  notice: "Agent ... was stopped by a usage or rate limit that resets at ...", that it is kept on the same session with
+  no pending claim, and when the hub will retry it if a retry is scheduled. The event bus `turn_end` event carries
+  `rate_limited: {resets_at, retry_at}`.
+
+Automatic retry: `rateLimitRetry: true` in the config file (or `AGENT_HUB_RATE_LIMIT_RETRY=1`), off by default. The hub
+then sends one continuation turn on the same session after the reset ("your previous turn was stopped by a usage or
+rate limit ... check what you had already done in that turn, then continue the task and report"), at `resets_at` plus
+a minute, or after 15 minutes when the provider gave no reset time. A retry that is limited again schedules another,
+up to 3 in a row; then a `rate_limit_retry_capped` event is recorded and the agent waits for an orchestrator. Any turn
+sent to the agent cancels a scheduled retry. A message sent before the reset time (a peer's message, say) is most
+likely limited again; it reschedules the retry but keeps `automatic_retries`, so it cannot buy a fresh set of
+retries. A send after the reset, or when no reset time is known, starts the count over. The object form `rateLimitRetry: {graceMs, fallbackMs, maxAttempts}`
+changes the minute, the 15 minutes and the 3. The retry timer lives in the hub that holds the agent: after a hub
+restart the agent is `resumable` with its reset time, and nothing retries it until it is sent a message.
 
 ### Permission modes
 
@@ -1292,7 +1417,7 @@ node scripts/sync-cli-configs.mjs --claude-hooks --uninstall --restore-backup --
 
 Every changed file is backed up first; `--restore-backup` replaces `settings.json` wholesale with the newest backup that has none of the hub's hooks (so anything you edited after the install is reverted; the file it replaced is kept as a new backup) and refuses (`no_clean_backup`) when there is none.
 
-**Waking a hub-run agent that is waiting for its own background task.** An agent run through the hub (ACP) that ends its turn saying it will continue when a background task finishes used to look dead: the adapter starts a turn on its own when the task stops, but the hub never recorded it or told the orchestrator, and an adapter that does not start one left it asleep. With `AGENT_HUB_COMMS=1` in the hub's environment (or `backgroundWake` in `StartOptions`), the hub advertises the adapter's `asyncTasks` capability, reads its `async_task_*` updates (the hub's SDK rejects them, so `src/background-wake.ts` rewrites them in order), records a turn the adapter starts by itself as a turn of the agent (`selfStarted: true`, so its end fires the orchestrator's turn-end wake like any other), and, if a task stops while the agent is idle and no turn follows within 3 s, prompts it with the result. A task counts once: a terminal state the adapter publishes again (it does, deliberately, to correct one) never wakes the agent a second time. Wake turns in a row are capped at 3 with no turn from an orchestrator between them (the hub's own re-prompts and the adapter's own turns both count; `backgroundWake: { maxChain }` changes it), so an agent that always starts more background work cannot loop; a capped wake is recorded as a `background_wake_capped` event. A wake the hub could not send (another hub holds the session) is tried again after 5 s, 15 s and 45 s, then dropped with a `background_wake_failed` event. Needs `claude-agent-acp` 0.114.0 or later. A task that stops while a turn is running is not woken: the adapter tells the model inside that turn. **Monitor:** the adapter reports a `Monitor` as a task of type `monitor` with a start and a stop, and does not report the individual events it emits. So a monitor that stops wakes the agent like any task (the prompt names it as a monitor), and an event that makes the adapter start a turn of its own is recorded like any such turn; an event that only queues for the model without starting a turn is not visible to the hub, and nothing wakes the agent for it. **With the switch off none of this runs**: a hub-run agent that ends its turn awaiting its own background task is not reported as woken, which is the gap this fixes.
+**Waking a hub-run agent that is waiting for its own background task.** An agent run through the hub (ACP) that ends its turn saying it will continue when a background task finishes used to look dead: the adapter starts a turn on its own when the task stops, but the hub never recorded it or told the orchestrator, and an adapter that does not start one left it asleep. With `AGENT_HUB_COMMS=1` in the hub's environment (or `backgroundWake` in `StartOptions`), the hub advertises the adapter's `asyncTasks` capability, reads its `async_task_*` updates (the hub's SDK rejects them, so `src/background-wake.ts` rewrites them in order), records a turn the adapter starts by itself as a turn of the agent (`selfStarted: true`, so its end fires the orchestrator's turn-end wake like any other), and, if a task stops while the agent is idle and no turn follows within 3 s, prompts it with the result. A task counts once: a terminal state the adapter publishes again (it does, deliberately, to correct one) never wakes the agent a second time. Wake turns in a row are capped at 3 with no turn from an orchestrator between them (the hub's own re-prompts and the adapter's own turns both count; `backgroundWake: { maxChain }` changes it), so an agent that always starts more background work cannot loop; a capped wake is recorded as a `background_wake_capped` event. A wake the hub could not send (another hub holds the session) is tried again after 5 s, 15 s and 45 s, then dropped with a `background_wake_failed` event. Needs `claude-agent-acp` 0.114.0 or later. A task that stops while a turn is running is not woken: the adapter tells the model inside that turn. **Monitor:** the adapter reports a `Monitor` as a task of type `monitor` with a start and a stop, and does not report the individual events it emits. So a monitor that stops wakes the agent like any task (the prompt names it as a monitor), and an event that makes the adapter start a turn of its own is recorded like any such turn; an event that only queues for the model without starting a turn is not visible to the hub, and nothing wakes the agent for it. **With the switch off the wake does not run**: a hub-run agent that ends its turn awaiting its own background task is not woken. The hub still advertises the capability and tracks the tasks for every agent, so a turn that ends with one running carries `background_jobs_running` either way ([Background work left running at a turn end](#background-work-left-running-at-a-turn-end)), and a turn the adapter starts by itself is recorded.
 
 **Testing it.** `npm test` runs the channel and hook tests (a stand-in `claude` and a stand-in inbox socket; nothing starts a session). The live tests start real background Claude sessions on a sandbox copy of the example profile and spend tokens, so they only run when asked:
 
@@ -1757,15 +1882,19 @@ or the adapter has failed. A stalled or failed agent's `agent_status` includes `
 stderr with credentials masked (private-key blocks, authorization and cookie headers, `*_KEY`/`*_TOKEN`/`*_SECRET`
 values, URL credentials, provider token formats, and long high-entropy strings next to key-like words);
 `agent_wait` leaves it out unless called with `include_adapter_stderr: true`. `last_error` and the kept stderr are
-cleared when a later turn succeeds. A turn that failed with a usage or rate limit leaves the agent `idle`, not
-`failed`: the adapter and session are fine.
+cleared when a later turn succeeds. A turn that failed with a usage or rate limit leaves the agent `rate_limited`, not
+`failed`: the adapter and session are fine, and its claim is released (see [Usage and rate limits](#usage-and-rate-limits)).
+`AGENT_HUB_BACKGROUND_FOLLOW_UP` (`backgroundJobsFollowUp`, default off) and `AGENT_HUB_RATE_LIMIT_RETRY`
+(`rateLimitRetry`, default off) are described in [Background work left running at a turn end](#background-work-left-running-at-a-turn-end)
+and [Usage and rate limits](#usage-and-rate-limits); `1` turns each on, any other value off, and the variable wins over the file.
 
 A failed turn's claim is released automatically only when it is provable the turn never ran: the adapter returned a
 malformed-request error (-32600 / -32602) or an error whose `data.reason` it documents as pre-turn (today
 `claude_subscription_not_supported`), and it had sent no session update or permission request for that turn. The error
 message is never read for this, and silence is not proof: a turn can run for seconds without a notification, and a usage
-limit or auth error can come from the middle of one. Every other failure, including a usage limit or an authentication
-error, leaves the claim `unknown`, so the next send is refused with `claim_pending`. That refusal names the likely
+limit or auth error can come from the middle of one. A usage or rate limit is released too, for a different reason: the
+hub never resends that prompt, and the agent is kept `rate_limited` to be continued by a new message. Every other
+failure, including an authentication error, leaves the claim `unknown`, so the next send is refused with `claim_pending`. That refusal names the likely
 cause (a reading of the error text) and carries the exact call, `agent_release_claim({"agent_id": ..., "claim_id": ...})`,
 to run once you have checked what the provider did.
 

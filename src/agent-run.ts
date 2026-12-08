@@ -13,9 +13,12 @@ import {
 } from "@agentclientprotocol/sdk";
 import type {
   AgentState,
+  BackgroundJob,
+  HubConfig,
   PendingPermission,
   PermissionMode,
   ProviderConfig,
+  RateLimitInfo,
   TranscriptEvent,
   Turn,
 } from "./types.js";
@@ -49,7 +52,13 @@ import {
 import { TurnRefused, type TurnExpectation, type TurnGate } from "./claims.js";
 import { wallClockTimeout } from "./wall-clock.js";
 import { redactSecrets, redactedTail } from "./redact.js";
-import { classifyProviderError, refusedBeforeRun, type ProviderErrorKind } from "./provider-errors.js";
+import {
+  classifyProviderError,
+  rateLimitResetAt,
+  refusedBeforeRun,
+  structuredRateLimit,
+  type ProviderErrorKind,
+} from "./provider-errors.js";
 import { setupState } from "./setup-state.js";
 import { defaultPolicyPath, evaluate, loadPolicy, type PolicyDecision } from "./policy/evaluate.js";
 import { claudeConfigDir, claudeProfileMcpServers, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
@@ -89,6 +98,9 @@ export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: 
   if (Object.keys(profile).length) options.mcpServers = profile;
   return { claudeCode: { options } };
 }
+
+/** Hub or agent-started turns in a row (wakes, follow-ups, the adapter's own) allowed without a turn from an orchestrator. */
+const DEFAULT_WAKE_CHAIN = 3;
 
 /** A running turn with no adapter output for this long is reported as stalled. */
 const DEFAULT_STALL_AFTER_MS = 120_000;
@@ -156,6 +168,71 @@ export interface StartOptions {
    * cannot loop; `retryMs` is the first delay before a wake the hub could not send is tried again (three tries, tripling).
    */
   backgroundWake?: boolean | { graceMs?: number; maxChain?: number; retryMs?: number };
+  /** See HubConfig.backgroundJobsFollowUp. */
+  backgroundJobsFollowUp?: boolean;
+  /** See HubConfig.rateLimitRetry. */
+  rateLimitRetry?: HubConfig["rateLimitRetry"];
+  /**
+   * Asks the provider itself whether a limit the error text reported is real (agy: `agy usage`, src/channels/antigravity.ts).
+   * Confirmed, the limit counts like a structured one: its claim is released and it can be retried.
+   */
+  confirmRateLimit?: (model: string | undefined) => Promise<{ confirmed: boolean; resetsAt?: string; detail: string }>;
+}
+
+/** The usage or rate limit an agent is held by, and when the hub will try it again (rateLimitRetry). */
+export interface RateLimitHold extends RateLimitInfo {
+  /** When the hub's automatic retry is due, if one is scheduled. */
+  retryAt?: string;
+  /** Automatic retries sent since the last turn an orchestrator started. */
+  retries: number;
+}
+
+/** Prompt of the one follow-up turn backgroundJobsFollowUp sends. */
+export function backgroundFollowUpPrompt(jobs: BackgroundJob[]): string {
+  return [
+    jobs.length === 1
+      ? "[agent-hub] Your turn ended while background work you started is still running:"
+      : `[agent-hub] Your turn ended while ${jobs.length} pieces of background work you started are still running:`,
+    ...jobs.map((j) => `- ${j.type ? `${j.type} ` : ""}"${j.label}"${j.outputFilePath ? ` (output: ${j.outputFilePath})` : ""}`),
+    "Your reply is what the orchestrator takes as your result, so wait for this work in the foreground now (block on it; " +
+      "do not start it again in the background), then report the real outcome.",
+  ].join("\n");
+}
+
+/** Prompt of the continuation turn rateLimitRetry sends once a limit has reset. */
+/** A send queued with enqueueSend. */
+interface QueuedSend {
+  id: string;
+  text: string;
+  queuedAt: string;
+  deadline: number;
+  /** Turns that ended while it waited. */
+  waitedFor: number[];
+  structured?: StructuredRequest;
+  expect?: TurnExpectation;
+  reportFailure: boolean;
+  onStart?: (t: Turn) => void;
+  resolve: (v: { turn: Turn; waitedFor: number[] }) => void;
+  reject: (e: unknown) => void;
+  cancelTimer: () => void;
+}
+
+/** A send the hub queued and then could not deliver. */
+export interface UndeliveredSend {
+  send_id: string;
+  /** timeout: still queued after timeout_s; own_turn_failed: the turn it waited for failed; agent_unavailable: the agent failed or stopped; refused: its turn was refused when its time came (a pinned send that no longer matches). */
+  code: "timeout" | "own_turn_failed" | "agent_unavailable" | "refused";
+  reason: string;
+  queued_at: string;
+  failed_at: string;
+  message_preview: string;
+}
+
+export function rateLimitRetryPrompt(provider: string): string {
+  return (
+    `[agent-hub] Your previous turn was stopped by a usage or rate limit of provider "${provider}", which should now ` +
+    "have reset. Check what you had already done in that turn, then continue the task you were given and report the result."
+  );
 }
 
 export interface SessionConfigOptionInfo {
@@ -206,6 +283,8 @@ export class AgentRun {
   error?: string;
   /** Set when a turn or the adapter fails; survives a later turn that succeeds. */
   lastError?: LastError;
+  /** Set while the agent is held by a usage or rate limit; cleared by the next turn that succeeds. */
+  rateLimit?: RateLimitHold;
   lastActivityAt = this.createdAt;
 
   events: TranscriptEvent[] = [];
@@ -260,6 +339,17 @@ export class AgentRun {
   private bgTimer: NodeJS.Timeout | null = null;
   /** The turn the adapter started on its own and has not yet reported finished. */
   private selfTurn: Turn | null = null;
+  private readonly followUp: boolean;
+  private readonly confirmRateLimit?: StartOptions["confirmRateLimit"];
+  private readonly rlRetry: { fallbackMs: number; maxAttempts: number; graceMs: number } | null;
+  private cancelRateLimitRetry: (() => void) | null = null;
+  private firingRateLimitRetry = false;
+  /** Turns the hub sent without an orchestrator: wakes, follow-ups, rate-limit retries. */
+  private readonly hubTurns = new WeakSet<Turn>();
+  /** Orchestrator sends waiting behind turns they cannot go before (enqueueSend), oldest first. */
+  private sendQueue: QueuedSend[] = [];
+  /** Turns that queued sends started. */
+  private readonly queuedTurns = new WeakSet<Turn>();
 
   constructor(opts: StartOptions) {
     this.id = opts.id ?? randomUUID();
@@ -268,7 +358,14 @@ export class AgentRun {
     this.stallAfterMs = opts.stallAfterMs ?? DEFAULT_STALL_AFTER_MS;
     const bg = opts.backgroundWake ?? setupState().comms.on;
     const o = typeof bg === "object" ? bg : {};
-    this.bgWake = bg ? { graceMs: o.graceMs ?? 3000, maxChain: o.maxChain ?? 3, retryMs: o.retryMs ?? 5000 } : null;
+    this.bgWake = bg ? { graceMs: o.graceMs ?? 3000, maxChain: o.maxChain ?? DEFAULT_WAKE_CHAIN, retryMs: o.retryMs ?? 5000 } : null;
+    this.followUp = opts.backgroundJobsFollowUp === true;
+    this.confirmRateLimit = opts.confirmRateLimit;
+    const rl = opts.rateLimitRetry;
+    const ro = typeof rl === "object" && rl ? rl : {};
+    this.rlRetry = rl
+      ? { fallbackMs: ro.fallbackMs ?? 15 * 60_000, maxAttempts: ro.maxAttempts ?? 3, graceMs: ro.graceMs ?? 60_000 }
+      : null;
     this.provider = opts.provider;
     this.cwd = opts.cwd;
     this.model = opts.model;
@@ -351,11 +448,11 @@ export class AgentRun {
       this.owners?.release(this.id, proc.pid);
     });
 
+    // Background tasks are tracked for every agent, wake or not: a turn that ends with them still running is reported
+    // as such (background_jobs_running).
     const stream = ndJsonStream(
       Writable.toWeb(proc.stdin!) as WritableStream<Uint8Array>,
-      this.bgWake
-        ? tapAsyncTaskUpdates(Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>)
-        : (Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>),
+      tapAsyncTaskUpdates(Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>),
     );
 
     const app = client({ name: "mcp-agent-hub" })
@@ -380,7 +477,7 @@ export class AgentRun {
             clientCapabilities: {
               fs: { readTextFile: false, writeTextFile: false },
               terminal: false,
-              ...(this.bgWake ? { _meta: ASYNC_TASKS_CLIENT_META } : {}),
+              _meta: ASYNC_TASKS_CLIENT_META,
             },
           } as never)) as Record<string, any>;
 
@@ -593,6 +690,7 @@ export class AgentRun {
     this.state = "stopped";
     if (this.bgTimer) clearTimeout(this.bgTimer);
     this.bgTimer = null;
+    this.clearRateLimitRetry();
     try {
       if (this.ctx && this.sessionId && process.platform !== "win32") {
         let timer: NodeJS.Timeout | undefined;
@@ -606,6 +704,7 @@ export class AgentRun {
       }
     } finally {
       this.flushWaiters(null);
+      this.pumpQueue();
       if (this.proc) {
         const pid = this.proc.pid;
         await killTree(this.proc, this.stopTimeoutMs);
@@ -662,6 +761,7 @@ export class AgentRun {
       this.emitTurnEnd(t);
     } else {
       this.flushWaiters(null);
+      this.pumpQueue();
     }
   }
 
@@ -693,6 +793,10 @@ export class AgentRun {
     } else if (expect?.completedTurns !== undefined) {
       throw new TurnRefused("claim_failed", `agent ${this.id} has no durable turn record to check against`);
     }
+    // Any turn supersedes a scheduled retry; only a turn an orchestrator started resets the count of retries in a row.
+    this.clearRateLimitRetry();
+    // A message sent before the reset is most likely limited again; it must not buy a fresh set of automatic retries.
+    if (this.rateLimit && !this.firingRateLimitRetry && !this.beforeReset(this.rateLimit)) this.rateLimit.retries = 0;
     return this.beginTurn(structured ? withOutputInstruction(text, structured) : text, structured, undefined, resources);
   }
 
@@ -734,19 +838,54 @@ export class AgentRun {
         turn.usage = res?.usage;
         // The provider is working again: what went wrong earlier is history, not status.
         this.lastError = undefined;
+        this.rateLimit = undefined;
         this.stderrTail = "";
       })
-      .catch((e: unknown) => {
-        const detail = redactSecrets(e instanceof Error ? e.message : String(e));
+      .catch(async (e: unknown) => {
         const { code, data } = (e ?? {}) as { code?: unknown; data?: unknown };
+        // codex-acp answers a capped turn with "Internal error" and puts the provider's own words in `data.message`.
+        const said = (data as { message?: unknown } | null)?.message;
+        const raw = e instanceof Error ? e.message : String(e);
+        const detail = redactSecrets(
+          typeof said === "string" && said && /^internal error$/i.test(raw.trim()) ? `${raw}: ${said}` : raw,
+        );
         const kind = classifyProviderError(detail, data);
+        if (kind === "rate_limited") {
+          turn.rateLimit = {
+            at: new Date().toISOString(),
+            resetsAt: rateLimitResetAt(detail, data),
+            source: structuredRateLimit(data) ? "structured" : "text",
+            message: detail,
+          };
+          // Only the text says it was a limit, and text can echo the prompt. Where the provider can be asked directly
+          // (agy: `agy usage`), a confirmed limit counts like a structured one; the turn ends once the answer is in.
+          if (turn.rateLimit.source === "text" && this.confirmRateLimit) {
+            try {
+              const c = await this.confirmRateLimit(this.model);
+              this.push("rate_limit_check", c.detail);
+              if (c.confirmed) {
+                turn.rateLimit.source = "provider_check";
+                turn.rateLimit.check = c.detail;
+                if (c.resetsAt) turn.rateLimit.resetsAt = c.resetsAt;
+              }
+            } catch (err) {
+              this.push("rate_limit_check", `the check failed: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        }
+        const resets = turn.rateLimit?.resetsAt;
         turn.error =
           kind === "auth_required"
             ? `provider "${this.provider}" rejected its credentials (${detail}). Sign in to it again, ` +
               `then dispatch or resume the agent.`
             : kind === "rate_limited"
-              ? `provider "${this.provider}" reported a usage or rate limit (${detail}). ` +
-                `Wait for the limit to reset, or use another provider.`
+              ? `provider "${this.provider}" reported a usage or rate limit (${detail}); ` +
+                (resets ? `it resets at ${resets}. ` : "it gave no reset time. ") +
+                (turn.rateLimit?.source !== "text"
+                  ? `The agent is kept as rate_limited on the same session: agent_send to it after the reset continues it` +
+                    (this.rlRetry ? `, and the hub will retry it by itself.` : `.`)
+                  : `The agent is kept as rate_limited on the same session. Only the error text says it was a limit, so ` +
+                    `the turn's claim is kept: check what the provider did, release it with agent_release_claim, then agent_send.`)
               : detail;
         turn.stopReason = "failed";
         this.lastError = { kind, message: turn.error, at: new Date().toISOString() };
@@ -764,10 +903,14 @@ export class AgentRun {
           // TurnGate.settle). Bad credentials do not.
           const failure = this.failedTurns.get(turn);
           const intact = failure !== undefined && (failure.neverRan || failure.kind === "rate_limited") && failure.kind !== "auth_required";
-          this.state = turn.error && !intact ? "failed" : "idle";
+          const limited = turn.error !== undefined && turn.rateLimit !== undefined;
+          this.state = turn.error && !intact ? "failed" : limited ? "rate_limited" : "idle";
           if (turn.error && !intact) this.error = turn.error;
+          if (limited) this.rateLimit = { ...turn.rateLimit!, retries: this.rateLimit?.retries ?? 0 };
         }
         this.activeTurn = null;
+        // Scheduled before the turn end is published, so the notice can say when; a turn a waiter starts cancels it.
+        if (this.state === "rate_limited") this.scheduleRateLimitRetry();
         this.emitTurnEnd(turn);
       });
 
@@ -979,9 +1122,11 @@ export class AgentRun {
     stalledSince?: string;
     quietForS?: number;
     lastError?: LastError;
+    rateLimit?: RateLimitHold;
     adapterStderr?: string;
   } {
     const stalledSince = this.stalledSince;
+    const rateLimit = this.state === "rate_limited" && this.rateLimit ? { ...this.rateLimit } : undefined;
     // Redacted: adapters echo request headers and environment into stderr.
     const stderr = opts.stderr ? redactedTail(this.stderrTail, 600) : "";
     return {
@@ -989,9 +1134,172 @@ export class AgentRun {
         ? { stalledSince, quietForS: Math.round((Date.now() - Date.parse(stalledSince)) / 1000) }
         : {}),
       ...(this.lastError ? { lastError: this.lastError } : {}),
+      ...(rateLimit ? { rateLimit } : {}),
       // Only when something is wrong; otherwise a chatty adapter would bloat every status.
       ...(stderr && (stalledSince || this.lastError) ? { adapterStderr: stderr } : {}),
     };
+  }
+
+  /**
+   * The turn in flight when no orchestrator asked for it: one the adapter started by itself (Claude's turn after a
+   * background job ends), or one the hub sent (a wake, a follow-up, a rate-limit retry). Undefined otherwise.
+   */
+  get ownTurnInFlight(): Turn | undefined {
+    const t = this.activeTurn;
+    if (!t || (this.state !== "running" && this.state !== "awaiting_permission")) return undefined;
+    return t.selfStarted || this.hubTurns.has(t) ? t : undefined;
+  }
+
+  /**
+   * Whether an orchestrator's new turn has to queue: the agent is in a turn no orchestrator asked for, a queued send's
+   * turn is running, or sends are already queued (they go first: first in, first out).
+   */
+  get mustQueue(): boolean {
+    const t = this.activeTurn;
+    return this.sendQueue.length > 0 || this.ownTurnInFlight !== undefined || (t !== null && this.queuedTurns.has(t) && !this.settled);
+  }
+
+  /** Sends waiting their turn, oldest first. */
+  get queuedSends(): { send_id: string; position: number; queued_at: string; expires_at: string; waited_for_turns: number[] }[] {
+    return this.sendQueue.map((q, i) => ({ send_id: q.id, position: i + 1, queued_at: q.queuedAt, expires_at: new Date(q.deadline).toISOString(), waited_for_turns: [...q.waitedFor] }));
+  }
+
+  /** Whether a queued send's turn is the one in flight. */
+  get queuedTurnInFlight(): boolean {
+    const t = this.activeTurn;
+    return t !== null && this.queuedTurns.has(t) && !this.settled;
+  }
+
+  /**
+   * Queue an orchestrator's turn behind the turns it cannot go before (see `mustQueue`). Sends are started in the order
+   * they were queued, each once the turn before it has ended. The promise settles when this send's turn starts, or is
+   * rejected when it cannot be sent; then the send is recorded in `undeliveredSends` and `onSendUndelivered` is told
+   * (unless `reportFailure` is false: a caller still waiting learns it from the rejection). It cannot be sent when:
+   * it is still queued `timeoutMs` after it was queued; the agent's own turn it waited for fails; the agent fails or
+   * is stopped; or its turn is refused when its time comes (a pinned send that no longer matches). A caller that aborts
+   * `signal` before the send starts takes it out of the queue: nothing is sent later.
+   */
+  enqueueSend(
+    text: string,
+    opts: { timeoutMs: number; structured?: StructuredRequest; expect?: TurnExpectation; signal?: AbortSignal; reportFailure?: boolean; onStart?: (t: Turn) => void },
+  ): { id: string; position: number; behindTurn?: number; started: Promise<{ turn: Turn; waitedFor: number[] }> } {
+    const id = randomUUID();
+    const d = deferred<{ turn: Turn; waitedFor: number[] }>();
+    const behind = this.activeTurn && !this.settled ? this.activeTurn.index : undefined;
+    const q: QueuedSend = {
+      id,
+      text,
+      queuedAt: new Date().toISOString(),
+      deadline: Date.now() + opts.timeoutMs,
+      waitedFor: behind !== undefined ? [behind] : [],
+      structured: opts.structured,
+      expect: opts.expect,
+      reportFailure: opts.reportFailure !== false,
+      onStart: opts.onStart,
+      resolve: d.resolve,
+      reject: d.reject,
+      cancelTimer: () => undefined,
+    };
+    q.cancelTimer = wallClockTimeout(opts.timeoutMs, () =>
+      this.dropQueued(q, "timeout", `the agent was still busy ${Math.round(opts.timeoutMs / 1000)} s after the message was queued (turns ${q.waitedFor.join(", ") || "none"})`),
+    );
+    if (opts.signal) {
+      const abort = () => {
+        if (!this.sendQueue.includes(q)) return;
+        this.sendQueue = this.sendQueue.filter((x) => x !== q);
+        q.cancelTimer();
+        this.push("queued_send_cancelled", `send ${id}: its caller stopped waiting before it could start; it is not sent`);
+        q.reject(new TurnRefused("busy", `send ${id} was cancelled by its caller before the agent was free; nothing was sent`));
+      };
+      if (opts.signal.aborted) {
+        q.cancelTimer();
+        d.reject(new TurnRefused("busy", "the caller stopped waiting before the send was queued; nothing was sent"));
+        return { id, position: 0, behindTurn: behind, started: d.promise };
+      }
+      opts.signal.addEventListener("abort", abort, { once: true });
+    }
+    this.sendQueue.push(q);
+    this.push("queued_send", `send ${id} queued at position ${this.sendQueue.length}${behind !== undefined ? `, behind turn ${behind}` : ""}`);
+    const position = this.sendQueue.length;
+    this.pumpQueue();
+    return { id, position, behindTurn: behind, started: d.promise };
+  }
+
+  /** Recent sends the hub accepted into the queue and could not deliver, newest last. */
+  readonly undeliveredSends: UndeliveredSend[] = [];
+  /** Told about every queued send that could not be delivered (the registry sends the sender a notice). */
+  onSendUndelivered?: (u: UndeliveredSend) => void;
+
+  private dropQueued(q: QueuedSend, code: UndeliveredSend["code"], reason: string, error?: unknown) {
+    if (!this.sendQueue.includes(q) && code !== "refused") return;
+    this.sendQueue = this.sendQueue.filter((x) => x !== q);
+    q.cancelTimer();
+    const u: UndeliveredSend = {
+      send_id: q.id,
+      code,
+      reason,
+      queued_at: q.queuedAt,
+      failed_at: new Date().toISOString(),
+      message_preview: q.text.slice(0, 200),
+    };
+    this.undeliveredSends.push(u);
+    if (this.undeliveredSends.length > 20) this.undeliveredSends.shift();
+    this.push("queued_send_failed", `send ${q.id} not delivered (${code}): ${reason}`, u);
+    q.reject(error instanceof Error ? error : new TurnRefused("busy", `send ${q.id} was not delivered: ${reason}`));
+    if (q.reportFailure) this.onSendUndelivered?.(u);
+  }
+
+  /**
+   * Start the oldest queued send if nothing is in flight. Called when a send is queued and at every turn end; the
+   * send it starts is a turn like any other, so the next one waits for its end.
+   */
+  private pumpQueue(endedTurn?: Turn) {
+    if (endedTurn) for (const q of this.sendQueue) if (!q.waitedFor.includes(endedTurn.index)) q.waitedFor.push(endedTurn.index);
+    // The agent's own turn the sends waited for failed: the conversation is not where the sender left it.
+    if (endedTurn?.error && (endedTurn.selfStarted || this.hubTurns.has(endedTurn))) {
+      for (const q of [...this.sendQueue]) this.dropQueued(q, "own_turn_failed", `turn ${endedTurn.index}, which the agent ${endedTurn.selfStarted ? "started by itself" : "was sent by the hub"}, failed: ${endedTurn.error}`);
+      return;
+    }
+    while (this.sendQueue.length) {
+      if (this.state === "failed" || this.state === "stopped") {
+        for (const q of [...this.sendQueue]) this.dropQueued(q, "agent_unavailable", `the agent is ${this.state}${this.error ? `: ${this.error}` : ""}`);
+        return;
+      }
+      if (!this.settled || this.activeTurn || this.cancelReserved > 0 || !this.ctx) return;
+      const q = this.sendQueue[0];
+      let turn: Turn;
+      try {
+        turn = this.startTurn(q.text, q.structured, undefined, q.expect);
+      } catch (e) {
+        this.dropQueued(q, "refused", `its turn was refused when its time came: ${e instanceof Error ? e.message : String(e)}`, e);
+        continue;
+      }
+      this.sendQueue.shift();
+      q.cancelTimer();
+      this.queuedTurns.add(turn);
+      q.onStart?.(turn);
+      this.push("queued_send_started", `send ${q.id} is turn ${turn.index}, after turn(s) ${q.waitedFor.join(", ") || "none"}`);
+      q.resolve({ turn, waitedFor: q.waitedFor });
+      return;
+    }
+  }
+
+  /**
+   * agent_wait's wait: like `wait`, but an end that queued sends are still waiting behind is not the answer. It returns
+   * once no send is queued and no queued send's turn is running, so the turn it returns is the reply to the last
+   * queued message (or the turn a queued send failed behind, with the failure in `undeliveredSends`).
+   */
+  async waitForReply(timeoutMs: number, signal?: AbortSignal): Promise<TurnEndPayload | null> {
+    const deadline = Date.now() + timeoutMs;
+    let r = await this.wait(timeoutMs, signal);
+    while (r && (this.sendQueue.length > 0 || this.queuedTurnInFlight)) {
+      const left = deadline - Date.now();
+      if (left <= 0 || signal?.aborted) return null;
+      // Queued but not started yet (a cancel holds the slot for a moment): look again shortly.
+      if (this.settled) await new Promise((res) => setTimeout(res, Math.min(50, left)));
+      else r = await this.wait(left, signal);
+    }
+    return r;
   }
 
   /** Whether wait() would return at once, because no turn is in flight. */
@@ -1028,15 +1336,142 @@ export class AgentRun {
   // --------------------------------------------------------------- internals
 
   private emitTurnEnd(turn: Turn) {
-    // Before waking anyone, so a caller's next turn finds the session already free.
+    // Before waking anyone, so a caller's next turn finds the session already free. A turn the adapter's own structured
+    // data says a usage limit stopped releases its claim too: whether or not it ran, the hub never sends its prompt
+    // again by itself, and what follows is a new message (an orchestrator's, or the retry's "check what you did, then
+    // continue"). Held, the claim would block the very resume the rate_limited state is for. A limit read only from the
+    // error text keeps its claim: that text can echo the prompt, so it proves nothing (see `refusedBeforeRun`).
     const failure = this.failedTurns.get(turn);
-    this.gate?.settle(this.sessionId, this.totalTurns, turn.error, failure && { release: failure.neverRan, kind: failure.kind });
-    const payload: TurnEndPayload = { agentId: this.id, turn, state: this.state };
+    this.gate?.settle(
+      this.sessionId,
+      this.totalTurns,
+      turn.error,
+      failure && { release: failure.neverRan || (turn.rateLimit !== undefined && turn.rateLimit.source !== "text"), kind: failure.kind },
+    );
+    if (!turn.error && turn.stopReason === "end_turn") {
+      const jobs = this.backgroundJobsLeftBy(turn);
+      if (jobs.length) {
+        turn.backgroundJobs = jobs;
+        this.push("background_jobs_running", jobs.map((j) => `${j.source}:${j.label}`).join("; "), jobs);
+      }
+    }
     this.push("turn_end", `stopReason=${turn.stopReason ?? "unknown"}`, { usage: turn.usage });
+    // The follow-up turn takes over the exchange: waiters and the turn-end hooks hear its end instead of this one's.
+    // Sends queued by an orchestrator go before a follow-up the hub would send on its own.
+    if (turn.backgroundJobs && this.sendQueue.length === 0 && this.startBackgroundFollowUp(turn)) return;
+    const payload: TurnEndPayload = { agentId: this.id, turn, state: this.state };
     this.flushWaiters(payload);
     this.onTurnEnd?.(payload);
+    // The next queued send, if any, starts now: before a wake or a retry the hub would send on its own.
+    this.pumpQueue(turn);
     // A task that finished while this turn was running and could not be told about it yet.
     if (this.background.hasPending()) this.scheduleBackgroundWake();
+  }
+
+  /**
+   * What the agent left running as `turn` ended: the background tasks the adapter reported started and not yet
+   * stopped (claude-agent-acp's async_task_* updates), and tool calls of the turn the adapter never reported
+   * finished. The second needs nothing from the vendor, so it covers any adapter that reports a tool call before it
+   * finishes; the first is the only way to see a Claude `run_in_background` shell, whose tool call completes at once.
+   */
+  private backgroundJobsLeftBy(turn: Turn): BackgroundJob[] {
+    const jobs: BackgroundJob[] = this.background.runningTasks().map((t) => ({
+      id: t.id,
+      label: t.label,
+      ...(t.taskType ? { type: t.taskType } : {}),
+      source: "async_task" as const,
+      ...(t.outputFilePath ? { outputFilePath: t.outputFilePath } : {}),
+    }));
+    // codex-acp reports a background terminal both ways, under the exec call's id: list it once.
+    const seen = new Set(jobs.map((j) => j.id));
+    for (const tc of turn.toolCalls) {
+      if ((tc.status === "pending" || tc.status === "in_progress") && !seen.has(tc.id)) {
+        jobs.push({ id: tc.id, label: tc.title ?? tc.id, ...(tc.kind ? { type: tc.kind } : {}), source: "tool_call" });
+      }
+    }
+    return jobs;
+  }
+
+  /**
+   * backgroundJobsFollowUp: send the one follow-up turn that asks the agent to wait for its jobs in the foreground.
+   * Not for a follow-up turn itself (one only), a structured exchange, or a turn the hub could not start; those are
+   * reported with the warning instead. Returns whether the follow-up was started.
+   */
+  private startBackgroundFollowUp(turn: Turn): boolean {
+    if (!this.followUp || turn.followUpOf !== undefined || turn.structuredRequested || !turn.backgroundJobs) return false;
+    if (this.state !== "idle" || this.activeTurn || !this.ctx) return false;
+    // A follow-up is a turn the hub sends without an orchestrator, like a wake, so it counts toward the same cap and
+    // does not reset it: an agent that starts new background work on every wake or follow-up would otherwise loop.
+    const cap = this.bgWake?.maxChain ?? DEFAULT_WAKE_CHAIN;
+    if (this.wakeChain >= cap) {
+      this.push("background_follow_up_capped", `${this.wakeChain} hub or agent-started turns in a row without a turn from an orchestrator; not following up turn ${turn.index}`);
+      return false;
+    }
+    this.firingWake = true;
+    try {
+      const next = this.startTurn(backgroundFollowUpPrompt(turn.backgroundJobs));
+      next.followUpOf = turn.index;
+      this.hubTurns.add(next);
+      this.wakeChain++;
+      this.push("background_follow_up", `turn ${next.index} asks the agent to wait for what turn ${turn.index} left running`);
+      return true;
+    } catch (e) {
+      this.push("background_follow_up_failed", e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      this.firingWake = false;
+    }
+  }
+
+  /** Whether the provider's reset time for `hold` is still ahead. Unknown counts as not ahead. */
+  private beforeReset(hold: RateLimitHold): boolean {
+    return hold.resetsAt !== undefined && Date.now() < Date.parse(hold.resetsAt);
+  }
+
+  private clearRateLimitRetry() {
+    this.cancelRateLimitRetry?.();
+    this.cancelRateLimitRetry = null;
+    if (this.rateLimit) delete this.rateLimit.retryAt;
+  }
+
+  /** rateLimitRetry: one continuation turn once the limit has reset, up to `maxAttempts` in a row. */
+  private scheduleRateLimitRetry() {
+    const cfg = this.rlRetry;
+    const hold = this.rateLimit;
+    if (!cfg || !hold || this.state !== "rate_limited") return;
+    this.clearRateLimitRetry();
+    if (hold.source === "text") {
+      this.push("rate_limit_retry_skipped", "only the error text says it was a limit, so its claim is kept and nothing is retried");
+      return;
+    }
+    if (hold.retries >= cfg.maxAttempts) {
+      this.push("rate_limit_retry_capped", `${hold.retries} automatic retries in a row were limited too; waiting for an orchestrator`);
+      return;
+    }
+    const due = hold.resetsAt ? Date.parse(hold.resetsAt) + cfg.graceMs : Date.now() + cfg.fallbackMs;
+    const delay = Math.max(0, due - Date.now());
+    hold.retryAt = new Date(Date.now() + delay).toISOString();
+    this.cancelRateLimitRetry = wallClockTimeout(delay, () => {
+      this.cancelRateLimitRetry = null;
+      this.fireRateLimitRetry();
+    });
+    this.push("rate_limit_retry_scheduled", `retry ${hold.retries + 1} of ${cfg.maxAttempts} at ${hold.retryAt}`);
+  }
+
+  private fireRateLimitRetry() {
+    const hold = this.rateLimit;
+    if (!hold || this.state !== "rate_limited" || !this.ctx) return;
+    delete hold.retryAt;
+    hold.retries++;
+    this.firingRateLimitRetry = true;
+    try {
+      this.hubTurns.add(this.startTurn(rateLimitRetryPrompt(this.provider)));
+      this.push("rate_limit_retry", `automatic retry ${hold.retries} after the limit reset`);
+    } catch (e) {
+      this.push("rate_limit_retry_failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      this.firingRateLimitRetry = false;
+    }
   }
 
   /**
@@ -1050,7 +1485,8 @@ export class AgentRun {
       return;
     }
     const idle = this.state === "idle" && !this.activeTurn;
-    const finished = this.background.apply(sig, idle);
+    // Results are queued for a wake only when the wake is on; tracking alone keeps no queue.
+    const finished = this.background.apply(sig, idle && this.bgWake !== null);
     if (sig.kind === "spawned") this.push("background_task_started", sig.description ?? sig.name ?? sig.id, sig);
     else if (finished) {
       this.push("background_task_finished", `${finished.label}: ${finished.state}`, finished);
@@ -1124,7 +1560,7 @@ export class AgentRun {
     if (!wake) return;
     this.firingWake = true;
     try {
-      this.startTurn(wake.text);
+      this.hubTurns.add(this.startTurn(wake.text));
       this.wakeChain++;
       this.wakeRetries = 0;
       this.push("background_wake", wake.text);
@@ -1175,7 +1611,7 @@ export class AgentRun {
   private handleSessionUpdate(params: SessionNotification) {
     this.turnActivity += 1;
     const u = params.update as any;
-    const signal = this.bgWake ? signalOfUpdate(u) : null;
+    const signal = signalOfUpdate(u);
     if (signal) return this.onAsyncTask(signal);
     const kind: string = u?.sessionUpdate ?? "unknown";
     const turn = this.activeTurn;
