@@ -396,7 +396,7 @@ export async function findAgyConversationId(
  * The send: `POST /v1alpha/remote:sendUserCascadeMessage` (service JetskiRemoteAgentProxyService, rpc
  * SendUserCascadeMessage, `google.api.http` post with body `*`, from the descriptors in the agy 1.5.23 binary).
  * Request `google.gca.aicode.v1main.SendUserCascadeMessageRequest`: `cascade_id` (1), `message_text` (2),
- * `client_message_id` (13), among others the hub does not set. Seen for real (4 Dec 2026): an unknown `cascadeId`
+ * `client_message_id` (13), among others the hub does not set. Seen live: an unknown `cascadeId`
  * answers 404 NOT_FOUND, an unknown field 400 INVALID_ARGUMENT, so nothing is sent on either.
  * UNVERIFIED: whether the server de-duplicates by `clientMessageId`; the hub does not rely on it (see agy-remote-send.ts).
  */

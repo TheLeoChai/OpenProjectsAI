@@ -10,7 +10,7 @@
  *   2. Never deletes a worktree. Removing old worktrees is the session daemon's cleanup
  *      (src/housekeeping.ts); this script only moves them to the archive, and never copies a tree
  *      that holds a symlink or junction across volumes. An archived worktree is locked
- *      (`git worktree lock`), so its registration survives while the archive drive is away;
+ *      (`git worktree lock`), so its registration survives while the archive folder is away;
  *      `--restore <agent_id> --apply` unlocks it and moves it back.
  *   3. Cross-drive worktree moves use `git worktree move` (or robocopy /MOVE + `git worktree repair`)
  *      so git back-pointers remain valid, and atomically rewrite `agents.json`.

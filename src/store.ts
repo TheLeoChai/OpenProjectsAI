@@ -37,7 +37,7 @@ export interface AgentRecord {
   turns?: number;
   /** Caller-chosen id of the run (plan) this agent was dispatched for. */
   run_id?: string;
-  /** Archive path where completed turn files were moved (e.g. D:\\hub-archive\\runs\\...). */
+  /** Archive path where completed turn files were moved (e.g. <archiveDir>\\runs\\...). */
   archived_dir?: string;
   /** Parent session id in the cross-CLI session registry. */
   parent_session_id?: string;

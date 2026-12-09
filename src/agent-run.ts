@@ -139,7 +139,7 @@ export interface StartOptions {
   tools?: ToolKind[];
   permissionMode: PermissionMode;
   /**
-   * The policy every tool request is checked against (docs/design/next-phase.md, section 1). Unset: the policy file when
+   * The policy every tool request is checked against (the next-phase design, section 1). Unset: the policy file when
    * the policy step is set up, else none. With a policy an `auto` agent is put in its asking mode, so the adapter sends
    * its tool calls here, and `auto` approves only what the policy allows.
    */
@@ -598,7 +598,7 @@ export class AgentRun {
           }
 
           // `ask` parks what the adapter sends, and a policy has to see what `auto` would approve: either way the
-          // adapter must send its tool calls instead of approving them itself (docs/design/next-phase.md, section 1).
+          // adapter must send its tool calls instead of approving them itself (the next-phase design, section 1).
           if (this.permissionMode === "ask" || (this.permissionMode === "auto" && this.policyFile)) await this.enterAskingMode(session);
           if (this.tools) await this.gateTools(this.tools);
 
@@ -1890,7 +1890,7 @@ export class AgentRun {
       return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
     }
 
-    // The policy runs before the mode (docs/design/next-phase.md, section 1): `refuse` is cancelled whatever the mode, and
+    // The policy runs before the mode (the next-phase design, section 1): `refuse` is cancelled whatever the mode, and
     // in `auto` only what it allows is approved; the approval classes are parked like `ask` until the approvals store
     // (R8) takes them.
     let policyParks = false;

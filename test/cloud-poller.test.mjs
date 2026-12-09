@@ -12,7 +12,7 @@ import { CloudPoller, cloudPollEnabled } from "../dist/cloud/poller.js";
 import { lastAssistantText, parseSession, ShapeError } from "../dist/cloud/claude-sessions-api.js";
 
 const TOKEN = "cloud-poller-daemon-token-123456";
-const CLOUD = "session_01EXAMPLE";
+const CLOUD = "session_01EXAMPLETEST";
 // Anchored to the real clock, not a fixed instant: the daemon stamps a lane's `created_at` with the real time, and the
 // poller counts a lane's quiet time from it (with the injected `now`). A fixed ENDED_AT put the fake clock behind the
 // daemon's once the real time passed it, so a lane never looked idle and the idle-interval test failed from then on.

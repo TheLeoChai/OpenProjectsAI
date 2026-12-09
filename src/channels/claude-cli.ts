@@ -71,7 +71,7 @@ export function discoverProfiles(home = os.homedir()): ClaudeProfile[] {
   }
   try {
     for (const name of fs.readdirSync(home)) {
-      if (/^\.claude-[\w.-]+$/.test(name) && fs.statSync(path.join(home, name)).isDirectory()) add(path.join(home, name));
+      if (/^\.claude-[\w.-]+$/.test(name) && fs.statSync(path.join(home, name), { throwIfNoEntry: false })?.isDirectory()) add(path.join(home, name));
     }
   } catch {
     // Unreadable home: nothing to add.

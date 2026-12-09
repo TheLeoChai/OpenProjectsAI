@@ -2,7 +2,7 @@
 // AGENT_HUB_LIVE_CLAUDE=1: it starts background Claude sessions (haiku, a few short turns) and spends tokens.
 //
 // Nothing here touches the live hub, its state or ports, or any real settings: a sandbox profile named
-// `.claude-second` holds a copy of the claude-2 credentials with no MCP servers, the hooks are installed
+// `.claude-second` holds a copy of a signed-in profile's credentials with no MCP servers, the hooks are installed
 // into that copy only, and the daemon runs in this process on a free port with its own state directory.
 //   AGENT_HUB_LIVE_CLAUDE=1 node --test --test-timeout=300000 test/claude-channel.live.test.mjs
 import assert from "node:assert/strict";

@@ -6,7 +6,7 @@ import { azArgs, bangCommand, classifyAzure, DEFAULT_AZURE_SETTINGS, validateAzu
 import { readContext } from "../azure/store.js";
 
 /**
- * The policy (docs/design/next-phase.md, section 1): ordered rules in `~/.agent-hub/policy.json` that classify a tool
+ * The policy (the next-phase design, section 1): ordered rules in `~/.agent-hub/policy.json` that classify a tool
  * call as `allow`, `needs_supervisor`, `needs_human` or `refuse`. One evaluator, shared by the ACP permission path of
  * hub-started agents (src/agent-run.ts) and the hook endpoint `POST /v1/hooks/decide` (src/session-daemon.ts).
  *

@@ -171,7 +171,7 @@ export interface SessionDaemonOptions {
    */
   webhookAllow?: string[];
   /**
-   * The policy file `POST /v1/hooks/decide` evaluates (docs/design/next-phase.md, section 1). Unset: the policy step is
+   * The policy file `POST /v1/hooks/decide` evaluates (the next-phase design, section 1). Unset: the policy step is
    * not set up and the route answers 404 (design rule 3).
    */
   policyFile?: string | null;

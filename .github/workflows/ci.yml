@@ -71,6 +71,21 @@ jobs:
           node-version: 22
       # The generic checks always run. A repository secret named LEAK_TERMS (one term per line) adds private terms; it is empty
       # on pull requests from forks, which then get the generic checks only.
-      - run: node scripts/check-leaks.mjs
+      # On a pull request the allow list comes from the base branch, so the pull request cannot widen it for itself. The one
+      # exception is the pull request that first adds .leak-allow: the base has none yet, so its own copy is used.
+      - name: Check for leaks
+        run: |
+          allow=""
+          if [ "$EVENT" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            if git show FETCH_HEAD:.leak-allow > "$RUNNER_TEMP/leak-allow" 2>/dev/null; then
+              allow="--allow $RUNNER_TEMP/leak-allow"
+            else
+              echo "::notice::the base branch has no .leak-allow; using the one in this pull request"
+            fi
+          fi
+          node scripts/check-leaks.mjs $allow
         env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           LEAK_TERMS: ${{ secrets.LEAK_TERMS }}

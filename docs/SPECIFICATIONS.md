@@ -81,7 +81,7 @@ Status: built and audited for agents the hub started, on all three. Partly built
 
 Several independent audit rounds before a feature counts as done.
 
-Status: followed. The audit reports are kept by the maintainer and are not part of the repository.
+Status: followed.
 
 ### A6
 
@@ -135,7 +135,7 @@ Status: designed, not built. Design: `docs/design/long-memory-agents.md`.
 
 Decisions made by an orchestrator (project) or the global manager propagate to every worker and orchestrator, for example "hold all PRs for the next hour" or "always run checks before pushing PRs".
 
-Status: designed in `docs/design/next-phase.md`, not built. Its shared step 0 (policy, hook pack, asking mode) is built.
+Status: designed in the next-phase design, not built. Its shared step 0 (policy, hook pack, asking mode) is built.
 
 ## E. Approvals and access
 
@@ -143,7 +143,7 @@ Status: designed in `docs/design/next-phase.md`, not built. Its shared step 0 (p
 
 Risky actions (an Azure change, deleting a Linear comment, a GitHub force merge) escalate from worker to orchestrator to manager to a person for approval.
 
-Status: partly built (step 0 of `docs/design/next-phase.md`, not yet audited). Actions are classified: the `policy` setup step writes `~/.agent-hub/policy.json`, whose default rules mark an admin merge, a force push to a default branch, a repository delete and a Linear delete as needs human, a PR merge and a push as needs supervisor, and credential reads as refused (`src/policy/evaluate.ts`). The approvals store, chain and page are not built.
+Status: partly built (step 0 of the next-phase design, not yet audited). Actions are classified: the `policy` setup step writes `~/.agent-hub/policy.json`, whose default rules mark an admin merge, a force push to a default branch, a repository delete and a Linear delete as needs human, a PR merge and a push as needs supervisor, and credential reads as refused (`src/policy/evaluate.ts`). The approvals store, chain and page are not built.
 
 ### E2
 

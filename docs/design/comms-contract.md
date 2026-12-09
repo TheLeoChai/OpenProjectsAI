@@ -6,7 +6,7 @@ Status: design, 2 December 2026. Nothing in sections 1 to 4 is built yet unless 
 
 Out of scope here: manager and orchestrator structure, templates, memory tiers, dreaming. Those are in `long-memory-agents.md` on the `agent-hub/hub-vision-fable-ffda5c27` branch; this document is the communication layer they will stand on.
 
-Machine facts used below (checked today): Windows 11, Node 24.11.1, Claude Code 2.1.335 (two accounts: `~/.claude` and `~/.claude-second`, the second reached through `CLAUDE_CONFIG_DIR`), Codex CLI 0.165.0, OpenCode 1.18.19. `agy` is being installed today and the user signs it in, so its tests are planned as runnable here. `gemini`, `cloudflared` and the Cursor `agent` binary are not installed. Sources are the vendor documents and live tests named in each row, plus tests run while writing this document, each marked "own test".
+Versions used below: Node 24.11.1, Claude Code 2.1.335 (a second account is a second profile folder such as `~/.claude-second`, reached through `CLAUDE_CONFIG_DIR`), Codex CLI 0.165.0, OpenCode 1.18.19. `agy` tests are planned once it is signed in. `gemini`, `cloudflared` and the Cursor `agent` binary are not installed. Sources are the vendor documents and live tests named in each row, plus tests run while writing this document, each marked "own test".
 
 ---
 
@@ -155,16 +155,16 @@ The descriptor test (WP1) asserts every `ops` key is present, every unsupported 
 
 Legend: CONFIRMED (cite) or UNVERIFIED (the test that settles it). "own test" is something run while writing this document. "ACP" means the hub-held adapter process; those rows apply only to sessions the hub started.
 
-### 2.1 Claude Code (both accounts)
+### 2.1 Claude Code (every account)
 
-Account selection is `CLAUDE_CONFIG_DIR` (`~/.agent-hub/config.json` already defines `claude-2` that way). Every row below holds for both accounts; the second account's hooks and `.claude.json` must be installed separately (gap G12).
+Account selection is `CLAUDE_CONFIG_DIR` (`~/.agent-hub/config.json` already defines `claude-2` that way). Every row below holds for every account; the second account's hooks and `.claude.json` must be installed separately (gap G12).
 
 | Operation | Mechanism | Status |
 |---|---|---|
 | start_local | ACP: `@agentclientprotocol/claude-agent-acp` spawned by the hub (`config.ts:130`), `session/new` | CONFIRMED, in production use |
 | start_local, detached | `claude --bg "<prompt>"` in a trusted workspace; returns a short id and a full session id | CONFIRMED (live test) (`--bg` refused in an untrusted cwd) |
 | start_local, streaming prompts | `claude -p --input-format stream-json --output-format stream-json` | UNVERIFIED (flag exists in `--help`; test: pipe two user messages and see two results) |
-| start_cloud | `claude --cloud "<description>"` from a checkout; `--environment <id>` picks the cloud environment; `--output-format json` returns `{ok, session_id, url}` | **Piped form REFUTED by a run on 3 Dec (2.1.335): "--cloud requires an interactive terminal", and `-p` with `--cloud` never creates ("interactive only"). CONFIRMED headless under a pseudo-terminal (ConPTY), account second, returning `session_<id>`; `--environment` takes a self-hosted `ccpool_` id.** Earlier: CONFIRMED docs (claude-code-on-the-web.md, own read today) and the user's 18 Nov test on both accounts (design doc 6) |
+| start_cloud | `claude --cloud "<description>"` from a checkout; `--environment <id>` picks the cloud environment; `--output-format json` returns `{ok, session_id, url}` | **Piped form REFUTED by a run on 2.1.335: "--cloud requires an interactive terminal", and `-p` with `--cloud` never creates ("interactive only"). CONFIRMED headless under a pseudo-terminal (ConPTY), on a second account, returning `session_<id>`; `--environment` takes a self-hosted `ccpool_` id.** Earlier: CONFIRMED docs (claude-code-on-the-web.md, own read today) |
 | resume (stopped) | ACP `session/resume` or `session/load` (`agent-run.ts:356`) for hub agents | CONFIRMED, in production use |
 | resume (stopped), detached | `claude --bg --resume <full-id> "<msg>"` continues under the same id with history | CONFIRMED (live test) |
 | resume (stopped), one-shot | `claude -p --resume <id> "<msg>"` | CONFIRMED (live test) |
@@ -178,7 +178,7 @@ Account selection is `CLAUDE_CONFIG_DIR` (`~/.agent-hub/config.json` already def
 | notify (turn end) | Stop hook POSTs `{session_id, last_assistant_message, cwd}` to the daemon; hook stdin carries `session_id`, `transcript_path`, `last_assistant_message` | CONFIRMED (live test) (hook stdin keys listed) |
 | notify (waiting for input) | `Notification` hook types `permission_prompt`, `idle_prompt`, `agent_needs_input`; `PermissionRequest` hook fires at once | CONFIRMED docs (hooks.md) |
 | notify (Claude to Claude only) | `SendMessage(notify_when_idle)`: one notice when the watched session is next idle, no turn spent | CONFIRMED docs; not usable from other providers |
-| status | `claude agents --json`: `pid`, `kind` (`interactive`), `sessionId`, `name`, `status` (`busy`, `waiting`, `idle`), `waitingFor` | CONFIRMED own test today (listed this machine's eight live sessions with those fields) |
+| status | `claude agents --json`: `pid`, `kind` (`interactive`), `sessionId`, `name`, `status` (`busy`, `waiting`, `idle`), `waitingFor` | CONFIRMED own test (listed the live sessions with those fields) |
 | stop | `claude stop <id>` for background sessions; ACP close plus process-tree kill for hub agents (`agent-run.ts:425`) | CONFIRMED `--help` and code |
 | cloud: deliver | `claude -p "<msg>" --cloud <session-id>` queues a message into the cloud session and exits; `--output-format json` | CONFIRMED docs; an earlier live test |
 | cloud: notify back | repo `.mcp.json` HTTP server reached through the tunnel (4.1) | CONFIRMED that cloud sessions load `.mcp.json` with `headers`; the round trip is UNVERIFIED (needs the tunnel; test in `cloudflare-setup.md` step 8) |
@@ -211,7 +211,7 @@ Account selection is `CLAUDE_CONFIG_DIR` (`~/.agent-hub/config.json` already def
 
 ### 2.3 Antigravity (`agy`)
 
-Being installed on this machine today; every row is docs-only until the user signs in, and each UNVERIFIED row names the test to run then.
+Every row is docs-only until the CLI is installed and signed in, and each UNVERIFIED row names the test to run then.
 
 | Operation | Mechanism | Status |
 |---|---|---|
@@ -337,7 +337,7 @@ Full operator steps are in `docs/cloudflare-setup.md`. This section fixes the de
 
 | Provider | Summon | Push a message in | Report back | Needs the user |
 |---|---|---|---|---|
-| Claude cloud (either account) | `claude --cloud "<envelope>"` (optionally `--environment <id>`) from a checkout whose branch is pushed | `claude -p "<msg>" --cloud <id>` | repo `.mcp.json` HTTP server `https://hub.<domain>/mcp` with headers from `${AGENT_HUB_CF_ID}`, `${AGENT_HUB_CF_SECRET}`, `${AGENT_HUB_REMOTE_TOKEN}`; hostname added to the cloud environment's allowed domains (a `.mcp.json` server is not a connector and does not bypass the allowlist); secrets as environment network secrets or environment variables | Cloudflare account and zone, `cloudflared` install, a cloud environment per account with the hostname allowed and the three secrets, `claude auth login` on both accounts |
+| Claude cloud (either account) | `claude --cloud "<envelope>"` (optionally `--environment <id>`) from a checkout whose branch is pushed | `claude -p "<msg>" --cloud <id>` | repo `.mcp.json` HTTP server `https://hub.<domain>/mcp` with headers from `${AGENT_HUB_CF_ID}`, `${AGENT_HUB_CF_SECRET}`, `${AGENT_HUB_REMOTE_TOKEN}`; hostname added to the cloud environment's allowed domains (a `.mcp.json` server is not a connector and does not bypass the allowlist); secrets as environment network secrets or environment variables | Cloudflare account and zone, `cloudflared` install, a cloud environment per account with the hostname allowed and the three secrets, `claude auth login` on every account |
 | Codex cloud | `codex cloud exec --env <ENV_ID> --branch <b> "<envelope>"` | none | GitHub webhook relay on PR opened/synchronised to `/v1/webhooks/github` (HMAC and replay checked in the daemon); MCP in cloud tasks UNVERIFIED | a Codex Cloud environment on the ChatGPT account, its `ENV_ID`, a GitHub webhook on each repo (or an org webhook) with the secret |
 | Antigravity Remote Agents | `agy --remote-agent "<envelope>"` | `agy --remote-agent --conversation=<id> -p "<msg>"` (UNVERIFIED) | Antigravity MCP with `serverUrl` and `headers` if Remote Agents honour them (UNVERIFIED); else the webhook relay | `agy` signed in (today), a Remote Agents test session |
 | Gemini | none | none | none | nothing |
@@ -382,7 +382,7 @@ Owns: `src/providers/descriptor.ts` (new), `src/providers/claude.ts`, `src/provi
 
 Builds: the `ProviderDescriptor` interface of 1.8 and one descriptor per provider encoding the matrix of section 2 verbatim (mechanism string, `verified`, fallbacks). Accounts: `claude` lists `main` and `second` from `config.json` provider entries whose `env.CLAUDE_CONFIG_DIR` differs. No behaviour change in the hub yet; `agent_status` gains a `capabilities` field read from the descriptor (that one-line edit in `hub.ts` is done by WP6; WP1 exports the function).
 
-Acceptance: `test/providers.test.mjs` asserts every descriptor has all eight ops, every unsupported op names a fallback that is itself supported or `none`, every supported op has a non-empty mechanism and a `verified` value, and the Claude descriptor lists both accounts when `config.json` has `claude-2`. Runs without any CLI.
+Acceptance: `test/providers.test.mjs` asserts every descriptor has all eight ops, every unsupported op names a fallback that is itself supported or `none`, every supported op has a non-empty mechanism and a `verified` value, and the Claude descriptor lists every account when `config.json` has `claude-2`. Runs without any CLI.
 
 ### WP2: Daemon ladder, guarantees, liveness, bus fold-in (after WP1)
 
@@ -392,7 +392,7 @@ Builds: `channel_type` and `status` extended per 1.2 and 2.6; idempotent enqueue
 
 Acceptance: duplicate `msg_id` returns the first row; a `queued` message to a session that later registers a channel is delivered once and acked once; three messages to one recipient arrive in order with the middle one failing twice first; `resume` requested twice concurrently yields one claim; the 8787 bus tests in `test/` pass against 8786. Runs without any CLI (channels are stubs).
 
-### WP3: Claude channel and hooks, both accounts (after WP2)
+### WP3: Claude channel and hooks, every account (after WP2)
 
 Status: built (PR "WP3: Claude channel and hooks"). The files differ from the list below in two places: the channel is one module, `src/channels/claude-channel.ts` (the CLI wrappers are `claude-cli.ts`, the socket client `claude-socket.ts`), and the live tests are `test/claude-channel.live.test.mjs`, gated by `AGENT_HUB_LIVE_CLAUDE=1`. Usage: `docs/reference.md`, "Claude channel and hooks".
 
@@ -431,7 +431,7 @@ Acceptance: a hub-spawned Codex agent sends to a hub-spawned Claude agent by nam
 ### What needs the user, collected
 
 - Cloudflare: an account with a zone, `cloudflared` installed and logged in, the named tunnel, DNS record, Access application, service token (steps in `docs/cloudflare-setup.md`). Tomorrow.
-- Claude: `claude auth login` on both accounts for cloud sessions; one cloud environment per account with `hub.<domain>` in allowed domains and the three secrets (`AGENT_HUB_CF_ID`, `AGENT_HUB_CF_SECRET`, `AGENT_HUB_REMOTE_TOKEN`).
+- Claude: `claude auth login` on every account for cloud sessions; one cloud environment per account with `hub.<domain>` in allowed domains and the three secrets (`AGENT_HUB_CF_ID`, `AGENT_HUB_CF_SECRET`, `AGENT_HUB_REMOTE_TOKEN`).
 - Codex: a Codex Cloud environment id on the ChatGPT account; a GitHub webhook on the repos lanes work in (or one org webhook) with the shared secret.
 - Antigravity: finish the install and sign in (today); one Remote Agents session to test headers and egress.
 - Trust: `claude` must have trusted every workspace root the daemon will `--bg --resume` in; `codex` hooks must be trusted once per machine.

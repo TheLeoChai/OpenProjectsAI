@@ -124,7 +124,7 @@ function realPath(p: string): string {
  *
  * `--force` only lets `add` reuse this one path while git still lists it as registered but missing. Nothing here runs
  * `git worktree prune`, which would drop the registration of every other missing worktree of the repo, an unmounted
- * archive drive included, with its index, HEAD and reflog (R2-1).
+ * archive folder included, with its index, HEAD and reflog (R2-1).
  */
 export async function ensureWorktree(info: WorktreeInfo): Promise<void> {
   if (fs.existsSync(info.path)) return;

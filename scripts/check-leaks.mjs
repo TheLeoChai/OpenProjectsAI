@@ -1,26 +1,35 @@
 #!/usr/bin/env node
 /**
  * Fails when a tracked file carries something that should not be in a general-purpose repository:
- * an absolute user home path, an email address outside example domains, a Claude session id, an Azure
- * subscription id in a `/subscriptions/` path, or a token.
+ * an absolute user home path or a path on another drive, an email address outside example domains, a Claude session
+ * or environment id, an Azure subscription id in a `/subscriptions/` path, an Azure connection string key, or a token.
+ * A bare UUID is only a warning.
  *
  * Extra terms a particular maintainer wants kept out (names, hosts, internal ids) are not stored here. They are read
- * from the LEAK_TERMS environment variable (one term per line) and from the file named by LEAK_TERMS_FILE.
- * A term is a case-insensitive substring; a line starting with `re:` is a regular expression instead.
- * A hit on a private term prints only the file, the line and the term's number, never the term itself.
+ * from the LEAK_TERMS environment variable (one term per line), from the file named by LEAK_TERMS_FILE and, when that is
+ * unset, from the file named by the git setting `leakcheck.termsfile` (which also works for a git client that does not
+ * pass your shell's environment). A term is a case-insensitive substring; a line starting with `re:` is a regular
+ * expression instead. A hit on a private term prints only the file, the line and the term's number, never the term.
+ * An invalid regular expression reports its number only.
  *
  * Allowing a deliberate fake (a test fixture):
  *  - put `leak-check:allow` in a comment on the same line or on the line above, or
- *  - list the fake value in `.leak-allow` (a line `value: <text>` allows any hit containing that text), or
- *  - list a file of deliberate fake secrets in `.leak-allow` (`shapes-in: <path>`, a path or a prefix ending in `/`). Only the
- *    generic shapes are skipped there; private terms are still checked.
- *  - list a whole file in `.leak-allow` (`file: <path>`), for one whose content is the public record, such as the licence.
+ *  - list the fake value in `.leak-allow` (a line `value: <text>` allows a hit that is exactly that text), or
+ *  - list one file of deliberate fakes in `.leak-allow` (`file: <exact path>`, or `shapes-in:` as a synonym). Only the
+ *    generic shapes are skipped there; private terms are always checked. A directory or a prefix is rejected.
+ *  - list one line of one file (`line: <exact path>:<line number>`) whose text is the public record, such as the copyright
+ *    holder in the licence. Everything on that line is skipped, private terms included, and nothing else in the file.
+ * `.leak-allow` entries are read from the working tree; CI reads the file from the base branch (see ci.yml).
+ *
+ * Skipped at the repository root only: package-lock.json, .leak-allow, and the dist, node_modules and .git folders.
+ * A file over 2 MB is not scanned and is reported as a warning; a binary file is skipped quietly.
  *
  * Usage: node scripts/check-leaks.mjs [--staged] [--root <dir>] [--allow <file>]
  *   default: every file `git ls-files` lists in the current repository.
  *   --staged: the staged version of each staged file (the pre-commit hook).
  *   --root:   every file under <dir>, without git (used by the tests).
- * Exit code: 0 clean, 1 hits found, 2 bad usage or an unreadable terms file.
+ *   --allow:  read the allow list from this file instead of <root>/.leak-allow.
+ * Exit code: 0 clean (warnings do not fail), 1 hits found, 2 bad usage, an unreadable terms file or a bad allow entry.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -38,10 +47,14 @@ const PLACEHOLDER_USERS = new Set(
 );
 // Email domains that are documentation, reserved or a platform's own placeholder addresses.
 const OK_EMAIL = /(^|\.)(example\.(com|org|net)|example|invalid|test|localhost|users\.noreply\.github\.com)$|^(github\.com|anthropic\.com)$/i;
+// `foo@bar.ts` is an npm-style or import reference, not an address.
+const CODE_EXT = /\.(js|mjs|cjs|ts|mts|cts|tsx|jsx|json|ya?ml|css|html?|txt|lock|map)$/i;
 
 const isPlaceholderGuid = (g) => /^([0-9a-f])\1{7}-/i.test(g) || /^0{8}-/.test(g) || /-prod-|-dev-|-sub$/i.test(g);
+const GUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+const all = (line, re) => [...line.matchAll(re)].map((m) => m[0]);
 
-/** A generic rule: `find(line)` returns the matched strings that are a leak. */
+/** A generic rule: `find(line)` returns the matched strings that are a leak. A `warn` rule never fails the check. */
 const RULES = [
   {
     id: "home-path",
@@ -57,28 +70,43 @@ const RULES = [
     },
   },
   {
+    // A path on a drive other than C: names a particular machine's layout. C: is the Windows system drive and shows up in
+    // documentation of the platform itself, and the home-path rule covers its user folders.
+    id: "drive-path",
+    find: (line) => all(line, /(?<![A-Za-z0-9])[D-Zd-z]:[\\/]{1,2}(?=[A-Za-z0-9_.$~-])/g),
+  },
+  {
     id: "email",
     find(line) {
       const out = [];
       for (const m of line.matchAll(/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g)) {
-        if (!OK_EMAIL.test(m[1])) out.push(m[0]);
+        if (!OK_EMAIL.test(m[1]) && !CODE_EXT.test(m[1])) out.push(m[0]);
       }
       return out;
     },
   },
   {
+    // Fixtures use `session_01EXAMPLE...`; a real id never spells that.
     id: "claude-session-id",
-    find: (line) => [...line.matchAll(/session_01[A-Za-z0-9]{20,}/g)].map((m) => m[0]),
+    find: (line) => all(line, /session_01[A-Za-z0-9]{8,}/g).filter((s) => !/EXAMPLE/i.test(s)),
+  },
+  {
+    id: "claude-environment-id",
+    find: (line) => all(line, /\bcse_01[A-Za-z0-9]{8,}/g).filter((s) => !/EXAMPLE/i.test(s)),
   },
   {
     id: "azure-subscription",
     find(line) {
       const out = [];
-      for (const m of line.matchAll(/\/subscriptions\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/g)) {
+      for (const m of line.matchAll(new RegExp(`/subscriptions/(${GUID})`, "gi"))) {
         if (!isPlaceholderGuid(m[1])) out.push(m[0]);
       }
       return out;
     },
+  },
+  {
+    id: "azure-connection-string",
+    find: (line) => all(line, /\b(?:AccountKey|SharedAccessKey)=[A-Za-z0-9+/]{20,}={0,2}/gi),
   },
   {
     id: "token",
@@ -95,28 +123,40 @@ const RULES = [
         /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g,
         /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----/g,
       ];
-      return shapes.flatMap((re) => [...line.matchAll(re)].map((m) => m[0]));
+      return shapes.flatMap((re) => all(line, re));
     },
+  },
+  {
+    id: "uuid",
+    warn: true,
+    find: (line) => all(line, new RegExp(`(?<!/subscriptions/)\\b${GUID}\\b`, "g")).filter((g) => !isPlaceholderGuid(g)),
   },
 ];
 
-/** The private terms from LEAK_TERMS and LEAK_TERMS_FILE, as matchers numbered in the order given. */
-export function loadTerms(env = process.env) {
+/** The private terms from LEAK_TERMS, LEAK_TERMS_FILE and the `termsFile` setting, as matchers numbered in the order given. */
+export function loadTerms(env = process.env, { termsFile } = {}) {
   const raw = [];
   if (env.LEAK_TERMS) raw.push(...env.LEAK_TERMS.split(/\r?\n/));
-  if (env.LEAK_TERMS_FILE) {
+  const file = env.LEAK_TERMS_FILE || termsFile;
+  if (file) {
     let text;
     try {
-      text = fs.readFileSync(env.LEAK_TERMS_FILE, "utf8");
+      text = fs.readFileSync(file, "utf8");
     } catch (e) {
-      throw new Error(`LEAK_TERMS_FILE is set but cannot be read (${e.code ?? "error"})`);
+      throw new Error(`the private terms file is set but cannot be read (${e.code ?? "error"})`);
     }
     raw.push(...text.split(/\r?\n/));
   }
   const terms = [];
   for (const line of raw.map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))) {
-    if (line.startsWith("re:")) terms.push({ test: new RegExp(line.slice(3), "i") });
-    else {
+    if (line.startsWith("re:")) {
+      try {
+        terms.push({ test: new RegExp(line.slice(3), "i") });
+      } catch {
+        // The message names the number only: the pattern may itself be what must not be printed.
+        throw new Error(`private term #${terms.length + 1} is not a valid regular expression`);
+      }
+    } else {
       const needle = line.toLowerCase();
       terms.push({ test: { test: (s) => s.toLowerCase().includes(needle) } });
     }
@@ -124,39 +164,54 @@ export function loadTerms(env = process.env) {
   return terms;
 }
 
-/** Parses `.leak-allow`: `value:` and `file:` entries, `#` comments. */
+/** The `leakcheck.termsfile` git setting of the repository at `cwd`, or undefined. Works for clients that pass no shell variables. */
+export function termsFileFromGit(cwd = process.cwd()) {
+  try {
+    return execFileSync("git", ["-C", cwd, "config", "--get", "leakcheck.termsfile"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Parses `.leak-allow`: `value:` entries, and `file:` (or `shapes-in:`) entries that are exact paths. Bad lines are listed in `errors`. */
 export function parseAllow(text) {
   const values = [];
   const files = [];
-  const shapeFiles = [];
-  for (const line of String(text ?? "").split(/\r?\n/)) {
+  const lines = [];
+  const errors = [];
+  String(text ?? "").split(/\r?\n/).forEach((line, i) => {
     const t = line.trim();
-    if (!t || t.startsWith("#")) continue;
-    const m = /^(value|file|shapes-in):\s*(.+)$/.exec(t);
-    if (!m) continue;
-    (m[1] === "value" ? values : m[1] === "file" ? files : shapeFiles).push(m[2].trim());
-  }
-  return { values, files, shapeFiles };
+    if (!t || t.startsWith("#")) return;
+    const m = /^(value|file|shapes-in|line):\s*(.+)$/.exec(t);
+    if (!m) return;
+    const v = m[2].trim();
+    if (m[1] === "value") values.push(v);
+    else if (m[1] === "line") {
+      if (/^[^*?]+:\d+$/.test(v)) lines.push(v.replace(/\\/g, "/"));
+      else errors.push(`.leak-allow line ${i + 1}: "line:" takes <exact file path>:<line number>`);
+    }
+    else if (/[\\/]$/.test(v) || /[*?]/.test(v)) errors.push(`.leak-allow line ${i + 1}: "${m[1]}:" takes one exact file path, not a directory or a pattern`);
+    else files.push(v.replace(/\\/g, "/"));
+  });
+  return { values, files, lines, errors };
 }
 
-const pathMatches = (rel, list = []) => list.some((f) => (f.endsWith("/") ? rel.startsWith(f) : rel === f));
-
 /**
- * The hits in one file's text: `{ file, line, rule }`. `rule` is a generic rule id, or `term` with `term` the term's number.
+ * The hits in one file's text: `{ file, line, rule, warn? }`. `rule` is a generic rule id, or `term` with `term` the term's number.
  * Never returns the matched text.
  */
-export function scanText(rel, text, { terms = [], allow = { values: [], files: [], shapeFiles: [] } } = {}) {
+export function scanText(rel, text, { terms = [], allow = { values: [], files: [], lines: [] } } = {}) {
   const posix = rel.replace(/\\/g, "/");
-  if (pathMatches(posix, allow.files)) return [];
-  const shapesOk = pathMatches(posix, allow.shapeFiles);
+  const shapesOk = allow.files.includes(posix);
   const lines = text.split(/\r?\n/);
   const hits = [];
   lines.forEach((line, i) => {
     if (line.includes(MARKER) || (i > 0 && lines[i - 1].includes(MARKER))) return;
+    if (allow.lines?.includes(`${posix}:${i + 1}`)) return;
     for (const rule of shapesOk ? [] : RULES) {
       for (const found of rule.find(line)) {
-        if (allow.values.some((v) => found.includes(v) || v.includes(found))) continue;
-        hits.push({ file: posix, line: i + 1, rule: rule.id });
+        if (allow.values.includes(found)) continue;
+        hits.push({ file: posix, line: i + 1, rule: rule.id, ...(rule.warn ? { warn: true } : {}) });
       }
     }
     terms.forEach((t, n) => {
@@ -164,6 +219,12 @@ export function scanText(rel, text, { terms = [], allow = { values: [], files: [
     });
   });
   return hits;
+}
+
+/** Skipped by name, at the repository root only. */
+function skippedAtRoot(rel) {
+  const parts = rel.split(/[\\/]/);
+  return (parts.length === 1 && SKIP_FILES.has(parts[0])) || (parts.length > 1 && SKIP_DIRS.has(parts[0]));
 }
 
 function listFiles(root, mode) {
@@ -178,15 +239,16 @@ function listFiles(root, mode) {
   const files = [];
   const walk = (dir) => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (e.isDirectory()) {
-        if (!SKIP_DIRS.has(e.name)) walk(path.join(dir, e.name));
-      } else if (e.isFile()) files.push(path.relative(root, path.join(dir, e.name)));
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (e.isFile()) files.push(path.relative(root, full));
     }
   };
   walk(root);
   return files;
 }
 
+/** The file's text; `{ large: true }` for one over the limit, `{ binary: true }` for one with a NUL byte. */
 function readContent(root, rel, mode) {
   let buf;
   if (mode === "staged") {
@@ -194,29 +256,37 @@ function readContent(root, rel, mode) {
   } else {
     buf = fs.readFileSync(path.join(root, rel));
   }
-  if (buf.length > MAX_BYTES || buf.includes(0)) return null; // large or binary
-  return buf.toString("utf8");
+  if (buf.includes(0)) return { binary: true };
+  if (buf.length > MAX_BYTES) return { large: true };
+  return { text: buf.toString("utf8") };
 }
 
-/** Scans a repository or folder; returns the hits. */
+/** Scans a repository or folder; returns `{ hits, warnings }`. A bad allow entry throws. */
 export function scanRepo({ root, mode = "git", terms = [], allowFile } = {}) {
   const allowPath = allowFile ?? path.join(root, ".leak-allow");
   const allow = parseAllow(fs.existsSync(allowPath) ? fs.readFileSync(allowPath, "utf8") : "");
+  if (allow.errors.length) throw new Error(allow.errors.join("\n"));
   const hits = [];
+  const warnings = [];
   for (const rel of listFiles(root, mode)) {
-    const base = path.basename(rel);
-    if (SKIP_FILES.has(base) || rel.split(/[\\/]/).some((p) => SKIP_DIRS.has(p))) continue;
-    let text;
+    if (skippedAtRoot(rel)) continue;
+    let content;
     try {
-      text = readContent(root, rel, mode);
+      content = readContent(root, rel, mode);
     } catch {
       continue; // deleted in the working tree, or not readable
     }
-    if (text === null) continue;
-    hits.push(...scanText(rel, text, { terms, allow }));
+    if (content.binary) continue;
+    if (content.large) {
+      warnings.push({ file: rel.replace(/\\/g, "/"), line: 0, rule: "not-scanned-over-2MB" });
+      continue;
+    }
+    for (const h of scanText(rel, content.text, { terms, allow })) (h.warn ? warnings : hits).push(h);
   }
-  return hits;
+  return { hits, warnings };
 }
+
+const describe = (h) => `${h.file}${h.line ? `:${h.line}` : ""}: ${h.rule === "term" ? `private term #${h.term}` : h.rule}`;
 
 function main(argv) {
   let mode = "git";
@@ -234,21 +304,22 @@ function main(argv) {
     }
   }
   let terms;
+  let result;
   try {
-    terms = loadTerms();
+    terms = loadTerms(process.env, { termsFile: mode === "folder" ? undefined : termsFileFromGit(root) });
+    result = scanRepo({ root, mode, terms, allowFile });
   } catch (e) {
     console.error(`check-leaks: ${e.message}`);
     return 2;
   }
-  const hits = scanRepo({ root, mode, terms, allowFile });
-  for (const h of hits) {
-    console.error(`${h.file}:${h.line}: ${h.rule === "term" ? `private term #${h.term}` : h.rule}`);
-  }
+  const { hits, warnings } = result;
+  for (const w of warnings) console.error(`warning: ${describe(w)}`);
+  for (const h of hits) console.error(describe(h));
   if (hits.length) {
     console.error(`check-leaks: ${hits.length} hit${hits.length === 1 ? "" : "s"}. Generalise the text, or mark a deliberate fake with "${MARKER}" or an entry in .leak-allow.`);
     return 1;
   }
-  console.log(`check-leaks: clean (${terms.length} private term${terms.length === 1 ? "" : "s"} loaded)`);
+  console.log(`check-leaks: clean (${terms.length} private term${terms.length === 1 ? "" : "s"} loaded, ${warnings.length} warning${warnings.length === 1 ? "" : "s"})`);
   return 0;
 }
 

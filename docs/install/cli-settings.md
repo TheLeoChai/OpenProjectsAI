@@ -27,7 +27,7 @@ A file keeps its shape: one with CRLF line endings is written back with CRLF, an
 
 Installing agent-hub sets every CLI to compact automatically at 70% of the context window, so a long session summarizes itself well before it runs out of room.
 
-### Claude Code (both accounts)
+### Claude Code (every account)
 
 | | |
 |---|---|
@@ -109,7 +109,7 @@ Sources:
 
 The hooks tell the hub's delivery daemon when a session starts, ends a turn or waits, and hand a waiting session its messages. They do nothing unless the daemon and the hub run with `AGENT_HUB_COMMS=1`, which is off by default, and they exit quietly when the daemon is down.
 
-### Claude Code (both accounts), `--claude-hooks`
+### Claude Code (every account), `--claude-hooks`
 
 File: `settings.json` in each profile (`~/.claude/settings.json`, `<CLAUDE_CONFIG_DIR>/settings.json`). Under `hooks`, one entry each for `SessionStart`, `Stop` and `Notification`:
 

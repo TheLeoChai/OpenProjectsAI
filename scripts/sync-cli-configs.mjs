@@ -13,7 +13,7 @@
  * --claude-hooks --uninstall removes only the hooks this script wrote (their command carries --agent-hub-hook); add
  * --restore-backup to put back the newest settings.json backup that predates them instead. Other flags: --claude-profile <dir> (repeatable), --daemon-url, --token-file, --home <dir> (a sandbox home).
  *
- * `--policy-hooks` installs the PreToolUse policy hook (docs/design/next-phase.md, section 1) into every Claude profile's
+ * `--policy-hooks` installs the PreToolUse policy hook (the next-phase design, section 1) into every Claude profile's
  * settings.json, Codex's hooks.json and agy's ~/.gemini/config/hooks.json; with `--uninstall` it removes only that hook.
  * `node dist/setup.js policy` runs it (with --no-mcp, which leaves every MCP entry and the hub config alone).
  *

@@ -1,4 +1,4 @@
-// A throwaway Claude Code profile for live tests: a copy of the claude-2 profile's credentials and
+// A throwaway Claude Code profile for live tests: a copy of a signed-in profile's credentials and
 // account record, with every MCP server removed (so no session loads the live hub and talks to
 // the live daemon) and one trusted working directory. The real profile is only read, never written.
 import fs from "node:fs";
@@ -7,7 +7,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 export function sourceProfile() {
-  return process.env.AGENT_HUB_LIVE_CLAUDE_PROFILE ?? path.join(os.homedir(), ".claude-second");
+  return process.env.AGENT_HUB_LIVE_CLAUDE_PROFILE ?? path.join(os.homedir(), ".claude");
 }
 
 /** Why the live Claude tests cannot run here, or null when they can. */

@@ -21,7 +21,7 @@ import type { CloudProvider, CloudStarted } from "./types.js";
  * Pushing into an existing session is separate and works headlessly: `claude -p "<msg>" --cloud <id>`.
  *
  * An account is a Claude config directory (`CLAUDE_CONFIG_DIR`); the variable is always set
- * explicitly, because a hub started from a session on the second account inherits that account's
+ * explicitly, because a hub started from a session on a second account inherits that account's
  * directory and would otherwise summon on the wrong one.
  */
 
@@ -39,7 +39,7 @@ export function claudeAccountDirs(configPath = defaultConfigPath()): Record<stri
   const dirs: Record<string, string> = { main: path.join(home(), ".claude") };
   try {
     for (const name of fs.readdirSync(home())) {
-      if (/^\.claude-[\w.-]+$/.test(name)) dirs[accountIdForDir(name)] = path.join(home(), name);
+      if (/^\.claude-[\w.-]+$/.test(name) && fs.statSync(path.join(home(), name), { throwIfNoEntry: false })?.isDirectory()) dirs[accountIdForDir(name)] = path.join(home(), name);
     }
   } catch {
     // An unreadable home: the main profile stands.
@@ -277,7 +277,7 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
     start_cloud: {
       supported: true,
       mechanism: "claude --cloud <prompt> under a pseudo-terminal (ConPTY on Windows; script(1) elsewhere, UNVERIFIED)",
-      // Run for real on 3 Dec 2026 (Windows, account second): created session_01EXAMPLEB and returned its id.
+      // Verified live on Windows: created a session and returned its id.
       verified: "confirmed",
       run: async (spec) => {
         const args = ["--cloud", spec.prompt];
@@ -331,7 +331,7 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
     cloud_deliver: {
       supported: true,
       mechanism: "claude -p --cloud <session id>, the message on stdin",
-      verified: "confirmed", // run for real on 3 Dec 2026 (second): {"ok":true,"session_id":...}; also an earlier live test
+      verified: "confirmed", // verified live on Windows: {"ok":true,"session_id":...}
       run: async (spec) => {
         // On stdin, not the command line (Windows caps it at 32,767 characters; audit round 10 F1). Documented:
         // `echo "your message" | claude -p --cloud <session-id>` (code.claude.com/docs/en/claude-code-on-the-web).

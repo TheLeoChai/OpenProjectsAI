@@ -1,9 +1,8 @@
 # Long-memory agents, templates and wake: design review
 
-Review of a plan of 2 December 2026, revised the same day after the maintainer's decisions on the first draft. Written against the hub at commit d9fab85 and
-the usage audit of the same day: 3,281 Claude transcripts across both accounts, in which Claude
-called agent_send 188 times, agent_wait 64, agent_dispatch 51, agent_status 16, agent_ask 10, and
-the other 17 tools never.
+Review of a plan, revised after the decisions on the first draft. Written against the hub at commit d9fab85 and
+a usage audit of Claude transcripts, which showed that agent_send, agent_wait and agent_dispatch
+were the tools in daily use and most of the others were never called.
 
 The decisions settle most of what the first draft left open. Where this revision still disagrees
 with the plan it says so in place. The CLI and cloud facts the design rests on were checked by a
@@ -14,7 +13,7 @@ confirmed, what it broke, and what is still open with the test that settles each
 
 The user talks to one long-running manager session. The manager does not do project work; it keeps
 the list of projects, knows which orchestrator owns each, routes the user's requests to them, and
-reports back. It is a local interactive session on the user's main Claude account by default, and it
+reports back. It is a local interactive session on the main Claude account by default, and it
 can be any provider: a Gemini or Codex manager uses the same hub tools, the same opinion document
 and the same memory tiers, because all of those are owned by the hub, not by the CLI.
 
@@ -39,7 +38,7 @@ Across all of this sits one short document of the user's opinions: how the user 
 designs made, PRs written, decisions escalated. Every agent on every provider gets it, rendered
 the same way.
 
-Every night at 04:00 Toronto an orchestrator with helper agents reviews every session the hub saw
+Every night an orchestrator with helper agents reviews every session the hub saw
 that day, every session on the machine being registered, and learns from them under strict
 evidence rules. It applies its own changes, logs each one with its evidence, tunes the system's
 limits, and restarts the pipeline without interrupting agents still working.
@@ -53,8 +52,8 @@ hub itself), and consolidation (the nightly orchestrator and its guards).
 
 ### Decision: rows, not files
 
-Templates live in database rows, because this is personal use and the user wants to see
-how well it works before anything company-wide. The same goes for agent memory and the opinion
+Templates live in database rows, because they can then be inspected and diffed before
+anything is automated further. The same goes for agent memory and the opinion
 document. The hub's SQLite database (`~/.agent-hub/sessions.db`, already in WAL mode under the
 daemon) is the source of truth for all of them.
 
@@ -101,7 +100,7 @@ nightly pass moves idle agents to the newest version and records the move on the
 behaviour change can be traced.
 
 The database is backed up nightly before the dream run (SQLite online backup to
-`<archiveDir>\db\<date>.db`, next to the run archive the 03:30 task already writes).
+`<archiveDir>\db\<date>.db`, next to the run archive the nightly task already writes).
 
 ## 3. Projects and routing
 
@@ -307,14 +306,14 @@ registry.ts and is its own milestone.
 
 ### What each harness supports today
 
-Checked on this machine on 2 December 2026 (Claude Code 2.1.334, Codex CLI 0.165.0, Node
-24.11.1; Gemini CLI and Antigravity are not installed here, so their rows are from their docs).
+Checked against (Claude Code 2.1.334, Codex CLI 0.165.0, Node
+24.11.1; Gemini CLI and Antigravity were not installed when this was written, so their rows are from their docs).
 Sources are the vendor documents named in each row.
 
 | Harness | Cold start | Session stopped: resume with a message | Session process alive and idle | Hooks the hub can use |
 |---|---|---|---|---|
 | Claude Code, either account | `claude --bg -p "<prompt>"` with `CLAUDE_CONFIG_DIR` for the second account (needs a trusted workspace; refused otherwise); or ACP (exists) | `claude --bg --resume <id> "<msg>"`: confirmed by test to continue under the same id with history kept. `--fork-session` for a copy. | Never `--bg --resume`: confirmed by test that it starts a duplicate session when the original is still running, which is exactly the copy the user's decision forbids. Use cross-session messaging instead: every session binds an inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, named pipe on Windows); a message to an idle session starts a new turn (confirmed by test). An `asyncRewake` hook exiting 2 also wakes an idle session (confirmed in docs). | SessionStart (`additionalContext`, matchers startup, resume, clear, compact, fork), Stop (block with reason continues the session: confirmed by test, `stop_hook_active` guards loops), PreCompact (stdout steers the summary), PostCompact, UserPromptSubmit |
-| Claude cloud | `claude --cloud "<description>"` | `claude -p "<msg>" --cloud session_<id>` (verified 18 Nov on both accounts) | same | none from the hub; the tunnel replaces them (section on cloud) |
+| Claude cloud | `claude --cloud "<description>"` | `claude -p "<msg>" --cloud session_<id>` (verified on both Claude accounts) | same | none from the hub; the tunnel replaces them (section on cloud) |
 | Codex | `codex exec`; or ACP (exists) | `codex exec resume <id> "<prompt>"` (confirmed); `codex fork` (confirmed); `codex queue --thread <id> --message "<msg>" --resume` resumes a thread that is not loaded (confirmed in docs; needs the local app-server daemon) | `codex queue` queues for a loaded thread and a queued item starts when the thread is idle (from the source PR; that an already-idle thread wakes at once is UNVERIFIED); ACP steer for hub-spawned; app-server `turn/start` and `turn/steer` | `notify` on `agent-turn-complete` (confirmed), hooks on by default with SessionStart, Stop (block continues with reason), PreCompact (block only), PostCompact, SessionEnd (confirmed) |
 | Gemini CLI | `gemini -p` | `gemini --resume <id>` (confirmed in docs) | none documented | SessionStart (`additionalContext`), AfterAgent (deny with reason, the Stop equivalent), PreCompress (advisory only) |
 | Antigravity | `agy -p`; `agy acp` (exists) | `agy --conversation <id>` (confirmed in docs; there is no `--resume` flag); ACP session/load UNVERIFIED (settle by installing `agy` and reading the adapter's `initialize` capabilities) | ACP steer for hub-spawned only | SessionStart (`injectSteps`), Stop (`continue` with reason); no compaction hook; reliability on the CLI UNVERIFIED |
@@ -333,7 +332,7 @@ The scan. The daemon scans the CLIs' own session stores (`~/.claude/projects` an
 of the dream run and every hour, and registers any session it has not seen, with its agent row
 created from the transcript. A session the hooks missed is still reviewed that night.
 
-`agent-hub doctor` checks every CLI's MCP entry carries `AGENT_HUB_CLIENT_CLI`, both accounts'
+`agent-hub doctor` checks every CLI's MCP entry carries `AGENT_HUB_CLIENT_CLI`, every account'
 hooks, the daemon, the token file, the scheduled tasks, node 22 or newer, and the tunnel (below),
 prints one line per check with the fix command, runs in the background at hub startup, and
 reports in `agent_status` as `install_health`. The manager template says: refuse dispatch to a
@@ -386,7 +385,7 @@ hub's own MCP, which is better than either: the cloud session is a full particip
 | Narrowed tool set | Remote callers see `parent_message`, `parent_inbox`, `memory_update`, `memory_read`, `agent_wake` (message an agent in an allowed project), `agent_status` (own run only), `agent_route` (allowed projects only). `agent_dispatch` and `agent_ask` are not offered remotely unless a caller's row allows them, and then only with `permission_mode: ask`. Every remote call is logged with caller, tool and project. |
 | Invoking a cloud agent | The hub creates the cloud session (`claude --cloud`, `codex cloud exec`, `agy --remote-agent --conversation=<id>`) with a prompt that carries the memory prefix and the agent id, and pushes later messages with `claude -p "<msg>" --cloud session_<id>` or the provider's equivalent. |
 | Invoking back | The cloud session calls `parent_message` or `agent_wake` over the tunnel; the daemon delivers to the local orchestrator by the same ladder as any message. Results arrive as a message plus a branch or PR. |
-| Forcing the MCP into cloud lanes | Each repository that cloud lanes work in carries a committed, project-scoped `.mcp.json` naming the hub's tunnel URL as an HTTP server with `headers` (confirmed: cloud sessions load the repo's `.mcp.json` in a single-repository session, and `.mcp.json` headers expand `${VAR}`). The Access and hub tokens come from the cloud environment, never the repo: preferably as network secrets, which Anthropic's proxy attaches for the listed host (whether one secret can carry both Access header rows is UNVERIFIED; if not, two secrets or `${CF_ID}`/`${CF_SECRET}` environment variables, readable by anyone using the environment, acceptable for personal use). The tunnel hostname is added to the environment's allowed domains, since a `.mcp.json` server is not a connector and does not bypass the allowlist. The dispatch prompt's first line tells the lane to confirm `session_whoami` answers before doing anything else; a lane that cannot reach the hub reports it and stops. Cloud threads started inside a claude.ai "project" get no `.mcp.json`, so lanes are always dispatched as single-repository sessions. |
+| Forcing the MCP into cloud lanes | Each repository that cloud lanes work in carries a committed, project-scoped `.mcp.json` naming the hub's tunnel URL as an HTTP server with `headers` (confirmed: cloud sessions load the repo's `.mcp.json` in a single-repository session, and `.mcp.json` headers expand `${VAR}`). The Access and hub tokens come from the cloud environment, never the repo: preferably as network secrets, which Anthropic's proxy attaches for the listed host (whether one secret can carry both Access header rows is UNVERIFIED; if not, two secrets or `${CF_ID}`/`${CF_SECRET}` environment variables, readable by anyone using the environment, acceptable for a single-user setup). The tunnel hostname is added to the environment's allowed domains, since a `.mcp.json` server is not a connector and does not bypass the allowlist. The dispatch prompt's first line tells the lane to confirm `session_whoami` answers before doing anything else; a lane that cannot reach the hub reports it and stops. Cloud threads started inside a claude.ai "project" get no `.mcp.json`, so lanes are always dispatched as single-repository sessions. |
 | Transport | Streamable HTTP with short request and response, not a long SSE stream: Cloudflare's proxy read timeout is 125 seconds (confirmed), so any stream the daemon does keep open sends a heartbeat well under 100 seconds, and the live cloudflared test is the first task of M7. |
 | Kill switch | A file the daemon checks before any remote delivery, and a `remote_callers` row can be disabled in one update. |
 
@@ -421,8 +420,8 @@ interrupting agents still working. Limits tune themselves without the user's att
 
 ### Shape of the run
 
-At 04:00 Toronto a Windows scheduled task (after the 03:30 archive and the database backup)
-starts the dream orchestrator on the second Claude account (Opus or Fable, per the maintainer's rule; any provider can
+A scheduled task, after the archive and the database backup,
+starts the dream orchestrator (any provider can
 run it). It dispatches Sonnet helpers through the hub like any other orchestrator, so the run is
 itself registered, metered and reviewed tomorrow.
 
@@ -495,7 +494,7 @@ template starts at 2 to 4 KB and the live cap starts at 8 KB.
 
 Built once from the audit, then maintained by the nightly pass under the rules above.
 
-Bootstrap, on the second Claude account, map and reduce because one session cannot read 4.8 GB. Map (Sonnet
+Bootstrap with map and reduce, because one session cannot read every transcript. Map (Sonnet
 helpers, one per project directory): from each transcript extract corrections (a user message that
 redirects an assistant action) and repeated instructions (imperatives whose normalised form
 appears in three or more sessions), each with session id, date, quote and the action it answered;
@@ -510,7 +509,7 @@ Linear and reporting; loaded when the template or the task carries the tag). Pro
 belong in it; they go to the project's CLAUDE.md or memory.
 
 Relation to what exists: nothing is replaced and nothing is maintained twice. The global
-CLAUDE.md's working-rules block and the maintainer's own skill rules become generated blocks
+CLAUDE.md's working-rules block and the user's own skill rules become generated blocks
 between markers, written by the export step; everything outside the markers stays hand-written.
 The memory folder stays the capture channel: agents keep writing memories, the pass reads new ones
 as evidence, a promoted memory gets a `promoted_to:` line. Project memories are never promoted.
@@ -524,7 +523,7 @@ as evidence, a promoted memory gets a `promoted_to:` line. Project memories are 
 | session-db, daemon, uplink, `parent_message`, `child_reply`, `session_inbox` | The mailbox and registry; uplink gains `memory_update` and `memory_read`; `session_tree` and `session_list` fold into `agent_status`. |
 | hooks.ts (`onTurnEnd`, markers, webhook) | Turn end is where the memory worker runs and the turn row is written. |
 | `run_id`, worktree isolation, `agent_resume`, claims, `hub_version` staleness | Reused unchanged; staleness is how the pipeline restart reaches running hubs. |
-| migrate-runs.mjs and the 03:30 task | Reused; the backup and the 04:00 run follow it. |
+| migrate-runs.mjs and the nightly archive task | Reused; the backup and the dream run follow it. |
 | sync-cli-configs.mjs | Extended: second Claude account, hooks, tunnel config check. |
 | registry.ts spawning adapters in the hub process | Moves to the daemon (agent host). The biggest code change in the plan. |
 | event bus (8787), `agent_events`, `agent_wake` with OpenCode and webhook targets | Folded into the daemon; `agent_wake` is reused to mean "wake this agent with this message"; OpenCode push dropped. |
@@ -549,7 +548,7 @@ commonest way agents multiply.
 Privacy. Transcripts contain login codes, tokens, customer data and the user's private conversations,
 and the decision is that all sessions are reviewed. So: redaction in the helpers before any text
 reaches the orchestrator; templates and opinions hold rules and references only; the database and
-the export are on the user's machine and the E: backup only; the tunnel exposes tools, never rows.
+the export are on the user's machine and its backup only; the tunnel exposes tools, never rows.
 
 Context poisoning without a human gate. The defences are the two-episode rule, the canary with
 automatic rollback, rate caps, decay, the history tables, and the report. The one to watch in the
@@ -574,17 +573,17 @@ projects between turns: it reads the registry each turn and keeps only its own t
 | M0 Rows, templates, opinions | `projects`, `templates`, `opinions`, `limits` tables with history; loader reads rows and renders files; opinion v0 by hand from the user's own rules; export and `agent_admin(history, diff, show)` | A dispatch with `agent_type: reviewer` on Codex, Claude and Antigravity: each agent states three of the user's rules when asked. `agent_admin(diff)` shows a hand edit with its history row. A template over the ceiling is refused with the limit named. |
 | M1 Memory tiers | `agent_memory` and `turns` rows; uplink `memory_update` and `memory_read`; memory worker at turn end; compaction per the ownership table (Claude PreCompact steering and window, Codex `compact_prompt` and threshold, hub-owned for Gemini and Antigravity and for ACP agents); renderer order | A Claude agent is told a fact in turn 2 and run past a 20k-token test cap; after compaction it still answers about the fact, and the PreCompact hook's instructions are visible in the summary; the same test passes on Codex through `compact_prompt`, and on Antigravity through hub-owned session replacement. A Codex copy of a busy Claude agent answers the question from its tiers. |
 | M2 Projects and routing | project registry and resolution; rules R1 to R8; `agent_route`; `routing_decisions` | A worktree of a known repo resolves to the same project; an unknown repo returns `project_unknown`; a message to a busy agent the caller manages is queued, not copied; `copy: true` copies and says so. |
-| M3 One daemon and wake | bus folded into the daemon; hooks on both Claude accounts, with SessionStart reporting the inbox socket and token; registration scan; liveness check; Stop-hook drain; inbox-socket delivery for live idle Claude sessions; resume delivery for stopped ones; `codex queue` and `notify`; doctor and sync extended (including workspace trust for project roots) | A Claude orchestrator dispatches a Codex agent and ends its turn with nothing waiting; when the agent finishes the orchestrator continues within 30 seconds. The same test with the orchestrator's process stopped resumes it under the same session id. A deliberate attempt to wake a running session never produces a second session id. Doctor is green on both accounts and Codex. A session started with hooks disabled is still registered after the scan. |
+| M3 One daemon and wake | bus folded into the daemon; hooks on both Claude accounts, with SessionStart reporting the inbox socket and token; registration scan; liveness check; Stop-hook drain; inbox-socket delivery for live idle Claude sessions; resume delivery for stopped ones; `codex queue` and `notify`; doctor and sync extended (including workspace trust for project roots) | A Claude orchestrator dispatches a Codex agent and ends its turn with nothing waiting; when the agent finishes the orchestrator continues within 30 seconds. The same test with the orchestrator's process stopped resumes it under the same session id. A deliberate attempt to wake a running session never produces a second session id. Doctor is green on every account and Codex. A session started with hooks disabled is still registered after the scan. |
 | M4 Dreaming, applied | dream orchestrator and helpers; admission rules; `changes`; canary and rollback; report | Seven nights. Every change row has two episodes or a the user correction; a seeded bad rule (worse rework on canary) is rolled back by the next run; a seeded duplicate template is reported as a merge candidate; the morning report reads in two minutes. |
 | M5 Self-tuning, split and merge | limits tuning; overlap; split and merge application; decay | A limit moves only within its floor and ceiling and only with a measured reason; a seeded two-job template is split after seven runs with a correct re-routing table. |
 | M6 Agent host and any-provider manager | adapters hosted by the daemon; pipeline restart; manager and orchestrator templates; Gemini or Codex manager | A dream run restarts the pipeline while an agent is mid-turn; the agent finishes and is moved to the new version at its next wake. A Gemini manager answers "status of two projects" from two orchestrators' tiers without either running. |
 | M7 Cloud | live cloudflared test first (Streamable HTTP and heartbeat); tunnel, Access Service Auth, `remote_callers`, narrowed remote tools, `.mcp.json` in lane repos with network secrets; GitHub webhook relay with signature check; `claude-cloud` provider; `codex-cloud` on the relay; Antigravity Remote Agents after its header test | A Claude cloud lane reports `session_whoami` over the tunnel, works, calls `parent_message`, and the local orchestrator wakes within 30 seconds. A Codex cloud task that opens a PR wakes the orchestrator through the webhook relay with no status poll. A request without the Access headers never reaches the daemon; a webhook with a bad signature is dropped and logged; a caller outside its project allowlist is refused and logged. |
 
-The bootstrap audit runs beside M0 and M1 on the second Claude account; M0 ships with the hand-made opinion v0.
+The bootstrap audit runs beside M0 and M1; M0 ships with the hand-made opinion v0.
 
 ## 12. Settled, and what is still open
 
-Settled on 2 December 2026: rows not files; dreaming applies its own changes with helpers and
+Settled: rows not files; dreaming applies its own changes with helpers and
 restarts the pipeline without interrupting work; all sessions reviewed; three memory tiers on every
 provider; routing by project rules, no silent copies; cloud agents invoked and invoking back over a
 tunnel with the hub MCP forced into lanes; every provider equal; the manager any provider; bus
@@ -595,11 +594,11 @@ Still open, each with the recommended answer first:
 1. Adapters move from the hub process to the daemon (agent host), which is the only way a restart
    leaves running agents alone. Recommended yes, as M6; until then the dream run restarts only
    hubs with no running turn.
-2. The first remote callers: Claude cloud lanes on the second Claude account only (recommended), since that is
+2. The first remote callers: Claude cloud lanes only (recommended), since that is
    the one cloud surface verified to load a remote MCP with headers; Codex cloud joins through the
    webhook relay, and Antigravity Remote Agents after its header test.
-3. The tunnel hostname and Cloudflare Access setup need the user's Cloudflare account; this is an action
-   for the user, not a design choice.
+3. The tunnel hostname and Cloudflare Access setup need a Cloudflare account; this is an action
+   for the person running the hub, not a design choice.
 
 ## Verification: what was confirmed, what changed, what is still open
 

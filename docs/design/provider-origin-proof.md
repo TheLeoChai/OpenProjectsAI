@@ -54,7 +54,7 @@ binding together:
 
 ## Authority decision that remains
 
-This can't be settled in code. The owner has to pick one of these:
+This can't be settled in code. Someone has to pick one of these:
 
 1. accept honest-local custody as the study's standard and record origin as unverified;
 2. authorize a separate-service-account hub (and, optionally, a witness sink) for reviewer turns,

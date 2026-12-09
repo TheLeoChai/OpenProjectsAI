@@ -12,9 +12,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const TAG = "# agent-hub leak check (scripts/install-hooks.mjs)";
+// A checkout without the checker (an old branch, another repository) must not block a commit.
 const HOOK = `#!/bin/sh
 ${TAG}
-exec node "$(git rev-parse --show-toplevel)/scripts/check-leaks.mjs" --staged
+checker="$(git rev-parse --show-toplevel)/scripts/check-leaks.mjs"
+if [ ! -f "$checker" ]; then
+  echo "leak check skipped: scripts/check-leaks.mjs is not in this checkout" >&2
+  exit 0
+fi
+exec node "$checker" --staged
 `;
 
 /** Installs or removes the hook in `hooksDir`. Returns what happened: installed, removed, already, absent, or foreign (not touched). */
@@ -38,6 +44,18 @@ export function setHook(hooksDir, { uninstall = false, force = false } = {}) {
   return "installed";
 }
 
+/** True when `core.hooksPath` comes from the global or system git config, so a hook there would run in every repository. */
+export function hooksPathIsShared(cwd = process.cwd()) {
+  const get = (...a) => {
+    try {
+      return execFileSync("git", ["-C", cwd, "config", ...a, "core.hooksPath"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    } catch {
+      return "";
+    }
+  };
+  return get("--get") !== "" && get("--local", "--get") === "";
+}
+
 function main(argv) {
   const known = new Set(["--uninstall", "--force"]);
   if (argv.some((a) => !known.has(a))) {
@@ -50,6 +68,10 @@ function main(argv) {
   } catch {
     console.error("install-hooks: not inside a git checkout");
     return 2;
+  }
+  if (hooksPathIsShared()) {
+    console.error("install-hooks: core.hooksPath is set in your global or system git config, so a hook there would run in every repository. Unset it, or set it for this repository only, and run this again.");
+    return 1;
   }
   const result = setHook(hooksDir, { uninstall: argv.includes("--uninstall"), force: argv.includes("--force") });
   const say = {

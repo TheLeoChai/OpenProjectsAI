@@ -1,5 +1,5 @@
 /**
- * The commands inside one shell command line, for policy rules (docs/design/next-phase.md, section 1).
+ * The commands inside one shell command line, for policy rules (the next-phase design, section 1).
  *
  * Not a shell interpreter. It finds the commands an agent's line runs, in the spellings agents produce, so a rule
  * written as `^git\s+push\b` sees `git -C /repo push`, `git.exe push`, `GIT_TRACE=0 git push`, `& git push`,

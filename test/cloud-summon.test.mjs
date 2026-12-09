@@ -67,6 +67,25 @@ test("Claude: summon runs `claude --cloud <envelope>` under a pseudo-terminal, s
   assert.ok("main" in claudeAccountDirs());
 });
 
+test("Claude accounts: a ~/.claude-* file is not an account, in the cloud code and the channel code alike", async () => {
+  const { discoverProfiles } = await import("../dist/channels/claude-cli.js");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-accounts-"));
+  const saved = { h: process.env.HOME, u: process.env.USERPROFILE };
+  try {
+    fs.mkdirSync(path.join(home, ".claude-work"));
+    fs.writeFileSync(path.join(home, ".claude-trace.log"), "not a profile");
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    const cloud = Object.keys(claudeAccountDirs(path.join(home, "no-config.json"))).sort();
+    assert.deepEqual(cloud, ["main", "work"]);
+    const channel = discoverProfiles(home).map((p) => p.account).sort();
+    assert.deepEqual(channel, ["main", "work"], "the same accounts as the cloud code");
+  } finally {
+    for (const [k, v] of [["HOME", saved.h], ["USERPROFILE", saved.u]]) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 const noPty = async () => ({ code: null, stdout: "", stderr: "no pseudo-terminal helper", timedOut: false, notFound: true });
 
 test("Claude: a trust dialog on the screen is named with the exact command that fixes it, and the hub never answers it", async () => {
@@ -539,7 +558,7 @@ function stoppedAt(call, stdout) {
 }
 
 test("Claude: a session URL in the task is never taken as the session the CLI created, and the echoed prompt does not stop the run", async () => {
-  const old = "session_01EXAMPLE";
+  const old = "session_01EXAMPLEOLD";
   const task = `continue https://claude.ai/code/${old} and see claude --teleport ${old}`;
   // The echo as a terminal wraps it: the old id cut short at the edge of the screen, as well as whole.
   const echo = (args) => args[1] + "\n" + args[1].slice(0, args[1].indexOf(old) + 12);

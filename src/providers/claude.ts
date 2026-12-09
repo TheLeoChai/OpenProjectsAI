@@ -62,7 +62,7 @@ export const claudeDescriptor: ProviderDescriptor = defineProvider({
       ],
     }),
     start_cloud: ok("claude --cloud \"<description>\" from a checkout; --environment <id>; --output-format json returns {ok, session_id, url}", "confirmed", {
-      evidence: "docs claude-code-on-the-web.md; live test on both accounts",
+      evidence: "docs claude-code-on-the-web.md; live test",
     }),
     resume: ok("ACP session/resume or session/load on a hub-held adapter", "confirmed", {
       evidence: "agent-run.ts reattach(), production use",
@@ -103,7 +103,7 @@ export const claudeDescriptor: ProviderDescriptor = defineProvider({
       ],
     }),
     status: ok("claude agents --json: pid, kind, sessionId, name, status (busy, waiting, idle), waitingFor", "confirmed", {
-      evidence: "own test 2 Dec 2026, eight live sessions",
+      evidence: "own test with live sessions",
     }),
     stop: ok("claude stop <id> for background sessions", "confirmed", {
       evidence: "--help",

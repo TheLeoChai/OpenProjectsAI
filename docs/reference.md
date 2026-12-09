@@ -1142,7 +1142,7 @@ started (registered as `acp-<vendor>`): a session the person's own CLI hook regi
 `antigravity`, with a plain provider name) keeps the home it recorded. For Claude that is the `config_dir` the hook
 wrote, and none means the default `~/.claude`; a second-account hook row without one (no socket) uses the person's
 own `~/.claude-<account>`. A hub provider's `CLAUDE_CONFIG_DIR` never moves a hook session, whatever that folder is
-called (`D:\work\.claude` included; audit round 18, R18-4). A Claude cloud lane is treated like a hub row: its
+called (a `.claude` folder in any work directory included; audit round 18, R18-4). A Claude cloud lane is treated like a hub row: its
 summon records the profile it ran in (`channel_endpoint.config_dir`, the account's dir from the hub's config, so a
 provider dir named `.claude` is the main account's), and follow-ups run there; a lane registered before that is looked
 up as the summon does. A hub started that way is a
@@ -1468,7 +1468,7 @@ The hooks run inside that app-server, so they register its address (from `AGENT_
 How it was tested: `test/codex-channel.test.mjs` drives the real `codex` binary (app-server, `queue`, `exec resume`, `notify`, hooks) in a sandbox `CODEX_HOME` against a local mock model (`test/fixtures/mock-responses.mjs`), so it proves the delivery mechanics and nothing about the real model. Real turns on the ChatGPT account were run in the round 3 audit (dispatch, wake, resume and the hand started TUI, with codex 0.165.0).
 
 
-#### Claude channel and hooks (both accounts)
+#### Claude channel and hooks (every account)
 
 Everything here is off unless the daemon runs with `AGENT_HUB_COMMS=1`: the channel is only loaded then, and the hooks do nothing unless the daemon they reach answers `/v1/health` with `comms: true`.
 
@@ -2047,7 +2047,7 @@ parent gave it and leaves the event bus, the update check and the self-update to
 
 ### Tool-call policy (setup step `policy`)
 
-Step 0 of `docs/design/next-phase.md` (section 1): the shared piece that directives' enforcer (R7), approvals (R8) and
+Step 0 of the next-phase design (section 1): the shared piece that directives' enforcer (R7), approvals (R8) and
 the Azure gate (R9) will build on. Inactive until set up (design rule 3): without the step nothing below runs, the route
 answers 404 and no hook is installed.
 
@@ -2271,7 +2271,7 @@ file, like the other steps' variables, and nested hubs get it pinned.
 
 ### Azure gate (design rule 9)
 
-Design rule 9: agents use his own `az` login through an MCP gate, so they have read access by default. Azure and Azure DevOps changes need the user's approval, which can be a standing one for a named service or a category; prod is never changed, and the reply gives them a `!` command to run themselves.
+Design rule 9: agents use the person's own `az` login through an MCP gate, so they have read access by default. Azure and Azure DevOps changes need the user's approval, which can be a standing one for a named service or a category; prod is never changed, and the reply gives them a `!` command to run themselves.
 
 Two pieces share one classifier (`src/azure/classify.ts`):
 
@@ -2304,7 +2304,7 @@ It also adds the `azure` rule to a `policy.json` written before the rule existed
 **Standing approvals** are entries of `azure.standing_approvals` in `policy.json`:
 
 ```json
-{ "id": "api-redeploy", "service": "api-dev", "operations": ["deploy"], "expires_at": "2027-03-01T00:00:00Z", "note": "approved by the admin, 7 Dec" }
+{ "id": "api-redeploy", "service": "api-dev", "operations": ["deploy"], "expires_at": "2027-03-01T00:00:00Z", "note": "approved by an admin" }
 { "id": "webapp-restarts", "category": "webapp", "operations": ["restart"] }
 ```
 
@@ -2325,7 +2325,7 @@ Three scripts in `scripts/`. None run automatically except where stated.
 | Script | What it does |
 |---|---|
 | `node scripts/sync-cli-configs.mjs [--apply]` | Dry run by default. Edits the MCP config of Claude Code, Codex, Antigravity, Cursor and OpenCode (and `~/.agent-hub/config.json`) so each sets `AGENT_HUB_CLIENT_CLI` and points at this checkout's `dist/index.js`. Writes a timestamped `.bak-` copy of every file it changes. A dry run lists each change with its `diff`. `--compact` also sets automatic compaction at 70% in every Claude profile and in Codex (`--codex-context-window <tokens>` when Codex does not name the window). An applying run records its files in `~/.agent-hub/install-backups/`, and `--undo --apply` puts the newest run back. Every change, with its vendor source, is in [install/cli-settings.md](install/cli-settings.md). |
-| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive drive. Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--run-age-days` (7), `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, nor a reaped agent (resumable). It never deletes a worktree: removal is the daemon's cleanup, and `--prune-clean-worktrees` is retired (reported, nothing pruned). A tree holding a symlink or junction is not copied across volumes. Each archived worktree is locked (`git worktree lock`), git's own advice for a tree on a drive that is not always mounted; `--restore <agent_id> --apply` unlocks it, moves it back under the state dir and updates the agent's record. It refuses, moving nothing, while anything may be using the tree: a live adapter record of the agent (or of its still-running hub), the hub's worktree lock held by a running process, a turn recorded as running (an `in_flight` claim), or a session daemon row that is running, waiting for input, or not stopped under a hub that still runs (`--sessions-db` names the database; default `AGENT_HUB_SESSIONS_DB`, else `sessions.db` beside the state dir). These checks are the guard on every OS; on Linux and macOS a rename would otherwise succeed under a running agent. It takes the tree's lock (as a cleanup holder) before its last check and keeps it until the record names the new place, so a hub resuming the agent meanwhile waits instead of starting in a tree that is being moved. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
+| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive folder. Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--run-age-days` (7), `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, nor a reaped agent (resumable). It never deletes a worktree: removal is the daemon's cleanup, and `--prune-clean-worktrees` is retired (reported, nothing pruned). A tree holding a symlink or junction is not copied across volumes. Each archived worktree is locked (`git worktree lock`), git's own advice for a tree on a drive that is not always mounted; `--restore <agent_id> --apply` unlocks it, moves it back under the state dir and updates the agent's record. It refuses, moving nothing, while anything may be using the tree: a live adapter record of the agent (or of its still-running hub), the hub's worktree lock held by a running process, a turn recorded as running (an `in_flight` claim), or a session daemon row that is running, waiting for input, or not stopped under a hub that still runs (`--sessions-db` names the database; default `AGENT_HUB_SESSIONS_DB`, else `sessions.db` beside the state dir). These checks are the guard on every OS; on Linux and macOS a rename would otherwise succeed under a running agent. It takes the tree's lock (as a cleanup holder) before its last check and keeps it until the record names the new place, so a hub resuming the agent meanwhile waits instead of starting in a tree that is being moved. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
 | `node dist/cleanup.js [--dry-run] [--json] [--retention-days N]` | The file cleanup the daemon runs at start and on its timer ([Idle agents and cleanup](#idle-agents-and-cleanup)). `--dry-run` lists each item it would remove and each it keeps, with the reason. `--keep-alive <agent> [--off]` sets or clears keep_alive on an agent. |
 | `pwsh scripts/register-nightly-task.ps1` | Windows only. Registers a daily Task Scheduler job (`AgentHub-Nightly-Archive`, 03:30, parameters `-Time`, `-ArchiveDir`) that runs `migrate-runs.mjs --apply`. |
 
