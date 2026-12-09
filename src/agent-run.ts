@@ -64,7 +64,8 @@ import { setupState } from "./setup-state.js";
 import { defaultPolicyPath, evaluate, loadPolicy, type PolicyDecision } from "./policy/evaluate.js";
 import { writeGrant } from "./azure/store.js";
 import { OWNED_TOKEN_ENV, codexConfigExcludingToken, newOwnedToken } from "./policy/owned.js";
-import { agyHome, agyLiveRefusal, agyStrictOnlyRead, claudeConfigDir, claudeProfileMcpServers, isAgyProvider, isClaudeProvider, isCodexProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
+import { dshGateMissing, normalizeDshCwd, recordedDshCwd } from "./dsh.js";
+import { agyHome, agyLiveRefusal, agyStrictOnlyRead, claudeConfigDir, claudeProfileMcpServers, dshMcpSettleMs, isAgyProvider, isClaudeProvider, isCodexProvider, isDshProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -410,6 +411,34 @@ export class AgentRun {
     this.vendorDefaultAllows = (tc) => agyStrictOnlyRead(opts.cwd, tc);
   }
 
+  /**
+   * What the session updates said about each tool call, by id (bounded). dsh sends a permission request with only a
+   * `toolCallId`: its title, kind and input are what the `tool_call` update said, so the policy reads them from here.
+   */
+  private readonly seenToolCalls = new Map<string, { title?: string; kind?: string; rawInput?: unknown; locations?: unknown }>();
+
+  private noteToolCall(u: { toolCallId?: string; title?: string; kind?: string; rawInput?: unknown; locations?: unknown }): void {
+    if (typeof u.toolCallId !== "string") return;
+    const prev = this.seenToolCalls.get(u.toolCallId);
+    this.seenToolCalls.delete(u.toolCallId);
+    this.seenToolCalls.set(u.toolCallId, {
+      title: u.title ?? prev?.title,
+      kind: u.kind ?? prev?.kind,
+      rawInput: u.rawInput ?? prev?.rawInput,
+      locations: u.locations ?? prev?.locations,
+    });
+    if (this.seenToolCalls.size > 200) this.seenToolCalls.delete(this.seenToolCalls.keys().next().value as string);
+  }
+
+  /** A permission request's tool call with what the updates said about its id filled in where the request left it out. */
+  private withSeenToolCall(tc: any): any {
+    const seen = typeof tc?.toolCallId === "string" ? this.seenToolCalls.get(tc.toolCallId) : undefined;
+    if (!seen) return tc;
+    const out = { ...tc };
+    for (const k of ["title", "kind", "rawInput", "locations"] as const) if (out[k] === undefined && seen[k] !== undefined) out[k] = seen[k];
+    return out;
+  }
+
   /** Why the vendor's own rules refuse a permission request the adapter asks the hub about, in every permission mode. */
   private vendorRefusal?: (toolCall: unknown) => string | null;
   /** A request the vendor asks about only because the hub made it ask (agy `strict`), and its default allowed. */
@@ -437,6 +466,13 @@ export class AgentRun {
     if (this.state === "stopped") {
       leaveMirror();
       throw new Error("stopped before its adapter started");
+    }
+    if (this.isDsh(opts) && (this.policyFile || this.permissionMode !== "auto")) {
+      const missing = dshGateMissing({ ...process.env, ...(launch.env ?? {}) }, launch.args);
+      if (missing) {
+        leaveMirror();
+        throw new Error(missing);
+      }
     }
     const viaCmd = needsCmd(launch.command);
     const invocation = viaCmd
@@ -552,12 +588,21 @@ export class AgentRun {
           const session = opts.resumeSessionId
             ? await this.reattach(ctx, opts)
             : ((await ctx.request(AGENT_METHODS.session_new, {
-                cwd: opts.cwd,
+                cwd: this.isDsh(opts) ? normalizeDshCwd(opts.cwd) : opts.cwd,
                 mcpServers: (opts.mcpServers ?? []) as never,
                 ...this.sessionMeta(opts),
               } as never)) as Record<string, any>);
 
           this.sessionId = opts.resumeSessionId ?? session.sessionId;
+          // dsh connects its MCP servers after session/new returns; a prompt sent at once can run without their tools.
+          if (opts.providerConfig && isDshProvider(opts.provider, opts.providerConfig) && (opts.mcpServers?.length ?? 0) > 0) {
+            const wait = dshMcpSettleMs();
+            if (wait > 0) {
+              this.push("mcp_settle", `waiting ${wait} ms for dsh to connect its MCP servers`);
+              await new Promise((r) => setTimeout(r, wait));
+              if (this.state === "stopped") throw new Error("stopped before its MCP servers were connected");
+            }
+          }
           this.configOptions = (session.configOptions ?? []) as SessionConfigOptionInfo[];
 
           // Three shapes in the wild: Codex advertises a `models` block, the Claude
@@ -567,11 +612,13 @@ export class AgentRun {
           // `model` config option alongside a `thought_level` option. Merge both when
           // both are present so either form can be listed and selected.
           const modelOption = this.findConfigOption("model");
-          const fromOption = (modelOption?.options ?? []).map((o) => ({
-            modelId: o.value,
-            name: o.name,
-            description: o.description ?? undefined,
-          }));
+          // dsh groups its choices by provider (`{group, name, options: [...]}`) and names each by a JSON array
+          // (`["mock","mock-model"]`): the groups are flattened and the name is `<group>/<name>`.
+          const fromOption = (modelOption?.options ?? []).flatMap((o: any) =>
+            Array.isArray(o?.options)
+              ? o.options.map((m: any) => ({ modelId: m.value, name: `${o.group ?? o.name}/${m.name}`, description: m.description ?? undefined }))
+              : [{ modelId: o.value, name: o.name, description: o.description ?? undefined }],
+          );
           if (session.models?.availableModels?.length) {
             const seen = new Set(session.models.availableModels.map((m: { modelId: string }) => m.modelId));
             this.availableModels = [
@@ -638,6 +685,29 @@ export class AgentRun {
     await ready.promise;
   }
 
+  private isDsh(opts: StartOptions): boolean {
+    return !!opts.providerConfig && isDshProvider(opts.provider, opts.providerConfig);
+  }
+
+  /** The cwd string dsh recorded for the session when it names this folder (session/list), else the folder written one way. */
+  private async dshResumeCwd(ctx: ClientContext, opts: StartOptions): Promise<string> {
+    const wanted = normalizeDshCwd(opts.cwd);
+    if (!(this.agentCapabilities as { sessionCapabilities?: { list?: unknown } }).sessionCapabilities?.list) return wanted;
+    try {
+      let cursor: string | undefined;
+      for (let page = 0; page < 5; page++) {
+        const list = (await ctx.request("session/list", (cursor ? { cursor } : {}) as never)) as { nextCursor?: string } | undefined;
+        const hit = recordedDshCwd(list, opts.resumeSessionId!, wanted);
+        if (hit) return hit;
+        cursor = list?.nextCursor;
+        if (!cursor) break;
+      }
+    } catch {
+      // A list that fails is not a reason to fail the resume.
+    }
+    return wanted;
+  }
+
   private sessionMeta(opts: StartOptions): { _meta?: Record<string, unknown> } {
     const meta = adapterSessionMeta(opts.provider, opts.providerConfig, opts.cwd);
     return meta ? { _meta: meta } : {};
@@ -654,7 +724,7 @@ export class AgentRun {
     };
     const params = {
       sessionId: opts.resumeSessionId,
-      cwd: opts.cwd,
+      cwd: this.isDsh(opts) ? await this.dshResumeCwd(ctx, opts) : opts.cwd,
       mcpServers: (opts.mcpServers ?? []) as never,
       ...this.sessionMeta(opts),
     };
@@ -1103,8 +1173,10 @@ export class AgentRun {
     }
   }
 
-  async setModel(modelId: string): Promise<void> {
+  async setModel(asked: string): Promise<void> {
     if (!this.ctx) throw new Error("no live connection");
+    // A model may be asked for by the name agent_models shows (dsh: `mock/mock-model`) as well as by its id.
+    const modelId = this.availableModels.some((m) => m.modelId === asked) ? asked : (this.availableModels.find((m) => m.name === asked)?.modelId ?? asked);
     const known = this.availableModels.map((m) => m.modelId);
     if (known.length && !known.includes(modelId)) {
       throw new Error(
@@ -1820,6 +1892,7 @@ export class AgentRun {
         break;
       }
       case "tool_call": {
+        this.noteToolCall(u);
         this.noteBackgroundStart(u);
         const tc = { id: u.toolCallId, title: u.title, kind: u.kind, status: u.status ?? "pending" };
         if (turn) turn.toolCalls.push(tc);
@@ -1827,6 +1900,7 @@ export class AgentRun {
         break;
       }
       case "tool_call_update": {
+        this.noteToolCall(u);
         this.noteBackgroundStart(u);
         // A call can finish after its turn ended (a Codex background terminal, an agy command left running): its update
         // is applied to the last turn, so that turn no longer shows it open (review of PR #12, round 4, M1).
@@ -1884,7 +1958,8 @@ export class AgentRun {
       name: string;
       kind: string;
     }[];
-    const toolCall = (params as any).toolCall;
+    const rawToolCall = (params as any).toolCall;
+    const toolCall = this.withSeenToolCall(rawToolCall);
     const title = toolCall?.title ?? "tool call";
 
     // Claude's adapter sends the permission request without the tool's kind (seen live, claude-agent-acp 0.114, 7 Dec
@@ -1924,7 +1999,12 @@ export class AgentRun {
     // (R8) takes them.
     let policyParks = false;
     let azureArgs: string[] | undefined;
-    if (this.policyFile && this.permissionMode !== "deny") {
+    // A request that names only an id the updates never mentioned says nothing the policy could judge: it is parked.
+    const unreadable = toolCall?.title === undefined && toolCall?.rawInput === undefined && toolCall?.kind === undefined;
+    if (this.policyFile && this.permissionMode !== "deny" && unreadable) {
+      policyParks = true;
+      this.push("policy_decision", `${title}: needs_human: the request names a tool call (${String(toolCall?.toolCallId ?? "?")}) that the session updates never described`, params);
+    } else if (this.policyFile && this.permissionMode !== "deny") {
       const d = this.policyDecision(toolCall, title, kind);
       if (d.decision === "refuse") {
         this.push("permission_denied", `${title} (policy${d.rule ? ` rule ${d.rule}` : ""}: ${d.reason})`, params);

@@ -19,7 +19,7 @@ export type PolicyClass = (typeof POLICY_CLASSES)[number];
 
 /** What a tool call is, whatever the CLI calls it. */
 export type ActionKind = "shell" | "edit" | "read" | "mcp" | "other";
-export type PolicyCli = "claude" | "codex" | "agy" | "acp";
+export type PolicyCli = "claude" | "codex" | "agy" | "dsh" | "acp";
 
 export interface PolicyRule {
   id: string;
@@ -105,7 +105,9 @@ const SECRETS =
   String.raw`|(?:\.claude[^\\/\s"']*|CLAUDE_CONFIG_DIR\}?%?)[\\/]+\.credentials\.json` +
   String.raw`|(?:\.codex|CODEX_HOME\}?%?)[\\/]+auth\.json` +
   String.raw`|\.gemini[\\/]+oauth_creds\.json` +
-  String.raw`|${HOME}[\\/]+(?:\.codex|\.claude[^\\/\s"']*|\.gemini)[\\/]*(?:$|[\s"'*]))`;
+  // DeepSeek Harness keeps its keys in `.credentials.yaml` in its home ($DSH_HOME, else ~/.dsh); the name is the same wherever the home is.
+  String.raw`|(?:^|[\\/])\.credentials\.yaml${END}` +
+  String.raw`|${HOME}[\\/]+(?:\.codex|\.claude[^\\/\s"']*|\.gemini|\.dsh)[\\/]*(?:$|[\s"'*]))`;
 
 /**
  * The rules setup writes (R8 "Policy rules shipped as defaults"), with the Azure rule of R9. The user can edit the written file; this list is only the starting point.
@@ -334,14 +336,28 @@ function mcpOf(tool: string): { server: string; tool: string } | undefined {
 
 const READ_TOOLS = /^(read|glob|grep|ls|view_file|view_file_outline|view_code_item|list_dir|find_by_name|grep_search|codebase_search|read_url_content|search_web|websearch|webfetch|notebookread)$/i;
 const EDIT_TOOLS = /^(edit|write|multiedit|notebookedit|apply_patch|write_to_file|replace_file_content|multi_replace_file_content|delete_file)$/i;
-const SHELL_TOOLS = /^(bash|powershell|shell|exec_command|local_shell|run_command|run_shell_command)$/i;
+const SHELL_TOOLS = /^(bash|pwsh|powershell|shell|exec_command|local_shell|run_command|run_shell_command)$/i;
+
+/** dsh's own tools by what they are; any other dsh tool is `other`, and `mcp__<server>__<tool>` is an MCP call. Names read live from dsh 0.2.2. */
+export const DSH_KINDS: Record<string, ActionKind> = {
+  pwsh: "shell",
+  bash: "shell",
+  edit: "edit",
+  write: "edit",
+  read: "read",
+  read_image: "read",
+  glob: "read",
+  grep: "read",
+  subagent: "other",
+  subagent_fork: "other",
+};
 
 const GLOB = /[*?]/;
 
 /** Limits on glob expansion (W1): a tool call must not stall the daemon. Beyond them a segment reads as `*`, so it over-matches. */
 export const GLOB_LIMITS = { stars: 8, segment: 256, entries: 5000 } as const;
 /** Home-level folders that hold credentials: named when a listing is cut short, so a rule still sees them (fail closed). */
-const HOME_SECRET_DIRS = [".agent-hub", ".azure", ".codex", ".claude", ".gemini"];
+const HOME_SECRET_DIRS = [".agent-hub", ".azure", ".codex", ".claude", ".gemini", ".dsh"];
 
 /** `*` and `?` wildcards, case-insensitive, in one pass with one backtrack point: linear in the name, no regular expression. */
 export function wildMatch(pattern: string, name: string): boolean {
@@ -417,6 +433,9 @@ function expandGlob(p: string, cwd?: string): string[] {
   return [...cur.map((c) => c.shown), ...extra];
 }
 
+/** DeepSeek Harness's key file, wherever its home is ($DSH_HOME or the default `~/.dsh`). A policy written before it was a default rule still refuses it. */
+const DSH_CREDENTIALS = /(?:^|[\\/])\.credentials\.yaml$/i;
+
 /** A path as Windows would open it: no trailing dots or spaces on a segment, no `::$DATA` or other stream name. */
 export const cleanPath = (p: string): string => p.replace(/(?<=[^\\/.\s])[. ]+(?=[\\/]|$)/g, "").replace(/(?<=[^\\/:]{2})(?::[^\\/:]*)+$/, "");
 
@@ -454,6 +473,8 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
       }
     } else if (k === "edit" || k === "delete" || k === "move") kind = "edit";
     else if (k === "read" || k === "search") kind = "read";
+    // A dsh worker's request names the tool as its title and may carry no kind.
+    else if (k === "other" && DSH_KINDS[tool.toLowerCase()]) kind = DSH_KINDS[tool.toLowerCase()];
     const m = mcpOf(tool) ?? mcpOf(str(input.tool_name) ?? "");
     if (m) {
       kind = "mcp";
@@ -463,6 +484,17 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
     if (typeof input.cwd === "string") cwd ??= input.cwd;
     const locations = (a.input as { locations?: { path?: string }[] } | undefined)?.locations;
     if (Array.isArray(locations)) paths.push(...locations.map((l) => l?.path).filter((p): p is string => typeof p === "string"));
+  } else if (a.cli === "dsh" && !mcpOf(tool) && DSH_KINDS[tool.toLowerCase()]) {
+    // DeepSeek Harness (dsh) names its tools in lower case: pwsh (bash off Windows), edit, write, read, glob, grep,
+    // subagent, subagent_fork, mcp__<server>__<tool>. The shell's `workdir` is where its command runs.
+    kind = DSH_KINDS[tool.toLowerCase()];
+    if (kind === "shell") {
+      line = commandText(input.command);
+      cwd = str(input.workdir) ?? str(input.cwd) ?? cwd;
+    } else {
+      paths = pathsIn(input);
+      if (/^glob$/i.test(tool) && typeof input.pattern === "string") paths.push(input.pattern);
+    }
   } else if (a.cli === "agy" && tool === "call_mcp_tool") {
     kind = "mcp";
     mcp = { server: str(input.ServerName) ?? "", tool: str(input.ToolName) ?? "" };
@@ -521,6 +553,7 @@ function toolMatches(rule: PolicyRule, a: NormalizedAction): boolean {
 function ruleMatches(rule: PolicyRule, a: NormalizedAction): boolean {
   if (!toolMatches(rule, a)) return false;
   if (rule.id === "hub-secrets" && a.paths.some((p) => isHubSecret(p))) return true;
+  if (rule.id === "secrets" && a.paths.some((p) => DSH_CREDENTIALS.test(p))) return true;
   if (rule.command !== undefined) {
     const re = new RegExp(rule.command, "i");
     if (!a.commands.some((c) => re.test(c.trim()))) return false;
