@@ -40,7 +40,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
  *
  * Dropping everything outside `[A-Za-z0-9._-]` is not enough on its own: a ref may not
  * contain `..`, so an agent called `review..builder` produced a branch `git worktree add`
- * refused (example-215). Consecutive dots collapse to one, which keeps the name readable, and
+ * refused. Consecutive dots collapse to one, which keeps the name readable, and
  * the leading/trailing trim runs again after truncation, which can expose a new trailing
  * dot or dash. The unique `-<shortId>` suffix the caller appends is what keeps two agents
  * with the same name apart, so collapsing is safe.
@@ -124,7 +124,7 @@ function realPath(p: string): string {
  *
  * `--force` only lets `add` reuse this one path while git still lists it as registered but missing. Nothing here runs
  * `git worktree prune`, which would drop the registration of every other missing worktree of the repo, an unmounted
- * archive drive included, with its index, HEAD and reflog (R2-1).
+ * archive folder included, with its index, HEAD and reflog (R2-1).
  */
 export async function ensureWorktree(info: WorktreeInfo): Promise<void> {
   if (fs.existsSync(info.path)) return;

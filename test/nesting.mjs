@@ -1,6 +1,6 @@
 // Nested orchestration, end to end: dispatch a Claude child with orchestration: true
 // and make it use the hub's own tools from inside its session. This is the case that
-// example-187 reported broken — the child could not see agent_dispatch/agent_ask at all.
+// An earlier report found it broken — the child could not see agent_dispatch/agent_ask at all.
 //
 // Costs tokens: one Claude session, plus one Codex session that the child starts itself.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";

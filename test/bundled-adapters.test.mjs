@@ -1,4 +1,4 @@
-// example-218: the hub advertises a Node range, and the bundled adapters declare their own. A
+// the hub advertises a Node range, and the bundled adapters declare their own. A
 // fake ACP adapter passing on Node 20 says nothing about whether the real ones can even start
 // there, so this starts each bundled adapter for real and completes the ACP `initialize`
 // handshake with it. No session, no prompt, no credentials and no tokens — initialize is the

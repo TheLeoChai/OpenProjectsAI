@@ -1,4 +1,4 @@
-// The PreToolUse policy hook (docs/design/next-phase.md, section 1), shared by Claude Code, Codex and agy. Each CLI's
+// The PreToolUse policy hook (the next-phase design, section 1), shared by Claude Code, Codex and agy. Each CLI's
 // entry (hooks/claude/pre-tool-use.mjs, hooks/codex/pre-tool-use.mjs, hooks/antigravity/pre-tool-use.mjs) calls run()
 // with its name. Plain Node, no build step: the daemon decides, and dist/ is read only for the offline fallback.
 //

@@ -25,7 +25,7 @@ import { stampSetup } from "../dist/setup-stamp.js";
 const ALL = [...Object.values(DESCRIPTORS), acpDescriptor];
 const providersWithClaudeB = {
   claude: { command: "node", args: ["claude-agent-acp"] },
-  "example": { command: "node", args: ["claude-agent-acp"], env: { CLAUDE_CONFIG_DIR: "C:/Users/someone/.claude-example" } },
+  "claude-2": { command: "node", args: ["claude-agent-acp"], env: { CLAUDE_CONFIG_DIR: "C:/Users/someone/.claude-second" } },
   codex: { command: "node", args: ["codex-acp"] },
 };
 
@@ -171,13 +171,13 @@ test("the validator rejects an incomplete descriptor", () => {
   assert.match(validateDescriptor(cloudMismatch).join("\n"), /no cloud block/);
 });
 
-test("claude lists both accounts when config.json has example", () => {
+test("claude lists both accounts when config.json has claude-2", () => {
   const accounts = claudeAccounts(providersWithClaudeB);
-  assert.deepEqual(accounts.map((a) => a.id), ["main", "example"]);
+  assert.deepEqual(accounts.map((a) => a.id), ["main", "claude-2"]);
   assert.equal(accounts[0].providerKey, "claude");
   assert.deepEqual(accounts[0].env, {});
-  assert.deepEqual(accounts[1].env, { CLAUDE_CONFIG_DIR: "C:/Users/someone/.claude-example" });
-  assert.equal(accounts[1].providerKey, "example");
+  assert.deepEqual(accounts[1].env, { CLAUDE_CONFIG_DIR: "C:/Users/someone/.claude-second" });
+  assert.equal(accounts[1].providerKey, "claude-2");
 });
 
 test("claude lists only main when no other account is configured, and does not duplicate a directory", () => {
@@ -193,9 +193,9 @@ test("claude lists only main when no other account is configured, and does not d
 });
 
 test("a second Claude account resolves to the Claude descriptor with its account", () => {
-  const r = resolveProvider("example", providersWithClaudeB);
+  const r = resolveProvider("claude-2", providersWithClaudeB);
   assert.equal(r.descriptor.key, "claude");
-  assert.equal(r.account.id, "example");
+  assert.equal(r.account.id, "claude-2");
   assert.equal(resolveProvider("claude", providersWithClaudeB).account.id, "main");
 });
 
@@ -267,12 +267,12 @@ test("capabilities are off by default and listCapabilities answers nothing then"
 
 test("with the switch on, capabilities list every provider as plain JSON", () => {
   const list = listCapabilities({ providers: providersWithClaudeB, comms: true });
-  assert.deepEqual(list.map((c) => c.provider), ["claude", "example", "codex"]);
+  assert.deepEqual(list.map((c) => c.provider), ["claude", "claude-2", "codex"]);
   const copy = JSON.parse(JSON.stringify(list));
   assert.deepEqual(copy, list);
   const claude = list[0];
-  assert.deepEqual(claude.accounts.map((a) => a.id), ["main", "example"]);
-  assert.equal(list[1].account.id, "example");
+  assert.deepEqual(claude.accounts.map((a) => a.id), ["main", "claude-2"]);
+  assert.equal(list[1].account.id, "claude-2");
   assert.equal(list[1].accounts, undefined);
   for (const op of OP_NAMES) assert.ok(claude.ops[op], op);
   assert.equal(summarize("codex", providersWithClaudeB).ops.start_cloud.verified, "unverified");

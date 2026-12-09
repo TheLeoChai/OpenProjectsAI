@@ -37,7 +37,7 @@ export interface ClaudeProfile {
   configDir: string | null;
 }
 
-/** "~/.claude" is "main"; "~/.claude-example" is "example"; any other directory is named by its last segment. */
+/** "~/.claude" is "main"; "~/.claude-second" is "second"; any other directory is named by its last segment. */
 export function accountOfConfigDir(configDir: string | null | undefined, home = os.homedir()): string {
   if (!configDir) return "main";
   const norm = path.resolve(configDir);
@@ -48,7 +48,7 @@ export function accountOfConfigDir(configDir: string | null | undefined, home = 
 
 /**
  * The profiles on this machine: the default one, and every other directory a Claude provider entry
- * of `~/.agent-hub/config.json` points CLAUDE_CONFIG_DIR at (`example` is `~/.claude-example`), plus
+ * of `~/.agent-hub/config.json` points CLAUDE_CONFIG_DIR at (`claude-2` is `~/.claude-second`), plus
  * `~/.claude-*` directories that exist.
  */
 export function discoverProfiles(home = os.homedir()): ClaudeProfile[] {
@@ -71,7 +71,7 @@ export function discoverProfiles(home = os.homedir()): ClaudeProfile[] {
   }
   try {
     for (const name of fs.readdirSync(home)) {
-      if (/^\.claude-[\w.-]+$/.test(name) && fs.statSync(path.join(home, name)).isDirectory()) add(path.join(home, name));
+      if (/^\.claude-[\w.-]+$/.test(name) && fs.statSync(path.join(home, name), { throwIfNoEntry: false })?.isDirectory()) add(path.join(home, name));
     }
   } catch {
     // Unreadable home: nothing to add.

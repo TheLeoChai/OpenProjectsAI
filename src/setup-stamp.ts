@@ -20,7 +20,7 @@ export interface FileTiers {
   comms: boolean;
   advanced: boolean;
   cloud: boolean;
-  /** The policy step (docs/design/next-phase.md, section 1): `policy.enabled: true`. */
+  /** The policy step (the next-phase design, section 1): `policy.enabled: true`. */
   policy: boolean;
 }
 

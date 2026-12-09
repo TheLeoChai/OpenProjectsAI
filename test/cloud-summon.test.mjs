@@ -38,7 +38,7 @@ function recorder(replies = {}) {
 }
 
 test("Claude: summon runs `claude --cloud <envelope>` under a pseudo-terminal, scrubbed of Claude Code's session markers, on the chosen account", async () => {
-  // The text a terminal shows after a real run on 3 Dec 2026 (example), escapes already stripped.
+  // The text a terminal shows after a real run on 3 Dec 2026 (second), escapes already stripped.
   const real = "Created cloud session: Agent-hub smoke test\nView: https://claude.ai/code/session_01ABC?from=cli&m=0\nResume with: claude --teleport session_01ABC\n";
   const { run, calls } = recorder({ claude: { stdout: real } });
   const providers = cloudProviders(run);
@@ -57,14 +57,33 @@ test("Claude: summon runs `claude --cloud <envelope>` under a pseudo-terminal, s
   assert.equal(calls[0].unsetEnv.includes("CLAUDE_CONFIG_DIR"), false, "the account directory is never scrubbed");
   assert.equal(claudeEnvToScrub({ CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "x", CLAUDE_CONFIG_DIR: "d", ANTHROPIC_API_KEY: "k", PATH: "p" }).sort().join(), "ANTHROPIC_API_KEY,CLAUDECODE,CLAUDE_CODE_ENTRYPOINT");
 
-  if (providers.claude.accounts().includes("example")) {
-    await startCloudLane({ providers }, { provider: "claude", account: "example", task: "t", cwd: process.cwd(), environmentId: "ccpool_x" });
-    assert.equal(path.basename(calls[1].env.CLAUDE_CONFIG_DIR), ".claude-example");
+  if (providers.claude.accounts().includes("second")) {
+    await startCloudLane({ providers }, { provider: "claude", account: "second", task: "t", cwd: process.cwd(), environmentId: "ccpool_x" });
+    assert.equal(path.basename(calls[1].env.CLAUDE_CONFIG_DIR), ".claude-second");
     assert.deepEqual(calls[1].args.slice(-2), ["--environment", "ccpool_x"]);
   }
-  assert.equal(accountIdForDir("C:\\Users\\x\\.claude-example"), "example");
+  assert.equal(accountIdForDir("C:\\Users\\x\\.claude-second"), "second");
   assert.equal(accountIdForDir("/home/x/.claude"), "main");
   assert.ok("main" in claudeAccountDirs());
+});
+
+test("Claude accounts: a ~/.claude-* file is not an account, in the cloud code and the channel code alike", async () => {
+  const { discoverProfiles } = await import("../dist/channels/claude-cli.js");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-accounts-"));
+  const saved = { h: process.env.HOME, u: process.env.USERPROFILE };
+  try {
+    fs.mkdirSync(path.join(home, ".claude-work"));
+    fs.writeFileSync(path.join(home, ".claude-trace.log"), "not a profile");
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    const cloud = Object.keys(claudeAccountDirs(path.join(home, "no-config.json"))).sort();
+    assert.deepEqual(cloud, ["main", "work"]);
+    const channel = discoverProfiles(home).map((p) => p.account).sort();
+    assert.deepEqual(channel, ["main", "work"], "the same accounts as the cloud code");
+  } finally {
+    for (const [k, v] of [["HOME", saved.h], ["USERPROFILE", saved.u]]) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 const noPty = async () => ({ code: null, stdout: "", stderr: "no pseudo-terminal helper", timedOut: false, notFound: true });
@@ -487,18 +506,18 @@ test("Antigravity: summon runs `agy --remote-agent -i <envelope>` under a pseudo
 // Regression (one real summon, 3 Dec 2026, agy 1.5.23): a first interactive run covered the screen with a
 // "Choose your color scheme" picker while agy had already created the remote conversation and sent the prompt. The
 // screen named no conversation, so the lane was marked crashed although a remote agent was running. The log names it.
-const REAL_PICKER_SCREEN = "Welcome to Antigravity CLI!\nChoose your color scheme:\n  > terminal\n    light\n[Next]\n  ↑/↓ Navigate · enter Confirm\nremote · CLI Project (example6J57G3) · Gemini 4 Neon · high";
+const REAL_PICKER_SCREEN = "Welcome to Antigravity CLI!\nChoose your color scheme:\n  > terminal\n    light\n[Next]\n  ↑/↓ Navigate · enter Confirm\nremote · CLI Project (EXAMPLE1) · Gemini 4 Neon · high";
 const REAL_LOG_LINES = [
   "W1203 15:05:55.725420      41 cache.go:269] Cache(userInfo): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.",
-  'I1203 15:05:58.839573     420 server_cloud.go:536] Created cloud project "CLI Project (example6J57G3)" (id=example-4110-4574-ade1-78727d90ab24)',
-  "I1203 15:05:58.841668     420 server.go:1255] Created conversation example-1dbc-41dd-98ab-084b004cde5a (backend=BACKEND_TYPE_REMOTE_AICODE)",
-  "I1203 15:05:58.843723     420 server.go:1887] Sending user message to conversation example-1dbc-41dd-98ab-084b004cde5a (items=1, media=0)",
+  'I1203 15:05:58.839573     420 server_cloud.go:536] Created cloud project "CLI Project (EXAMPLE1)" (id=cccccccc-1111-4222-8333-dddddddddddd)',
+  "I1203 15:05:58.841668     420 server.go:1255] Created conversation aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb (backend=BACKEND_TYPE_REMOTE_AICODE)",
+  "I1203 15:05:58.843723     420 server.go:1887] Sending user message to conversation aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb (items=1, media=0)",
 ];
 
 test("Antigravity: the remote conversation id is read from agy's own log when a first-run picker hides it from the screen", async (t) => {
-  assert.deepEqual(parseAntigravityLog(REAL_LOG_LINES.join("\n")), { cloudSessionId: "example-1dbc-41dd-98ab-084b004cde5a", createdOnly: false });
+  assert.deepEqual(parseAntigravityLog(REAL_LOG_LINES.join("\n")), { cloudSessionId: "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb", createdOnly: false });
   assert.deepEqual(parseAntigravityLog(REAL_LOG_LINES.slice(0, 3).join("\n")), { cloudSessionId: null, createdOnly: true }, "created but no prompt sent is not a started agent");
-  assert.equal(parseAntigravityLog("Created conversation example-1dbc-41dd-98ab-084b004cde5a (backend=BACKEND_TYPE_LOCAL)\nSending user message to conversation example-1dbc-41dd-98ab-084b004cde5a").cloudSessionId, null, "a local conversation is not a remote agent");
+  assert.equal(parseAntigravityLog("Created conversation aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb (backend=BACKEND_TYPE_LOCAL)\nSending user message to conversation aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb").cloudSessionId, null, "a local conversation is not a remote agent");
 
   const usage = { stdout: "Gemini Models\tWeekly Limit Remaining\t99%" };
   const writeLog = (args, lines) => fs.writeFileSync(args[args.indexOf("--log-file") + 1], lines.join("\n"));
@@ -513,10 +532,10 @@ test("Antigravity: the remote conversation id is read from agy's own log when a 
   });
   const r = await startCloudLane({ client, providers: cloudProviders(picker.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: dir, callback: "none" });
   assert.equal(r.ok, true, r.error);
-  assert.equal(r.cloud_session_id, "example-1dbc-41dd-98ab-084b004cde5a");
+  assert.equal(r.cloud_session_id, "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb");
   const row = await client.getSession(r.session_id);
   assert.equal(row.status, "cloud", "a lane whose remote agent started is not marked crashed");
-  assert.equal(row.provider_session_id, "example-1dbc-41dd-98ab-084b004cde5a");
+  assert.equal(row.provider_session_id, "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb");
   const logArg = picker.calls[1].args[picker.calls[1].args.indexOf("--log-file") + 1];
   assert.equal(fs.existsSync(path.dirname(logArg)), false, "the log's temporary folder is removed");
 
@@ -539,7 +558,7 @@ function stoppedAt(call, stdout) {
 }
 
 test("Claude: a session URL in the task is never taken as the session the CLI created, and the echoed prompt does not stop the run", async () => {
-  const old = "session_01EXAMPLE";
+  const old = "session_01EXAMPLEOLD";
   const task = `continue https://claude.ai/code/${old} and see claude --teleport ${old}`;
   // The echo as a terminal wraps it: the old id cut short at the edge of the screen, as well as whole.
   const echo = (args) => args[1] + "\n" + args[1].slice(0, args[1].indexOf(old) + 12);
@@ -591,9 +610,9 @@ test("a provider with no cloud (gemini) declares unsupported with no fallback in
 });
 
 test("the lane prompt always opens with [agent-hub], names the lane id, and tells MCP lanes to stop if the hub is unreachable", () => {
-  const base = { agentId: "a1b2c3d4", laneRef: "a1b2c3d4.0123456789abcdef", provider: "claude", account: "example", branch: "agent-hub/a1b2c3d4-x", task: "do it" };
+  const base = { agentId: "a1b2c3d4", laneRef: "a1b2c3d4.0123456789abcdef", provider: "claude", account: "second", branch: "agent-hub/a1b2c3d4-x", task: "do it" };
   const mcp = buildLanePrompt({ ...base, callback: "mcp" });
-  assert.match(mcp, /^\[agent-hub\] lane=a1b2c3d4 provider=claude account=example/);
+  assert.match(mcp, /^\[agent-hub\] lane=a1b2c3d4 provider=claude account=second/);
   assert.match(mcp, /session_whoami with lane "a1b2c3d4.0123456789abcdef"\. If it fails, stop/);
   assert.match(mcp, /parent_message\(lane: "a1b2c3d4.0123456789abcdef"/);
   assert.match(mcp, /\[agent-hub:a1b2c3d4\]/);
@@ -625,7 +644,7 @@ test("a launch that fails marks the lane crashed; a launch that works leaves a c
     await daemon.stop();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  await client.registerSession({ session_id: "parent-1", cli_type: "claude", provider: "claude", name: "example" });
+  await client.registerSession({ session_id: "parent-1", cli_type: "claude", provider: "claude", name: "alex" });
 
   const good = recorder({ claude: { stdout: '{"session_id":"session_01OK","url":"https://claude.ai/code/session_01OK"}' } });
   const ok = await startCloudLane({ client, providers: cloudProviders(good.run) }, { provider: "claude", task: "t", cwd: dir, project: "github.com/acme/proja", parentSessionId: "parent-1", remoteCaller: "claude-cloud" });
@@ -653,7 +672,7 @@ test("cloud_push for Claude sends `claude -p --cloud <id>` with the envelope on 
   assert.equal(claude.ops.cloud_push.supported, true);
   const session = { session_id: "cloud-1", provider_session_id: "session_01OK", account: "main" };
   // Audit round 10 F1: over 32,767 characters a command-line argument cannot start on Windows; stdin has no such limit.
-  const big = "[agent-hub] message from example\n" + "naïve ✓ 日本語 🚀\r\n".repeat(3000);
+  const big = "[agent-hub] message from alex\n" + "naïve ✓ 日本語 🚀\r\n".repeat(3000);
   const out = await claude.ops.cloud_push.run({ session, envelope: big, message: {}, mode: "queue" });
   assert.equal(out.ok, true);
   assert.deepEqual(calls[0].args, ["-p", "--cloud", "session_01OK", "--output-format", "json"]);
@@ -853,7 +872,7 @@ test("the agy sign-in check says signed out only when agy usage asks for a sign-
 test("Antigravity: a conversation the screen names wins over a log that shows it created but no prompt sent yet", async () => {
   const usage = { stdout: "Gemini Models\tWeekly Limit Remaining\t99%" };
   const writeLog = (args, lines) => fs.writeFileSync(args[args.indexOf("--log-file") + 1], lines.join("\n"));
-  const id = "example-1dbc-41dd-98ab-084b004cde5a";
+  const id = "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb";
   const named = recorder({ agy: (args) => (args[0] === "usage" ? usage : (writeLog(args, REAL_LOG_LINES.slice(0, 3)), { code: 123, idle: true, stdout: `Remote conversation ${id} started` })) });
   const r = await startCloudLane({ providers: cloudProviders(named.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: process.cwd(), callback: "none" });
   assert.equal(r.ok, true, r.error);
@@ -895,7 +914,7 @@ test("Antigravity: a log folder that cannot be removed (EPERM) never throws or f
   try {
     const r = await startCloudLane({ providers: cloudProviders(holding.run), killed: () => false }, { provider: "antigravity", task: "t", cwd: process.cwd(), callback: "none" });
     assert.equal(r.ok, true, r.error);
-    assert.equal(r.cloud_session_id, "example-1dbc-41dd-98ab-084b004cde5a");
+    assert.equal(r.cloud_session_id, "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb");
   } finally {
     if (held !== undefined) fs.closeSync(held);
   }

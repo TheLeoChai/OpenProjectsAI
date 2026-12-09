@@ -16,7 +16,7 @@ for (let i = 0; i < rest.length; i++) if (rest[i].startsWith("--")) flags[rest[i
 function usage(code: number): never {
   console.error(
     "usage:\n" +
-      "  cloud/cli.js summon --provider claude|codex|antigravity --task <text> [--account main|example] [--cwd <checkout>]\n" +
+      "  cloud/cli.js summon --provider claude|codex|antigravity --task <text> [--account main|second] [--cwd <checkout>]\n" +
       "                      [--env <environment id>] [--branch <b>] [--callback mcp|relay|none] [--project <name>] [--parent <session id>] [--dry-run]\n" +
       "  cloud/cli.js doctor [--read-only]   (--read-only: starts no CLI and writes no file; the install runs it this way)",
   );

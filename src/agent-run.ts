@@ -91,7 +91,7 @@ export const HUB_OWNED_ENV = "AGENT_HUB_OWNED_SESSION";
  * `_meta` for session/new, resume and load. The Claude adapter spreads `_meta.claudeCode.options` into the Agent SDK
  * options. Without `strictMcpConfig` Claude Code adds every MCP server of the profile on its own, agent-hub included,
  * so a worker would start a second hub beside its uplink. Strict keeps Claude Code to what the hub passes, and the hub
- * passes the profile's servers itself, without any agent-hub (example's example 2, src/profile-mcp.ts). The adapter merges
+ * passes the profile's servers itself, without any agent-hub (design rule 2, src/profile-mcp.ts). The adapter merges
  * `options.mcpServers` under the ACP list, so the uplink keeps its name.
  */
 export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: string): Record<string, unknown> | undefined {
@@ -139,7 +139,7 @@ export interface StartOptions {
   tools?: ToolKind[];
   permissionMode: PermissionMode;
   /**
-   * The policy every tool request is checked against (docs/design/next-phase.md, section 1). Unset: the policy file when
+   * The policy every tool request is checked against (the next-phase design, section 1). Unset: the policy file when
    * the policy step is set up, else none. With a policy an `auto` agent is put in its asking mode, so the adapter sends
    * its tool calls here, and `auto` approves only what the policy allows.
    */
@@ -161,7 +161,7 @@ export interface StartOptions {
   priorTurns?: number;
   /** See HubConfig.stopTimeoutMs. */
   stopTimeoutMs?: number;
-  /** Records this adapter's pid so a hard-killed hub's orphans can be found (example-210). */
+  /** Records this adapter's pid so a hard-killed hub's orphans can be found. */
   owners?: AdapterOwners;
   /** Where the filtered profile mirrors of this hub live (`<stateDir>/profiles`, src/profile-mcp.ts). */
   profileDir?: string;
@@ -316,7 +316,7 @@ export class AgentRun {
   gate?: TurnGate;
 
   private proc: ChildProcess | null = null;
-  /** Set at spawn; records this adapter so a later hub can recover it (example-210). */
+  /** Set at spawn; records this adapter so a later hub can recover it. */
   private owners?: AdapterOwners;
   private ctx: ClientContext | null = null;
   private closeConnection: (() => void) | null = null;
@@ -423,7 +423,7 @@ export class AgentRun {
     // ourselves — `{shell: true}` with an args array only concatenates (DEP0190), and
     // cmd.exe would otherwise expand `%VAR%` in a provider's args and eat a trailing
     // backslash. See src/win-cmd.ts.
-    // The profile's MCP servers reach the worker, but never a second agent-hub (example's example 2, src/profile-mcp.ts).
+    // The profile's MCP servers reach the worker, but never a second agent-hub (design rule 2, src/profile-mcp.ts).
     let leftMirror: (() => void) | undefined;
     const launch = await workerLaunchConfigAsync(opts.provider, opts.providerConfig, (m) => console.error(`[agent-hub] ${m}`), opts.mcpServers ?? [], opts.profileDir, (r) => (leftMirror = r));
     // The last Codex worker out of a mirror takes its auth.json link with it (audit round 16, R16-6).
@@ -482,7 +482,7 @@ export class AgentRun {
       }
     }
     // Recorded before anything can go wrong with the session: the record is what a later hub
-    // uses to end this process if this one is killed outright (example-210).
+    // uses to end this process if this one is killed outright.
     this.owners?.record(this.id, proc.pid, [invocation.command, ...invocation.args].join(" "));
 
     proc.stderr?.on("data", (d: Buffer) => {
@@ -500,7 +500,7 @@ export class AgentRun {
           `adapter process exited (code=${code} signal=${signal}). stderr tail: ${redactedTail(this.stderrTail, 800)}`,
         );
         // It exited on its own, so nothing ran to take its children with it: on Windows
-        // taskkill can no longer link them to a dead parent (example-211).
+        // taskkill can no longer link them to a dead parent.
         void this.sweepOrphanedChildren(proc.pid, exitedAt);
       }
       this.owners?.release(this.id, proc.pid);
@@ -610,7 +610,7 @@ export class AgentRun {
           }
 
           // `ask` parks what the adapter sends, and a policy has to see what `auto` would approve: either way the
-          // adapter must send its tool calls instead of approving them itself (docs/design/next-phase.md, section 1).
+          // adapter must send its tool calls instead of approving them itself (the next-phase design, section 1).
           if (this.permissionMode === "ask" || (this.permissionMode === "auto" && this.policyFile)) await this.enterAskingMode(session);
           if (this.tools) await this.gateTools(this.tools);
 
@@ -1919,7 +1919,7 @@ export class AgentRun {
       return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
     }
 
-    // The policy runs before the mode (docs/design/next-phase.md, section 1): `refuse` is cancelled whatever the mode, and
+    // The policy runs before the mode (the next-phase design, section 1): `refuse` is cancelled whatever the mode, and
     // in `auto` only what it allows is approved; the approval classes are parked like `ask` until the approvals store
     // (R8) takes them.
     let policyParks = false;

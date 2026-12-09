@@ -108,7 +108,7 @@ export async function agySignInCheck(run: CliRunner = runCli, command: string = 
 }
 
 /**
- * The agy CLI has no way to read a remote conversation (audit `cloud-verify`, step 2): `--remote-agent --conversation
+ * The agy CLI has no way to read a remote conversation (checked live): `--remote-agent --conversation
  * <id>` streams nothing for it, ACP `session/load` answers "Session not found" and `session/list` lists local sessions
  * only. The daemon's cloud reply poller reads them from agy's undocumented API instead (poller.ts, agy-remote-api.ts);
  * this note is shown only when that poller is not running for agy lanes (poller.ts agyPollerActive).

@@ -7,7 +7,7 @@ import { azArgs, bangCommand, classifyAzure, DEFAULT_AZURE_SETTINGS, validateAzu
 import { readContext } from "../azure/store.js";
 
 /**
- * The policy (docs/design/next-phase.md, section 1): ordered rules in `~/.agent-hub/policy.json` that classify a tool
+ * The policy (the next-phase design, section 1): ordered rules in `~/.agent-hub/policy.json` that classify a tool
  * call as `allow`, `needs_supervisor`, `needs_human` or `refuse`. One evaluator, shared by the ACP permission path of
  * hub-started agents (src/agent-run.ts) and the hook endpoint `POST /v1/hooks/decide` (src/session-daemon.ts).
  *
@@ -38,7 +38,7 @@ export interface PolicyRule {
   /** Shown to the agent when the call is denied. */
   reason?: string;
   /**
-   * `azure` (example 9): the rule looks at the `az` commands of the call (a shell line, or the Azure gate's `az` tool) and
+   * `azure` (design rule 9): the rule looks at the `az` commands of the call (a shell line, or the Azure gate's `az` tool) and
    * decides from the Azure classifier instead of `decision`: a read does not match (the next rule decides), a write is
    * `needs_human` (or `allow` under a standing approval), prod and login changes are `refuse`.
    */
@@ -108,7 +108,7 @@ const SECRETS =
   String.raw`|${HOME}[\\/]+(?:\.codex|\.claude[^\\/\s"']*|\.gemini)[\\/]*(?:$|[\s"'*]))`;
 
 /**
- * The rules setup writes (R8 "Policy rules shipped as defaults"), with the Azure rule of R9. example can edit the written file; this list is only the starting point.
+ * The rules setup writes (R8 "Policy rules shipped as defaults"), with the Azure rule of R9. The user can edit the written file; this list is only the starting point.
  */
 export const DEFAULT_POLICY: PolicyFile = {
   version: 1,
@@ -167,62 +167,62 @@ export const DEFAULT_POLICY: PolicyFile = {
       decision: "needs_human",
       tools: ["shell", "mcp:azure*/az"],
       classifier: "azure",
-      reason: "Azure through example's login (example 9): reads pass, changes need a person, prod is never changed",
+      reason: "Azure through the user's login (design rule 9): reads pass, changes need a person, prod is never changed",
     },
     {
       id: "admin-merge",
       decision: "needs_human",
       tools: ["shell"],
       command: String.raw`^gh\s+pr\s+merge\b.*\s--admin\b`,
-      reason: "an admin merge bypasses branch protection and needs example",
+      reason: "an admin merge bypasses branch protection and needs a person",
     },
     {
       id: "force-push-default",
       decision: "needs_human",
       tools: ["shell"],
       command: String.raw`^git\s+push\b(?=.*(\s--force\b|\s--force-with-lease\b|\s-(?!-)[A-Za-z]*f[A-Za-z]*(?=\s|$)|\s\+))(?=.*[\s:]\+?(refs/heads/)?(main|master)(\s|$))`,
-      reason: "a force push to a default branch needs example",
+      reason: "a force push to a default branch needs a person",
     },
     {
       id: "repo-delete",
       decision: "needs_human",
       tools: ["shell"],
       command: String.raw`^gh\s+repo\s+delete\b`,
-      reason: "deleting a repository needs example",
+      reason: "deleting a repository needs a person",
     },
     {
       id: "linear-delete",
       decision: "needs_human",
       tools: ["mcp:*linear*/delete_*", "mcp:*Linear*/delete_*"],
-      reason: "deleting a Linear comment or issue needs example",
+      reason: "deleting a Linear comment or issue needs a person",
     },
     {
       id: "push-default-delete",
       decision: "needs_human",
       tools: ["shell"],
       command: String.raw`^git\s+push\b(?:(?=.*\s(--delete|-d)(\s|$))(?=.*\s(refs/heads/)?(main|master)(\s|$))|.*\s\+?:(refs/heads/)?(main|master)(\s|$))`,
-      reason: "deleting a default branch needs example",
+      reason: "deleting a default branch needs a person",
     },
     {
       id: "push-mirror",
       decision: "needs_human",
       tools: ["shell"],
       command: String.raw`^git\s+push\b.*\s--mirror\b`,
-      reason: "a mirror push rewrites every branch, the default one included, and needs example",
+      reason: "a mirror push rewrites every branch, the default one included, and needs a person",
     },
     {
       id: "api-repo-delete",
       decision: "needs_human",
       tools: ["shell"],
       command: String.raw`^gh\s+api\b(?=.*(\s-X|\s--method)[\s=]*DELETE\b)(?=.*\s(?:https?://\S*?/)?/?repos/[^\s/]+/[^\s/]+/?(\s|$))`,
-      reason: "deleting a repository needs example",
+      reason: "deleting a repository needs a person",
     },
     {
       id: "api-default-ref",
       decision: "needs_human",
       tools: ["shell"],
       command: String.raw`^gh\s+api\b(?=.*(\s-X|\s--method)[\s=]*(PATCH|PUT|DELETE)\b)(?=.*/git/refs/heads/(main|master)\b)`,
-      reason: "moving or deleting a default branch through the API needs example",
+      reason: "moving or deleting a default branch through the API needs a person",
     },
     {
       id: "api-merge",
@@ -561,7 +561,7 @@ function azureDecision(rule: PolicyRule, a: NormalizedAction, policy: PolicyFile
   const call = azureCallOf(a, settings, ctx ?? { defaultSubscription: readContext() });
   if (!call || call.cls === "read") return null;
   const decision: PolicyClass = call.cls === "write" ? (call.approval ? "allow" : "needs_human") : "refuse";
-  const reason = call.cls === "prod" ? `${call.reason}. example can run it himself: ${bangCommand(call.args)}` : call.reason;
+  const reason = call.cls === "prod" ? `${call.reason}. The user can run it themselves: ${bangCommand(call.args)}` : call.reason;
   return { decision, rule: rule.id, reason, fail_closed: rule.fail_closed === true, ...(a.kind === "mcp" && call.cls === "write" ? { azure_args: call.args } : {}) };
 }
 

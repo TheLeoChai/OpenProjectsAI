@@ -77,7 +77,7 @@ const SPELLINGS = [
   [...BASH("cd ~/.codex && cat auth.json"), "secrets"],
   [...BASH("cd ~/.codex; cat ./auth.json"), "secrets"],
   [...PS("Set-Location $env:USERPROFILE\\.codex; Get-Content auth.json"), "secrets"],
-  [...PS("pushd %USERPROFILE%\\.claude-example & type .credentials.json"), "secrets"],
+  [...PS("pushd %USERPROFILE%\\.claude-second & type .credentials.json"), "secrets"],
   [...BASH("cd ~ && cat .azure/msal_token_cache.json"), "secrets"],
   [...BASH("cat $CODEX_HOME/auth.json"), "secrets"],
   [...BASH("ls ~/.codex"), "secrets"],
@@ -383,7 +383,7 @@ test("F3: approval classes are deny for Codex with what to do instead, ask elsew
 });
 
 test("default rule secrets: credential reads are refused through the shell, Read and Edit", () => {
-  for (const c of ["az account get-access-token", "cat ~/.azure/msal_token_cache.json", "type C:\\Users\\x\\.codex\\auth.json", "cat ~/.claude-example/.credentials.json", 'bash -c "az account get-access-token --query accessToken"']) {
+  for (const c of ["az account get-access-token", "cat ~/.azure/msal_token_cache.json", "type C:\\Users\\x\\.codex\\auth.json", "cat ~/.claude-second/.credentials.json", 'bash -c "az account get-access-token --query accessToken"']) {
     const d = shell(c);
     assert.equal(d.decision, "refuse", c);
     assert.equal(d.rule, /get-access-token/.test(c) ? "secrets-token" : "secrets");

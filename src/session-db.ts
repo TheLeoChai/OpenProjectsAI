@@ -70,7 +70,7 @@ export interface SessionRecord {
   host: string | null;
   channel_type: ChannelType | null;
   channel_endpoint: Record<string, unknown> | null;
-  /** Provider account (comms-contract.md 1.4), e.g. "example" for a second Claude profile. */
+  /** Provider account (comms-contract.md 1.4), e.g. "second" for a second Claude profile. */
   account: string | null;
   /** A human is typing in this session: deliveries use only channels shown in its own transcript, never a resume. */
   human_attended: boolean;

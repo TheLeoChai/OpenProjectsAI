@@ -32,7 +32,7 @@ export async function cloudDoctor(
   } catch (e) {
     return [{ status: "FAIL", name: "config", detail: e instanceof Error ? e.message : String(e) }];
   }
-  // What is set up (example's example 3): each step that is not, with the command that sets it up.
+  // What is set up (design rule 3): each step that is not, with the command that sets it up.
   for (const [step, line] of Object.entries(describeSetup(setupState(defaultConfigPath(env), env)))) {
     out.push({ status: line.startsWith("set up") ? "ok" : step === "cloud" ? "WARN" : "info", name: `setup ${step}`, detail: line });
   }

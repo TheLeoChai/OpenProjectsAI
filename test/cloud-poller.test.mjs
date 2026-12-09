@@ -12,7 +12,7 @@ import { CloudPoller, cloudPollEnabled } from "../dist/cloud/poller.js";
 import { lastAssistantText, parseSession, ShapeError } from "../dist/cloud/claude-sessions-api.js";
 
 const TOKEN = "cloud-poller-daemon-token-123456";
-const CLOUD = "session_01EXAMPLE";
+const CLOUD = "session_01EXAMPLETEST";
 // Anchored to the real clock, not a fixed instant: the daemon stamps a lane's `created_at` with the real time, and the
 // poller counts a lane's quiet time from it (with the injected `now`). A fixed ENDED_AT put the fake clock behind the
 // daemon's once the real time passed it, so a lane never looked idle and the idle-interval test failed from then on.
@@ -79,7 +79,7 @@ function eventsWith(text, endedAt = ENDED_AT) {
 
 async function setup(t, { token = "good-token" } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-poller-"));
-  const acct = path.join(dir, ".claude-example");
+  const acct = path.join(dir, ".claude-second");
   fs.mkdirSync(acct);
   const writeToken = (tok) => fs.writeFileSync(path.join(acct, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: tok } }));
   writeToken(token);
@@ -90,7 +90,7 @@ async function setup(t, { token = "good-token" } = {}) {
   const api = await fakeApi(t);
   const warnings = [];
   let now = ENDED_AT + 5_000;
-  const poller = new CloudPoller({ client: c, accountDirs: () => ({ example: acct }), baseUrl: api.base, now: () => now, warn: (m) => warnings.push(m) });
+  const poller = new CloudPoller({ client: c, accountDirs: () => ({ second: acct }), baseUrl: api.base, now: () => now, warn: (m) => warnings.push(m) });
   t.after(async () => {
     await poller.stop();
     await d.stop().catch(() => undefined);
@@ -102,7 +102,7 @@ async function setup(t, { token = "good-token" } = {}) {
     parent_session_id: "parent",
     cli_type: "claude",
     provider: "claude",
-    account: "example",
+    account: "second",
     name: "claude-cloud-lane1",
     status: "cloud",
     provider_session_id: CLOUD,
@@ -211,7 +211,7 @@ test("a 401 re-reads the credentials file once and retries with the refreshed to
   let swapped = false;
   const poller = new CloudPoller({
     client: s.c,
-    accountDirs: () => ({ example: s.acct }),
+    accountDirs: () => ({ second: s.acct }),
     baseUrl: s.api.base,
     now: () => ENDED_AT + 5000,
     warn: (m) => s.warnings.push(m),
@@ -233,7 +233,7 @@ test("a 401 re-reads the credentials file once and retries with the refreshed to
   // Still refused after the re-read: one warning, a note on the lane, no token in either.
   s.writeToken("old-token");
   s.api.state.session = completedSession(ENDED_AT + 9000);
-  const p2 = new CloudPoller({ client: s.c, accountDirs: () => ({ example: s.acct }), baseUrl: s.api.base, warn: (m) => s.warnings.push(m) });
+  const p2 = new CloudPoller({ client: s.c, accountDirs: () => ({ second: s.acct }), baseUrl: s.api.base, warn: (m) => s.warnings.push(m) });
   await p2.tick();
   await p2.tick();
   assert.equal(s.warnings.length, 1, s.warnings.join("\n"));
@@ -249,7 +249,7 @@ test("an ended or stopped lane is not polled", async (t) => {
   await s.c.updateSession("cloud-lane1", { status: "cloud_finished" });
   await s.poller.tick();
   assert.equal(s.api.state.hits.length, 0);
-  await s.c.registerSession({ session_id: "cloud-lane2", cli_type: "claude", provider: "claude", account: "example", status: "stopped", provider_session_id: CLOUD, channel_endpoint: { cloud: true, cloud_session_id: CLOUD } });
+  await s.c.registerSession({ session_id: "cloud-lane2", cli_type: "claude", provider: "claude", account: "second", status: "stopped", provider_session_id: CLOUD, channel_endpoint: { cloud: true, cloud_session_id: CLOUD } });
   await s.poller.tick();
   assert.equal(s.api.state.hits.length, 0);
   assert.equal(s.notices().length, 0);
@@ -371,7 +371,7 @@ test("a lane's next read counts from the start of the pass, so a slow read does 
   const reads = [];
   const poller = new CloudPoller({
     client: s.c,
-    accountDirs: () => ({ example: s.acct }),
+    accountDirs: () => ({ second: s.acct }),
     baseUrl: s.api.base,
     now: () => now,
     warn: (m) => s.warnings.push(m),

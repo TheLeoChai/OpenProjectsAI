@@ -1,4 +1,4 @@
-// example-216: a transient Windows lock during state-file replacement. No real antivirus or
+// a transient Windows lock during state-file replacement. No real antivirus or
 // indexer lock has been reproduced, so the decision is made with fault injection: EPERM is
 // forced on the rename and the state file is then checked for atomicity and content.
 import { test, describe } from "node:test";

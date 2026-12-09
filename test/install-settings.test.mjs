@@ -26,7 +26,7 @@ function sandbox() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-install-settings-"));
   assert.notEqual(path.resolve(home), path.resolve(os.homedir()));
   const main = path.join(home, ".claude");
-  const second = path.join(home, ".claude-example");
+  const second = path.join(home, ".claude-second");
   fs.mkdirSync(main, { recursive: true });
   fs.mkdirSync(second, { recursive: true });
   fs.writeFileSync(path.join(main, "settings.json"), '{\n    "model": "opus",\n    "env": { "FOO": "1" }\n}\n');
@@ -53,7 +53,7 @@ const snapshot = (home) => {
   return out;
 };
 
-test("the compaction percent is example's 70", () => {
+test("the compaction percent is 70", () => {
   assert.equal(COMPACT_PERCENT, 70);
 });
 
@@ -104,7 +104,7 @@ test("a --compact dry run writes nothing and shows each change as a diff", () =>
   const by = Object.fromEntries(results.map((r) => [r.target, r]));
   assert.equal(by["claude-code-compaction"].status, "would_update");
   assert.ok(by["claude-code-compaction"].diff.some((l) => l.includes('"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "70"')));
-  assert.equal(by["claude-code:example-compaction"].status, "would_update");
+  assert.equal(by["claude-code:second-compaction"].status, "would_update");
   assert.equal(by["codex-compaction"].status, "would_update");
   assert.ok(by["codex-compaction"].diff.includes("+ model_auto_compact_token_limit = 350000"));
   assert.match(by["codex-compaction"].note, /70% of 500000 tokens/);
@@ -132,7 +132,7 @@ test("--compact --apply sets both Claude profiles and Codex, backs up, records a
 
   const mainResult = results.find((r) => r.target === "claude-code-compaction");
   assert.ok(mainResult.backup && fs.existsSync(mainResult.backup));
-  assert.equal(results.find((r) => r.target === "claude-code:example-compaction").backup, null); // there was no file to back up
+  assert.equal(results.find((r) => r.target === "claude-code:second-compaction").backup, null); // there was no file to back up
   const manifestResult = results.find((r) => r.target === "undo-manifest");
   const manifest = JSON.parse(fs.readFileSync(manifestResult.file, "utf8"));
   const files = manifest.files.map((f) => f.file);
@@ -165,7 +165,7 @@ test("an unreadable Claude settings.json is reported and left alone; the rest is
   const { home, profiles, second } = sandbox();
   fs.writeFileSync(path.join(second, "settings.json"), "{ not json");
   const results = syncCliConfigs({ home, apply: true, compact: true, claudeProfiles: profiles });
-  assert.equal(results.find((r) => r.target === "claude-code:example-compaction").status, "skipped_invalid_json");
+  assert.equal(results.find((r) => r.target === "claude-code:second-compaction").status, "skipped_invalid_json");
   assert.equal(fs.readFileSync(path.join(second, "settings.json"), "utf8"), "{ not json");
   assert.equal(results.find((r) => r.target === "claude-code-compaction").status, "updated");
 });
@@ -230,8 +230,8 @@ test("the command line: --compact is a dry run without --apply, and --undo --app
   const dry = run("--compact");
   assert.equal(dry.mode, "dry-run");
   assert.deepEqual(snapshot(home), before);
-  // Profiles are discovered in the sandbox home: ~/.claude and ~/.claude-example.
-  assert.ok(dry.results.some((r) => r.target === "claude-code:example-compaction" && r.status === "would_update"));
+  // Profiles are discovered in the sandbox home: ~/.claude and ~/.claude-second.
+  assert.ok(dry.results.some((r) => r.target === "claude-code:second-compaction" && r.status === "would_update"));
 
   const applied = run("--compact", "--apply");
   assert.equal(applied.mode, "apply");
@@ -364,4 +364,11 @@ test("a byte-order mark in a Codex or agy hooks file is read past and kept on wr
     const parsed = JSON.parse(text.slice(1));
     assert.ok(parsed.hooks.Stop.some((g) => g.hooks.some((h) => h.command === "echo mine")), f);
   }
+});
+
+test("the config file's archiveDir defaults to a folder under the sandbox home, never a fixed drive", () => {
+  const { home } = sandbox();
+  syncCliConfigs({ home, apply: true });
+  const cfg = JSON.parse(fs.readFileSync(path.join(home, ".agent-hub", "config.json"), "utf8"));
+  assert.equal(cfg.archiveDir, path.join(home, ".agent-hub", "archive"));
 });

@@ -4,8 +4,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { claudeProfileMcpServers } from "../profile-mcp.js";
 
 /**
- * example's example 10: cloud lanes get the read-only queries of the mcp-db server, which runs on example's machine. The daemon
- * starts mcp-db over stdio (as example's CLI does), and the remote endpoint offers a cloud lane only the tools named in the
+ * Design rule 10: cloud lanes get the read-only queries of the mcp-db server, which runs on the user's machine. The daemon
+ * starts mcp-db over stdio (as the user's CLI does), and the remote endpoint offers a cloud lane only the tools named in the
  * allowlist below, each as `db_<tool>`. Every other mcp-db tool, today's and any added later, does not exist for a
  * cloud lane: it is never listed and a call to it is an unknown tool.
  *

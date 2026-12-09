@@ -1,7 +1,6 @@
 // Intent tests for milestone M0 (template, opinion and limit rows with history, behind a switch) of
-// the long-memory design, docs/design/long-memory-agents.md. The plain-words version of every
-// scenario, with where it came from in example's own words, is docs/testing/intent-tests.md; the ids
-// below (M0-01 ...) are the ones used there.
+// the long-memory design, docs/design/long-memory-agents.md. The ids below (M0-01 ...) number the
+// scenarios.
 //
 // Written against the M0 builder's PR #27, which exposes: the switch AGENT_HUB_MEMORY (on, 1 or
 // true; anything else is off) or "memory": true in config.json; the TemplateStore in
@@ -33,7 +32,7 @@ const needsM0 = { todo: HAS_M0 ? false : "needs the M0 rows (PR #27)" };
 
 const SWITCH = "AGENT_HUB_MEMORY";
 const DB_ENV = "AGENT_HUB_SESSIONS_DB";
-const example = { actor: "example", reason: "intent test", evidence: "intent-m0" };
+const ACTOR = { actor: "alex", reason: "intent test", evidence: "intent-m0" };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Tables the feature adds. With the switch off none of them may appear. */
@@ -132,7 +131,7 @@ test("M0-02 switch off: the hub behaves as before, writes no new folders, and ag
   if (HAS_M0) {
     // Rows exist, as after `agent-hub seed`; an off hub must not look at them.
     const store = await openStore(t, db);
-    store.putTemplate(reviewer(), example);
+    store.putTemplate(reviewer(), ACTOR);
     store.closeNow();
   }
   const hub = await startHubWith(t, { [SWITCH]: undefined, [DB_ENV]: db });
@@ -157,7 +156,7 @@ test("M0-03 a template is a stored row with a version and a first history entry"
   const dir = tempDir(t);
   const db = path.join(dir, "sessions.db");
   const store = await openStore(t, db);
-  store.putTemplate(reviewer(), { actor: "example", reason: "first draft" });
+  store.putTemplate(reviewer(), { actor: "alex", reason: "first draft" });
   store.closeNow();
 
   const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
@@ -165,24 +164,24 @@ test("M0-03 a template is a stored row with a version and a first history entry"
   assert.equal(shown.row.version, 1);
   assert.match(shown.row.method.join("\n"), /Name the root cause/);
   const history = await hub.call("agent_admin", { action: "history", table: "templates", key: "reviewer" });
-  assert.deepEqual(history.changes.map((c) => [c.kind, c.actor, c.reason]), [["create", "example", "first draft"]]);
+  assert.deepEqual(history.changes.map((c) => [c.kind, c.actor, c.reason]), [["create", "alex", "first draft"]]);
 });
 
 test("M0-04 a hand edit shows in diff with who, when and why, and the old version stays readable", needsM0, async (t) => {
   const dir = tempDir(t);
   const db = path.join(dir, "sessions.db");
   const store = await openStore(t, db);
-  store.putTemplate(reviewer(), { actor: "example", reason: "first draft" });
+  store.putTemplate(reviewer(), { actor: "alex", reason: "first draft" });
   await sleep(25);
   const beforeEdit = new Date().toISOString();
   await sleep(25);
-  store.putTemplate(reviewer({ method: [...reviewer().method, "Say what you did not check."] }), { actor: "example", reason: "example added a rule" });
+  store.putTemplate(reviewer({ method: [...reviewer().method, "Say what you did not check."] }), { actor: "alex", reason: "Alex added a rule" });
   store.closeNow();
 
   const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
   const diff = await hub.call("agent_admin", { action: "diff", table: "templates", key: "reviewer" });
-  assert.equal(diff.change.actor, "example");
-  assert.equal(diff.change.reason, "example added a rule");
+  assert.equal(diff.change.actor, "alex");
+  assert.equal(diff.change.reason, "Alex added a rule");
   assert.ok(diff.change.at, "the change is dated");
   assert.match(diff.diff, /^\+ 3\. Say what you did not check\.$/m);
 
@@ -209,9 +208,9 @@ test("M0-06 a limit cannot be written below its floor or above its ceiling", nee
   const limit = store.listLimits().find((l) => l.name === "template_bytes");
   assert.ok(limit.floor < limit.ceiling, "the limit has a real range");
 
-  assert.throws(() => store.setLimit("template_bytes", limit.ceiling + 1, example), /must be a whole number from/);
-  assert.throws(() => store.setLimit("template_bytes", limit.floor - 1, example), /must be a whole number from/);
-  assert.throws(() => store.setLimit("template_bytes", 5000.5, example), /whole number/);
+  assert.throws(() => store.setLimit("template_bytes", limit.ceiling + 1, ACTOR), /must be a whole number from/);
+  assert.throws(() => store.setLimit("template_bytes", limit.floor - 1, ACTOR), /must be a whole number from/);
+  assert.throws(() => store.setLimit("template_bytes", 5000.5, ACTOR), /whole number/);
   assert.equal(JSON.stringify(store.listLimits()), before, "refused writes change nothing");
   assert.equal(store.history("limits", "template_bytes").length, 1, "and leave no history row");
 });
@@ -220,7 +219,7 @@ test("M0-07 rows work as agent types, and are also rendered as definition files 
   const dir = tempDir(t);
   const db = path.join(dir, "sessions.db");
   const store = await openStore(t, db);
-  store.putTemplate(reviewer(), example);
+  store.putTemplate(reviewer(), ACTOR);
   store.closeNow();
 
   const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
@@ -239,9 +238,9 @@ test("M0-08 every provider gets the same opinions and template, word for word an
   const dir = tempDir(t);
   const db = path.join(dir, "sessions.db");
   const store = await openStore(t, db);
-  store.putOpinion({ rule_id: "core-1", tier: "core", position: 1, text: "Push for the root root cause and fix that, not the symptom." }, example);
-  store.putOpinion({ rule_id: "core-2", tier: "core", position: 2, text: "Say what you verified and what you did not." }, example);
-  store.putTemplate(reviewer(), example);
+  store.putOpinion({ rule_id: "core-1", tier: "core", position: 1, text: "Push for the root root cause and fix that, not the symptom." }, ACTOR);
+  store.putOpinion({ rule_id: "core-2", tier: "core", position: 2, text: "Say what you verified and what you did not." }, ACTOR);
+  store.putTemplate(reviewer(), ACTOR);
   store.closeNow();
 
   const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db }, { providers: { fa: {}, fb: {}, fc: {} } });
@@ -265,10 +264,10 @@ test("M0-09 a situational opinion reaches an agent only when its template carrie
   const dir = tempDir(t);
   const db = path.join(dir, "sessions.db");
   const store = await openStore(t, db);
-  store.putOpinion({ rule_id: "core-1", tier: "core", text: "Always say what you did not check." }, example);
-  store.putOpinion({ rule_id: "sec-1", tier: "situational", tag: "security", text: "Treat any token in a log as already leaked." }, example);
-  store.putTemplate(reviewer({ name: "plain", tags: ["pr"] }), example);
-  store.putTemplate(reviewer({ name: "sec", tags: ["pr", "security"] }), example);
+  store.putOpinion({ rule_id: "core-1", tier: "core", text: "Always say what you did not check." }, ACTOR);
+  store.putOpinion({ rule_id: "sec-1", tier: "situational", tag: "security", text: "Treat any token in a log as already leaked." }, ACTOR);
+  store.putTemplate(reviewer({ name: "plain", tags: ["pr"] }), ACTOR);
+  store.putTemplate(reviewer({ name: "sec", tags: ["pr", "security"] }), ACTOR);
   store.closeNow();
 
   const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
@@ -283,7 +282,7 @@ test("M0-10 export writes readable files from the rows and never reads them back
   const dir = tempDir(t);
   const db = path.join(dir, "sessions.db");
   const store = await openStore(t, db);
-  store.putTemplate(reviewer(), example);
+  store.putTemplate(reviewer(), ACTOR);
   store.closeNow();
   const { run } = await import("../dist/cli.js");
   run(["export", "--db", db], () => undefined);
@@ -307,9 +306,9 @@ test("M0-11 a hand edit is undone by putting the old text back: a new version, n
   const dir = tempDir(t);
   const db = path.join(dir, "sessions.db");
   const store = await openStore(t, db);
-  store.putTemplate(reviewer(), { actor: "example", reason: "first draft" });
-  store.putTemplate(reviewer({ method: [...reviewer().method, "A rule example later dislikes."] }), { actor: "example", reason: "try a rule" });
-  store.putTemplate(reviewer(), { actor: "example", reason: "undo" });
+  store.putTemplate(reviewer(), { actor: "alex", reason: "first draft" });
+  store.putTemplate(reviewer({ method: [...reviewer().method, "A rule Alex later dislikes."] }), { actor: "alex", reason: "try a rule" });
+  store.putTemplate(reviewer(), { actor: "alex", reason: "undo" });
   store.closeNow();
 
   const hub = await startHubWith(t, { [SWITCH]: "on", [DB_ENV]: db });
@@ -327,7 +326,7 @@ test("M0-12 a hub pointed at its own database keeps every row and file out of th
   const db = path.join(dir, "next", "sessions.db");
   fs.mkdirSync(path.dirname(db), { recursive: true });
   const store = await openStore(t, db);
-  store.putTemplate(reviewer(), example);
+  store.putTemplate(reviewer(), ACTOR);
   store.closeNow();
   const { run } = await import("../dist/cli.js");
 
@@ -347,5 +346,5 @@ test("M0-13 the template size limit starts at 8 KB with a 12 KB ceiling", { todo
   const store = await openStore(t, path.join(tempDir(t), "sessions.db"));
   const limit = store.listLimits().find((l) => l.name === "template_bytes");
   assert.equal(limit.value, 8192, "a new install's live cap");
-  assert.equal(limit.ceiling, 12288, "the ceiling example asked about");
+  assert.equal(limit.ceiling, 12288, "the ceiling that was asked about");
 });

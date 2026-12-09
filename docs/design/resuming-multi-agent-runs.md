@@ -1,6 +1,6 @@
 # Resuming a multi-agent run
 
-Design note for example-200. Status: **(b) built** in example-201 — see the README's "Resuming a run".
+Design note. Status: **(b) built**, see the README's "Resuming a run".
 
 ## The problem
 
@@ -90,5 +90,5 @@ where a finished agent's last result could only be read by resuming it. (a) leav
 pushes a collision-prone naming convention onto every caller. (c) costs the most and would return
 wrong answers without signalling them.
 
-Follow-up build issue: example-201, "Tag dispatches with a run_id and list a run's agents with their
+Follow-up build issue: "Tag dispatches with a run_id and list a run's agents with their
 last results".

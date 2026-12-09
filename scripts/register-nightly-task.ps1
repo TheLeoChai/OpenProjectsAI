@@ -1,7 +1,7 @@
 param(
   [string]$TaskName = "AgentHub-Nightly-Archive",
   [string]$Time = "03:30",
-  [string]$ArchiveDir = "exampleexample",
+  [string]$ArchiveDir = (Join-Path $env:USERPROFILE ".agent-hub\archive"),
   [string]$NodePath = (Get-Command node.exe -ErrorAction Stop).Source,
   [string]$ScriptPath = (Join-Path $PSScriptRoot "migrate-runs.mjs")
 )

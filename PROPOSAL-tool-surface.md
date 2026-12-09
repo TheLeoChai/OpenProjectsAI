@@ -1,10 +1,10 @@
 # Proposal: a smaller tool surface
 
-Status: proposal. Partly overtaken by example's example 3 (7 December 2026): with nothing set up the hub now registers eight tools, and the rest come with the setup steps in docs/reference.md, "Setup steps". The merges proposed below are not built. Owner: example.
+Status: proposal. Partly overtaken by design rule 3: with nothing set up the hub now registers eight tools, and the rest come with the setup steps in docs/reference.md, "Setup steps". The merges proposed below are not built.
 
 ## Why
 
-The hub registers 22 tools. Claude gets no guidance on which to use, and each tool schema is loaded into every session that connects. Across 3,281 Claude transcripts (both accounts) 10 tools were ever called. Seven agent tools and all five session tools were called zero times. Non-Claude clients (Codex, OpenCode, Antigravity, Cursor) leave no transcripts we counted, so zero Claude usage does not prove a tool is dead. The README and AGENTS.md name OpenCode as the user of `agent_wake`, and `scripts/sync-cli-configs.mjs` wires every CLI to the session daemon, so the session tools were built for cross-CLI use.
+The hub registers 22 tools. Claude gets no guidance on which to use, and each tool schema is loaded into every session that connects. Across the Claude transcripts counted 10 tools were ever called. Seven agent tools and all five session tools were called zero times. Non-Claude clients (Codex, OpenCode, Antigravity, Cursor) leave no transcripts we counted, so zero Claude usage does not prove a tool is dead. The README and AGENTS.md name OpenCode as the user of `agent_wake`, and `scripts/sync-cli-configs.mjs` wires every CLI to the session daemon, so the session tools were built for cross-CLI use.
 
 ## Verdicts
 
@@ -14,7 +14,7 @@ Counts are Claude calls across all transcripts.
 |---|---|---|---|---|
 | agent_send | 188 | keep | Most used. Steer, interrupt and new turn. | Nothing. |
 | agent_wait | 64 | keep | The pause for dispatched work; supports several agents. | Nothing. |
-| agent_dispatch | 51 | keep | Start work; used by the example pipeline with `claude` and `example`. | Nothing. |
+| agent_dispatch | 51 | keep | Start work; used by pipelines with several Claude accounts. | Nothing. |
 | agent_status | 16 | keep | Listing and run view. Absorb `agent_events` and `agent_release_claim` output later (see below). | Nothing. |
 | agent_stop | 10 | keep | Needed to free processes. | Nothing. |
 | agent_ask | 10 | keep | The conversation primitive and the debate skill's whole interface. | Nothing. |
@@ -52,8 +52,8 @@ That takes the always-visible set from 22 tools to 9. Reply-getting stays three 
 3. Gate `agent_wake`, `agent_permission`, `agent_update` and `parent_message` behind config.
 4. After one release with no complaints, drop the aliases.
 
-## Open questions for example
+## Open questions
 
-- Do Codex, Antigravity and OpenCode on this machine actually call the session tools? Counting their transcripts would settle `session_inbox` and `child_reply`. Claude transcripts say no.
-- Is the example pipeline pinned to `agent_resume` anywhere outside the transcripts counted?
+- Do Codex, Antigravity and OpenCode actually call the session tools? Counting their transcripts would settle `session_inbox` and `child_reply`. Claude transcripts say no.
+- Is any pipeline pinned to `agent_resume` outside the transcripts counted?
 - Is a config flag for hidden tools acceptable, or should hidden tools be removed outright?

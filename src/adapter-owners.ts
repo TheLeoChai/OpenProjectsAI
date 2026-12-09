@@ -19,7 +19,7 @@ const isWin = process.platform === "win32";
  * Task Manager's End task), where nothing runs to stop the adapters. The next hub to start
  * reads these records and ends the adapters that are provably orphaned.
  *
- * "Provably" is the whole difficulty, and why a pid file was rejected in the example-209 audit:
+ * "Provably" is the whole difficulty, and why a pid file was rejected in an earlier audit:
  *
  *  - Several live hubs may share one state directory, so a record is not an orphan just
  *    because this hub did not write it. The owning hub's own pid *and start identity* are
@@ -434,7 +434,7 @@ export async function killPidTree(pid: number): Promise<void> {
 }
 
 /**
- * Children an adapter left behind by exiting on its own, on Windows (example-211).
+ * Children an adapter left behind by exiting on its own, on Windows.
  *
  * `taskkill /T` walks parent links from a *live* process, so an adapter that crashes while
  * its own children keep running leaves children the hub can no longer reach. On POSIX the

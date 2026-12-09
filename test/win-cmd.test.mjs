@@ -1,4 +1,4 @@
-// example-212 / example-213: what an adapter behind a `.cmd` shim, and an `onTurnEnd` hook, really
+// What an adapter behind a `.cmd` shim, and an `onTurnEnd` hook, really
 // receive after cmd.exe has parsed the command line. Windows only — there is no cmd.exe to
 // misparse anything elsewhere, and the POSIX paths pass the string straight to /bin/sh.
 import { test, describe } from "node:test";
@@ -77,7 +77,7 @@ describe("cmd.exe argument quoting", () => {
 
 describe("arguments reaching a program behind a .cmd shim", { skip: isWin ? false : "Windows only" }, () => {
   // Each case is the argv the adapter must receive, byte for byte. `%PATH%` and the trailing
-  // backslashes are the two defects in example-212; the rest guard the fix against the second
+  // backslashes are the two defects in the original construction; the rest guard the fix against the second
   // parse the shim's `%*` performs.
   const cases = {
     "plain argument": ["plain"],
@@ -114,7 +114,7 @@ describe("arguments reaching a program behind a .cmd shim", { skip: isWin ? fals
   });
 
   test("the old quoting is what actually broke: %VAR% expanded and a trailing backslash was lost", async () => {
-    // The pre-example-212 construction, kept here as the regression's witness. One argument per
+    // The original construction, kept here as the regression's witness. One argument per
     // run: the expanded PATH is full of spaces, so it would shift every later argv index.
     const quoteCmdArg = (arg) =>
       arg !== "" && !/[\s"^&|<>()%!]/.test(arg) ? arg : `"${arg.replace(/"/g, '""')}"`;
@@ -144,7 +144,7 @@ describe("arguments reaching a program behind a .cmd shim", { skip: isWin ? fals
 });
 
 describe("onTurnEnd hook commands", { skip: isWin ? false : "Windows only" }, () => {
-  // example-213: a hook command is a shell command string, quotes and all. Reproduced first as a
+  // a hook command is a shell command string, quotes and all. Reproduced first as a
   // failure — the hook did not run at all — so the fix is measured, not assumed.
   function hookFixture() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent hub hook "));

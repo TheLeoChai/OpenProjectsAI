@@ -8,7 +8,7 @@ import { defineProvider, ok, type AccountRef, type ProviderDescriptor } from "./
  *
  * An account is a Claude config directory, chosen with CLAUDE_CONFIG_DIR. The built-in
  * `claude` provider entry is the main account; any other provider entry that sets
- * CLAUDE_CONFIG_DIR (`example` in ~/.agent-hub/config.json) is another account, and every
+ * CLAUDE_CONFIG_DIR (`claude-2` in ~/.agent-hub/config.json) is another account, and every
  * operation below holds for it. Its hooks have to be installed separately (gap G12), which
  * is why the hook files are per `{configDir}`.
  */
@@ -62,7 +62,7 @@ export const claudeDescriptor: ProviderDescriptor = defineProvider({
       ],
     }),
     start_cloud: ok("claude --cloud \"<description>\" from a checkout; --environment <id>; --output-format json returns {ok, session_id, url}", "confirmed", {
-      evidence: "docs claude-code-on-the-web.md; example's 18 Nov test on both accounts",
+      evidence: "docs claude-code-on-the-web.md; live test",
     }),
     resume: ok("ACP session/resume or session/load on a hub-held adapter", "confirmed", {
       evidence: "agent-run.ts reattach(), production use",
@@ -103,7 +103,7 @@ export const claudeDescriptor: ProviderDescriptor = defineProvider({
       ],
     }),
     status: ok("claude agents --json: pid, kind, sessionId, name, status (busy, waiting, idle), waitingFor", "confirmed", {
-      evidence: "own test 2 Dec 2026, eight live sessions",
+      evidence: "own test with live sessions",
     }),
     stop: ok("claude stop <id> for background sessions", "confirmed", {
       evidence: "--help",
@@ -123,7 +123,7 @@ export const claudeDescriptor: ProviderDescriptor = defineProvider({
     callbackVerified: "unverified",
     callbackTest: "cloudflare-setup.md step 8: a cloud session calls the hub through the tunnel",
     deliver: ok("claude -p \"<msg>\" --cloud <session-id> queues a message into the cloud session and exits", "confirmed", {
-      evidence: "docs; example's 18 Nov test",
+      evidence: "docs; live test",
     }),
     needs: ["cloudflared and a named tunnel to the hub MCP endpoint", "repo .mcp.json entry with headers for the tunnel", "a Claude cloud environment id"],
   },

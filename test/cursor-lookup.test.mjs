@@ -1,4 +1,4 @@
-// example-214: with both npm shims on PATH, the lookup must pick the one Windows can start.
+// with both npm shims on PATH, the lookup must pick the one Windows can start.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";

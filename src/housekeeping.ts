@@ -8,7 +8,7 @@ import { listProfileMirrors, takeUnusedMirror } from "./profile-mcp.js";
 import { SPILL_MAX_AGE_MS } from "./channels/claude-socket.js";
 
 /**
- * File cleanup (example's example of 7 Dec: "a mechanism to reliably delete old WTs and files that are no longer used").
+ * File cleanup (a mechanism to reliably delete old worktrees and files that are no longer used).
  *
  * Only what the hub made and can name is ever removed: worktrees recorded in agents.json under `<stateDir>/worktrees`,
  * the turn logs of recorded agents, the Codex and agy profile mirrors under `<stateDir>/profiles`, and temp and resume

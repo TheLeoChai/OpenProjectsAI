@@ -9,7 +9,7 @@ import type { SubscriptionRef } from "./classify.js";
  *
  * - `azure-grants/<sha256>.json`: a one-time approval for one exact `az` call. The hub writes it when a person approves
  *   the parked call (agent_permission, src/agent-run.ts); the gate takes it (rename, then delete) and runs the call once.
- *   This is the seam the approvals store of example 8 replaces: anything that records "a person approved this call" can
+ *   This is the seam the approvals store of design rule 8 replaces: anything that records "a person approved this call" can
  *   write the same file.
  * - `azure-context.json`: the default subscription the gate last read with `az account show`, so the policy can tell
  *   whether a call that names no subscription runs on a dev one.

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { ProviderConfig } from "./types.js";
 
 /**
- * example's example 2 (7 Dec 2026): no gatekeeping of tools for workers. A hub-started worker gets the MCP servers of the
+ * Design rule 2 (7 Dec 2026): no gatekeeping of tools for workers. A hub-started worker gets the MCP servers of the
  * profile it runs in, like a session the person starts by hand, minus any server that is another agent-hub: a worker
  * that starts a second hub would run a second top-level hub of its own, beside the uplink the hub already gives it.
  *

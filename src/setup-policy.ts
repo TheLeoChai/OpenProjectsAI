@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { DEFAULT_POLICY, defaultPolicyPath, loadPolicy, writeDefaultPolicy, type PolicyFile } from "./policy/evaluate.js";
 
 /**
- * The policy step's work besides its config key (docs/design/next-phase.md, section 1; example 3): write the default
+ * The policy step's work besides its config key (the next-phase design, section 1; design rule 3): write the default
  * policy.json when there is none, and install (or remove) the PreToolUse policy hook in every Claude profile, Codex and
  * agy, through scripts/sync-cli-configs.mjs with every MCP entry left alone. Backups and the --undo journal are the
  * installer's own.
@@ -17,7 +17,7 @@ export interface PolicySetupOptions {
   daemonUrl?: string | null;
   tokenFile?: string | null;
   policyFile?: string;
-  /** The hub config whose providers name second-account homes (codex-b, agy-b, example). */
+  /** The hub config whose providers name second-account homes (codex-b, agy-b, claude-2). */
   hubConfig?: string;
   /** Show what would change, write nothing. */
   dryRun?: boolean;

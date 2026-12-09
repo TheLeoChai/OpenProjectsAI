@@ -8,12 +8,12 @@
  * `--hooks` also installs the communication contract's Codex (notify, hooks.json) and Antigravity (hooks.json)
  * hooks; without it nothing about them changes.
  *
- * Claude Code: every profile found (~/.claude, ~/.claude-example...) gets the hub's MCP entry; with --claude-hooks it also gets the
+ * Claude Code: every profile found (~/.claude, ~/.claude-second...) gets the hub's MCP entry; with --claude-hooks it also gets the
  * agent-hub SessionStart, Stop and Notification hooks (hooks/claude/*), which do nothing unless the daemon runs with AGENT_HUB_COMMS=1.
  * --claude-hooks --uninstall removes only the hooks this script wrote (their command carries --agent-hub-hook); add
  * --restore-backup to put back the newest settings.json backup that predates them instead. Other flags: --claude-profile <dir> (repeatable), --daemon-url, --token-file, --home <dir> (a sandbox home).
  *
- * `--policy-hooks` installs the PreToolUse policy hook (docs/design/next-phase.md, section 1) into every Claude profile's
+ * `--policy-hooks` installs the PreToolUse policy hook (the next-phase design, section 1) into every Claude profile's
  * settings.json, Codex's hooks.json and agy's ~/.gemini/config/hooks.json; with `--uninstall` it removes only that hook.
  * `node dist/setup.js policy` runs it (with --no-mcp, which leaves every MCP entry and the hub config alone).
  *
@@ -136,7 +136,7 @@ export function backupManifestDir(home) {
   return path.join(home, ".agent-hub", "install-backups");
 }
 
-/** The auto compaction trigger every CLI is set to at install: example's example, 70% of the context window. */
+/** The auto compaction trigger every CLI is set to at install: the design default, 70% of the context window. */
 export const COMPACT_PERCENT = 70;
 
 /** A Claude settings object with the auto compaction trigger set; every other key, and every other env variable, is kept. */
@@ -596,7 +596,7 @@ function newestCleanBackup(file) {
 export function syncCliConfigs({
   home = os.homedir(),
   apply = false,
-  archiveDir = "example\example",
+  archiveDir = path.join(home, ".agent-hub", "archive"),
   daemonPort = 8786,
   // The communication contract's hooks (WP4) are off unless asked for: `--hooks` on the command line.
   hooks = false,

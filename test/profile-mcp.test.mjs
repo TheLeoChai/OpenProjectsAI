@@ -1,4 +1,4 @@
-// example's example 2: hub-started workers get the profile's MCP servers, minus any second agent-hub, on Claude, Codex and agy.
+// Design rule 2: hub-started workers get the profile's MCP servers, minus any second agent-hub, on Claude, Codex and agy.
 // Sandbox folders only: nothing here reads or writes the real ~/.claude.json, ~/.codex or ~/.gemini.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -55,7 +55,7 @@ test("an agent-hub entry is recognised by its name, by a path to an agent-hub bu
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "something-else" }));
   assert.ok(!isAgentHubServer("orchestrator", { command: "node", args: [path.join(dir, "dist", "index.js")] }));
   // Ordinary servers stay.
-  assert.ok(!isAgentHubServer("mcp-db", { command: "python", args: ["example/MCP-DB/server.py"] }));
+  assert.ok(!isAgentHubServer("mcp-db", { command: "python", args: ["C:/src/MCP-DB/server.py"] }));
   assert.ok(!isAgentHubServer("linear", { type: "http", url: "https://mcp.linear.app/mcp" }));
   assert.ok(!isAgentHubServer("hub-docs", { command: "node", args: ["docs-hub/dist/index.js"] }));
 });
@@ -96,7 +96,7 @@ test("Claude: user and local-scope servers of the profile, the local one winning
 
 test("a hub-started Claude worker gets the profile's servers in _meta beside strict, and its uplink and orchestration servers still come through ACP", async (t) => {
   const dir = tmp(t, "profile-mcp-registry-");
-  const acct = path.join(dir, "example");
+  const acct = path.join(dir, "second");
   fs.mkdirSync(acct);
   fs.writeFileSync(
     path.join(acct, ".claude.json"),
@@ -109,9 +109,9 @@ test("a hub-started Claude worker gets the profile's servers in _meta beside str
   );
   const reg = new AgentRegistry({
     providers: {
-      "example": { command: process.execPath, args: [fixture], env: { FAKE_ACP_STATE: path.join(dir, "cb.json"), CLAUDE_CONFIG_DIR: acct } },
+      "claude-2": { command: process.execPath, args: [fixture], env: { FAKE_ACP_STATE: path.join(dir, "cb.json"), CLAUDE_CONFIG_DIR: acct } },
     },
-    defaultProvider: "example",
+    defaultProvider: "claude-2",
     permissionMode: "auto",
     stateDir: path.join(dir, "runs"),
     maxEvents: 1000,
@@ -139,7 +139,7 @@ test("Codex: the agent-hub entries of config.toml are found in every form TOML a
     "",
     "[mcp_servers.agent-hub]",
     'command = "node"',
-    'args = ["example\\\\mcp-agent-hub\\\\dist\\\\index.js"]',
+    'args = ["C:\\\\src\\\\mcp-agent-hub\\\\dist\\\\index.js"]',
     "[mcp_servers.agent-hub.env]",
     'AGENT_HUB_CLIENT_CLI = "codex"',
     '[mcp_servers."second hub"]',
@@ -425,7 +425,7 @@ test("audit 15 F3: entries whose name and path do not say agent-hub are still re
     "a dependency inside the checkout has its own package.json": ["dep", { command: "node", args: [path.join(hub, "node_modules", "dep", "server.js")] }],
     "a wrapper that starts something else": ["other", { command: path.join(root, "start-other.cmd") }],
     "a relative path without a cwd is not guessed": ["rel", { command: "node", args: ["dist/index.js"] }],
-    "an ordinary server": ["mcp-db", { command: "python", args: ["example/MCP-DB/server.py"], env: { DB_URL: "x" } }],
+    "an ordinary server": ["mcp-db", { command: "python", args: ["C:/src/MCP-DB/server.py"], env: { DB_URL: "x" } }],
     "an http server": ["linear", { type: "http", url: "https://mcp.linear.app/mcp" }],
   };
   for (const [what, [name, spec]] of Object.entries(kept)) assert.ok(!isAgentHubServer(name, spec), what);
@@ -655,15 +655,15 @@ test("audit 16 R16-2: a hub started from its folder, without an extension, by np
     "pnpm start with cwd": { command: "pnpm", args: ["start"], cwd: hub },
     "npm.cmd start through cmd /c": { command: "cmd", args: ["/c", "npm.cmd start"], cwd: hub },
     "cd into the checkout then node": { command: "cmd", args: ["/c", `cd /d "${hub}" && node dist\\index.js`] },
-    "npx github:owner/mcp-agent-hub#branch": npx("github:examplemcp-agent-hub#feat/x"),
-    "npx github:owner/mcp-agent-hub#main": npx("github:examplemcp-agent-hub#main"),
-    "npx owner/mcp-agent-hub#main": npx("examplemcp-agent-hub#main"),
-    "npx git+https URL": npx("git+https://github.com/examplemcp-agent-hub.git"),
-    "npx git+ssh URL with a ref": npx("git+ssh://git@github.com:examplemcp-agent-hub.git#main"),
-    "npx codeload tarball": npx("https://codeload.github.com/examplemcp-agent-hub/tar.gz/main"),
+    "npx github:owner/mcp-agent-hub#branch": npx("github:owner/mcp-agent-hub#feat/x"),
+    "npx github:owner/mcp-agent-hub#main": npx("github:owner/mcp-agent-hub#main"),
+    "npx owner/mcp-agent-hub#main": npx("owner/mcp-agent-hub#main"),
+    "npx git+https URL": npx("git+https://github.com/owner/mcp-agent-hub.git"),
+    "npx git+ssh URL with a ref": npx("git+ssh://git@github.com:owner/mcp-agent-hub.git#main"),
+    "npx codeload tarball": npx("https://codeload.github.com/owner/mcp-agent-hub/tar.gz/main"),
     "npx registry tarball": npx("https://registry.npmjs.org/mcp-agent-hub/-/mcp-agent-hub-0.2.0.tgz"),
     "npx a local checkout": npx(hub),
-    "npm exec --package <git url>": { command: "npm", args: ["exec", "--package=github:examplemcp-agent-hub#main", "--", "mcp-agent-hub"] },
+    "npm exec --package <git url>": { command: "npm", args: ["exec", "--package=github:owner/mcp-agent-hub#main", "--", "mcp-agent-hub"] },
     "cross-env then node": { command: "cross-env", args: ["FOO=1", "node", path.join(hub, "dist", "index.js")] },
     "node npx-cli.js -y mcp-agent-hub": { command: "node", args: ["C:/Program Files/nodejs/node_modules/npm/bin/npx-cli.js", "-y", "mcp-agent-hub"] },
     "node --import <checkout file>": { command: "node", args: ["--import", pathToFileURL(path.join(hub, "dist", "index.js")).href, "-e", "0"] },
@@ -1631,13 +1631,13 @@ test("audit 18 R18-6: agy's mirror build retries a passing Windows file error th
 });
 
 test("audit 18 R18-2: a Claude worker is recorded with the config dir it inherits from the hub", (t) => {
-  const example = path.join(os.homedir(), ".claude-example");
+  const second = path.join(os.homedir(), ".claude-second");
   const saved = process.env.CLAUDE_CONFIG_DIR;
   t.after(() => (saved === undefined ? delete process.env.CLAUDE_CONFIG_DIR : (process.env.CLAUDE_CONFIG_DIR = saved)));
-  process.env.CLAUDE_CONFIG_DIR = example;
+  process.env.CLAUDE_CONFIG_DIR = second;
   const plain = { command: "node", args: ["x/claude-agent-acp/dist/index.js"] };
-  assert.equal(claudeConfigDir(plain), example, "the plain claude provider inherits the hub's dir");
-  assert.deepEqual(vendorOfProvider("claude", undefined, plain, claudeConfigDir(plain)), { vendor: "claude", account: "example" });
+  assert.equal(claudeConfigDir(plain), second, "the plain claude provider inherits the hub's dir");
+  assert.deepEqual(vendorOfProvider("claude", undefined, plain, claudeConfigDir(plain)), { vendor: "claude", account: "second" });
   assert.equal(claudeConfigDir({ ...plain, unsetEnv: ["CLAUDE_CONFIG_DIR"] }), undefined, "unless the provider unsets it");
   delete process.env.CLAUDE_CONFIG_DIR;
   assert.deepEqual(vendorOfProvider("claude", undefined, plain, claudeConfigDir(plain)), { vendor: "claude" });

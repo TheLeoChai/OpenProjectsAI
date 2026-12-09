@@ -60,7 +60,7 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
    node dist/cloud/cli.js summon --provider claude --task "Reply with the word PONG and nothing else." --callback none
    ```
 
-   Use `--provider antigravity` or `--provider codex` for the others. For a second Claude account add `--account example`. `--callback none` tells the lane not to call the hub back, which needs a tunnel.
+   Use `--provider antigravity` or `--provider codex` for the others. For a second Claude account add `--account second`. `--callback none` tells the lane not to call the hub back, which needs a tunnel.
 
 6. Watch the lane from your CLI. The summon prints JSON with a `session_id` like `cloud-1a2b3c4d`. Ask your CLI:
 

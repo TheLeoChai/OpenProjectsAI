@@ -48,7 +48,7 @@ function stoppedProvider(resume) {
 test("F1 a resume the provider refuses for good fails the message at once, tells the sender why and what to do, and the sender's next message flows", async (t) => {
   const p = stoppedProvider(async (r) =>
     /first/.test(r.message.body)
-      ? { ok: false, permanent: true, detail: "example does not trust C:/x; open it once in example or dispatch with a trusted cwd" }
+      ? { ok: false, permanent: true, detail: "claude-2 does not trust C:/x; open it once in claude-2 or dispatch with a trusted cwd" }
       : { ok: true, session: { channel_type: "claude_socket" } },
   );
   const { d, c } = await start(t, { channels: [p.channel], unresumableMs: 60_000 });
@@ -60,7 +60,7 @@ test("F1 a resume the provider refuses for good fails the message at once, tells
   assert.equal(d.db.getMessage(m1.message.msg_id).delivery_status, "failed", "failed now, not after the 60 s bound");
   const finals = toSession(d, "A").filter((m) => m.msg_id === `notice:${m1.message.msg_id}:undeliverable`);
   assert.equal(finals.length, 1);
-  assert.match(finals[0].body, /FAILED: .*does not trust C:\/x; open it once in example or dispatch with a trusted cwd/);
+  assert.match(finals[0].body, /FAILED: .*does not trust C:\/x; open it once in claude-2 or dispatch with a trusted cwd/);
 
   const m2 = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "second" });
   assert.equal(m2.delivered, true, "not held behind the failed one");

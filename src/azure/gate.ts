@@ -5,13 +5,13 @@ import { azArgs, bangCommand, classifyAzure, DEFAULT_AZURE_SETTINGS, type AzureC
 import { auditAzure, takeGrant, writeContext } from "./store.js";
 
 /**
- * The Azure gate (example 9): one MCP tool, `az`, that runs the Azure CLI with the configured identity (example's own login by
+ * The Azure gate (design rule 9): one MCP tool, `az`, that runs the Azure CLI with the configured identity (the user's own login by
  * default) and enforces the classifier itself, whatever the calling CLI's permission settings are:
  *
  * - a read runs;
  * - a write runs only under a standing approval or with a one-time grant a person's approval left (src/azure/store.ts);
  *   otherwise it is not run and the reply says how it gets approved;
- * - prod and login changes never run; for prod the reply carries the `! az ...` line example can run himself.
+ * - prod and login changes never run; for prod the reply carries the `! az ...` line the user can run themselves.
  *
  * The policy rule `azure` (src/policy/evaluate.ts) classifies the same calls before they reach the gate, so a hub-started
  * agent's write is parked for agent_permission, and a hand-started Claude or agy session asks through its hook.
@@ -125,7 +125,7 @@ export class AzureGate {
     }
     if (call.cls === "prod") {
       audit("refused");
-      return { isError: true, text: `Refused: ${call.reason}. If it should happen, example can run it himself in his own session:\n${bangCommand(args)}`, cls: call.cls, ran: false };
+      return { isError: true, text: `Refused: ${call.reason}. If it should happen, the user can run it themselves in their own session:\n${bangCommand(args)}`, cls: call.cls, ran: false };
     }
     let approvedBy: string | null = null;
     if (call.cls === "write") {
@@ -137,7 +137,7 @@ export class AzureGate {
           text:
             `Not run, waiting for approval: ${call.reason}. ` +
             "In an agent the hub started, the hub parks this call for a person (agent_permission); once approved, call the gate again with the same command and it runs once. " +
-            `Otherwise ask example to approve it, or to run it himself:\n${bangCommand(args)}`,
+            `Otherwise ask the user to approve it, or to run it themselves:\n${bangCommand(args)}`,
           cls: call.cls,
           ran: false,
         };

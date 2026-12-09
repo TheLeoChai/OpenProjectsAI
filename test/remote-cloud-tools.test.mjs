@@ -1,4 +1,4 @@
-// Rulings 10 and 11 on the remote MCP endpoint: a cloud lane sees the read-only mcp-db tools and nothing else, and the
+// Design rules 10 and 11 on the remote MCP endpoint: a cloud lane sees the read-only mcp-db tools and nothing else, and the
 // cloud manager starts Routines, with no cap by default and a clear refusal once an optional daily cap is reached.
 // A real daemon on loopback, a real MCP client over Streamable HTTP, a stand-in mcp-db and a fake triggers API.
 import assert from "node:assert/strict";
@@ -37,7 +37,7 @@ async function startRemote(t, { tools, db = null, routines } = {}) {
   });
   await daemon.start();
   const local = new SessionClient(daemon.address, DAEMON_TOKEN);
-  await local.registerSession({ session_id: "parent-1", cli_type: "claude", provider: "claude", name: "example", status: "idle" });
+  await local.registerSession({ session_id: "parent-1", cli_type: "claude", provider: "claude", name: "alex", status: "idle" });
   await local.registerSession({
     session_id: "cloud-aaaa1111",
     parent_session_id: "parent-1",
@@ -65,7 +65,7 @@ const fakeDb = (t) => {
 };
 const body = (r) => r.content.map((c) => c.text).join("");
 
-// ------------------------------------------------------------------ example 10
+// ------------------------------------------------------------------ design rule 10
 
 test("cloud lane with db_read sees only the read-only mcp-db tools; write and schema tools do not exist for it", async (t) => {
   const { client } = await startRemote(t, { tools: ["session_whoami", "db_read"], db: fakeDb(t) });
@@ -104,7 +104,7 @@ test("the mcp-db server comes from config, else from the Claude profile's mcp-db
   assert.equal(resolveDbServer(undefined, () => ({})), null);
 });
 
-// ------------------------------------------------------------------ example 11
+// ------------------------------------------------------------------ design rule 11
 
 function fakeTriggers() {
   const calls = [];

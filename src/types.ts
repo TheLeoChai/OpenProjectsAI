@@ -148,11 +148,11 @@ export interface HubConfig {
   comms?: boolean;
   /**
    * Hub memory (not built yet). On, the hub refuses to start an agent whose model has a context window under 1M tokens
-   * (example's example 4). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
+   * (design rule 4). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
    */
   memory?: boolean;
   /**
-   * The policy file hub-started agents are checked against (docs/design/next-phase.md, section 1). Unset: the policy
+   * The policy file hub-started agents are checked against (the next-phase design, section 1). Unset: the policy
    * step decides (`node dist/setup.js policy`); null: no policy whatever the setup says. Tests set it.
    */
   policyFile?: string | null;
@@ -211,7 +211,7 @@ export interface HubConfig {
   rateLimitRetry?: boolean | { fallbackMs?: number; maxAttempts?: number; graceMs?: number };
   /** Largest file message_file / prompt_file will send. Default 256 KiB. */
   messageFileMaxBytes?: number;
-  /** Archive root (e.g. example\example) for offloaded runs and worktrees. */
+  /** Archive root (default ~/.agent-hub/archive) for offloaded runs and worktrees. */
   archiveDir?: string;
   /** Offload stopped runs/worktrees to archiveDir on agent_stop / hub shutdown. */
   archiveOnStop?: boolean;

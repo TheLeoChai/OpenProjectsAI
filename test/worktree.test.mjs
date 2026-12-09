@@ -228,7 +228,7 @@ test("isolation outside a git repo fails with a clear error; no isolation means 
 });
 
 /**
- * example-215: agent names are free text, branch names are git refs. `git check-ref-format` is
+ * agent names are free text, branch names are git refs. `git check-ref-format` is
  * the authority on the difference, so every generated ref is put to it rather than to a
  * regular expression of our own.
  */

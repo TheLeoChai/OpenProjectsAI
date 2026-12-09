@@ -1,0 +1,9 @@
+# Deliberate fakes for scripts/check-leaks.mjs. Nothing private belongs in this file.
+# CI reads this file from the base branch, so a pull request cannot widen it for itself.
+# The licence names the copyright holder on purpose: this one line is skipped, nothing else in the file.
+line: LICENSE:3
+# Redaction tests build fake secrets in every shape the redactor must catch. Generic shapes only; private terms are still checked.
+file: test/provider-health.test.mjs
+file: test/fixtures/fake-acp-agent.mjs
+# The checker's own tests spell out example leaks on purpose.
+file: test/check-leaks.test.mjs

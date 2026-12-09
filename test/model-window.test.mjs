@@ -1,4 +1,4 @@
-// example's example 4: with hub memory on, refuse to start an agent whose model has under a 1M token window; otherwise warn
+// Design rule 4: with hub memory on, refuse to start an agent whose model has under a 1M token window; otherwise warn
 // once. Windows come from each CLI's own data, and an unknown window is warned about, never refused.
 import assert from "node:assert/strict";
 import fs from "node:fs";

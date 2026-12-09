@@ -88,7 +88,7 @@ export type SteerDecl =
     };
 
 export interface AccountRef {
-  /** `main`, or the provider key of the extra account (`example`). */
+  /** `main`, or the provider key of the extra account (`claude-2`). */
   id: string;
   /** The hub provider entry that starts sessions for this account. */
   providerKey: string;

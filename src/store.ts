@@ -37,7 +37,7 @@ export interface AgentRecord {
   turns?: number;
   /** Caller-chosen id of the run (plan) this agent was dispatched for. */
   run_id?: string;
-  /** Archive path where completed turn files were moved (e.g. example\example\\runs\\...). */
+  /** Archive path where completed turn files were moved (e.g. <archiveDir>\\runs\\...). */
   archived_dir?: string;
   /** Parent session id in the cross-CLI session registry. */
   parent_session_id?: string;
@@ -187,7 +187,7 @@ export class AgentStore {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       // Write-then-rename so a crash mid-write never leaves a truncated table behind, and
       // retried on Windows, where an antivirus scanner or indexer holding the file open
-      // fails the rename for a moment (example-216). Replacement stays atomic, so a sibling hub
+      // fails the rename for a moment. Replacement stays atomic, so a sibling hub
       // reading the table sees either the whole old copy or the whole new one.
       replaceFileSync(this.file, JSON.stringify({ agents: this.list() }, null, 2));
       this.unpersisted.clear();

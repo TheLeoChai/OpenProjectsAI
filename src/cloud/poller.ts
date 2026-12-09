@@ -28,7 +28,7 @@ import { defaultConfigPath, remoteEnabled } from "../remote/callers.js";
 import { setupState } from "../setup-state.js";
 
 /**
- * The no-tunnel reply path for Claude cloud lanes (audit `cloud-verify`, "Proposal"). A cloud session cannot reach a
+ * The no-tunnel reply path for Claude cloud lanes (see the cloud design). A cloud session cannot reach a
  * hub with no public URL, so the daemon asks instead: every 15 s, for each lane with status `cloud` and provider
  * `claude`, it reads the session from Claude's own (undocumented, see claude-sessions-api.ts) API with the lane's
  * account token. A turn that ended since the last one seen is delivered through POST /v1/notify, the path a hook or

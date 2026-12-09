@@ -26,7 +26,7 @@ test("SessionDaemon persists cross-CLI parent/child trees and routes messages + 
   const root = await client.registerSession({
     session_id: "root-claude",
     cli_type: "claude-code",
-    cwd: "F:\\Github\\mcp-agent-hub",
+    cwd: "/work/example-repo",
     status: "active",
   });
   assert.equal(root.depth, 0);

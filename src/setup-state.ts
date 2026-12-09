@@ -5,7 +5,7 @@ import { defaultConfigPath, remoteEnabled } from "./remote/callers.js";
 import { PINNED_ENV, stampSetup, trustedFileTiers } from "./setup-stamp.js";
 
 /**
- * example's example 3 (7 Dec 2026): no gatekeeping by switches. The simple tools are always there; a complex feature is
+ * Design rule 3 (7 Dec 2026): no gatekeeping by switches. The simple tools are always there; a complex feature is
  * inactive until a setup step has recorded it in the hub's config file (`node dist/setup.js <step>`, or the installer
  * after its consent page). The environment variables still work, as overrides of what the file says.
  *
@@ -15,7 +15,7 @@ import { PINNED_ENV, stampSetup, trustedFileTiers } from "./setup-stamp.js";
  * - cloud: `remoteMcp.enabled: true`, and comms with it, because cloud replies come back through the daemon's poller.
  * - advanced: `advancedTools: true`. The hub's other tools (presets, resume, permissions, claims, login, adapter
  *   updates, the build report, the event bus and wake-ups).
- * - policy: `policy.enabled: true` (docs/design/next-phase.md, section 1). The policy file, the hook decide endpoint,
+ * - policy: `policy.enabled: true` (the next-phase design, section 1). The policy file, the hook decide endpoint,
  *   the PreToolUse policy hook in every CLI profile, and the asking mode for hub-started agents in `auto`.
  */
 export const SETUP_STEPS = ["comms", "cloud", "advanced", "policy"] as const;

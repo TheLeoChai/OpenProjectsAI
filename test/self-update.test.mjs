@@ -287,7 +287,7 @@ async function connect(t, entry, home) {
       AGENT_HUB_EVENTS_PORT: "0",
       AGENT_HUB_UPDATE_CHECK: "0",
       AGENT_HUB_SELF_UPDATE: "0",
-      // hub_version is a tool of the advanced setup step (example's example 3).
+      // hub_version is a tool of the advanced setup step (design rule 3).
       AGENT_HUB_ADVANCED: "1",
     },
     stderr: "ignore",

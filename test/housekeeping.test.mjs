@@ -1,4 +1,4 @@
-// example's example of 7 Dec: idle agents are stopped so they do not hold memory, and old worktrees and files the hub made
+// Idle agents are stopped so they do not hold memory, and old worktrees and files the hub made
 // are removed reliably. Each rule that keeps something (never reap, never delete) has its own case here.
 import assert from "node:assert/strict";
 import fs from "node:fs";

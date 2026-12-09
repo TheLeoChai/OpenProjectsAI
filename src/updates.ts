@@ -145,7 +145,7 @@ export interface ApplyResult {
  * How long `agent_update(action: "apply")` waits for npm before reporting back.
  *
  * It is a deadline on the *answer*, not on npm. The install is deliberately not killed
- * (example-217): `npm install` part-way through has `node_modules` half-written, and a tree
+ *: `npm install` part-way through has `node_modules` half-written, and a tree
  * missing a dependency is worse than one that is merely out of date. So on the deadline the
  * hub stops waiting, says so, and leaves npm to finish — which it can, because Windows does
  * not end a child with its parent and the child is unref'd on POSIX.
