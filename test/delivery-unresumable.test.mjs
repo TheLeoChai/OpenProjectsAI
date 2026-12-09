@@ -1,5 +1,5 @@
 // Audit round 2, N1: a message to a hub-held agent whose hub was killed resumes the session through its vendor's own
-// channel (the agent's provider name is "example", the channel is "claude"), and a message no provider can resume is
+// channel (the agent's provider name is "claude-2", the channel is "claude"), and a message no provider can resume is
 // failed after a bounded wait instead of blocking the sender's later messages for good.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -81,7 +81,7 @@ function claudeLike() {
 }
 
 test("the hub registers a configured provider by its vendor, and the Claude account its config dir names", () => {
-  assert.deepEqual(vendorOfProvider("example", { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude-example") }), { vendor: "claude", account: "example" });
+  assert.deepEqual(vendorOfProvider("claude-2", { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude-second") }), { vendor: "claude", account: "second" });
   assert.deepEqual(vendorOfProvider("claude"), { vendor: "claude" });
   assert.deepEqual(vendorOfProvider("work", { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude-work") }), { vendor: "claude", account: "work" });
   assert.deepEqual(vendorOfProvider("codex"), { vendor: "codex" });
@@ -92,7 +92,7 @@ test("R1 only a session a hub registered borrows its vendor's channels; a hook-r
   const { providerKey } = await import("../dist/session-db.js");
   const claude = { key: "claude", ops: {} };
   const reg = createChannelRegistry([claude], providerKey, (s) => s.cli_type.toLowerCase().replace(/^acp-/, "").replace(/-code$/, ""));
-  const hubHeld = { cli_type: "acp-claude", provider: "example", channel_type: "claude_socket" };
+  const hubHeld = { cli_type: "acp-claude", provider: "claude-2", channel_type: "claude_socket" };
   assert.equal(reg.forSession(hubHeld), claude, "a hub-held agent the vendor resumed is the vendor's");
   assert.equal(reg.forResume({ ...hubHeld, channel_type: "webhook" }), claude);
   assert.equal(reg.forSession({ ...hubHeld, channel_type: "webhook" }), undefined, "while its hub holds it, only resume is borrowed");
@@ -113,14 +113,14 @@ test("L2 a hub-held agent on the main Claude account is the hub's while the hub 
   assert.equal(reg.forSession({ cli_type: "claude-code", provider: "claude", channel_type: "claude_socket" }), claude, "a CLI session is the vendor's");
 });
 
-test("N1 a message to a example agent whose hub was killed resumes the session through the Claude channel, once, and it is CLI-held afterwards", async (t) => {
+test("N1 a message to a claude-2 agent whose hub was killed resumes the session through the Claude channel, once, and it is CLI-held afterwards", async (t) => {
   const fake = claudeLike();
   const { d, c } = await start(t, { channels: [fake.channel] });
   const hook = await webhook(t);
   const hub = await fakeHub(t);
   await reg(c, "A");
   // Registered the way the hub does: provider is the configured name, cli_type the vendor, a webhook channel.
-  await reg(c, "w1", { cli_type: "acp-claude", provider: "example", account: "example", provider_session_id: "claude-sess-0001", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: hook.url, tools: ["parent_message"] } });
+  await reg(c, "w1", { cli_type: "acp-claude", provider: "claude-2", account: "second", provider_session_id: "claude-sess-0001", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: hook.url, tools: ["parent_message"] } });
 
   // While the hub lives the vendor's listing ("not loaded") is not consulted and nothing is resumed.
   const live = await c.sendMessage({ from_session_id: "A", to_session_id: "w1", kind: "question", body: "hello while alive" });
@@ -133,7 +133,7 @@ test("N1 a message to a example agent whose hub was killed resumes the session t
   assert.equal(sent.rung, "resume");
   assert.equal(sent.delivered, true);
   assert.equal(fake.calls.length, 1);
-  assert.match(fake.calls[0], /^resume:w1:example:/, "the session id and the account reach the channel");
+  assert.match(fake.calls[0], /^resume:w1:second:/, "the session id and the account reach the channel");
   const row = d.db.getSession("w1");
   assert.equal(row.session_id, "w1", "same session id");
   assert.equal(row.channel_type, "claude_socket");
@@ -179,9 +179,9 @@ test("F1 a stopped worker is never resumed to deliver a notice; the notices wait
   const fake = claudeLike();
   const { d, c } = await start(t, { channels: [fake.channel], unresumableMs: 300 });
   const hub = await fakeHub(t);
-  // The hub's own session (nothing can resume it) and a example worker it started, both held by the same hub.
+  // The hub's own session (nothing can resume it) and a claude-2 worker it started, both held by the same hub.
   await reg(c, "H", { cli_type: "mcp-client", provider: "mystery", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL } });
-  await reg(c, "w1", { cli_type: "acp-claude", provider: "example", account: "example", provider_session_id: "claude-sess-f1", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL, tools: ["peer_send", "parent_message"] }, parent_session_id: "H" });
+  await reg(c, "w1", { cli_type: "acp-claude", provider: "claude-2", account: "second", provider_session_id: "claude-sess-f1", status: "idle", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL, tools: ["peer_send", "parent_message"] }, parent_session_id: "H" });
   await hub.kill();
 
   // The worker's reply reaches a hub that has exited: it fails, and the worker is owed a notice.
@@ -228,13 +228,13 @@ test("F1-a a finally failed message leaves its sender one notice: the unread int
   assert.match(left[0].body, /FAILED/);
 });
 
-/** A hub session H (nothing resumes it) on a live hub, a stopped example worker, and replies from the worker queued to H unread. */
+/** A hub session H (nothing resumes it) on a live hub, a stopped claude-2 worker, and replies from the worker queued to H unread. */
 async function hubWithUnreadReplies(t, options) {
   const fake = claudeLike();
   const { d, c } = await start(t, { channels: [fake.channel], unresumableMs: 300, ...options });
   const hub = await fakeHub(t);
   await reg(c, "H", { cli_type: "mcp-client", provider: "mystery", status: "active", hub_pid: hub.pid, host: os.hostname(), channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL } });
-  await reg(c, "w1", { cli_type: "acp-claude", provider: "example", account: "example", provider_session_id: "claude-sess-f1b", status: "stopped", channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL, tools: ["peer_send", "parent_message"] } });
+  await reg(c, "w1", { cli_type: "acp-claude", provider: "claude-2", account: "second", provider_session_id: "claude-sess-f1b", status: "stopped", channel_type: "webhook", channel_endpoint: { url: DEAD_PORT_URL, tools: ["peer_send", "parent_message"] } });
   const replies = [];
   for (const body of ["one", "two", "three"]) replies.push((await c.sendMessage({ from_session_id: "w1", to_session_id: "H", kind: "reply", body, notify: [] })).message.msg_id);
   // The live hub cannot be reached: the replies are retried, then parked, still queued.

@@ -52,7 +52,7 @@ export function createGateway(options: GatewayOptions = {}): DaemonExtensionFact
       audit.write({ caller: "kill-switch", tool: "kill", project: null, outcome: "ok", detail: `remote.off appeared: ${ended} in-flight remote calls ended` });
     });
 
-    // example 10: the read-only mcp-db tools, started on first use. None when no mcp-db is configured or in the profile.
+    // Design rule 10: the read-only mcp-db tools, started on first use. None when no mcp-db is configured or in the profile.
     let db: DbProxy | null | undefined = options.db;
     const dbProxy = () => {
       if (db === undefined) {
@@ -62,7 +62,7 @@ export function createGateway(options: GatewayOptions = {}): DaemonExtensionFact
       }
       return db;
     };
-    // example 11: Routines, no daily cap unless cloud.routines.daily_cap is set.
+    // Design rule 11: Routines, no daily cap unless cloud.routines.daily_cap is set.
     const routines =
       options.routines ??
       new RoutineService({

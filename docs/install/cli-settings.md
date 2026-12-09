@@ -25,13 +25,13 @@ A file keeps its shape: one with CRLF line endings is written back with CRLF, an
 
 ## The compaction trigger at 70%
 
-example's example: installing agent-hub sets every CLI to compact automatically at 70% of the context window, so a long session summarizes itself well before it runs out of room.
+Installing agent-hub sets every CLI to compact automatically at 70% of the context window, so a long session summarizes itself well before it runs out of room.
 
 ### Claude Code (both accounts)
 
 | | |
 |---|---|
-| File | `~/.claude/settings.json` for the main account, `<CLAUDE_CONFIG_DIR>/settings.json` for each other account (for example `~/.claude-example/settings.json`) |
+| File | `~/.claude/settings.json` for the main account, `<CLAUDE_CONFIG_DIR>/settings.json` for each other account (for example `~/.claude-second/settings.json`) |
 | Key | `env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` |
 | Value | `"70"` (a string, as every value under `env` is) |
 | Why | Claude Code has no settings key for the percentage, only this environment variable, and a variable under `env` in settings.json applies every time `claude` runs. |
@@ -44,7 +44,7 @@ Sources:
 
 What 70% means in tokens, and the caveats you should know before agreeing:
 
-1. On current models with a native 1M window (the Fable models, Sonnet 5 and later, Haiku 5.5, Opus 4.7 and later), the default is to compact near 400K. https://code.claude.com/docs/en/model-config: "On current models with a native 1M context window, `auto` is 400K, so your session compacts near 400K tokens, or later in some cases." The variable then makes the window 1M (quoted above), so 70% means about **700K**, which is later than today's default, not earlier. If you want earlier compaction on those models, the window can be set as well (`autoCompactWindow` in settings.json, or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`); this install does not set it. That choice is open for example.
+1. On current models with a native 1M window (the Fable models, Sonnet 5 and later, Haiku 5.5, Opus 4.7 and later), the default is to compact near 400K. https://code.claude.com/docs/en/model-config: "On current models with a native 1M context window, `auto` is 400K, so your session compacts near 400K tokens, or later in some cases." The variable then makes the window 1M (quoted above), so 70% means about **700K**, which is later than today's default, not earlier. If you want earlier compaction on those models, the window can be set as well (`autoCompactWindow` in settings.json, or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`); this install does not set it. That choice is left to the user.
 2. On a model that compacts at its context limit by default, the variable may have no effect: it "applies only in sessions that compact before the model's context limit", and model-config says "If you don't set an auto-compact window, Claude Code compacts when the conversation reaches the model's context limit, except in these sessions". Whether 70% then applies at all is UNVERIFIED; settle it by running `/context` in such a session, or a session that grows past 70%, with the variable set.
 3. The variable "Applies to both main conversations and subagents" (same env-vars row).
 
@@ -119,7 +119,7 @@ File: `settings.json` in each profile (`~/.claude/settings.json`, `<CLAUDE_CONFI
 
 with `stop.mjs` for `Stop` and `notification.mjs` for `Notification`. `--daemon-url` and `--token-file` add `--url <url>` and `--token-file <file>` before the marker. The program and its arguments are kept apart so no shell parses them (a quoted path at the start of a command line fails under PowerShell). `--agent-hub-hook` marks the entry as the hub's, so a later run replaces only its own entries and `--claude-hooks --uninstall --apply` removes only them. Why: SessionStart registers the session and its inbox socket, Stop reports the end of a turn, and Notification reports a session waiting for permission.
 
-Source: https://code.claude.com/docs/en/hooks: "A SessionStart hook can add context for Claude", and `additionalContext` is a "String added to Claude's context at the start of the conversation, before the first prompt." (Recorded in [docs/design/verification-2026-12-02-notes/v6-memory-hooks.md](../design/verification-2026-12-02-notes/v6-memory-hooks.md).)
+Source: https://code.claude.com/docs/en/hooks: "A SessionStart hook can add context for Claude", and `additionalContext` is a "String added to Claude's context at the start of the conversation, before the first prompt."
 
 ### Codex, `--hooks`
 
@@ -130,7 +130,7 @@ Source: https://code.claude.com/docs/en/hooks: "A SessionStart hook can add cont
 
 Codex asks you once, in its terminal UI, to trust a new hook.
 
-Sources: https://learn.chatgpt.com/docs/hooks: "Hooks are enabled by default." and "Non-managed hooks must be reviewed and trusted before they run." (both as recorded in [docs/design/verification-2026-12-02-notes/v6-memory-hooks.md](../design/verification-2026-12-02-notes/v6-memory-hooks.md)). The `notify` key, from https://learn.chatgpt.com/docs/config-file/config-reference (read 2026-12-03): "Command invoked for notifications; receives a JSON payload from Codex."
+Sources: https://learn.chatgpt.com/docs/hooks: "Hooks are enabled by default." and "Non-managed hooks must be reviewed and trusted before they run.". The `notify` key, from https://learn.chatgpt.com/docs/config-file/config-reference (read 2026-12-03): "Command invoked for notifications; receives a JSON payload from Codex."
 
 ### Antigravity, `--hooks`
 
@@ -144,7 +144,7 @@ Source: https://antigravity.google/docs/hooks: "Global level: `~/.gemini/config/
 
 | File | Keys | Why |
 |---|---|---|
-| `~/.agent-hub/config.json` | `archiveDir` (default `exampleexample`), `archiveOnStop` (`true`), `daemonPort` (`8786`), each only when missing | The hub's own settings; see [Configuration](../reference.md#configuration). A value you already set is kept. |
+| `~/.agent-hub/config.json` | `archiveDir` (default `~/.agent-hub/archive`), `archiveOnStop` (`true`), `daemonPort` (`8786`), each only when missing | The hub's own settings; see [Configuration](../reference.md#configuration). A value you already set is kept. |
 
 ## After applying
 

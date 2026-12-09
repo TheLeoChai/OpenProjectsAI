@@ -1,4 +1,4 @@
-// A throwaway Claude Code profile for live tests: a copy of the example profile's credentials and
+// A throwaway Claude Code profile for live tests: a copy of the claude-2 profile's credentials and
 // account record, with every MCP server removed (so no session loads the live hub and talks to
 // the live daemon) and one trusted working directory. The real profile is only read, never written.
 import fs from "node:fs";
@@ -7,7 +7,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 export function sourceProfile() {
-  return process.env.AGENT_HUB_LIVE_CLAUDE_PROFILE ?? path.join(os.homedir(), ".claude-example");
+  return process.env.AGENT_HUB_LIVE_CLAUDE_PROFILE ?? path.join(os.homedir(), ".claude-second");
 }
 
 /** Why the live Claude tests cannot run here, or null when they can. */
@@ -25,7 +25,7 @@ export function liveClaudeSkipReason() {
  */
 export function makeClaudeSandbox(opts = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `wp3-${opts.name ?? "claude"}-`));
-  // `.claude-example` makes the hooks label the account "example", as for the real second profile.
+  // `.claude-second` makes the hooks label the account "second", as for the real second profile.
   const configDir = path.join(root, opts.profileDirName ?? "profile");
   const cwd = path.join(root, "work");
   fs.mkdirSync(configDir, { recursive: true });

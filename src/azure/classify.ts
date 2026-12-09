@@ -1,5 +1,5 @@
 /**
- * example's example 9: agents reach Azure through his own `az` login, behind a gate that lets reads through, parks changes
+ * Design rule 9: agents reach Azure through the user's own `az` login, behind a gate that lets reads through, parks changes
  * for a person, and never changes prod. This module only classifies; the gate (src/azure/gate.ts) and the policy rule
  * of kind `classifier: "azure"` (src/policy/evaluate.ts) act on the result.
  *
@@ -10,10 +10,10 @@
  *   (keys, credentials, connection strings, SAS tokens, a Key Vault secret's value), which Azure's Reader role does not
  *   grant either. A write needs a person's approval, or a standing approval that covers it.
  * - `prod`: a write that touches prod, by name (a name, resource group, pipeline, project or parameter whose words
- *   include prod, prd or production) or by the configured lists. Never run; the reply gives example a `!` command to run
+ *   include prod, prd or production) or by the configured lists. Never run; the reply gives the user a `!` command to run
  *   himself.
  * - `refuse`: changes the login itself (login, logout, account set, config set, extension add, devops login) or prints
- *   an access token. These would change example's own CLI for every session, so the gate never runs them.
+ *   an access token. These would change the user's own CLI for every session, so the gate never runs them.
  */
 
 export type AzureClass = "read" | "write" | "prod" | "refuse";
@@ -22,7 +22,7 @@ export type AzureClass = "read" | "write" | "prod" | "refuse";
 export type AzureIdentity = { kind: "user" } | { kind: "config_dir"; azure_config_dir: string; label?: string };
 
 /**
- * A long-standing approval example gave ("any redeployment of this specific service or service category"). It names a
+ * A long-standing approval a person gave ("any redeployment of this specific service or service category"). It names a
  * service (a resource or pipeline name) or a category (a command group such as `webapp`, `containerapp` or
  * `pipelines`), and optionally the operations it covers. It never covers prod, and covers only listed dev subscriptions.
  */
@@ -288,7 +288,7 @@ function shQuote(a: string): string {
   return `'${a.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The line example can type into his own Claude Code session to run the call himself: `! az ...`. */
+/** The line the user can type into their own Claude Code session to run the call himself: `! az ...`. */
 export function bangCommand(args: readonly string[]): string {
   return `! az ${args.map(shQuote).join(" ")}`.trimEnd();
 }

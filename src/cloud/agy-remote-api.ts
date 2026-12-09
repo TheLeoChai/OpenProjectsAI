@@ -7,7 +7,7 @@
  * changed shape must surface as `ShapeError` (one warning and a "reply path unavailable" note on the lane), never as
  * a crash.
  *
- * Seen for real (audit `agy-pull`, conversations example-..., example-..., example-...):
+ * Seen for real (audit `agy-pull`, some conversations):
  * - Host `https://aicode.googleapis.com`. Every `remote:*` call answers 403 unless the User-Agent names the agy CLI
  *   (`antigravity/cli/<version> (...)`); with it, 200. The version is read from the installed `agy --version`.
  * - `GET /v1alpha/remote:listConversations?pageSize=20[&pageToken=]`: `conversations[]` newest first, each with

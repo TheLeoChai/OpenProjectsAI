@@ -470,7 +470,7 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
 
   /**
    * A resumed hub agent gets its uplink to the daemon that resumed it, and the profile's own MCP servers except any
-   * agent-hub (example's example 2, src/profile-mcp.ts). `--strict-mcp-config` stays: without it Claude Code loads every
+   * agent-hub (design rule 2, src/profile-mcp.ts). `--strict-mcp-config` stays: without it Claude Code loads every
    * server in the profile, which on a machine with agent-hub installed is a second, unrelated hub (seen in a resumed
    * transcript). The config holds a secret scoped to this session, so it goes in a file under the hub's home (one per
    * session, replaced on the next resume) rather than on the command line.

@@ -67,9 +67,9 @@ async function startRemote(t, { rows = [], extra = {}, gateway = {} } = {}) {
   return { daemon, local, dir, configPath, auditFile, killSwitchFile, url: `${daemon.address}/mcp` };
 }
 
-/** parent (example's session, project projA), a cloud lane under it, plus a sibling in projA and a stranger in projB. */
+/** parent (the user's session, project projA), a cloud lane under it, plus a sibling in projA and a stranger in projB. */
 async function seed(local) {
-  await local.registerSession({ session_id: "parent-1", cli_type: "claude", provider: "claude", name: "example", cwd: path.join(os.tmpdir(), "projA"), status: "idle" });
+  await local.registerSession({ session_id: "parent-1", cli_type: "claude", provider: "claude", name: "alex", cwd: path.join(os.tmpdir(), "projA"), status: "idle" });
   await local.registerSession({
     session_id: "cloud-aaaa1111",
     parent_session_id: "parent-1",

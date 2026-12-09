@@ -90,7 +90,7 @@ export const CHAT_CONFIG_OPTIONS: Record<string, string | boolean> = {
  * reference to it resumes the provider session instead of failing as "unknown agent".
  */
 /**
- * The vendor a configured provider runs, by what it launches as well as its name ("example" and a provider whose
+ * The vendor a configured provider runs, by what it launches as well as its name ("claude-2" and a provider whose
  * command is claude-agent-acp are Claude; "codex-b" and any codex-acp command are Codex; any `agy` command is
  * Antigravity), and the Claude account its config dir names. The daemon finds a vendor's channels (wake, resume) by
  * this, so a second account of any vendor resumes like the first (audit round 17, R17-3).
@@ -189,7 +189,7 @@ export class AgentRegistry {
   }
 
   /**
-   * End the adapters a previous hub was killed outright before it could stop (example-210).
+   * End the adapters a previous hub was killed outright before it could stop.
    *
    * Called once at startup. It costs nothing when there is nothing to recover, and it never
    * touches an adapter another live hub sharing the state directory still owns.
@@ -572,7 +572,7 @@ export class AgentRegistry {
         .registerSession({
           session_id: run.id,
           parent_session_id: sessionLink.parentSessionId,
-          // The vendor behind a configured provider name ("example" is Claude on a second account): the daemon
+          // The vendor behind a configured provider name ("claude-2" is Claude on a second account): the daemon
           // finds the vendor's channels by it, so a message to this agent after its hub is gone can resume the
           // session through `claude --bg --resume` under the right account instead of finding no resume channel.
           cli_type: `acp-${vendor.vendor}`,
@@ -720,7 +720,7 @@ export class AgentRegistry {
   }
 
   /**
-   * Stop the adapters of agents idle past `idleReapMs` (example's example of 7 Dec), so they do not hold memory. The agent
+   * Stop the adapters of agents idle past `idleReapMs` (the idle-cleanup rule), so they do not hold memory. The agent
    * is not stopped in the agent_stop sense: its record stays, marked with why, so any tool or message that names it
    * resumes it with its history. Never reaped: an agent with a turn running, a parked permission, a caller in
    * agent_wait, a background task to wake it for, a pending wait_for_reply, or keep_alive set. One pass at a time.

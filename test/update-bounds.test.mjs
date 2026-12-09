@@ -1,4 +1,4 @@
-// example-217: agent_update(action: "apply") used to wait for npm forever. These run a fake npm
+// agent_update(action: "apply") used to wait for npm forever. These run a fake npm
 // that hangs, fails, or completes, and check that each is reported as what it is — a timeout
 // is never an update, and a partial change is never a success.
 import { test, describe } from "node:test";

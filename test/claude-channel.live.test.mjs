@@ -2,7 +2,7 @@
 // AGENT_HUB_LIVE_CLAUDE=1: it starts background Claude sessions (haiku, a few short turns) and spends tokens.
 //
 // Nothing here touches the live hub, its state or ports, or any real settings: a sandbox profile named
-// `.claude-example` holds a copy of the example credentials with no MCP servers, the hooks are installed
+// `.claude-second` holds a copy of the claude-2 credentials with no MCP servers, the hooks are installed
 // into that copy only, and the daemon runs in this process on a free port with its own state directory.
 //   AGENT_HUB_LIVE_CLAUDE=1 node --test --test-timeout=300000 test/claude-channel.live.test.mjs
 import assert from "node:assert/strict";
@@ -36,10 +36,10 @@ let w = null; // the world: sandbox profile, daemon, client, helpers
 before(async () => {
   if (skip) return;
   // Bash is allowed so a long command is a busy turn, not a permission prompt (a blocked session reads as waiting).
-  const sb = makeClaudeSandbox({ name: "live", profileDirName: ".claude-example", settings: { permissions: { allow: ["Bash"] } } });
+  const sb = makeClaudeSandbox({ name: "live", profileDirName: ".claude-second", settings: { permissions: { allow: ["Bash"] } } });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-live-daemon-"));
   const resumes = [];
-  const channel = createClaudeChannels({ profiles: () => [{ account: "example", configDir: sb.configDir }] });
+  const channel = createClaudeChannels({ profiles: () => [{ account: "second", configDir: sb.configDir }] });
   const realResume = channel.ops.resume.run;
   channel.ops.resume.run = async (req) => (resumes.push(req.message.msg_id), realResume(req));
   const daemon = new SessionDaemon({
@@ -132,7 +132,7 @@ after(async () => {
 test("an idle session is woken by a message from another agent, with no polling, and the sender is told of the reply", { skip, timeout: 240_000 }, async () => {
   const s = await w.startSession("Reply with exactly the word READY and nothing else.");
   const row = await w.registered(s.rowId);
-  assert.equal(row.account, "example", "the account comes from CLAUDE_CONFIG_DIR");
+  assert.equal(row.account, "second", "the account comes from CLAUDE_CONFIG_DIR");
   assert.equal(row.channel_type, "claude_socket");
   assert.ok(row.channel_endpoint.socket && row.channel_endpoint.token, "the SessionStart hook registered the inbox socket");
   console.log(`# idle wake: session ${s.sessionId} (${row.name}), account ${row.account}, pid ${row.adapter_pid}`);

@@ -10,7 +10,7 @@ export interface AzureSetupOptions {
 }
 
 /**
- * `node dist/setup.js azure ...` (example 9): writes the setup values of the Azure gate into policy.json's `azure` section
+ * `node dist/setup.js azure ...` (design rule 9): writes the setup values of the Azure gate into policy.json's `azure` section
  * (the dev and prod subscription lists, prod names, the identity) and adds the default `azure` rule to a policy file
  * written before the rule existed. Lists given are added to, never replaced; nothing else in the file changes.
  */

@@ -1,4 +1,4 @@
-// example 9: the Azure classifier, the policy rule built on it, the gate's park, standing approvals and prod refusal, the
+// Design rule 9: the Azure classifier, the policy rule built on it, the gate's park, standing approvals and prod refusal, the
 // one-time grant an approval leaves, and `setup.js azure`. No test runs the real az: the gate gets a fake runner.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -138,7 +138,7 @@ test("classifier: standing approvals cover a named service or a category on a de
   assert.equal(classifyAzure(words("webapp deploy -n api-prod -g rg --subscription sub-dev-1"), prod).cls, "prod", "no approval reaches prod");
 });
 
-test("prod refusal carries a ! command example can paste into his own session", () => {
+test("prod refusal carries a ! command the user can paste into their own session", () => {
   assert.equal(bangCommand(["webapp", "restart", "-n", "api-prod", "-g", "rg-prod"]), "! az webapp restart -n api-prod -g rg-prod");
   assert.equal(bangCommand(["monitor", "query", "--q", "it's a b"]), "! az monitor query --q 'it'\\''s a b'");
 });

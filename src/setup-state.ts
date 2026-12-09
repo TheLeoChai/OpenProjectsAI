@@ -5,7 +5,7 @@ import { defaultConfigPath, remoteEnabled } from "./remote/callers.js";
 import { PINNED_ENV, stampSetup, trustedFileTiers } from "./setup-stamp.js";
 
 /**
- * example's example 3 (7 Dec 2026): no gatekeeping by switches. The simple tools are always there; a complex feature is
+ * Design rule 3 (7 Dec 2026): no gatekeeping by switches. The simple tools are always there; a complex feature is
  * inactive until a setup step has recorded it in the hub's config file (`node dist/setup.js <step>`, or the installer
  * after its consent page). The environment variables still work, as overrides of what the file says.
  *

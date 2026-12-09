@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * The setup steps of example's example 3 (src/setup-state.ts). Each step is recorded in the hub's config file; nothing here
+ * The setup steps of design rule 3 (src/setup-state.ts). Each step is recorded in the hub's config file; nothing here
  * starts, stops or installs anything else.
  *
  *   node dist/setup.js                 what is set up, and how to set up the rest

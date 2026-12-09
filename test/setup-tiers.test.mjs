@@ -1,4 +1,4 @@
-// example's example 3: no gatekeeping by switches. The simple tools are always there; comms, cloud and the advanced tools
+// Design rule 3: no gatekeeping by switches. The simple tools are always there; comms, cloud and the advanced tools
 // appear once their setup step is recorded in the hub's config file. Sandbox config files and homes only.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

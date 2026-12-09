@@ -1,4 +1,4 @@
-// Regression tests for the round-1 audit (C:\Users\example\.agent-hub\audit\comms-round-1\robustness.md):
+// Regression tests for the round-1 audit (an audit report kept outside the repository):
 // F2 an orchestrator agent's row overwritten by its nested hub, F3/F4 ghosts after a hub dies, F6 the envelope.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";

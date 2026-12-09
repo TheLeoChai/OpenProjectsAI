@@ -165,11 +165,11 @@ test("claude's `--bg` output is parsed, including the note that it started a cop
   assert.deepEqual(parseBackgrounded("Workspace not trusted."), { shortId: undefined });
 });
 
-test("account labels: ~/.claude is main, ~/.claude-example is example", () => {
+test("account labels: ~/.claude is main, ~/.claude-second is second", () => {
   const home = path.join(os.tmpdir(), "h");
   assert.equal(accountOfConfigDir(null, home), "main");
   assert.equal(accountOfConfigDir(path.join(home, ".claude"), home), "main");
-  assert.equal(accountOfConfigDir(path.join(home, ".claude-example"), home), "example");
+  assert.equal(accountOfConfigDir(path.join(home, ".claude-second"), home), "second");
 });
 
 // ------------------------------------------------------------------------------------ the ladder
@@ -267,13 +267,13 @@ test("stopped session: resumed once with `--bg --resume <id>` in its own cwd, an
 test("a resumed hub agent gets its uplink to this daemon and the profile's MCP servers except agent-hub (--strict-mcp-config); a hand-started session keeps its own", async (t) => {
   const spill = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-uplink-"));
   t.after(() => fs.rmSync(spill, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  // The main profile's ~/.claude.json (example's example 2): a user server, a second hub, and a server local to the worker's folder.
+  // The main profile's ~/.claude.json (design rule 2): a user server, a second hub, and a server local to the worker's folder.
   fs.writeFileSync(
     path.join(spill, ".claude.json"),
     JSON.stringify({
       mcpServers: {
         probe: { type: "stdio", command: "node", args: ["probe.js"] },
-        "agent-hub": { type: "stdio", command: "node", args: ["example/mcp-agent-hub/dist/index.js"] },
+        "agent-hub": { type: "stdio", command: "node", args: ["C:/src/mcp-agent-hub/dist/index.js"] },
       },
       projects: { [os.tmpdir()]: { mcpServers: { local1: { type: "http", url: "http://127.0.0.1:9/mcp" } } } },
     }),
@@ -390,7 +390,7 @@ test("audit 18 R18-2: a resume that finds no session in the profile is not deliv
   const { client, fake, daemon } = await start(t);
   await reg(client, "sender");
   // A hub-started worker that ran on another account: no transcript of it in the profile it is resumed in.
-  await reg(client, "rev", { cli_type: "acp-claude", provider: "claude", account: "example", provider_session_id: "sess-elsewhere-01", noTranscript: true, status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: null } });
+  await reg(client, "rev", { cli_type: "acp-claude", provider: "claude", account: "second", provider_session_id: "sess-elsewhere-01", noTranscript: true, status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: null } });
   fake.set({ listing: [], short: "c727626b" });
   const r = await send(client, "sender", "rev", "hello", { notify: ["failed"] });
   assert.equal(r.delivered, false);
@@ -404,15 +404,15 @@ test("audit 18 R18-2: a resume that finds no session in the profile is not deliv
 
 test("audit 18 R18-2: a hub worker recorded on its real profile resumes there, with the account it ran on", async (t) => {
   const { client, fake, dir } = await start(t);
-  const example = path.join(dir, ".claude-example");
-  writeTranscript(example, "sess-example-0001");
+  const second = path.join(dir, ".claude-second");
+  writeTranscript(second, "sess-second-0001");
   await reg(client, "sender");
-  await reg(client, "rev2", { cli_type: "acp-claude", provider: "claude", account: "example", provider_session_id: "sess-example-0001", noTranscript: true, status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: example } });
+  await reg(client, "rev2", { cli_type: "acp-claude", provider: "claude", account: "second", provider_session_id: "sess-second-0001", noTranscript: true, status: "stopped", cwd: os.tmpdir(), channel_endpoint: { config_dir: second } });
   fake.set({ listing: [], short: "ac200001" });
   const r = await send(client, "sender", "rev2", "hello");
   assert.equal(r.delivered, true, r.detail);
   const call = fake.callsOf("--bg")[0];
-  assert.equal(call.configDir, example, "resumed in the profile it ran on");
+  assert.equal(call.configDir, second, "resumed in the profile it ran on");
 });
 
 test("audit 12 F2: a stopped hub-dispatched agent in a folder claude does not trust has its message held while its hub runs, and agent_resume delivers it once", async (t) => {
@@ -610,28 +610,28 @@ test("list(): every profile's sessions in one map, entries whose process is gone
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-list-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const main = path.join(dir, ".claude");
-  const example = path.join(dir, ".claude-example");
+  const second = path.join(dir, ".claude-second");
   const cli = fakeCli(dir, {
     listings: {
       "": [entry("main-session-0001", "idle")],
-      [example]: [entry("example-session-001", "waiting"), entry("ghost-session-001", "idle", { pid: 2_000_000_000 })],
+      [second]: [entry("second-session-001", "waiting"), entry("ghost-session-001", "idle", { pid: 2_000_000_000 })],
     },
   });
   const channel = createClaudeChannels({
     command: cli.command,
     profiles: () => [
       { account: "main", configDir: null },
-      { account: "example", configDir: example },
+      { account: "second", configDir: second },
     ],
   });
   void main;
   const all = await channel.list();
   assert.equal(all.get("main-session-0001").state, "idle");
-  assert.equal(all.get("example-session-001").state, "waiting");
+  assert.equal(all.get("second-session-001").state, "waiting");
   assert.equal(all.has("ghost-session-001"), false);
   assert.deepEqual(
     cli.callsOf("agents").map((c) => c.configDir).sort((x, y) => String(x).localeCompare(String(y))),
-    [null, example].sort((x, y) => String(x).localeCompare(String(y))),
+    [null, second].sort((x, y) => String(x).localeCompare(String(y))),
     "each profile is read under its own CLAUDE_CONFIG_DIR, and the default one under none",
   );
 
@@ -667,11 +667,11 @@ test("the descriptor: every op the contract names for Claude is declared, and th
 test("notify op: reports which hooks a profile lacks and the command that installs them", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-notify-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const profile = path.join(dir, ".claude-example");
+  const profile = path.join(dir, ".claude-second");
   fs.mkdirSync(profile);
   fs.writeFileSync(path.join(profile, "settings.json"), "{}");
-  const channel = createClaudeChannels({ command: fakeCli(dir).command, profiles: () => [{ account: "example", configDir: profile }], home: dir });
-  const session = { account: "example", channel_endpoint: { config_dir: profile } };
+  const channel = createClaudeChannels({ command: fakeCli(dir).command, profiles: () => [{ account: "second", configDir: profile }], home: dir });
+  const session = { account: "second", channel_endpoint: { config_dir: profile } };
   const before = await channel.ops.notify.run({ session });
   assert.equal(before.ok, false);
   assert.match(before.detail, /lacks hooks: session-start.mjs, stop.mjs, notification.mjs/);
@@ -707,12 +707,12 @@ async function hookEnv(t, { comms = true } = {}) {
     await daemon.stop();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  const example = path.join(dir, ".claude-example");
+  const second = path.join(dir, ".claude-second");
   const env = {
     AGENT_HUB_HOME: dir,
     AGENT_HUB_DAEMON_URL: daemon.address,
     AGENT_HUB_DAEMON_TOKEN_FILE: tokenFile,
-    CLAUDE_CONFIG_DIR: example,
+    CLAUDE_CONFIG_DIR: second,
     CLAUDE_CODE_MESSAGING_SOCKET: "\\\\.\\pipe\\LOCAL\\cc-msg-test",
     CLAUDE_CODE_MESSAGING_TOKEN: "hook-token",
     CLAUDE_CODE_SESSION_ATTENDED: "1",
@@ -723,7 +723,7 @@ async function hookEnv(t, { comms = true } = {}) {
     AGENT_HUB_CLAUDE_BIN_ARGS: JSON.stringify([fakeClaude, path.join(dir, "fake-claude.json")]),
   };
   fs.writeFileSync(path.join(dir, "fake-claude.json"), JSON.stringify({ listing: [{ pid: process.pid, sessionId: "cc-sess-0001", name: "my-interactive", status: "idle" }] }));
-  return { dir, daemon, client, env, example };
+  return { dir, daemon, client, env, second };
 }
 
 test("SessionStart hook: registers the session with its socket, token, pid, account and attendance", async (t) => {
@@ -733,7 +733,7 @@ test("SessionStart hook: registers the session with its socket, token, pid, acco
   assert.equal(r.stdout, "", "a SessionStart hook's stdout would become model context");
   const row = daemon.db.getSession("cc-cc-sess-0001");
   assert.equal(row.provider, "claude");
-  assert.equal(row.account, "example");
+  assert.equal(row.account, "second");
   assert.equal(row.name, "my-interactive");
   assert.equal(row.human_attended, true);
   assert.equal(row.channel_type, "claude_socket");
@@ -836,13 +836,13 @@ test("sync-cli-configs: hooks are installed only when asked, into every profile,
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-sync-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const main = path.join(home, ".claude");
-  const example = path.join(home, ".claude-example");
+  const second = path.join(home, ".claude-second");
   fs.mkdirSync(main);
-  fs.mkdirSync(example);
+  fs.mkdirSync(second);
   const foreign = { type: "command", command: "node my-own-hook.mjs" };
   fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ theme: "dark", hooks: { Stop: [{ hooks: [foreign] }] } }));
   fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({ mcpServers: {} }));
-  fs.writeFileSync(path.join(example, ".claude.json"), JSON.stringify({ mcpServers: {} }));
+  fs.writeFileSync(path.join(second, ".claude.json"), JSON.stringify({ mcpServers: {} }));
   const archiveDir = path.join(home, "archive");
 
   // Without the flag: no hooks anywhere.
@@ -850,7 +850,7 @@ test("sync-cli-configs: hooks are installed only when asked, into every profile,
   assert.ok(!plain.some((r) => r.target.endsWith("-hooks")));
   assert.equal(JSON.parse(fs.readFileSync(path.join(main, "settings.json"), "utf8")).hooks.Stop.length, 1);
   // The second account gets the hub's MCP entry too (it used to be skipped).
-  assert.equal(JSON.parse(fs.readFileSync(path.join(example, ".claude.json"), "utf8")).mcpServers["agent-hub"].env.AGENT_HUB_CLIENT_CLI, "claude-code");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(second, ".claude.json"), "utf8")).mcpServers["agent-hub"].env.AGENT_HUB_CLIENT_CLI, "claude-code");
 
   // A dry run reports and writes nothing.
   const before = fs.readFileSync(path.join(main, "settings.json"), "utf8");
@@ -861,8 +861,8 @@ test("sync-cli-configs: hooks are installed only when asked, into every profile,
   const opts = { home, apply: true, archiveDir, claudeHooks: true, daemonUrl: "http://127.0.0.1:19999", tokenFile: path.join(home, "t.token") };
   const applied = syncCliConfigs(opts);
   const hookResults = applied.filter((r) => r.target.endsWith("-hooks"));
-  assert.deepEqual(hookResults.map((r) => r.target).sort(), ["claude-code-hooks", "claude-code:example-hooks"]);
-  for (const dir of [main, example]) {
+  assert.deepEqual(hookResults.map((r) => r.target).sort(), ["claude-code-hooks", "claude-code:second-hooks"]);
+  for (const dir of [main, second]) {
     const s = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8"));
     for (const [event, file] of [["SessionStart", "session-start.mjs"], ["Stop", "stop.mjs"], ["Notification", "notification.mjs"]]) {
       const ours = s.hooks[event].flatMap((g) => g.hooks).filter((h) => hookLine(h).includes(`hooks/claude/${file}`));
@@ -876,11 +876,11 @@ test("sync-cli-configs: hooks are installed only when asked, into every profile,
 
   // Again: nothing changes. With a moved repo (stale command) it is replaced, not duplicated.
   assert.ok(syncCliConfigs(opts).filter((r) => r.target.endsWith("-hooks")).every((r) => r.status === "unchanged"));
-  const stale = JSON.parse(fs.readFileSync(path.join(example, "settings.json"), "utf8"));
+  const stale = JSON.parse(fs.readFileSync(path.join(second, "settings.json"), "utf8"));
   stale.hooks.Stop[0].hooks[0].command = '"node" "C:/old-place/hooks/claude/stop.mjs" --agent-hub-hook';
-  fs.writeFileSync(path.join(example, "settings.json"), JSON.stringify(stale));
+  fs.writeFileSync(path.join(second, "settings.json"), JSON.stringify(stale));
   syncCliConfigs(opts);
-  const fixed = JSON.parse(fs.readFileSync(path.join(example, "settings.json"), "utf8"));
+  const fixed = JSON.parse(fs.readFileSync(path.join(second, "settings.json"), "utf8"));
   const stops = fixed.hooks.Stop.flatMap((g) => g.hooks).filter((h) => hookLine(h).includes("hooks/claude/stop.mjs"));
   assert.equal(stops.length, 1);
   assert.ok(!hookLine(stops[0]).includes("old-place"));
@@ -925,19 +925,19 @@ function sandboxHome(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "wp3-inst-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const main = path.join(home, ".claude");
-  const example = path.join(home, ".claude-example");
+  const second = path.join(home, ".claude-second");
   fs.mkdirSync(main);
-  fs.mkdirSync(example);
-  return { home, main, example, archiveDir: path.join(home, "archive"), read: (dir) => JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) };
+  fs.mkdirSync(second);
+  return { home, main, second, archiveDir: path.join(home, "archive"), read: (dir) => JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) };
 }
 
 test("installer: a user's own hook that merely names our script is never changed or removed, only the hub's marked entries are", (t) => {
-  const { home, main, example, archiveDir, read } = sandboxHome(t);
+  const { home, main, second, archiveDir, read } = sandboxHome(t);
   // The review's repro: another checkout's copy of the script, run by the user's own hook.
   const mine = { type: "command", command: "node C:/other/repo/hooks/claude/stop.mjs --mine" };
   const echo = { type: "command", command: "echo user-stop" };
   fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [mine, echo] }] } }));
-  const opts = { home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main, example] };
+  const opts = { home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main, second] };
   syncCliConfigs(opts);
   syncCliConfigs(opts);
   const stop = read(main).hooks.Stop.flatMap((g) => g.hooks);
@@ -950,12 +950,12 @@ test("installer: a user's own hook that merely names our script is never changed
 });
 
 test("installer --uninstall: removes only the hub's hooks, prunes what it leaves empty, is idempotent and honours a dry run", (t) => {
-  const { home, main, example, archiveDir, read } = sandboxHome(t);
+  const { home, main, second, archiveDir, read } = sandboxHome(t);
   const foreign = { type: "command", command: "node my-own-hook.mjs" };
   fs.writeFileSync(path.join(main, "settings.json"), JSON.stringify({ theme: "dark", hooks: { Stop: [{ hooks: [foreign] }], PreToolUse: [{ matcher: "Bash", hooks: [foreign] }] } }));
-  const opts = { home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main, example] };
+  const opts = { home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main, second] };
   syncCliConfigs(opts);
-  assert.ok(read(example).hooks.SessionStart, "installed in the second account too");
+  assert.ok(read(second).hooks.SessionStart, "installed in the second account too");
 
   const dry = syncCliConfigs({ ...opts, apply: false, uninstall: true }).filter((r) => r.target.endsWith("-hooks"));
   assert.ok(dry.every((r) => r.status === "would_update"));
@@ -964,7 +964,7 @@ test("installer --uninstall: removes only the hub's hooks, prunes what it leaves
   const removed = syncCliConfigs({ ...opts, uninstall: true }).filter((r) => r.target.endsWith("-hooks"));
   assert.ok(removed.every((r) => r.status === "updated" && r.backup), "each changed file is backed up first");
   assert.deepEqual(read(main), { theme: "dark", hooks: { Stop: [{ hooks: [foreign] }], PreToolUse: [{ matcher: "Bash", hooks: [foreign] }] } }, "exactly the user's settings are left");
-  assert.deepEqual(read(example), {}, "a profile that only had ours ends with no hooks key at all");
+  assert.deepEqual(read(second), {}, "a profile that only had ours ends with no hooks key at all");
   assert.ok(syncCliConfigs({ ...opts, uninstall: true }).filter((r) => r.target.endsWith("-hooks")).every((r) => r.status === "unchanged"), "again: nothing to do");
   assert.deepEqual(removeClaudeHooks({ hooks: { Stop: [{ hooks: [foreign] }] } }), { hooks: { Stop: [{ hooks: [foreign] }] } });
 });
@@ -990,16 +990,16 @@ test("installer --uninstall --restore-backup: puts back the settings.json that p
 });
 
 test("installer: a profile whose settings.json is not valid JSON is skipped and named; the others are still done and the bad file is untouched", (t) => {
-  const { home, main, example, archiveDir, read } = sandboxHome(t);
+  const { home, main, second, archiveDir, read } = sandboxHome(t);
   const commented = '{\n  // my notes\n  "theme": "dark"\n}\n';
   fs.writeFileSync(path.join(main, "settings.json"), commented);
   fs.writeFileSync(path.join(home, ".claude.json"), "{ not json");
-  const results = syncCliConfigs({ home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main, example] });
+  const results = syncCliConfigs({ home, apply: true, archiveDir, claudeHooks: true, claudeProfiles: [main, second] });
   const bad = results.filter((r) => r.status === "skipped_invalid_json");
   assert.deepEqual(bad.map((r) => r.target).sort(), ["claude-code", "claude-code-hooks"], "both unreadable files of the main profile are named");
   assert.ok(bad.every((r) => r.error));
   assert.equal(fs.readFileSync(path.join(main, "settings.json"), "utf8"), commented, "not clobbered");
-  assert.ok(read(example).hooks.Stop, "the second profile was still done");
+  assert.ok(read(second).hooks.Stop, "the second profile was still done");
 });
 
 // -------------------------------------------- delivery needs evidence: the socket sends no receipt
@@ -1645,15 +1645,15 @@ test("a poller turn end and endpoint PATCH do not push a cloud message that is w
   assert.equal(cli.callsOf("-p").length, 1, "not pushed before its time");
 });
 
-test("R18-4: a hook session keeps its recorded profile even when the hub's claude provider points at a folder named .claude or another .claude-example", (t) => {
+test("R18-4: a hook session keeps its recorded profile even when the hub's claude provider points at a folder named .claude or another .claude-second", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-claude-r184-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const example = path.join(dir, ".claude-example");
-  fs.mkdirSync(example);
-  const profiles = [{ account: "main", configDir: null }, { account: "example", configDir: example }];
+  const second = path.join(dir, ".claude-second");
+  fs.mkdirSync(second);
+  const profiles = [{ account: "main", configDir: null }, { account: "second", configDir: second }];
   const saved = process.env.AGENT_HUB_CONFIG;
   t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = saved)));
-  for (const providerDir of [path.join(dir, "work", ".claude"), path.join(dir, "other", ".claude-example"), path.join(dir, "claude-other")]) {
+  for (const providerDir of [path.join(dir, "work", ".claude"), path.join(dir, "other", ".claude-second"), path.join(dir, "claude-other")]) {
     const cfg = path.join(dir, "config.json");
     fs.writeFileSync(cfg, JSON.stringify({ providers: { claude: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: providerDir } } } }));
     process.env.AGENT_HUB_CONFIG = cfg;
@@ -1661,8 +1661,8 @@ test("R18-4: a hook session keeps its recorded profile even when the hub's claud
     for (const ep of [null, { socket: "\\\\.\\pipe\\x", token: "t", config_dir: null }]) {
       assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "main", channel_endpoint: ep }, profiles, dir), null, providerDir);
     }
-    // An example hook row without a socket stays in the person's own ~/.claude-example.
-    assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "example", channel_endpoint: null }, profiles, dir), example, providerDir);
+    // An second hook row without a socket stays in the person's own ~/.claude-second.
+    assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "second", channel_endpoint: null }, profiles, dir), second, providerDir);
     // The hub's own worker of that provider does run there.
     assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "claude", account: null, channel_endpoint: null }, profiles, dir), providerDir);
   }
@@ -1673,28 +1673,28 @@ test("PR #8 round 5: a Claude provider of any name resumes in its own CLAUDE_CON
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const writerDir = path.join(dir, ".claude-writer");
   const cfg = path.join(dir, "config.json");
-  const example = path.join(dir, ".claude-example");
+  const second = path.join(dir, ".claude-second");
   fs.writeFileSync(
     cfg,
     JSON.stringify({
       providers: {
         writer: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: writerDir } },
         // The case the review raised: the hub's own `claude` provider set to the second account.
-        claude: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: example } },
+        claude: { command: "node", args: ["x/claude-agent-acp/dist/index.js"], env: { CLAUDE_CONFIG_DIR: second } },
       },
     }),
   );
   const saved = process.env.AGENT_HUB_CONFIG;
   process.env.AGENT_HUB_CONFIG = cfg;
   t.after(() => (saved === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = saved)));
-  fs.mkdirSync(example);
-  const profiles = [{ account: "main", configDir: null }, { account: "example", configDir: example }];
+  fs.mkdirSync(second);
+  const profiles = [{ account: "main", configDir: null }, { account: "second", configDir: second }];
   // A session the hub started (acp-claude) runs in its provider's own dir, whatever the provider is called.
   assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: null }, profiles, dir), writerDir);
   // The person's own main-account session, registered by the Claude hook as provider `claude`, stays in the main home.
   assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "main", channel_endpoint: null }, profiles, dir), null);
-  // A hook session of the second account without a recorded dir keeps the person's own `~/.claude-example`.
-  assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "example", channel_endpoint: null }, profiles, dir), example);
+  // A hook session of the second account without a recorded dir keeps the person's own `~/.claude-second`.
+  assert.equal(configDirOf({ session_id: "s", cli_type: "claude-code", provider: "claude", account: "second", channel_endpoint: null }, profiles, dir), second);
   // A recorded dir (a resume, or the hook) wins over everything.
   assert.equal(configDirOf({ session_id: "s", cli_type: "acp-claude", provider: "writer", account: null, channel_endpoint: { config_dir: "C:/recorded" } }, profiles, dir), "C:/recorded");
   // R18-2: a hub session that recorded the default profile (null) stays there, whatever its provider's env says now.

@@ -40,7 +40,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
  *
  * Dropping everything outside `[A-Za-z0-9._-]` is not enough on its own: a ref may not
  * contain `..`, so an agent called `review..builder` produced a branch `git worktree add`
- * refused (example-215). Consecutive dots collapse to one, which keeps the name readable, and
+ * refused. Consecutive dots collapse to one, which keeps the name readable, and
  * the leading/trailing trim runs again after truncation, which can expose a new trailing
  * dot or dash. The unique `-<shortId>` suffix the caller appends is what keeps two agents
  * with the same name apart, so collapsing is safe.

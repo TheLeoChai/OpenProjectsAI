@@ -61,7 +61,7 @@ const registry = new AgentRegistry(config);
 /** The communication contract's tools (agent_send `to`, agent_notify) exist only once comms is set up. */
 const commsOn = commsRequested(config.comms);
 /**
- * example's example 3: the simple tools are always there; the rest appear once their setup step is recorded in the config
+ * Design rule 3: the simple tools are always there; the rest appear once their setup step is recorded in the config
  * file (src/setup-state.ts). The env vars still override the file.
  */
 const setup = processSetup();
@@ -79,7 +79,7 @@ const HUB_INSTRUCTIONS = [
   "- Follow up on an agent: agent_send (mode 'turn' for a new turn once it is idle, 'steer' to redirect a running turn).",
   "- List agents and their state: agent_status. Read what was said: agent_transcript.",
   "- Finished with an agent: agent_stop. Each one holds a live process; do not leave them running.",
-  "Providers: codex is the default. `claude` is Claude on the main account, `example` is Claude on the second account (use it to spread load). agent_models lists models for a provider.",
+  "Providers: codex is the default. `claude` is Claude on the main account, `claude-2` is Claude on the second account (use it to spread load). agent_models lists models for a provider.",
   "Parallel builders that edit files: pass isolation: 'worktree' so each gets its own git worktree and branch; an untouched worktree is removed on agent_stop.",
   "A dispatched agent cannot see your conversation. Put what it needs in the prompt, prompt_file or context, and cap reply length.",
   "A busy agent refuses agent_ask and agent_send(mode 'turn'). agent_wait for it, or steer it.",
@@ -150,7 +150,7 @@ function healthFields(run: AgentRun, withStderr: boolean) {
   };
 }
 
-/** Context-window warnings, one per provider and model per hub process (example's example 4), shown on the agent that drew it. */
+/** Context-window warnings, one per provider and model per hub process (design rule 4), shown on the agent that drew it. */
 const windowWarned = new Set<string>();
 const windowWarnings = new Map<string, string>();
 
@@ -637,7 +637,7 @@ server.registerTool(
     description:
       "Start a new external AI agent session with an initial prompt and return its agent_id. " +
       "Use this for work you hand off (build, review, research) and collect with agent_wait; use agent_ask " +
-      "to converse. Optionally pick provider (codex | claude | example | antigravity | cursor | gemini | any " +
+      "to converse. Optionally pick provider (codex | claude | claude-2 | antigravity | cursor | gemini | any " +
       "configured), model, and reasoning variant (e.g. 'gpt-5.6-sol[high]'). Give it a `name` to address it by " +
       "that name afterwards. Other options: agent_type (named preset), context (seed files/text/another agent's " +
       "history), tools (limit tool kinds), run_id (group agents into one run), output_schema (JSON result). " +
@@ -1750,7 +1750,7 @@ server.registerTool(
     updateReport = await checkForUpdates();
     const changed = result.updated.filter((u) => u.from !== u.to);
     // `outcome` is the honest answer: a timeout or a failed npm can still have moved some
-    // versions, and must not be reported as a completed update (example-217).
+    // versions, and must not be reported as a completed update.
     const note =
       result.outcome === "timeout"
         ? `npm did not finish within ${result.stillRunning?.afterMs} ms. It was left running rather than ` +
@@ -2086,7 +2086,7 @@ server.registerTool(
       "reasoning variants), its authentication methods, and its capabilities. Also usable on a " +
       "live agent_id without spawning anything.",
     inputSchema: {
-      provider: z.string().optional().describe("Provider key, e.g. codex, claude, example. Defaults to the configured default."),
+      provider: z.string().optional().describe("Provider key, e.g. codex, claude, claude-2. Defaults to the configured default."),
       agent_id: z.string().optional().describe("Inspect an existing agent instead of spawning one."),
       cwd: z.string().optional().describe("Working directory for the throwaway session. Defaults to the server cwd."),
     },

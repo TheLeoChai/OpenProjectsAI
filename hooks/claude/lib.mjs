@@ -98,7 +98,7 @@ export async function readStdin() {
   }
 }
 
-/** "~/.claude" is "main", "~/.claude-example" is "example": the same rule as src/channels/claude-cli.ts. */
+/** "~/.claude" is "main", "~/.claude-second" is "second": the same rule as src/channels/claude-cli.ts. */
 export function accountOf(configDir) {
   if (!configDir) return "main";
   const norm = path.resolve(configDir);

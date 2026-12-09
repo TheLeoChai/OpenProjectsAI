@@ -156,7 +156,7 @@ export class EventBus {
     try {
       fs.mkdirSync(path.dirname(this.wakeFile), { recursive: true });
       const body: WakeFile = { version: 2, targets: Object.fromEntries(entries) };
-      // Atomic replacement, retried past a transient Windows lock (example-216). The read above
+      // Atomic replacement, retried past a transient Windows lock. The read above
       // is what keeps a concurrent hub's registrations, so losing this write would silently
       // drop a wake target: a permanent failure is reported by agent_wake(action: "list").
       replaceFileSync(this.wakeFile, JSON.stringify(body, null, 2));

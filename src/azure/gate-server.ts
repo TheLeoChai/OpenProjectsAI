@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * The Azure gate as a stdio MCP server (example 9). Add it to a CLI as a server named `azure`, for example
+ * The Azure gate as a stdio MCP server (design rule 9). Add it to a CLI as a server named `azure`, for example
  * `claude mcp add azure -- node <hub>/dist/azure/gate-server.js`; workers the hub starts get it from the profile like any
- * other server (example 2). Its settings are the `azure` section of policy.json (src/azure/classify.ts).
+ * other server (design rule 2). Its settings are the `azure` section of policy.json (src/azure/classify.ts).
  */
 import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -13,7 +13,7 @@ import { defaultPolicyPath, loadPolicy } from "../policy/evaluate.js";
 import { DEFAULT_AZURE_SETTINGS, type AzureSettings } from "./classify.js";
 import { AzureGate } from "./gate.js";
 
-/** The gate works without a policy file (defaults: example's login, no dev list, no standing approvals); a broken file is an error, not a silent default. */
+/** The gate works without a policy file (defaults: the user's login, no dev list, no standing approvals); a broken file is an error, not a silent default. */
 function settings(): AzureSettings {
   const file = defaultPolicyPath();
   if (!fs.existsSync(file)) return DEFAULT_AZURE_SETTINGS;

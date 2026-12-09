@@ -5,7 +5,7 @@
  * without notice. Everything that depends on them is in this one file: a changed shape must surface as
  * `ShapeError` (one warning and a "reply path unavailable" note on the lane), never as a crash.
  *
- * Seen for real (audit report `cloud-verify`, example43DGj7eiN27LK2cCT, and this PR's live test):
+ * Seen for real (audit report `cloud-verify`, session_01EXAMPLEC, and this PR's live test):
  * - `GET /v1/code/sessions/<id>` (at the top level, or wrapped in `response_shape`): `worker_status: "idle"`, `status_bucket: "completed"`, `status: "active"`,
  *   `external_metadata.turn.ended_at: 1796331385269` (ms), `post_turn_summary: {status_category: "completed",
  *   status_detail, needs_action: ""}`, `requires_action_details_list: []`, `last_event_at`.

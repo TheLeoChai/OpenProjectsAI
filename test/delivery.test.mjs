@@ -233,9 +233,9 @@ test("stopped: resume carries the message as the first prompt, under a claim tha
 test("stopped and a human is typing in it: never resumed, the message waits for its hook", async (t) => {
   const { client, prov } = await startDaemon(t);
   await reg(client, "sender");
-  await reg(client, "example", { status: "stopped", human_attended: true });
-  prov.listing.set("example", "notLoaded");
-  const r = await send(client, "sender", "example", "hello example");
+  await reg(client, "alex", { status: "stopped", human_attended: true });
+  prov.listing.set("alex", "notLoaded");
+  const r = await send(client, "sender", "alex", "hello Alex");
   assert.equal(r.delivered, false);
   assert.equal(r.rung, "inbox");
   assert.match(r.detail, /attended by a human/);
@@ -662,14 +662,14 @@ test("a turn end drains the reporter's own queue now that it is idle", async (t)
 test("names are unique among live sessions, and name@provider:account resolves", async (t) => {
   const { client } = await startDaemon(t);
   const a = await client.registerSession({ session_id: "s1", cli_type: "claude-code", provider: "claude", account: "main", name: "Reviewer" });
-  const b = await client.registerSession({ session_id: "s2", cli_type: "claude-code", provider: "claude", account: "example", name: "reviewer" });
+  const b = await client.registerSession({ session_id: "s2", cli_type: "claude-code", provider: "claude", account: "second", name: "reviewer" });
   assert.equal(a.name, "Reviewer");
   assert.equal(b.name, "reviewer-2");
   assert.equal(b.name_requested, "reviewer");
 
   // Uniqueness is global among live sessions, so the second one is addressed by the name it was given.
-  assert.equal((await client.resolveAddress("reviewer-2@claude:example")).session.session_id, "s2");
-  await assert.rejects(() => client.resolveAddress("reviewer@claude:example"), /no session with that name/);
+  assert.equal((await client.resolveAddress("reviewer-2@claude:second")).session.session_id, "s2");
+  await assert.rejects(() => client.resolveAddress("reviewer@claude:second"), /no session with that name/);
   assert.equal((await client.resolveAddress("REVIEWER@claude")).session.session_id, "s1");
   assert.equal((await client.resolveAddress("session:s2")).session.session_id, "s2");
   await assert.rejects(() => client.resolveAddress("nobody"), /no session with that name/);

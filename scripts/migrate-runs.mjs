@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Safe, idempotent migration & archival of completed mcp-agent-hub runs and worktrees
- * from C:\Users\<user>\.agent-hub\runs to an archive drive (e.g. exampleexample).
+ * from ~/.agent-hub/runs to an archive folder (default ~/.agent-hub/archive; pass --archive-dir for another drive).
  *
  * Safety invariants:
  *   1. Never touches any agent_id currently listed in <stateDir>/adapters/*.json whose
@@ -154,7 +154,7 @@ function readGitdirRepo(wtPath) {
 
 export function migrateRuns(opts = {}) {
   const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
-  const archiveDir = opts.archiveDir ?? "example\example";
+  const archiveDir = opts.archiveDir ?? path.join(os.homedir(), ".agent-hub", "archive");
   const apply = Boolean(opts.apply);
   const worktreeAgeHours = opts.worktreeAgeHours ?? 24;
   const runAgeDays = opts.runAgeDays ?? 7;
@@ -581,7 +581,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     apply,
     pruneCleanWorktrees: flag("--prune-clean-worktrees"), // retired: reported, nothing pruned
     stateDir: opt("--state-dir", undefined),
-    archiveDir: opt("--archive-dir", "example\example"),
+    archiveDir: opt("--archive-dir", undefined),
     worktreeAgeHours: Number(opt("--worktree-age-hours", "24")),
     runAgeDays: Number(opt("--run-age-days", "7")),
     onlyAgent: opt("--only-agent", null),

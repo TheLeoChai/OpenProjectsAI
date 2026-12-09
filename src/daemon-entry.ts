@@ -61,7 +61,7 @@ const daemon = new SessionDaemon({
   ...(maxChainMessages > 0 ? { maxChainMessages } : {}),
   ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000, hourly: pairRateHourly > 0 ? pairRateHourly : Infinity, daily: pairRateDaily > 0 ? pairRateDaily : Infinity } } : {}),
   webhookAllow,
-  // POST /v1/hooks/decide answers only once the policy step is set up (example 3).
+  // POST /v1/hooks/decide answers only once the policy step is set up (design rule 3).
   policyFile: setupState().policy.on ? defaultPolicyPath() : null,
 });
 

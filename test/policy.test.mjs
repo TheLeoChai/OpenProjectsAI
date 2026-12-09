@@ -77,7 +77,7 @@ const SPELLINGS = [
   [...BASH("cd ~/.codex && cat auth.json"), "secrets"],
   [...BASH("cd ~/.codex; cat ./auth.json"), "secrets"],
   [...PS("Set-Location $env:USERPROFILE\\.codex; Get-Content auth.json"), "secrets"],
-  [...PS("pushd %USERPROFILE%\\.claude-example & type .credentials.json"), "secrets"],
+  [...PS("pushd %USERPROFILE%\\.claude-second & type .credentials.json"), "secrets"],
   [...BASH("cd ~ && cat .azure/msal_token_cache.json"), "secrets"],
   [...BASH("cat $CODEX_HOME/auth.json"), "secrets"],
   [...BASH("ls ~/.codex"), "secrets"],
@@ -203,9 +203,9 @@ const SPELLINGS = [
   [...PS("$a.b = git push origin feat"), "git-push"],
   [...PS("$a[0] = git push origin feat"), "git-push"],
   [...PS("$a.b.c=git push origin feat"), "git-push"],
-  [...BASH("findstr /s token C:\\Users\\example\\*"), "secrets-home-search"],
-  [...BASH("findstr /s token C:\\Users\\example\\*.*"), "secrets-home-search"],
-  ["Grep", { path: "C:/Users/example/*", pattern: "token" }, "secrets-home-search-tool"],
+  [...BASH("findstr /s token C:\\Users\\someone\\*"), "secrets-home-search"],
+  [...BASH("findstr /s token C:\\Users\\someone\\*.*"), "secrets-home-search"],
+  ["Grep", { path: "C:/Users/someone/*", pattern: "token" }, "secrets-home-search-tool"],
   // Review of PR #15, T2: the hub's own credentials.
   [...BASH("echo '{}' > ~/.agent-hub/owned/0123456789abcdef0123456789abcdef.json"), "hub-secrets"],
   [...BASH("cat ~/.agent-hub/daemon.token"), "hub-secrets"],
@@ -345,7 +345,7 @@ test("F3: approval classes are deny for Codex with what to do instead, ask elsew
 });
 
 test("default rule secrets: credential reads are refused through the shell, Read and Edit", () => {
-  for (const c of ["az account get-access-token", "cat ~/.azure/msal_token_cache.json", "type C:\\Users\\x\\.codex\\auth.json", "cat ~/.claude-example/.credentials.json", 'bash -c "az account get-access-token --query accessToken"']) {
+  for (const c of ["az account get-access-token", "cat ~/.azure/msal_token_cache.json", "type C:\\Users\\x\\.codex\\auth.json", "cat ~/.claude-second/.credentials.json", 'bash -c "az account get-access-token --query accessToken"']) {
     const d = shell(c);
     assert.equal(d.decision, "refuse", c);
     assert.equal(d.rule, /get-access-token/.test(c) ? "secrets-token" : "secrets");

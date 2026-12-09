@@ -120,7 +120,7 @@ test("R20-1/R20-2: a live agy worker's permission request is refused under auto,
 test("R20-3: vendorEnv and profileEnv drop every AGENT_HUB_* key and keep the rest", () => {
   const base = { PATH: "p", AGENT_HUB_DAEMON_PORT: "9984", AGENT_HUB_SESSIONS_DB: "x.db", agent_hub_home: "h", AGENT_HUB_OWNED_SESSION: "1", CLAUDE_CODE_SESSION_ID: "s", CLAUDE_CONFIG_DIR: "c" };
   assert.deepEqual(vendorEnv(base), { PATH: "p", CLAUDE_CODE_SESSION_ID: "s", CLAUDE_CONFIG_DIR: "c" });
-  assert.deepEqual(profileEnv("D:/example", base), { PATH: "p", CLAUDE_CONFIG_DIR: "D:/example" });
+  assert.deepEqual(profileEnv("D:/second", base), { PATH: "p", CLAUDE_CONFIG_DIR: "D:/second" });
   assert.deepEqual(profileEnv(null, base), { PATH: "p" });
 });
 

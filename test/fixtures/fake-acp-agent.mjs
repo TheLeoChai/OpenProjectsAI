@@ -29,9 +29,9 @@
 // FAKE_ACP_EXIT_ON_EOF=1 / FAKE_ACP_EXIT_ON_CLOSE=1 exit cleanly when stdin ends or after
 // answering session/close — leaving any grandchild behind, as a careless adapter would.
 // FAKE_ACP_CRASH_AFTER_MS=<n> dies of its own accord after n ms with nobody asking, which is
-// the one case taskkill cannot clean up afterwards (example-211); and FAKE_ACP_KEEPALIVE=1 holds
+// the one case taskkill cannot clean up afterwards; and FAKE_ACP_KEEPALIVE=1 holds
 // a timer open so losing stdin is not enough to end it, which is what makes it a real orphan
-// when its hub is killed outright (example-210).
+// when its hub is killed outright.
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";

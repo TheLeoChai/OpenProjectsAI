@@ -4,7 +4,7 @@ import path from "node:path";
 import type { ProviderConfig } from "./types.js";
 
 /**
- * example's example 4 (7 Dec 2026): with hub memory on, refuse to start an agent whose model has less than a 1M token
+ * Design rule 4 (7 Dec 2026): with hub memory on, refuse to start an agent whose model has less than a 1M token
  * context window; with it off, warn once. A window comes from the CLI's own data where it has some, and is UNKNOWN
  * otherwise. An unknown window is warned about and never refused.
  */

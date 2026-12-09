@@ -1,7 +1,6 @@
 // Intent tests for communication between every link: Claude Code (both accounts), Codex and
-// Antigravity. The plain-words scenarios (COM-01 to COM-08) and the per-provider status table are
-// in docs/testing/intent-tests.md, "Communication intent". example's priority is that these work
-// before templates, memory or dreaming do.
+// Antigravity. The scenarios are COM-01 to COM-08. Communication has to work before templates,
+// memory or dreaming do.
 //
 // What runs here is the hub's side of each link, against fake providers named after the four
 // real ones (the hub treats a provider key the same whatever is behind it, so a pass here proves
@@ -16,8 +15,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { startHub } from "./fixtures/hub-client.mjs";
 
-/** One fake per real link. claude is the main account, example the second. */
-const LINKS = ["claude", "example", "codex", "antigravity"];
+/** One fake per real link. claude is the main account, claude-2 the second. */
+const LINKS = ["claude", "claude-2", "codex", "antigravity"];
 const providers = () => Object.fromEntries(LINKS.map((l) => [l, {}]));
 const agentsOf = async (hub) => (await hub.call("agent_status", {})).agents;
 
@@ -75,9 +74,9 @@ test("COM-07 no duplicate sessions: starting, resuming and sending never produce
 
 // ---- Links that are not built or not verified: each names what is missing -------------------
 
-for (const link of ["claude", "example", "codex", "antigravity"]) {
+for (const link of ["claude", "claude-2", "codex", "antigravity"]) {
   test(`COM-02 [${link}] summon a cloud session and get its result back as a message`, {
-    todo: link === "claude" || link === "example"
+    todo: link === "claude" || link === "claude-2"
       ? "M7: the hub has no cloud provider yet (`claude --cloud` is verified by hand, design section 6)"
       : "M7: `codex cloud` / Antigravity Remote Agents callback is UNVERIFIED; webhook relay not built",
   });

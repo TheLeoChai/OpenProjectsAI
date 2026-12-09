@@ -94,7 +94,7 @@ export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd
       eventsPort: 0,
       updateCheck: false,
       selfUpdate: false,
-      // The tools these tests drive include the advanced tier (example's example 3: a setup step, recorded here).
+      // The tools these tests drive include the advanced tier (design rule 3: a setup step, recorded here).
       ...setup,
       providers: Object.fromEntries(
         Object.entries(providers).map(([key, env]) => [

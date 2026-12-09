@@ -460,7 +460,7 @@ function snapshot(dir) {
 function profileHome(t) {
   const home = tempDir(t, "pristine");
   fs.mkdirSync(path.join(home, ".claude"));
-  fs.mkdirSync(path.join(home, ".example")); // a profile with no settings.json yet
+  fs.mkdirSync(path.join(home, ".claude-2")); // a profile with no settings.json yet
   fs.mkdirSync(path.join(home, ".codex"));
   fs.mkdirSync(path.join(home, ".gemini")); // agy installed, no config folder yet
   // 4-space indent, CRLF, a BOM, the user's own PreToolUse hook: none of it may change.
@@ -489,14 +489,14 @@ test("F4: off restores every profile file byte for byte, removes files and folde
   assert.equal(fs.existsSync(pristineDir(home)), false);
 });
 
-test("R3: second-account homes (codex-b, agy-b, example, ~/.codex-*) get the hook too, and off restores them", async (t) => {
+test("R3: second-account homes (codex-b, agy-b, claude-2, ~/.codex-*) get the hook too, and off restores them", async (t) => {
   const { syncCliConfigs, discoverCodexHomes, discoverGeminiDirs, discoverClaudeProfiles } = await import("../scripts/sync-cli-configs.mjs");
   const home = profileHome(t);
   const acc = path.join(home, "accounts");
-  for (const d of ["codex-b", path.join("agy-b", ".gemini", "config"), "example"]) fs.mkdirSync(path.join(acc, d), { recursive: true });
+  for (const d of ["codex-b", path.join("agy-b", ".gemini", "config"), "claude-2"]) fs.mkdirSync(path.join(acc, d), { recursive: true });
   fs.mkdirSync(path.join(home, ".codex-work"));
   fs.writeFileSync(path.join(acc, "codex-b", "hooks.json"), '{\r\n    "hooks": {}\r\n}\r\n');
-  fs.writeFileSync(path.join(acc, "example", "settings.json"), '{"model":"y"}');
+  fs.writeFileSync(path.join(acc, "claude-2", "settings.json"), '{"model":"y"}');
   const hubConfig = path.join(home, "hub-config.json");
   fs.writeFileSync(
     hubConfig,
@@ -504,7 +504,7 @@ test("R3: second-account homes (codex-b, agy-b, example, ~/.codex-*) get the hoo
       providers: {
         "codex-b": { command: "codex-acp", env: { CODEX_HOME: path.join(acc, "codex-b") } },
         "agy-b": { command: "agy", args: ["acp"], env: { USERPROFILE: path.join(acc, "agy-b") } },
-        "example": { command: "claude-agent-acp", env: { CLAUDE_CONFIG_DIR: path.join(acc, "example") } },
+        "claude-2": { command: "claude-agent-acp", env: { CLAUDE_CONFIG_DIR: path.join(acc, "claude-2") } },
       },
     }),
   );
@@ -512,14 +512,14 @@ test("R3: second-account homes (codex-b, agy-b, example, ~/.codex-*) get the hoo
   assert.ok(low(discoverCodexHomes(home, hubConfig)).includes(path.resolve(acc, "codex-b").toLowerCase()));
   assert.ok(low(discoverCodexHomes(home, hubConfig)).includes(path.resolve(home, ".codex-work").toLowerCase()));
   assert.ok(low(discoverGeminiDirs(home, hubConfig)).includes(path.resolve(acc, "agy-b", ".gemini").toLowerCase()));
-  assert.ok(low(discoverClaudeProfiles(home, hubConfig)).includes(path.resolve(acc, "example").toLowerCase()));
+  assert.ok(low(discoverClaudeProfiles(home, hubConfig)).includes(path.resolve(acc, "claude-2").toLowerCase()));
   const before = snapshot(home);
   const on = syncCliConfigs({ home, hubConfig, apply: true, policyHooks: true, mcpEntries: false });
   const targets = on.filter((r) => /policy-hook/.test(r.target) && r.status === "updated").map((r) => r.target).sort();
-  for (const want of ["codex-policy-hook:codex-b", "codex-policy-hook:.codex-work", "antigravity-policy-hook:agy-b", "claude-code:example-policy-hook"]) assert.ok(targets.includes(want), `${want} in ${targets}`);
+  for (const want of ["codex-policy-hook:codex-b", "codex-policy-hook:.codex-work", "antigravity-policy-hook:agy-b", "claude-code:claude-2-policy-hook"]) assert.ok(targets.includes(want), `${want} in ${targets}`);
   assert.match(fs.readFileSync(path.join(acc, "codex-b", "hooks.json"), "utf8"), /codex\/pre-tool-use\.mjs/);
   assert.match(fs.readFileSync(path.join(acc, "agy-b", ".gemini", "config", "hooks.json"), "utf8"), /antigravity\/pre-tool-use\.mjs/);
-  assert.match(fs.readFileSync(path.join(acc, "example", "settings.json"), "utf8"), /claude\/pre-tool-use\.mjs/);
+  assert.match(fs.readFileSync(path.join(acc, "claude-2", "settings.json"), "utf8"), /claude\/pre-tool-use\.mjs/);
   syncCliConfigs({ home, hubConfig, apply: true, policyHooks: true, mcpEntries: false, uninstall: true });
   assert.deepEqual(snapshot(home), before, "every account's files are back byte for byte");
 });
@@ -563,7 +563,7 @@ function setupRun(args, env) {
 
 test("setup.js policy: writes the policy and stamp, installs the hook in every CLI, and off restores the profiles", (t) => {
   const home = profileHome(t);
-  fs.writeFileSync(path.join(home, ".example", "settings.json"), JSON.stringify({ model: "x" }));
+  fs.writeFileSync(path.join(home, ".claude-2", "settings.json"), JSON.stringify({ model: "x" }));
   // F8: --home moves the hub config and policy too; the hub config the environment names is never touched.
   const hub = path.join(home, ".agent-hub");
   const elsewhere = path.join(home, "real-hub", "config.json");
@@ -593,7 +593,7 @@ test("setup.js policy: writes the policy and stamp, installs the hook in every C
   assert.equal(cfg.setupStamp.policy, true);
   assert.equal(fs.existsSync(path.dirname(elsewhere)), false, "the hub config named by the environment is not touched");
   assert.equal(JSON.parse(fs.readFileSync(path.join(hub, "policy.json"), "utf8")).rules.length, DEFAULT_POLICY.rules.length);
-  const claudeHook = JSON.parse(fs.readFileSync(path.join(home, ".example", "settings.json"), "utf8")).hooks.PreToolUse[0].hooks[0];
+  const claudeHook = JSON.parse(fs.readFileSync(path.join(home, ".claude-2", "settings.json"), "utf8")).hooks.PreToolUse[0].hooks[0];
   assert.ok(claudeHook.args.includes("http://127.0.0.1:9703"));
   assert.ok(claudeHook.args.includes(path.join(hub, "daemon.token").replace(/\\/g, "/")), "the token file is the home's");
   assert.ok(claudeHook.args.includes(path.join(hub, "policy.json").replace(/\\/g, "/")), "the policy file is the home's");
@@ -651,14 +651,14 @@ test("T6: setup warns when an existing policy.json lacks the fail-closed credent
 
 test("follow-up S5: one profile that is not valid JSON stops setup.js policy before any file is written", (t) => {
   const home = profileHome(t);
-  fs.mkdirSync(path.join(home, ".example"), { recursive: true });
-  fs.writeFileSync(path.join(home, ".example", "settings.json"), "{ not json");
+  fs.mkdirSync(path.join(home, ".claude-2"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".claude-2", "settings.json"), "{ not json");
   const hub = path.join(home, ".agent-hub");
   assert.equal(setupRun(["advanced"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
   const before = snapshot(home);
   const r = setupRun(["policy", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
   assert.equal(r.status, 1);
-  assert.match(r.stdout, /skipped_invalid_json .*example/);
+  assert.match(r.stdout, /skipped_invalid_json .*claude-2/);
   assert.match(r.stdout, /Nothing was changed: fix the file\(s\) above/);
   assert.deepEqual(snapshot(home), before, "no profile hooked, no policy.json, no pristine store, the config unchanged");
 });

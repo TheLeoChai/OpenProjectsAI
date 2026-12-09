@@ -32,9 +32,9 @@ export interface RemoteMcpOptions {
   killSwitch: () => boolean;
   audit: AuditLog;
   inFlight?: InFlight;
-  /** The mcp-db proxy (example 10), or null when there is none. */
+  /** The mcp-db proxy (design rule 10), or null when there is none. */
   db?: () => DbProxy | null;
-  /** Routines (example 11). */
+  /** Routines (design rule 11). */
   routines?: RoutineService;
 }
 
@@ -339,7 +339,7 @@ export class RemoteMcp {
         {
           title: "Start a Routine (Claude Code cloud scheduled task)",
           description:
-            "Start a Routine on example's account: a new one (name, prompt, repos; with cron it recurs, without it runs once now), or run again one started through the hub (routine_id). " +
+            "Start a Routine on the user's account: a new one (name, prompt, repos; with cron it recurs, without it runs once now), or run again one started through the hub (routine_id). " +
             "Repositories must be among this token's projects. There may be a daily cap; a refusal says so.",
           inputSchema: {
             lane: laneArg,
@@ -399,7 +399,7 @@ export class RemoteMcp {
   }
 
   /**
-   * example 10: one `db_<tool>` per read-only mcp-db tool. The shape is rebuilt from mcp-db's JSON schema (names and
+   * Design rule 10: one `db_<tool>` per read-only mcp-db tool. The shape is rebuilt from mcp-db's JSON schema (names and
    * simple types; mcp-db checks the rest), plus the lane id every remote tool takes.
    */
   private async registerDbTools(server: McpServer, caller: RemoteCaller, laneArg: z.ZodString, run: (tool: string, lane: SessionRecord | null, body: (killed: () => boolean) => Promise<any>) => Promise<any>): Promise<void> {
@@ -422,7 +422,7 @@ export class RemoteMcp {
         shape[name] = required.has(name) ? s : s.optional();
       }
       const tool = `${DB_TOOL_PREFIX}${t.name}`;
-      server.registerTool(tool, { title: tool, description: `Read-only database tool on example's machine (mcp-db ${t.name}). ${t.description ?? ""}`.trim(), inputSchema: shape }, async (args: Record<string, unknown>) =>
+      server.registerTool(tool, { title: tool, description: `Read-only database tool on the user's machine (mcp-db ${t.name}). ${t.description ?? ""}`.trim(), inputSchema: shape }, async (args: Record<string, unknown>) =>
         run(tool, this.lane(caller, args.lane as string), async () => {
           if (!this.lane(caller, args.lane as string)) return fail(NO_LANE);
           const { lane: _lane, ...rest } = args;

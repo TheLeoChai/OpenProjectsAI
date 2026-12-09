@@ -1,4 +1,4 @@
-// Regression tests for the adversarial review of PR #31 (docs: C:\Users\example\.agent-hub\audit\pr31-review.md).
+// Regression tests for the adversarial review of PR #31 (the review report is kept outside the repository).
 // F1-F6 are the review's repro tests, moved here from %TEMP%\wp2repro\repro.test.mjs. Where a repro asserted
 // the symptom in a way that would also forbid the feature, the assertion is the root-cause property instead
 // (F3: an unknown name now fails fast, and a held one reaches the session that takes the name; F4: a turn that

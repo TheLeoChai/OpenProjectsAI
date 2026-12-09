@@ -172,7 +172,7 @@ export interface SessionDaemonOptions {
   webhookAllow?: string[];
   /**
    * The policy file `POST /v1/hooks/decide` evaluates (docs/design/next-phase.md, section 1). Unset: the policy step is
-   * not set up and the route answers 404 (example 3).
+   * not set up and the route answers 404 (design rule 3).
    */
   policyFile?: string | null;
   /** How `hub_owned` claims are checked (src/policy/owned.ts): the records' folder and the process table. Tests set it. */

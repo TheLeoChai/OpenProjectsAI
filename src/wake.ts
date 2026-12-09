@@ -222,7 +222,7 @@ export interface ChannelRegistry {
   forSession(session: SessionRecord): ProviderChannels | undefined;
   /**
    * The channels that can resume a session whose hub is gone, found through the vendor behind its provider name
-   * ("example" is Claude). Unlike `forSession` it applies to a session a hub still names as its channel
+   * ("claude-2" is Claude). Unlike `forSession` it applies to a session a hub still names as its channel
    * (`webhook`), for which only `resume` is borrowed: the vendor's listing and its wake and steer ops describe
    * CLI-held sessions and would misread an agent a live hub holds as "not loaded".
    */
@@ -230,7 +230,7 @@ export interface ChannelRegistry {
 }
 
 /**
- * `keyOf` is the provider an address names ("example" for a second Claude account the hub started). A session
+ * `keyOf` is the provider an address names ("claude-2" for a second Claude account the hub started). A session
  * the hub registered under a configured provider name has no channels of that name, so `vendorOf` (the vendor
  * behind it, "claude") is tried next: the vendor's channel is the one that can resume or wake it.
  */

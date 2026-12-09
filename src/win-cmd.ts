@@ -1,5 +1,5 @@
 /**
- * Passing arguments through cmd.exe without losing or re-interpreting them (example-212, example-213).
+ * Passing arguments through cmd.exe without losing or re-interpreting them.
  *
  * Windows has no exec: a program receives one command line and parses it itself. Node refuses
  * to exec a `.cmd`/`.bat` at all since the CVE-2024-27980 fix, so a shim-backed adapter has to

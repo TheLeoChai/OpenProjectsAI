@@ -10,7 +10,7 @@ import { trustedFileTiers } from "./setup-stamp.js";
 
 const require_ = createRequire(import.meta.url);
 
-/** example's example of 7 Dec: idle agents are stopped so they do not hold memory. Half an hour keeps a working session warm. */
+/** Idle agents are stopped so they do not hold memory. Half an hour keeps a working session warm. */
 export const DEFAULT_IDLE_REAP_MS = 30 * 60_000;
 export const DEFAULT_CLEANUP_INTERVAL_MS = 6 * 60 * 60_000;
 export const DEFAULT_FILE_RETENTION_DAYS = 14;
@@ -45,7 +45,7 @@ const NPX = process.platform === "win32" ? "npx.cmd" : "npx";
 /**
  * Extensions to try per PATH directory, in the order Windows itself would run them.
  *
- * The bare name must come last there (example-214). `npm install` lays an extensionless POSIX
+ * The bare name must come last there. `npm install` lays an extensionless POSIX
  * shell shim down beside the `.cmd` one, and trying the bare name first picked that shim and
  * then failed with ENOENT, because Windows cannot start a shell script. It stays in the list
  * as a last resort, for an extensionless native binary that CreateProcess can in fact run.

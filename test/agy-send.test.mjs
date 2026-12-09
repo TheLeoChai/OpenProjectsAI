@@ -20,7 +20,7 @@ const TOKEN = "agy-send-daemon-token-12345678";
 const AGENT = "ab12cd34";
 const LANE = `cloud-${AGENT}`;
 const LOCAL_ID = "9cfd33ff-0000-4000-8000-000000000001";
-const REMOTE = "example-0cda-43cd-aac4-e3b28be3ef25";
+const REMOTE = "eeeeeeee-1111-4222-8333-ffffffffffff";
 const T0 = Date.now() - 60_000;
 const iso = (ms) => new Date(ms).toISOString().replace("Z", "123456Z");
 const prompt = `[agent-hub] lane=${AGENT} provider=antigravity account=main\n\nTask:\nReply with PONG.`;

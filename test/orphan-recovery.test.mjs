@@ -1,11 +1,11 @@
-// example-210 and example-211: what happens to adapters nobody got the chance to stop.
+// Orphan recovery: what happens to adapters nobody got the chance to stop.
 //
-// example-210 is the hub being killed outright, so no shutdown code runs at all. Each test here
+// The first case is the hub being killed outright, so no shutdown code runs at all. Each test here
 // really does hard-kill a real hub process and then starts another one on the same state
 // directory, because the whole difficulty is telling a dead hub's adapter apart from a live
 // sibling hub's and from a stranger that has since reused the pid.
 //
-// example-211 is an adapter exiting of its own accord while the hub is still alive, which on
+// The second case is an adapter exiting of its own accord while the hub is still alive, which on
 // Windows unlinks its children from the tree `taskkill /T` can walk.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -151,7 +151,7 @@ describe("the process table", () => {
   });
 });
 
-describe("recovering a hard-killed hub's adapters (example-210)", () => {
+describe("recovering a hard-killed hub's adapters", () => {
   test("a proven orphan is ended, and an innocent neighbour beside it is not", async (t) => {
     // A real orphan, made the way one is left behind: a process that outlives the hub that
     // knew about it. Spawned detached deliberately — see the hard-kill test below for why
@@ -384,7 +384,7 @@ describe("recovering a hard-killed hub's adapters (example-210)", () => {
   });
 });
 
-describe("children of an adapter that exits by itself (example-211)", () => {
+describe("children of an adapter that exits by itself", () => {
   test("the hub ends them while it is still running", async (t) => {
     const hub = await startHub(t, {
       providers: { fake: { FAKE_ACP_GRANDCHILD: "1", FAKE_ACP_CRASH_AFTER_MS: "1500" } },

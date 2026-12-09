@@ -59,3 +59,18 @@ jobs:
             Write-Output "::error::processes started by the test suite outlived it"
             exit 1
           }
+
+  leaks:
+    name: Leak check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The generic checks always run. A repository secret named LEAK_TERMS (one term per line) adds private terms; it is empty
+      # on pull requests from forks, which then get the generic checks only.
+      - run: node scripts/check-leaks.mjs
+        env:
+          LEAK_TERMS: ${{ secrets.LEAK_TERMS }}

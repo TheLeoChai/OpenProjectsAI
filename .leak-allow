@@ -1,0 +1,8 @@
+# Deliberate fakes for scripts/check-leaks.mjs. Nothing private belongs in this file.
+# The licence names the copyright holder on purpose.
+file: LICENSE
+# Redaction tests build fake secrets in every shape the redactor must catch.
+shapes-in: test/provider-health.test.mjs
+shapes-in: test/fixtures/fake-acp-agent.mjs
+# The checker's own tests spell out example leaks on purpose.
+shapes-in: test/check-leaks.test.mjs

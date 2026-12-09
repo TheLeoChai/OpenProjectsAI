@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { CLAUDE_API_BASE, apiHeaders } from "./claude-sessions-api.js";
 
 /**
- * example's example 11: the cloud manager may start Routines (Claude Code cloud scheduled tasks) through the hub, with no
+ * Design rule 11: the cloud manager may start Routines (Claude Code cloud scheduled tasks) through the hub, with no
  * daily cap unless one is set (`cloud.routines.daily_cap` in config.json, or AGENT_HUB_ROUTINE_DAILY_CAP).
  *
  * UNDOCUMENTED API: the triggers API that Claude Code's own scheduled-task tool calls (`/v1/code/triggers`), with the
@@ -122,7 +122,7 @@ export class RoutineService {
     if (used < cap) return null;
     return (
       `daily Routine cap reached: ${used} of ${cap} Routine starts used today (the count resets at local midnight). ` +
-      'Nothing was started. example can raise or remove "cloud.routines.daily_cap" in the hub config.'
+      'Nothing was started. The user can raise or remove "cloud.routines.daily_cap" in the hub config.'
     );
   }
 

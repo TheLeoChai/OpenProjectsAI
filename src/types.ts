@@ -148,7 +148,7 @@ export interface HubConfig {
   comms?: boolean;
   /**
    * Hub memory (not built yet). On, the hub refuses to start an agent whose model has a context window under 1M tokens
-   * (example's example 4). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
+   * (design rule 4). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
    */
   memory?: boolean;
   /**
@@ -211,7 +211,7 @@ export interface HubConfig {
   rateLimitRetry?: boolean | { fallbackMs?: number; maxAttempts?: number; graceMs?: number };
   /** Largest file message_file / prompt_file will send. Default 256 KiB. */
   messageFileMaxBytes?: number;
-  /** Archive root (e.g. example\example) for offloaded runs and worktrees. */
+  /** Archive root (e.g. D:\\hub-archive) for offloaded runs and worktrees. */
   archiveDir?: string;
   /** Offload stopped runs/worktrees to archiveDir on agent_stop / hub shutdown. */
   archiveOnStop?: boolean;

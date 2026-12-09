@@ -111,24 +111,24 @@ test("a hub-started Claude worker is strict about MCP servers on session/new and
   const config = () => {
     const c = hubConfig(dir);
     // A second Claude account the way config.json names one: its own key and CLAUDE_CONFIG_DIR.
-    c.providers["example"] = {
+    c.providers["claude-2"] = {
       command: process.execPath,
       args: [fixture],
-      env: { FAKE_ACP_STATE: path.join(dir, "example.json"), CLAUDE_CONFIG_DIR: path.join(dir, "example") },
+      env: { FAKE_ACP_STATE: path.join(dir, "claude-2.json"), CLAUDE_CONFIG_DIR: path.join(dir, "second") },
     };
     return c;
   };
   const strict = { claudeCode: { options: { strictMcpConfig: true } } };
 
   const first = new AgentRegistry(config());
-  await first.spawn({ name: "cb", provider: "example" });
+  await first.spawn({ name: "cb", provider: "claude-2" });
   await first.spawn({ name: "other", provider: "fake" });
   await first.shutdown();
   const second = new AgentRegistry(config());
   await second.resolve("cb");
   await second.shutdown();
 
-  const cb = JSON.parse(fs.readFileSync(path.join(dir, "example.json"), "utf8")).calls;
+  const cb = JSON.parse(fs.readFileSync(path.join(dir, "claude-2.json"), "utf8")).calls;
   assert.deepEqual(cb.find((c) => c.method === "session/new").meta, strict);
   assert.deepEqual(cb.find((c) => c.method === "session/resume").meta, strict);
   const other = JSON.parse(fs.readFileSync(path.join(dir, "fake-provider.json"), "utf8")).calls;
