@@ -409,8 +409,8 @@ test("dsh worker: models come from the model select in session/new, and the sand
   const registry = new AgentRegistry(hubConfig(dir, null, { FAKE_DSH_ENV_OUT: envOut, DSH_PERMISSION_MODE: "workspace-write" }));
   const run = await registry.spawn({ name: "dsh-models", cwd: dir, model: "mock/other-model" });
   onEnd(t, () => run.stop());
-  assert.deepEqual(run.availableModels.map((m) => m.modelId).sort(), ["mock/mock-model", "mock/other-model"]);
-  assert.equal(run.model, "mock/other-model");
+  assert.deepEqual(run.availableModels.map((m) => m.name).sort(), ["mock/mock-model", "mock/other-model"], "the groups are flattened");
+  assert.equal(run.model, '["mock","other-model"]', "asked for by name, set by the id dsh uses");
   assert.ok(calls(dir).some((c) => c.method === "session/set_config_option"), "the model choice goes through session/set_config_option");
   assert.equal(JSON.parse(fs.readFileSync(envOut, "utf8")).DSH_PERMISSION_MODE, "workspace-write", "a mode the entry names is what dsh gets");
   run.startTurn("[env]");
@@ -544,6 +544,13 @@ test("withBlock replaces only what is between its markers and keeps line endings
   assert.ok(once.includes("\r\n- id: agent-hub-mcp\r\n"));
   assert.equal(withBlock(once, block), once);
   assert.equal(withBlock(once, null), crlf);
+  // dsh's own empty patch: a comment header and a `[]` line. Items cannot follow `[]`, so the block replaces it, and off restores it.
+  const fresh = "# Your patch layer\n[]\n";
+  const filled = withBlock(fresh, block);
+  assert.ok(!filled.includes("[]"));
+  assert.ok(filled.startsWith("# Your patch layer\n# >>> agent-hub"));
+  assert.equal(withBlock(filled, null), fresh);
+  assert.equal(withBlock(filled, block), filled);
   assert.equal(withBlock("", block), block);
   assert.equal(withBlock(withBlock("", block), null), "");
 });

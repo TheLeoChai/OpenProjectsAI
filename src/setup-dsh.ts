@@ -86,7 +86,7 @@ function blockRange(lines: string[]): [number, number] | null {
 /** A profile patch is a YAML list: empty, or its first line that is not a comment starts a list item. */
 function patchProblem(text: string): string | null {
   const first = text.split(/\r?\n/).find((l) => l.trim() !== "" && !l.trim().startsWith("#"));
-  if (first === undefined || first.startsWith("-")) return null;
+  if (first === undefined || first.startsWith("-") || first.trim() === "[]") return null;
   return "its top level is not a list (a profile patch starts with `- insert:` or `- id:` items)";
 }
 
@@ -96,9 +96,15 @@ export function withBlock(text: string, block: string | null): string {
   const lines = text.split(/\r?\n/);
   const range = blockRange(lines);
   const mine = block === null ? [] : block.replace(/\n$/, "").split("\n");
+  // dsh writes an empty profile patch as a `[]` line; list items cannot follow it, so the block takes its place, and
+  // taking the block out puts it back when nothing else is left.
+  const empty = lines.findIndex((l) => l.trim() === "[]");
   if (range) {
     lines.splice(range[0], range[1] - range[0], ...mine);
+    const items = lines.some((l) => l.trim() !== "" && !l.trim().startsWith("#"));
+    if (block === null && !items && lines.some((l) => l.trim() !== "")) lines.splice(lines.length && lines[lines.length - 1] === "" ? lines.length - 1 : lines.length, 0, "[]");
   } else if (block !== null) {
+    if (empty >= 0) lines.splice(empty, 1);
     if (lines.length && lines[lines.length - 1] === "") lines.pop();
     lines.push(...mine, "");
   }

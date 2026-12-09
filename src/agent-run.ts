@@ -605,11 +605,13 @@ export class AgentRun {
           // `model` config option alongside a `thought_level` option. Merge both when
           // both are present so either form can be listed and selected.
           const modelOption = this.findConfigOption("model");
-          const fromOption = (modelOption?.options ?? []).map((o) => ({
-            modelId: o.value,
-            name: o.name,
-            description: o.description ?? undefined,
-          }));
+          // dsh groups its choices by provider (`{group, name, options: [...]}`) and names each by a JSON array
+          // (`["mock","mock-model"]`): the groups are flattened and the name is `<group>/<name>`.
+          const fromOption = (modelOption?.options ?? []).flatMap((o: any) =>
+            Array.isArray(o?.options)
+              ? o.options.map((m: any) => ({ modelId: m.value, name: `${o.group ?? o.name}/${m.name}`, description: m.description ?? undefined }))
+              : [{ modelId: o.value, name: o.name, description: o.description ?? undefined }],
+          );
           if (session.models?.availableModels?.length) {
             const seen = new Set(session.models.availableModels.map((m: { modelId: string }) => m.modelId));
             this.availableModels = [
@@ -1164,8 +1166,10 @@ export class AgentRun {
     }
   }
 
-  async setModel(modelId: string): Promise<void> {
+  async setModel(asked: string): Promise<void> {
     if (!this.ctx) throw new Error("no live connection");
+    // A model may be asked for by the name agent_models shows (dsh: `mock/mock-model`) as well as by its id.
+    const modelId = this.availableModels.some((m) => m.modelId === asked) ? asked : (this.availableModels.find((m) => m.name === asked)?.modelId ?? asked);
     const known = this.availableModels.map((m) => m.modelId);
     if (known.length && !known.includes(modelId)) {
       throw new Error(

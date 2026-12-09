@@ -27,7 +27,8 @@ const ask = (params) => new Promise((resolve) => {
   send({ id, method: "session/request_permission", params });
 });
 const configOptions = [
-  { id: "model", name: "Model", type: "select", currentValue: "mock/mock-model", options: [{ value: "mock/mock-model", name: "mock-model" }, { value: "mock/other-model", name: "other-model" }] },
+  // dsh groups the choices by provider and names each by a JSON array.
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: '["mock","mock-model"]', options: [{ group: "mock", name: "mock", options: [{ value: '["mock","mock-model"]', name: "mock-model" }, { value: '["mock","other-model"]', name: "other-model" }] }] },
 ];
 let sessions = 0;
 

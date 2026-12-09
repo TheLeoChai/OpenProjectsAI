@@ -325,7 +325,7 @@ function describeConfigOptions(run: AgentRun) {
     name: o.name,
     category: o.category,
     current: o.currentValue,
-    values: o.options?.map((v) => v.value),
+    values: o.options?.flatMap((v: any) => (Array.isArray(v?.options) ? v.options.map((m: any) => m.value) : [v.value])),
   }));
 }
 
