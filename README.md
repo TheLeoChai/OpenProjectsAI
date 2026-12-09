@@ -220,6 +220,7 @@ The hub stores no credentials. Each provider signs in the way its own CLI does.
 | Claude | `claude` | `claude /login`, or `ANTHROPIC_API_KEY`. Bundled with the install. |
 | Antigravity (Gemini 4 Argon) | `antigravity` | Install the `agy` CLI, then sign in or set `GEMINI_API_KEY`. |
 | Cursor (Grok, Composer) | `cursor` | Install the Cursor CLI (`agent`), then `agent login`. |
+| DeepSeek Harness | `dsh` | Install `dsh` and give its `acp` profile a model and key. `node dist/setup.js dsh` adds the hub's plugin and MCP entry. See [reference](docs/reference.md#deepseek-harness-dsh). |
 | Google Gemini | `gemini` | Fetched on demand. Sign in with `gemini` or set `GEMINI_API_KEY`. |
 | Any ACP agent | your key | Add it under `providers` in `~/.agent-hub/config.json`. |
 

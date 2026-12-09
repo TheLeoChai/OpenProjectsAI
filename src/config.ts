@@ -102,6 +102,34 @@ export function resolveAntigravityCommand(pathValue = process.env.PATH ?? "", lo
 }
 
 /**
+ * Probe PATH for the DeepSeek Harness binary (`dsh`), in PATHEXT order so Windows runs `dsh.cmd` (an npm shim) and not
+ * the extensionless POSIX shim beside it.
+ */
+export function resolveDshCommand(pathValue = process.env.PATH ?? ""): string {
+  const exts = pathExtensions();
+  for (const dir of pathValue.split(path.delimiter).filter(Boolean)) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, "dsh" + ext);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return process.platform === "win32" ? "dsh.cmd" : "dsh";
+}
+
+/**
+ * The sandbox a dsh worker runs in. dsh's default `workspace-write` sandbox grants itself write access to the workspace
+ * through the Windows ACL, and that grant fails under some folders (`SetNamedSecurityInfoW failed (Win32 5)`, seen under
+ * a plain `C:\work` tree): every tool call then fails, and a policy hook run through the same sandbox silently does not
+ * run. So on Windows the hub starts dsh with `danger-full-access` unless the caller's environment or the provider entry
+ * already names a mode (`DSH_PERMISSION_MODE`: read-only, workspace-write or danger-full-access). Elsewhere dsh keeps
+ * its own default. The sandbox is not what stops a dsh agent: the hub's tool-call policy is (docs/reference.md).
+ */
+export function dshWorkerEnv(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Record<string, string> | undefined {
+  if (platform !== "win32" || env.DSH_PERMISSION_MODE) return undefined;
+  return { DSH_PERMISSION_MODE: "danger-full-access" };
+}
+
+/**
  * The adapter refuses to start when it detects Claude Code's own session markers
  * ("cannot be launched inside another Claude Code session"). Since this server is
  * normally spawned *by* Claude Code, those markers are always inherited — strip them
@@ -137,6 +165,14 @@ function builtinProviders(): Record<string, ProviderConfig> {
       command: resolveCursorCommand(),
       args: ["acp"],
       label: "Cursor CLI (Grok, Composer, and the rest of the Cursor pool)",
+    },
+    // DeepSeek Harness speaks ACP natively (`dsh acp`, the profile named acp). Models, keys and the plugin come from the
+    // dsh home ($DSH_HOME, else ~/.dsh); `node dist/setup.js dsh` installs the hub's plugin and MCP entry there.
+    dsh: {
+      command: resolveDshCommand(),
+      args: ["acp"],
+      label: "DeepSeek Harness (dsh acp)",
+      ...(dshWorkerEnv() ? { env: dshWorkerEnv() } : {}),
     },
   };
 

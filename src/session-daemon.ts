@@ -116,6 +116,8 @@ interface WsSub {
 }
 
 const REGISTER_BUDGET_MS = 10_000;
+/** Channels whose own delivery is the session's websocket subscription: the ladder carries the message, so the arrival frame is not sent a second time. */
+const OWN_WS_CHANNELS: ReadonlySet<string> = new Set(["ws_monitor", "dsh_ws"]);
 
 export interface SessionDaemonOptions {
   port: number;
@@ -285,7 +287,7 @@ export class SessionDaemon {
         uplinkFor: (s) => this.uplinkFor(s),
         onMessage: (msg) => {
           if (msg.reply_to_msg_id) this.resolveReplyWaiters(msg.reply_to_msg_id, msg);
-          if (this.db.getSession(msg.to_session_id)?.channel_type !== "ws_monitor") this.broadcast(msg.to_session_id, { type: "session_message", message: msg });
+          if (!OWN_WS_CHANNELS.has(this.db.getSession(msg.to_session_id)?.channel_type ?? "")) this.broadcast(msg.to_session_id, { type: "session_message", message: msg });
         },
       });
       // Its own wake-target file: the hub's standalone bus keeps `wake-targets.json`, and two buses
@@ -551,7 +553,7 @@ export class SessionDaemon {
       return this.sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
     }
     const cli = body.cli;
-    if (cli !== "claude" && cli !== "codex" && cli !== "agy") return this.sendJson(res, 400, { error: 'cli must be "claude", "codex" or "agy"' });
+    if (cli !== "claude" && cli !== "codex" && cli !== "agy" && cli !== "dsh") return this.sendJson(res, 400, { error: 'cli must be "claude", "codex", "agy" or "dsh"' });
     if (typeof body.tool_name !== "string" || !body.tool_name) return this.sendJson(res, 400, { error: "tool_name is required" });
     let policy;
     try {
@@ -708,9 +710,12 @@ export class SessionDaemon {
 
     switch (session.channel_type) {
       case "ws_monitor":
+      case "dsh_ws":
+        // dsh_ws: a DeepSeek Harness session whose plugin holds a websocket to the bus for this session and calls
+        // `agent.followup` on each frame. The plugin answers nothing here, so a message is delivered once a subscriber took it.
         return both({
           supported: true,
-          mechanism: "ws",
+          mechanism: session.channel_type === "dsh_ws" ? "dsh_ws" : "ws",
           verified: "confirmed",
           run: async (req) => {
             const message = this.db.getMessage(req.message.msg_id);
@@ -944,7 +949,7 @@ export class SessionDaemon {
     if (msg.reply_to_msg_id) this.resolveReplyWaiters(msg.reply_to_msg_id, msg);
     const target = this.db.getSession(to.id);
     // Websocket watchers see the message arrive. A session whose own channel is the websocket gets it from the ladder instead.
-    if (enqueued.created && target?.channel_type !== "ws_monitor") {
+    if (enqueued.created && !OWN_WS_CHANNELS.has(target?.channel_type ?? "")) {
       this.broadcast(to.id, { type: "session_message", message: msg, ...(isUntrusted(msg) ? { envelope: renderEnvelope(msg, this.db.getSession(msg.from_session_id)) } : {}) });
     }
 
