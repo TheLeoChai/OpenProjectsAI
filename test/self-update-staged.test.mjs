@@ -87,3 +87,28 @@ test("too little free disk refuses before installing, and is not recorded", asyn
   assert.equal(JSON.parse(fs.readFileSync(state(), "utf8")).failed, undefined, "a retry once space is freed is allowed");
   assert.deepEqual(p.leftovers(), []);
 });
+
+test("on Windows a process running inside node_modules blocks the swap: the update fails untouched and is retried, not recorded", { skip: process.platform !== "win32" }, async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { p, run, live, state } = await project(t);
+  const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: path.join(p.checkout, "node_modules", "dep"), stdio: "ignore" });
+  t.after(() => holder.kill());
+  await new Promise((r) => setTimeout(r, 500));
+  const out = await run({
+    install: async (dir) => {
+      fs.mkdirSync(path.join(dir, "node_modules", "dep"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "node_modules", "dep", "index.js"), "export const ok = 2;\n");
+    },
+  });
+  assert.equal(out.status, "failed");
+  assert.equal(out.step, "swap");
+  assert.equal(live(), "export const ok = 1;\n");
+  assert.equal(p.app(), "v1\n");
+  assert.equal(JSON.parse(fs.readFileSync(state(), "utf8")).failed, undefined);
+  assert.deepEqual(p.leftovers(), []);
+  assert.deepEqual(fs.readdirSync(p.checkout).filter((n) => n.startsWith(".nm-old-") || n.startsWith(".dist-staging-")), []);
+  holder.kill();
+  await new Promise((r) => holder.once("exit", r));
+  assert.equal((await run({ install: async (dir) => { fs.mkdirSync(path.join(dir, "node_modules", "dep"), { recursive: true }); fs.writeFileSync(path.join(dir, "node_modules", "dep", "index.js"), "export const ok = 2;\n"); } })).status, "updated");
+  assert.equal(live(), "export const ok = 2;\n");
+});

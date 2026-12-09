@@ -19,7 +19,7 @@ test('allow runs the tool; the body carries cli, mapped name, input, session and
     assert.deepEqual(r, { kind: 'allow' })
     const req = d.state.requests.find((x) => x.path === '/v1/hooks/decide')
     assert.equal(req.auth, 'Bearer test-token')
-    assert.deepEqual({ ...req.body, hub_owned: undefined }, { cli: 'dsh', session_id: 'sess-1', tool_name: 'PowerShell', tool_input: { command: 'Get-Date', description: 'x' }, cwd: '/work', hub_owned: undefined })
+    assert.deepEqual({ ...req.body, hub_owned: undefined, mode: undefined }, { cli: 'dsh', session_id: 'sess-1', tool_name: 'PowerShell', tool_input: { command: 'Get-Date', description: 'x' }, cwd: '/work', hub_owned: undefined, mode: undefined })
   } finally { await m.dispose(); await d.close() }
 })
 

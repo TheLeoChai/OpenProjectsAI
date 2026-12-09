@@ -215,3 +215,17 @@ test("routine settings: no cap unless set; a bad cap is an error; the env var wi
   fs.writeFileSync(file, JSON.stringify({ cloud: { routines: { daily_cap: -1 } } }));
   assert.throws(() => readRoutineSettings(file, {}), /daily_cap/);
 });
+
+test("the Postgres guard: a keyword ending in e is not an E string, a$b$ is not a dollar quote, and side-effect functions are refused", () => {
+  for (const sql of [
+    "select case when 1=1 then 1 else'\\' end; delete from t; select 'x' -- '",
+    "select 1 as a$b$; delete from t; select '$b$' -- '",
+    "select pg_terminate_backend(pid) from pg_stat_activity",
+    'select "pg_terminate_backend"(1)',
+    "select setval('s', 1)",
+    "select lo_import('/etc/passwd')",
+    "select dblink_exec('x', 'delete from t')",
+  ]) assert.notEqual(notReadOnlySql(sql, true), null, sql);
+  assert.equal(notReadOnlySql("select * from pg_stat_activity", true), null);
+  assert.notEqual(notReadOnlySql("select next value for s"), null);
+});

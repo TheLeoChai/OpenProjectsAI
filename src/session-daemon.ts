@@ -554,8 +554,9 @@ export class SessionDaemon {
     }
     if (!this.policyFile) {
       // With the policy off the hooks of the other CLIs are not installed, so those CLIs run their own checks. The dsh plugin
-      // is installed by `setup dsh` alone and asks on every call, so it is answered here: allow, as if it were not there.
-      if (body.cli === "dsh") return this.sendJson(res, 200, { decision: "allow", reason: "policy not set up" });
+      // is installed by `setup dsh` alone and asks on every call, so a worker started in mode "auto" (the plugin sends the mode) is answered here: allow, as if it were not there. Any other mode
+      // stays a 404, which the plugin turns into a deny: with no policy the plugin is what keeps an "ask" or "deny" worker from running calls.
+      if (body.cli === "dsh" && body.mode === "auto") return this.sendJson(res, 200, { decision: "allow", reason: "policy not set up" });
       return this.sendJson(res, 404, { error: "the policy is not set up (node dist/setup.js policy)" });
     }
     const cli = body.cli;

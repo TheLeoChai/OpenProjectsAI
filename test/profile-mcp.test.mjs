@@ -1721,3 +1721,32 @@ test("a hub-started dsh worker boots with an overlay that disables the profile's
   assert.deepEqual(workerLaunchConfig("dsh", { command: "dsh", args: ["acp"] }, () => undefined, [], dir).args, cfg.args);
   assert.deepEqual(workerLaunchConfig("cursor", { command: "cursor-agent", args: ["acp"] }, () => undefined, [], dir).args, ["acp"]);
 });
+
+test("dsh worker: a profile entry that starts the hub under any id is disabled, the gate plugin and other servers are not", async () => {
+  const { dshHubEntryIds } = await import("../dist/profile-mcp.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-dshids-"));
+  try {
+    fs.writeFileSync(path.join(dir, "cordis.patch.yml"), [
+      "- insert:",
+      "    - id: agent-hub",
+      "      name: dsh-agent-hub",
+      "    - id: my-tools",
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      "      config:",
+      "        serverName: tools",
+      "        command: node",
+      "        args:",
+      "          - C:/x/mcp-agent-hub/dist/index.js",
+      "    - id: echo",
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      "      config:",
+      "        serverName: echo",
+      "        command: node",
+      "        args: ['C:/x/echo.mjs']",
+      "",
+    ].join("\n"));
+    assert.deepEqual(dshHubEntryIds(dir), ["my-tools"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

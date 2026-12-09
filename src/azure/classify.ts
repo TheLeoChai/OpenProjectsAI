@@ -115,7 +115,7 @@ const SECRET_WORD = /(^|-)(keys|credentials?|secrets|connection-strings?|publish
 /** Group words whose `show` or `download` prints the secret itself. */
 const SECRET_GROUP = new Set(["secret", "keys", "credential", "credentials"]);
 /** Lists that print setting or secret values (app settings, container app secrets, App Configuration entries). */
-const SECRET_VALUE_LIST = /(^| )appsettings (list|show)$|^containerapp (job )?secret (list|show)$|^appconfig kv (list|show)$/;
+const SECRET_VALUE_LIST = /(^| )appsettings (list|show)$|^containerapp (job )?secret (list|show)$|^appconfig kv (list|show|export)$|(^| )key (list|show)$|(^| )auth(-classic)? show$/;
 const DEPLOY_VERBS = new Set(["deploy", "up", "config-zip", "sync"]);
 const isDevops = (command: string) => /^(devops|pipelines|repos|boards|artifacts)\b/.test(command);
 

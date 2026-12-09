@@ -62,6 +62,10 @@ export interface DbProxyConfig {
 
 const MUTATING = /\b(insert|update|delete|merge|drop|alter|create|truncate|exec|execute|grant|revoke|deny|into|backup|restore|dbcc|bulk|openquery|openrowset|opendatasource|copy|call|do|vacuum|lock|sp_\w+|xp_\w+|shutdown|kill|reconfigure|use|declare|set)\b/i;
 
+const DOLLAR_TAG = /^\$(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/;
+/** PostgreSQL functions and a T-SQL clause that write or reach outside the database, even inside a SELECT. */
+const PG_EFFECTS = /\b(nextval|setval|set_config|lo_\w+|dblink\w*|txid_\w+|pg_\w+\s*\(|next\s+value\s+for)|"x"\s*\(/i;
+
 /**
  * One pass over the SQL, in order: strings, quoted and bracketed identifiers and comments are each consumed where they start,
  * so a comment marker inside a string (or the reverse) cannot hide a second statement. Returns the code with those parts
@@ -91,7 +95,7 @@ function blankSql(sql: string, pg: boolean): string | null {
       out += " ";
     } else if (c === "'" || c === '"' || (!pg && c === "[")) {
       const close = c === "[" ? "]" : c;
-      const esc = pg && c === "'" && /[eE]$/.test(out);
+      const esc = pg && c === "'" && /(^|[^A-Za-z0-9_$\u0080-\uffff])[eE]$/.test(out); // E'' only as a token of its own (else'\' is a plain string)
       i++;
       for (;;) {
         if (i >= n) return null;
@@ -102,8 +106,8 @@ function blankSql(sql: string, pg: boolean): string | null {
       }
       i++;
       out += c === "'" ? "''" : c === '"' ? '"x"' : "[x]";
-    } else if (pg && c === "$" && /^\$[A-Za-z_]*\$/.test(sql.slice(i))) {
-      const tag = /^\$[A-Za-z_]*\$/.exec(sql.slice(i))![0];
+    } else if (pg && c === "$" && !/[A-Za-z0-9_$\u0080-\uffff]$/.test(out) && DOLLAR_TAG.test(sql.slice(i))) {
+      const tag = DOLLAR_TAG.exec(sql.slice(i))![0];
       const end = sql.indexOf(tag, i + tag.length);
       if (end < 0) return null;
       i = end + tag.length;
@@ -123,7 +127,7 @@ export function notReadOnlySql(sql: string, pg = false): string | null {
   const text = blanked.trim().replace(/(?:;\s*)+$/, "");
   if (!/^(select|with)\b/i.test(text)) return "only a SELECT (or WITH ... SELECT) statement is allowed for cloud lanes";
   if (text.includes(";")) return "only one statement is allowed for cloud lanes";
-  const m = MUTATING.exec(text);
+  const m = MUTATING.exec(text) ?? (pg || /next\s+value/i.test(text) ? PG_EFFECTS.exec(text) : null);
   if (m) return `"${m[0]}" is not allowed in a cloud lane's query`;
   return null;
 }

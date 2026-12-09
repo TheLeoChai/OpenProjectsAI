@@ -80,6 +80,8 @@ const TABLE = [
   ["webapp config appsettings list -g rg-dev -n api-dev --subscription dev-sub", "write"],
   ["webapp config appsettings list -g rg-dev -n api-dev -o json --query [].value", "write"],
   ["functionapp config appsettings list -n fn -g rg-dev", "write"],
+  ["signalr key list -n s -g rg-dev", "write"],
+  ["webapp auth show -n api -g rg-dev", "write"],
   ["containerapp secret list -g rg-dev -n app --show-values", "write"],
   ["containerapp secret list -g rg-dev -n app", "write"],
   ["appconfig kv list -n cfg", "write"],

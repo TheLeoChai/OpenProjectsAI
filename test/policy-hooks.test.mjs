@@ -87,7 +87,10 @@ test("decide endpoint: 404 until the policy is set up, 401 without the token, 40
   assert.equal(r404.status, 404);
   assert.match(r404.json.error, /not set up/);
   // dsh's plugin is installed by `setup dsh` alone, so with no policy the daemon answers it allow (the other CLIs have no hook then).
-  const dshOff = await decide(off.daemon, { cli: "dsh", tool_name: "pwsh", tool_input: { command: "ls" } });
+  const dshAsk = await decide(off.daemon, { cli: "dsh", mode: "ask", tool_name: "pwsh", tool_input: { command: "ls" } });
+  assert.equal(dshAsk.status, 404); // not "auto": still refused, as before
+  assert.equal((await decide(off.daemon, { cli: "dsh", tool_name: "pwsh", tool_input: { command: "ls" } })).status, 404);
+  const dshOff = await decide(off.daemon, { cli: "dsh", mode: "auto", tool_name: "pwsh", tool_input: { command: "ls" } });
   assert.equal(dshOff.status, 200);
   assert.equal(dshOff.json.decision, "allow");
   assert.equal(dshOff.json.reason, "policy not set up");
