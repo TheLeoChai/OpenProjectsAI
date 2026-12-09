@@ -9,12 +9,17 @@
  *                                      (options: --home <dir>, which also moves the hub config, policy.json and
  *                                      the token file to <dir>/.agent-hub; --claude-profile <dir>...;
  *                                      --daemon-url <url>; --token-file <file>; --dry-run)
+ *   node dist/setup.js dsh             DeepSeek Harness: install the hub's plugin and MCP entry in a dsh profile
+ *                                      (options: --dsh-home <dir>, default $DSH_HOME or ~/.dsh; --profile <name>..., default
+ *                                      acp; --plugin <dir>; --tool-timeout-ms <n>, at least 600000; --dry-run)
+ *   node dist/setup.js off dsh         remove them again
  *   node dist/setup.js off <step>      take a step back out (off policy also removes the policy hook)
  *   node dist/setup.js accept          accept the steps the file turns on now (a config from before setup stamps)
  *   node dist/setup.js azure ...       the Azure gate's setup values in policy.json (dev and prod subscriptions, identity)
  */
 import path from "node:path";
 import { defaultConfigPath } from "./remote/callers.js";
+import { defaultDshHome, setupDsh, type DshSetupOptions } from "./setup-dsh.js";
 import { setupPolicyHooks } from "./setup-policy.js";
 import { applyAzureSetup, type AzureSetupOptions } from "./azure/setup.js";
 import { defaultPolicyPath } from "./policy/evaluate.js";
@@ -62,6 +67,29 @@ if (args.length === 0 || args[0] === "status") {
   const accepted = acceptSetup(defaultConfigPath());
   console.log(accepted.length ? `Accepted as set up: ${accepted.join(", ")}. Restart the CLI you use the hub from.` : "Nothing to accept: every step the file turns on was recorded by setup.js.");
   status();
+} else if (args[0] === "dsh" || (args[0] === "off" && args[1] === "dsh")) {
+  // Not a step of its own (it turns no tool tier on): the hub's plugin and MCP entry in a dsh profile.
+  const off = args[0] === "off";
+  const rest = args.slice(off ? 2 : 1);
+  const opts: DshSetupOptions = {};
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === "--dry-run") {
+      opts.dryRun = true;
+      continue;
+    }
+    const v = rest[i + 1];
+    if (!v || v.startsWith("--")) usage();
+    if (rest[i] === "--dsh-home") opts.dshHome = v;
+    else if (rest[i] === "--profile") (opts.profiles ??= []).push(v);
+    else if (rest[i] === "--plugin") opts.pluginDir = v;
+    else if (rest[i] === "--tool-timeout-ms" && Number.isFinite(Number(v))) opts.toolTimeoutMs = Number(v);
+    else usage();
+    i++;
+  }
+  const r = await setupDsh(!off, opts);
+  for (const line of r.lines) console.log(`- ${line}`);
+  if (!r.ok) process.exit(1);
+  if (!opts.dryRun && !off) console.log(`- Workers: the hub starts dsh through its \`dsh\` provider (dsh acp); dsh home ${opts.dshHome ?? defaultDshHome()}. dsh's own keys stay in its .credentials.yaml, which this step never touches.`);
 } else if (args[0] === "azure") {
   // Not a step of its own: the Azure gate's setup values, in policy.json, used by the policy step's `azure` rule.
   const opts: AzureSetupOptions = {};

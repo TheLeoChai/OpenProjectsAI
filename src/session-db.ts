@@ -23,6 +23,8 @@ export type SessionStatus =
 export type ChannelType =
   | "opencode_http"
   | "ws_monitor"
+  // A DeepSeek Harness session: its plugin holds a websocket to the bus, addressed to this session (src/session-daemon.ts).
+  | "dsh_ws"
   | "hook_inbox"
   | "acp_steer"
   | "mcp_poll"

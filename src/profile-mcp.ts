@@ -2448,6 +2448,22 @@ export function isAgyProvider(provider: string, cfg: ProviderConfig): boolean {
   return /^(antigravity|agy)(-|$)/i.test(provider) || /(^|[\\/])agy(\.exe|\.cmd)?$/i.test(cfg.command);
 }
 
+/** DeepSeek Harness (`dsh acp`): a provider named dsh, or whose command is the dsh binary. */
+export function isDshProvider(provider: string, cfg: ProviderConfig): boolean {
+  return /^dsh(-|$)/i.test(provider) || /(^|[\\/])dsh(\.exe|\.cmd)?$/i.test(cfg.command);
+}
+
+/**
+ * How long a dsh worker is given to connect its MCP servers before its first prompt. dsh connects them after
+ * `session/new` returns, and the tools of a slow server (the hub) were missing from the model's tool list for the first
+ * 5 to 7 s of a session (measured with dsh 0.2.2-rc.5), with no error. Only a session that was given MCP servers waits.
+ * AGENT_HUB_DSH_MCP_SETTLE_MS changes it; 0 turns it off.
+ */
+export function dshMcpSettleMs(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.AGENT_HUB_DSH_MCP_SETTLE_MS);
+  return env.AGENT_HUB_DSH_MCP_SETTLE_MS !== undefined && Number.isFinite(n) && n >= 0 ? n : 8000;
+}
+
 /**
  * The provider config to launch a worker with: unchanged, except that Codex gets a CODEX_HOME and `agy acp` a
  * `--gemini-dir` without the profile's agent-hub. Claude is handled in the session's `_meta`.

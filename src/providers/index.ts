@@ -12,6 +12,7 @@ import {
   type Op,
   type ProviderDescriptor,
 } from "./descriptor.js";
+import { dshDescriptor } from "./dsh.js";
 import { geminiDescriptor } from "./gemini.js";
 import { opencodeDescriptor } from "./opencode.js";
 
@@ -25,7 +26,7 @@ export * from "./channels.js";
  * the entry replaces it.
  */
 export const DESCRIPTORS: Record<string, ProviderDescriptor> = Object.fromEntries(
-  [claudeDescriptor, codexDescriptor, antigravityDescriptor, geminiDescriptor, cursorDescriptor, opencodeDescriptor].map(
+  [claudeDescriptor, codexDescriptor, antigravityDescriptor, geminiDescriptor, cursorDescriptor, opencodeDescriptor, dshDescriptor].map(
     (d) => [d.key, d],
   ),
 );

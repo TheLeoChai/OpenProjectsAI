@@ -23,7 +23,7 @@ import {
 import type { HubInbox } from "./comms.js";
 import { accountOfConfigDir } from "./channels/claude-cli.js";
 import { confirmAgyRateLimit } from "./channels/antigravity.js";
-import { claudeConfigDir, isAgyProvider, isClaudeProvider, isCodexProvider } from "./profile-mcp.js";
+import { claudeConfigDir, isAgyProvider, isClaudeProvider, isCodexProvider, isDshProvider } from "./profile-mcp.js";
 import type { HubConfig, PermissionMode } from "./types.js";
 import type { ToolKind } from "./tool-kinds.js";
 
@@ -110,6 +110,7 @@ export function vendorOfProvider(
   }
   if (isCodexProvider(key, cfg)) return { vendor: "codex" };
   if (isAgyProvider(key, cfg)) return { vendor: "antigravity" };
+  if (isDshProvider(key, cfg)) return { vendor: "dsh" };
   return { vendor: key };
 }
 

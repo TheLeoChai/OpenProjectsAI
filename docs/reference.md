@@ -378,6 +378,30 @@ agent_ask(agent: "grok", provider: "cursor", model: "<id from that list>",
 
 Advertised method: `cursor_login`.
 
+### DeepSeek Harness (dsh)
+
+DeepSeek Harness speaks ACP natively (`dsh acp`), so it is a provider with the key `dsh`. Install `dsh` yourself and give its `acp` profile a model and key (they live in the dsh home, `$DSH_HOME` or `~/.dsh`; the hub never reads or writes the home's `.credentials.yaml`, and the tool-call policy refuses an agent that tries to).
+
+What the hub does for it, read live against dsh 0.2.2-rc.5:
+
+- **Resume.** dsh offers `session/resume` and `session/list` and no `session/load`, so `agent_resume`, a reap followed by `agent_send`, and a hub restart reattach with `session/resume`. dsh records the cwd string a session was created with, and `dsh headless --session-id` refuses a different spelling (`C:/x` against `C:\x`). The hub therefore creates the session with one spelling (absolute, platform separators, capital drive letter, no trailing separator) and, on resume, reads the recorded string from `session/list` and passes that one back when it names the same folder.
+- **Permission requests.** dsh asks with only a `toolCallId`. The hub keeps what the `tool_call` updates said about each id (title, kind, input) and judges the request by that, so the policy sees the real command. With a policy set up, a request for an id no update described is parked for a person, never approved unread.
+- **Late hub tools.** dsh connects its MCP servers after `session/new` returns; the hub's tools were missing for the first 5 to 7 s. A dsh worker given MCP servers waits 8 s before its first prompt (`AGENT_HUB_DSH_MCP_SETTLE_MS`, 0 turns it off).
+- **Sandbox.** dsh's default `workspace-write` sandbox grants itself the workspace through the Windows ACL, and that grant fails under some folders (`SetNamedSecurityInfoW failed (Win32 5)`): every tool call fails, and a hook run through the same sandbox silently does not run. So on Windows the built-in `dsh` provider sets `DSH_PERMISSION_MODE=danger-full-access` unless the environment or your provider entry already sets a mode (`read-only`, `workspace-write`, `danger-full-access`). Elsewhere dsh keeps its own default. The sandbox is not what stops a dsh agent: the hub's tool-call policy is, through the plugin below.
+- **Models.** `agent_models(provider: "dsh")` lists the `model` select dsh returns from `session/new`, which is the models of the profile's `llm-pi-ai` providers. A profile with no model gives an empty list; dsh has no catalogue the hub can read without one. `model` goes through `session/set_config_option`.
+- **Tool calls in the policy.** `POST /v1/hooks/decide` takes `cli: "dsh"`. dsh's tool names map to kinds: `pwsh` and `bash` are shell (the command runs in the call's `workdir`), `edit` and `write` are edit, `read`, `read_image`, `glob` and `grep` are read, `mcp__<server>__<tool>` is an MCP call, `subagent` and `subagent_fork` are `other` (their own tool calls are checked as they run). The capitalised hub names (`PowerShell`, `Edit`, `Task`) are read the same. The default `secrets` rule also refuses `.credentials.yaml` wherever the dsh home is, and the bare `~/.dsh` folder; it fails closed.
+- **Messaging sessions the hub did not start.** A dsh session whose plugin registers with `POST /v1/sessions/register` (`cli_type: "dsh"`, `provider: "dsh"`, `channel_type: "ws_monitor"` or `"dsh_ws"`, and a `secret`) is reached by name: the daemon sends the message as a `session_message` frame on `/v1/events?session_id=...` and the plugin hands it to the session. `dsh_ws` behaves as `ws_monitor`; it only names the kind. With no websocket connected the message is not delivered and waits in the inbox.
+
+Install the hub's plugin and MCP entry into a dsh profile:
+
+```bash
+node dist/setup.js dsh --dry-run        # shows what would change, runs and writes nothing
+node dist/setup.js dsh                  # installs plugins/dsh into the acp profile, overrides its hub MCP entry
+node dist/setup.js off dsh              # removes both
+```
+
+Options: `--dsh-home <dir>` (default `$DSH_HOME`, else `~/.dsh`), `--profile <name>` (repeatable, default `acp`), `--plugin <dir>` (default `plugins/dsh` of this checkout), `--tool-timeout-ms <n>` (never below 600000, because dsh's default of 60 s ends an `agent_wait`). The step runs dsh's own `dsh plugin --profile <p> add file:<dir>` (dsh copies the package, so a plugin whose version changed is removed and added again), then writes one block between two marker comments in the profile's `cordis.patch.yml`: an override by id of the plugin's `agent-hub-mcp` entry with this node and this checkout's `dist/index.js`. It is idempotent, reads every profile before changing any (a patch that is not a list stops the step), and touches nothing else in the dsh home. It is not a setup step of its own: it turns no tool tier on. Restart dsh sessions afterwards.
+
 ### Google Gemini
 
 Fetched on demand via `npx`. Authenticate with `gemini` directly (Google login or `GEMINI_API_KEY`).
