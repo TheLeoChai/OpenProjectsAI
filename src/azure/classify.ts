@@ -114,6 +114,8 @@ const TWO_WORD_GROUPS = new Set(["devops", "pipelines", "repos", "boards", "arti
 const SECRET_WORD = /(^|-)(keys|credentials?|secrets|connection-strings?|publishing-(profiles?|credentials?)|sas|password|access-token)(-|$)/i;
 /** Group words whose `show` or `download` prints the secret itself. */
 const SECRET_GROUP = new Set(["secret", "keys", "credential", "credentials"]);
+/** Lists that print setting or secret values (app settings, container app secrets, App Configuration entries). */
+const SECRET_VALUE_LIST = /(^| )appsettings (list|show)$|^containerapp (job )?secret (list|show)$|^appconfig kv (list|show)$/;
 const DEPLOY_VERBS = new Set(["deploy", "up", "config-zip", "sync"]);
 const isDevops = (command: string) => /^(devops|pipelines|repos|boards|artifacts)\b/.test(command);
 
@@ -218,7 +220,7 @@ function readOrWrite(p: Parsed): { read: boolean; why: string } {
     const m = lower((p.options.get("--http-method") ?? ["get"])[0] ?? "get");
     return m === "get" ? { read: true, why: "az devops invoke GET" } : { read: false, why: `az devops invoke ${m.toUpperCase()} changes Azure DevOps` };
   }
-  if (words.some((x) => SECRET_WORD.test(x)) || (words.some((x) => SECRET_GROUP.has(x)) && (verb === "show" || verb === "download" || verb === "backup"))) {
+  if (SECRET_VALUE_LIST.test(w) || words.some((x) => SECRET_WORD.test(x)) || (words.some((x) => SECRET_GROUP.has(x)) && (verb === "show" || verb === "download" || verb === "backup"))) {
     return { read: false, why: `az ${w} reveals a secret (keys, credentials or a secret value), which needs approval like a change` };
   }
   if (READ_VERBS.has(verb) || /^(list|show|get)-/.test(verb)) return { read: true, why: `az ${w} reads` };

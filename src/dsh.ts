@@ -55,5 +55,5 @@ export function dshGateMissing(env: NodeJS.ProcessEnv, args: string[], home = os
     }
   })();
   if (declared && fs.existsSync(path.join(dir, "node_modules", DSH_PLUGIN, "package.json"))) return null;
-  return `the hub's dsh plugin (${DSH_PLUGIN}) is not installed in the dsh profile "${profile}" (${dir}); without it dsh runs ordinary tool calls without asking, so the hub could not gate them. Run \`node dist/setup.js dsh\`, or start the worker with permission mode "auto" with no policy set up`;
+  return `the hub's dsh plugin (${DSH_PLUGIN}) is not installed in the dsh profile "${profile}" (${dir}); without it dsh runs ordinary tool calls without asking, so the hub could not gate them. Run \`node dist/setup.js dsh\`, or start the worker with permission mode "auto" and no policy set up (the plugin then allows every call with the reason "policy not set up")`;
 }

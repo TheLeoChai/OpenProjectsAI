@@ -94,7 +94,47 @@ test("cloud lane without db_read gets no db tools, and no mcp-db at all means no
 
 test("the SQL Server query check lets one SELECT through and nothing that writes", () => {
   for (const sql of ["SELECT TOP 5 * FROM dbo.Users", "with x as (select 1 a) select * from x;", "select [update] from t -- delete", "select 'drop table' as s"]) assert.equal(notReadOnlySql(sql), null, sql);
-  for (const sql of ["select * into copy from t", "select 1; drop table t", "update t set a=1", "exec sp_who", "select 1 /* x */ ; delete from t", "WITH x AS (DELETE FROM t RETURNING *) SELECT 1"]) assert.notEqual(notReadOnlySql(sql), null, sql);
+  for (const sql of ["select * into copy from t", "select 1; drop table t", "update t set a=1", "exec sp_who", "select * from openquery(s, 'x')", "select 1 /* x */ ; delete from t", "WITH x AS (DELETE FROM t RETURNING *) SELECT 1"]) assert.notEqual(notReadOnlySql(sql), null, sql);
+});
+
+test("the SQL guard reads strings, identifiers and comments in order (audit round 21, B2)", () => {
+  const refused = [
+    "select '--'; delete from users",
+    "select 1 as [--]; update users set admin = 1",
+    'select 1 as "--"; delete from users',
+    "select '/*' ; drop table t; select '*/'",
+    "select * from OPENQUERY(linked, 'delete from t')",
+    "select * from openrowset('x','y','z')",
+    "select * from opendatasource('a','b').db.dbo.t",
+    "select 1; exec sp_who",
+    "select 1; execute sp_who",
+    "select 1 /* open",
+    "select 'open",
+    "select [open",
+    "select 1; select 2",
+    "select 1 --x\n; delete from t",
+    "select /* a /* nested */ ; delete from t */ 1; delete from t",
+  ];
+  for (const sql of refused) assert.notEqual(notReadOnlySql(sql), null, sql);
+  const allowed = ["select '--' as a", "select 1 as [--]", "select 'a;b'", "select 'it''s; fine'", "select 1 /* ; */", "select * from [t;x]", "select 1;", "select 1 -- ; delete"];
+  for (const sql of allowed) assert.equal(notReadOnlySql(sql), null, sql);
+});
+
+test("the Postgres query gets the same guard, with dollar quotes and E strings read as strings", () => {
+  for (const sql of ["select '--'; delete from users", "select 1; select 2", "select $$a;b$$", "select E'it\\'s; x'"]) {
+    assert.equal(notReadOnlySql(sql, true) === null, sql === "select $$a;b$$" || sql.startsWith("select E"), sql);
+  }
+  assert.notEqual(notReadOnlySql("select $$ open", true), null);
+  assert.notEqual(notReadOnlySql("copy t to program 'x'", true), null);
+});
+
+test("query_postgres through the proxy is refused when it is not one read", async (t) => {
+  const db = new DbProxy({ command: process.execPath, args: [path.join(here, "fixtures", "fake-mcp-db.mjs")] });
+  t.after(() => db.close());
+  const bad = await db.call("query_postgres", { engine: "pg", sql: "select '--'; delete from users" });
+  assert.equal(bad.isError, true);
+  const good = await db.call("query_postgres", { engine: "pg", sql: "select 1" });
+  assert.notEqual(good.isError, true);
 });
 
 test("the mcp-db server comes from config, else from the Claude profile's mcp-db entry", () => {

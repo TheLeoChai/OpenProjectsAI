@@ -542,7 +542,7 @@ export class SessionDaemon {
    * the hook treats like an unreachable hub.
    */
   private async handleDecide(method: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    if (!this.policyFile) return this.sendJson(res, 404, { error: "the policy is not set up (node dist/setup.js policy)" });
+    if (!this.policyFile && method !== "POST") return this.sendJson(res, 404, { error: "the policy is not set up (node dist/setup.js policy)" });
     if (method !== "POST") return this.sendJson(res, 405, { error: "use POST" });
     let body: Record<string, unknown>;
     try {
@@ -551,6 +551,12 @@ export class SessionDaemon {
       body = raw as Record<string, unknown>;
     } catch (e) {
       return this.sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
+    }
+    if (!this.policyFile) {
+      // With the policy off the hooks of the other CLIs are not installed, so those CLIs run their own checks. The dsh plugin
+      // is installed by `setup dsh` alone and asks on every call, so it is answered here: allow, as if it were not there.
+      if (body.cli === "dsh") return this.sendJson(res, 200, { decision: "allow", reason: "policy not set up" });
+      return this.sendJson(res, 404, { error: "the policy is not set up (node dist/setup.js policy)" });
     }
     const cli = body.cli;
     if (cli !== "claude" && cli !== "codex" && cli !== "agy" && cli !== "dsh") return this.sendJson(res, 400, { error: 'cli must be "claude", "codex", "agy" or "dsh"' });

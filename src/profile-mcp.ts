@@ -2502,6 +2502,19 @@ export function workerLaunchConfig(
       if (!alt.ownSqliteHome && !cfg.env?.CODEX_SQLITE_HOME && !process.env.CODEX_SQLITE_HOME) env.CODEX_SQLITE_HOME = codexHome;
       return { ...cfg, env };
     }
+    if (isDshProvider(provider, cfg)) {
+      // `setup dsh` puts the hub as an MCP entry (id agent-hub-mcp) in the acp profile; a worker must not get that top-level
+      // hub (rule 2), so an overlay disables that one entry (the gate plugin, id agent-hub, stays). The uplink arrives per session.
+      const overlay = path.join(profileDir, "dsh-worker-patch.yml");
+      const body = "# The hub-started dsh worker: no top-level agent-hub MCP server.\n- id: agent-hub-mcp\n  disabled: true\n";
+      try {
+        fs.mkdirSync(profileDir, { recursive: true });
+        if (!fs.existsSync(overlay) || fs.readFileSync(overlay, "utf8") !== body) fs.writeFileSync(overlay, body);
+      } catch (e) {
+        throw new LaunchRefused(`${provider} worker not started: its overlay without the agent-hub MCP entry (${overlay}) could not be written: ${e instanceof Error ? e.message : String(e)}.`);
+      }
+      return { ...cfg, args: [...(cfg.args ?? []), "--patch", overlay] };
+    }
     if (isAgyProvider(provider, cfg) && (cfg.args ?? [])[0] === "acp" && !(cfg.args ?? []).some((a) => /^--gemini[-_]dir/.test(a))) {
       // The provider's own home (`providers.agy-b.env.USERPROFILE`), the one its resume runs in, never the hub's (R18-1).
       const alt = agyGeminiDir(path.join(agyHome(cfg.env), ".gemini"), profileDir, opts.lockWaitMs);
