@@ -7,3 +7,5 @@ file: test/provider-health.test.mjs
 file: test/fixtures/fake-acp-agent.mjs
 # The checker's own tests spell out example leaks on purpose.
 file: test/check-leaks.test.mjs
+# The dsh policy tests spell out Windows and POSIX paths of a fake home on purpose.
+file: test/dsh.test.mjs
