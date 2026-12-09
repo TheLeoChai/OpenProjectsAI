@@ -4,3 +4,8 @@ dist/
 .env
 /.dist-*/
 /.self-update/
+
+# dsh plugin: live-check scratch and installs
+plugins/dsh/.live/
+plugins/dsh/*.out
+plugins/dsh/*.err

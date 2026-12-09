@@ -1,0 +1,36 @@
+{
+  "name": "dsh-agent-hub",
+  "version": "0.1.0",
+  "description": "Agent hub plugin for DeepSeek Harness: hub policy on every tool call, hub tools over MCP, wake and message delivery, and two slash commands.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": { ".": "./src/index.js" },
+  "files": ["src", "cordis.patch.yml"],
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "keywords": ["deepseek-harness", "dsh-plugin", "agent-hub"],
+  "scripts": {
+    "test": "node scripts/run-tests.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dsh": { "manifestVersion": 1, "bundle": { "patch": "./cordis.patch.yml" } },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-agent": ">=0.2.2-rc.5 <0.3.0",
+    "@deepseek-ai/dsh-commands": ">=0.2.2-rc.5 <0.3.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-agent": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-commands": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "ws": "^8.21.3"
+  }
+}
+

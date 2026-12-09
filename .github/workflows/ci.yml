@@ -60,6 +60,31 @@ jobs:
             exit 1
           }
 
+  dsh-plugin:
+    name: dsh plugin / ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        node: [22, 24]
+    defaults:
+      run:
+        working-directory: plugins/dsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: plugins/dsh/package-lock.json
+      - run: npm ci
+      # The entry must export name, inject, Config and apply, and no default (dsh's loader loses `inject` with one).
+      - run: npm run smoke
+      # A real cordis Context, the real dsh command registry and a fake hub daemon. The live suite (test/live) needs a dsh install and is not run here.
+      - run: npm test
+
   leaks:
     name: Leak check
     runs-on: ubuntu-latest
