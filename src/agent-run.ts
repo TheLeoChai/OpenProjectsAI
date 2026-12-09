@@ -64,7 +64,7 @@ import { setupState } from "./setup-state.js";
 import { defaultPolicyPath, evaluate, loadPolicy, type PolicyDecision } from "./policy/evaluate.js";
 import { writeGrant } from "./azure/store.js";
 import { OWNED_TOKEN_ENV, codexConfigExcludingToken, newOwnedToken } from "./policy/owned.js";
-import { normalizeDshCwd, recordedDshCwd } from "./dsh.js";
+import { dshGateMissing, normalizeDshCwd, recordedDshCwd } from "./dsh.js";
 import { agyHome, agyLiveRefusal, agyStrictOnlyRead, claudeConfigDir, claudeProfileMcpServers, dshMcpSettleMs, isAgyProvider, isClaudeProvider, isCodexProvider, isDshProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
@@ -466,6 +466,13 @@ export class AgentRun {
     if (this.state === "stopped") {
       leaveMirror();
       throw new Error("stopped before its adapter started");
+    }
+    if (this.isDsh(opts) && (this.policyFile || this.permissionMode !== "auto")) {
+      const missing = dshGateMissing({ ...process.env, ...(launch.env ?? {}) }, launch.args);
+      if (missing) {
+        leaveMirror();
+        throw new Error(missing);
+      }
     }
     const viaCmd = needsCmd(launch.command);
     const invocation = viaCmd

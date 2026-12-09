@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /**
@@ -28,4 +30,30 @@ export function recordedDshCwd(list: unknown, sessionId: string, wanted: string)
   const sessions = (list as { sessions?: { sessionId?: string; cwd?: string }[] } | undefined)?.sessions;
   const hit = Array.isArray(sessions) ? sessions.find((s) => s?.sessionId === sessionId) : undefined;
   return typeof hit?.cwd === "string" && sameFolder(hit.cwd, wanted) ? hit.cwd : undefined;
+}
+
+/** The package name of the hub's dsh plugin (plugins/dsh/package.json). */
+export const DSH_PLUGIN = "dsh-agent-hub";
+
+/**
+ * Why a hub-started dsh worker must not start, or null. dsh asks its ACP client about a tool call only when a call
+ * escalates its sandbox (read live, dsh 0.2.2-rc.5: a plain `pwsh` call runs with no request in any sandbox mode), so
+ * the hub's permission parking never sees an ordinary call. The hub's plugin (its `tools/pre-execute` hook) is what
+ * makes dsh ask, so a worker the hub is meant to gate (a policy, or a mode other than `auto`) starts only when the plugin
+ * is installed in the profile `dsh acp` boots.
+ */
+export function dshGateMissing(env: NodeJS.ProcessEnv, args: string[], home = os.homedir()): string | null {
+  const dshHome = env.DSH_HOME ? path.resolve(env.DSH_HOME) : path.join(home, ".dsh");
+  const at = args.indexOf("--profile");
+  const profile = at >= 0 && args[at + 1] ? args[at + 1] : "acp";
+  const dir = path.join(dshHome, "profiles", profile);
+  const declared = (() => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8").replace(/^﻿/, "")).dependencies?.[DSH_PLUGIN] !== undefined;
+    } catch {
+      return false;
+    }
+  })();
+  if (declared && fs.existsSync(path.join(dir, "node_modules", DSH_PLUGIN, "package.json"))) return null;
+  return `the hub's dsh plugin (${DSH_PLUGIN}) is not installed in the dsh profile "${profile}" (${dir}); without it dsh runs ordinary tool calls without asking, so the hub could not gate them. Run \`node dist/setup.js dsh\`, or start the worker with permission mode "auto" with no policy set up`;
 }

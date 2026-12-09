@@ -282,11 +282,23 @@ test("dsh cwd: one spelling, the one dsh recorded wins on resume", () => {
 
 // ------------------------------------------------------------------ a dsh worker over ACP
 
-function hubConfig(dir, policyFile, env = {}) {
+/** A dsh home whose acp profile has the hub's plugin installed (what `setup.js dsh` leaves); the worker guard looks for it. */
+function dshHomeWithPlugin(dir, installed = true) {
+  const home = path.join(dir, "dsh-home");
+  const profile = path.join(home, "profiles", "acp");
+  fs.mkdirSync(path.join(profile, "node_modules", "dsh-agent-hub"), { recursive: true });
+  if (installed) {
+    fs.writeFileSync(path.join(profile, "package.json"), JSON.stringify({ dependencies: { "dsh-agent-hub": "file:x" } }));
+    fs.writeFileSync(path.join(profile, "node_modules", "dsh-agent-hub", "package.json"), JSON.stringify({ name: "dsh-agent-hub" }));
+  }
+  return home;
+}
+
+function hubConfig(dir, policyFile, env = {}, mode = "auto", pluginInstalled = true) {
   return {
-    providers: { dsh: { command: process.execPath, args: [fakeDsh], env: { FAKE_DSH_STATE: path.join(dir, "dsh-state.json"), FAKE_DSH_LOG: path.join(dir, "dsh.log"), ...env } } },
+    providers: { dsh: { command: process.execPath, args: [fakeDsh], env: { DSH_HOME: dshHomeWithPlugin(dir, pluginInstalled), FAKE_DSH_STATE: path.join(dir, "dsh-state.json"), FAKE_DSH_LOG: path.join(dir, "dsh.log"), ...env } } },
     defaultProvider: "dsh",
-    permissionMode: "auto",
+    permissionMode: mode,
     ...(policyFile ? { policyFile } : {}),
     stateDir: path.join(dir, "runs"),
     maxEvents: 1000,
@@ -354,6 +366,25 @@ test("dsh worker: without a policy a bare request keeps the old behaviour (appro
   onEnd(t, () => run.stop());
   run.startTurn("[permunknown]");
   assert.match(JSON.stringify(await run.wait(15_000)), /permission:allow/);
+});
+
+test("dsh worker: without the hub's plugin a worker the hub must gate is refused, because dsh asks about nothing on its own", async (t) => {
+  const dir = tempDir(t, "dshnoplug");
+  const policyFile = path.join(dir, "policy.json");
+  fs.writeFileSync(policyFile, JSON.stringify(DEFAULT_POLICY));
+  // A policy set up: refused, whatever the mode.
+  await assert.rejects(new AgentRegistry(hubConfig(dir, policyFile, {}, "auto", false)).spawn({ name: "a", cwd: dir }), /dsh plugin \(dsh-agent-hub\) is not installed/);
+  // No policy but a mode that parks or denies: refused too, since nothing would park or deny.
+  await assert.rejects(new AgentRegistry(hubConfig(dir, null, {}, "ask", false)).spawn({ name: "b", cwd: dir }), /not installed/);
+  await assert.rejects(new AgentRegistry(hubConfig(dir, null, {}, "deny", false)).spawn({ name: "c", cwd: dir }), /not installed/);
+  // Nothing to gate (auto, no policy): starts as before.
+  const run = await new AgentRegistry(hubConfig(dir, null, {}, "auto", false)).spawn({ name: "d", cwd: dir });
+  onEnd(t, () => run.stop());
+  assert.equal(run.state, "idle");
+  // The plugin installed: starts under a policy.
+  const gated = await new AgentRegistry(hubConfig(dir, policyFile, {}, "auto", true)).spawn({ name: "e", cwd: dir });
+  onEnd(t, () => gated.stop());
+  assert.equal(gated.state, "idle");
 });
 
 test("dsh worker: session/resume, no session/load, and the cwd string dsh recorded", async (t) => {
