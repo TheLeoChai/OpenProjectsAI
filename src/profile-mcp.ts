@@ -2453,6 +2453,42 @@ export function isDshProvider(provider: string, cfg: ProviderConfig): boolean {
   return /^dsh(-|$)/i.test(provider) || /(^|[\\/])dsh(\.exe|\.cmd)?$/i.test(cfg.command);
 }
 
+/** The folder of the dsh profile `dsh acp` boots for this provider (`--profile`, default acp, under DSH_HOME). */
+function dshProfileDir(cfg: ProviderConfig): string {
+  const args = cfg.args ?? [];
+  const at = args.indexOf("--profile");
+  const home = cfg.env?.DSH_HOME ?? process.env.DSH_HOME;
+  return path.join(home ? path.resolve(home) : path.join(os.homedir(), ".dsh"), "profiles", at >= 0 && args[at + 1] ? args[at + 1]! : "acp");
+}
+
+/**
+ * Ids of the MCP client entries in a dsh profile's cordis.patch.yml and cordis.yml that start an agent-hub, whatever their
+ * id: the profile is a text file read per entry (an entry opens with `- id:`), the same test as for the other providers.
+ * Only `@deepseek-ai/dsh-mcp-client` entries count, so the gate plugin's own entry is never named.
+ */
+export function dshHubEntryIds(profileDir: string): string[] {
+  const out: string[] = [];
+  for (const file of ["cordis.patch.yml", "cordis.yml"]) {
+    let text: string;
+    try {
+      text = fs.readFileSync(path.join(profileDir, file), "utf8");
+    } catch {
+      continue;
+    }
+    for (const block of text.split(/^(?=\s*-\s+id:)/m)) {
+      const id = /^\s*-\s+id:\s*['"]?([^\s'"#]+)/.exec(block)?.[1];
+      if (!id || !/dsh-mcp-client/.test(block)) continue;
+      const serverName = /^\s+serverName:\s*['"]?([^\s'"#]+)/m.exec(block)?.[1] ?? id;
+      const command = /^\s+command:\s*['"]?([^\r\n'"#]+)/m.exec(block)?.[1]?.trim() ?? "";
+      const argText = block.slice(Math.max(0, block.search(/^\s+args:/m)));
+      const args = argText.split(/\r?\n/).map((l) => l.replace(/^\s*(args:|-)?\s*/, "").replace(/^\[|\]$/g, "")).flatMap((l) => l.split(/,\s*/)).map((l) => l.replace(/^['"]|['"]$/g, "")).filter(Boolean);
+      const env = /AGENT_HUB_/i.test(block) ? { AGENT_HUB_X: "1" } : undefined;
+      if (isAgentHubServer(serverName, { command, args, ...(env ? { env } : {}) })) out.push(id);
+    }
+  }
+  return out;
+}
+
 /**
  * How long a dsh worker is given to connect its MCP servers before its first prompt. dsh connects them after
  * `session/new` returns, and the tools of a slow server (the hub) were missing from the model's tool list for the first
@@ -2501,6 +2537,20 @@ export function workerLaunchConfig(
       const env: Record<string, string> = { ...(cfg.env ?? {}), CODEX_HOME: alt.dir };
       if (!alt.ownSqliteHome && !cfg.env?.CODEX_SQLITE_HOME && !process.env.CODEX_SQLITE_HOME) env.CODEX_SQLITE_HOME = codexHome;
       return { ...cfg, env };
+    }
+    if (isDshProvider(provider, cfg)) {
+      // `setup dsh` puts the hub as an MCP entry (id agent-hub-mcp) in the acp profile; a worker must not get that top-level
+      // hub (rule 2), so an overlay disables that one entry (the gate plugin, id agent-hub, stays). The uplink arrives per session.
+      const overlay = path.join(profileDir, "dsh-worker-patch.yml");
+      const ids = ["agent-hub-mcp", ...dshHubEntryIds(dshProfileDir(cfg))];
+      const body = `# The hub-started dsh worker: no top-level agent-hub MCP server.\n${[...new Set(ids)].map((id) => `- id: ${id}\n  disabled: true\n`).join("")}`;
+      try {
+        fs.mkdirSync(profileDir, { recursive: true });
+        if (!fs.existsSync(overlay) || fs.readFileSync(overlay, "utf8") !== body) fs.writeFileSync(overlay, body);
+      } catch (e) {
+        throw new LaunchRefused(`${provider} worker not started: its overlay without the agent-hub MCP entry (${overlay}) could not be written: ${e instanceof Error ? e.message : String(e)}.`);
+      }
+      return { ...cfg, args: [...(cfg.args ?? []), "--patch", overlay] };
     }
     if (isAgyProvider(provider, cfg) && (cfg.args ?? [])[0] === "acp" && !(cfg.args ?? []).some((a) => /^--gemini[-_]dir/.test(a))) {
       // The provider's own home (`providers.agy-b.env.USERPROFILE`), the one its resume runs in, never the hub's (R18-1).

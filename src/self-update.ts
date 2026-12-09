@@ -37,6 +37,10 @@ export interface SelfUpdateOptions {
   lockWaitMs?: number;
   /** A lock older than this is treated as abandoned even if its pid looks alive. */
   lockStaleMs?: number;
+  /** Free bytes the install's folder volume must have before an install starts (default 1 GiB). */
+  minFreeBytes?: number;
+  /** Stands in for the volume's free bytes; tests. */
+  freeBytes?: (dir: string) => number | null;
   /** Bound on each git command. */
   gitTimeoutMs?: number;
   install?: (root: string) => Promise<void>;
@@ -58,6 +62,8 @@ class StepError extends Error {
   constructor(
     readonly step: UpdateStep,
     message: string,
+    /** Nothing was changed or attempted, so the next start may try again (not recorded in state.json). */
+    readonly retryable = false,
   ) {
     super(message);
   }
@@ -127,6 +133,16 @@ function readBuildCommit(dist: string): { commit: string | null; deps_hash: stri
   try {
     const info = JSON.parse(fs.readFileSync(path.join(dist, "build-info.json"), "utf8"));
     return { commit: info.commit ?? null, deps_hash: info.deps_hash ?? null };
+  } catch {
+    return null;
+  }
+}
+
+/** Free bytes on the volume of `dir`, or null when the platform cannot say. */
+function defaultFreeBytes(dir: string): number | null {
+  try {
+    const s = fs.statfsSync(dir);
+    return Number(s.bavail) * Number(s.bsize);
   } catch {
     return null;
   }
@@ -384,7 +400,18 @@ function swapInto(staged: string, dist: string, root: string, rm?: typeof fs.rmS
 /** Leftovers from an update that was killed part-way. Only called while holding the lock. */
 function removeLeftovers(root: string) {
   for (const name of fs.readdirSync(root)) {
-    if (name.startsWith(".dist-staging-") || name.startsWith(".dist-old-")) {
+    if (name.startsWith(".nm-old-")) {
+      // A swap killed between its two renames: put the working node_modules back before anything else.
+      try {
+        if (!fs.existsSync(path.join(root, "node_modules"))) {
+          fs.renameSync(path.join(root, name), path.join(root, "node_modules"));
+          continue;
+        }
+      } catch {
+        // Left for the next update.
+      }
+    }
+    if (name.startsWith(".dist-staging-") || name.startsWith(".dist-old-") || name.startsWith(".nm-old-")) {
       try {
         fs.rmSync(path.join(root, name), { recursive: true, force: true });
       } catch {
@@ -447,7 +474,8 @@ export async function selfUpdate(opts: SelfUpdateOptions): Promise<UpdateOutcome
   };
   const writeState = (s: UpdateState) => fs.writeFileSync(stateFile, JSON.stringify(s, null, 2));
 
-  let staged: string | null = null;
+  // Scratch folders of this run (a staged copy of the checkout and the staged build); removed whatever happens.
+  const scratch: string[] = [];
   // Read under the lock: a hub that held it before us may have just built.
   const before = readBuildCommit(dist);
   try {
@@ -490,32 +518,78 @@ export async function selfUpdate(opts: SelfUpdateOptions): Promise<UpdateOutcome
       }
     };
     try {
-      if (!fs.existsSync(path.join(root, "node_modules")) || before?.deps_hash !== depsHash(root)) {
-        log("installing dependencies");
-        await step("install", () => (opts.install ?? defaultInstall)(root));
+      const tag = `${process.pid}-${randomUUID().slice(0, 8)}`;
+      const nm = path.join(root, "node_modules");
+      // An install never runs in the live folder: it goes into a staged copy of the checkout at `branch`, which is built and
+      // checked there, and only a working install and build replace node_modules and dist/ (with the old ones kept until then).
+      let tree: string | null = null;
+      if (!fs.existsSync(nm) || before?.deps_hash !== depsHash(root)) {
+        const free = (opts.freeBytes ?? defaultFreeBytes)(root);
+        const need = opts.minFreeBytes ?? 1024 ** 3;
+        if (free !== null && free < need) {
+          throw new StepError("install", `only ${Math.floor(free / 2 ** 20)} MiB free on the volume of ${root}; an install needs ${Math.floor(need / 2 ** 20)} MiB`, true);
+        }
+        tree = path.join(root, `.dist-staging-tree-${tag}`);
+        scratch.push(tree);
+        log("installing dependencies in a staged copy");
+        await step("install", async () => {
+          await runOrThrow("install", "git", ["-c", "core.autocrlf=false", "clone", "--quiet", "--local", "--shared", "--branch", branch, root, tree!], { cwd: root, timeoutMs: opts.gitTimeoutMs ?? 30_000, env: gitEnv });
+          // Uncommitted edits to tracked files are built too, as they were when the build ran in the checkout itself.
+          for (const file of (await git("install", "-c", "core.quotepath=off", "diff", "--name-only", "HEAD")).split("\n").filter(Boolean)) {
+            const from = path.join(root, file);
+            const to = path.join(tree!, file);
+            if (fs.existsSync(from)) {
+              fs.mkdirSync(path.dirname(to), { recursive: true });
+              fs.copyFileSync(from, to);
+            } else fs.rmSync(to, { force: true });
+          }
+          await (opts.install ?? defaultInstall)(tree!);
+        });
       }
-      const out = path.join(root, `.dist-staging-${process.pid}-${randomUUID().slice(0, 8)}`);
-      staged = out;
+      const out = tree ? path.join(tree, "dist") : path.join(root, `.dist-staging-${tag}`);
+      scratch.push(out);
       log(`building ${built.slice(0, 7)}`);
-      await step("build", () => (opts.build ?? defaultBuild)(out, root));
+      await step("build", () => (opts.build ?? defaultBuild)(out, tree ?? root));
       await step("check", () => (opts.check ?? mcpSmokeCheck)(out));
+      await opts.beforeSwap?.();
+      try {
+        const oldNm = path.join(root, `.nm-old-${tag}`);
+        const hadNm = tree !== null && fs.existsSync(nm);
+        if (tree) {
+          fs.mkdirSync(path.join(tree, "node_modules"), { recursive: true }); // npm makes none for a package with no dependencies
+          if (hadNm) renameRetrying(nm, oldNm);
+          try {
+            renameRetrying(path.join(tree, "node_modules"), nm);
+          } catch (e) {
+            if (hadNm) renameRetrying(oldNm, nm);
+            throw e;
+          }
+        }
+        let left: string | null;
+        try {
+          left = swapInto(out, dist, root, opts.rm);
+        } catch (e) {
+          if (tree) {
+            renameRetrying(nm, path.join(tree, "node_modules"));
+            if (hadNm) renameRetrying(oldNm, nm);
+          }
+          throw e;
+        }
+        if (hadNm) removeQuietly(oldNm, opts.rm);
+        if (left) log(`the replaced build ${left} is still held open and was left behind; the next update removes it`);
+      } catch (e) {
+        throw new StepError("swap", e instanceof Error ? e.message : String(e), true);
+      }
     } catch (e) {
       const err = e as StepError;
-      // An install can fail on a flaky network; a build or check of the same commit will fail again.
-      if (err.step !== "install") {
+      // A build, check or install that failed for this commit is recorded, so the next start does not retry it (a new commit
+      // does). Not recorded: a refusal before anything was attempted, as for too little disk space.
+      if (!err.retryable) {
         writeState({ ...readState(), failed: { commit: built, step: err.step, reason: tail(err.message, 300), at: new Date().toISOString() } });
       }
       throw err;
     }
 
-    await opts.beforeSwap?.();
-    try {
-      const left = swapInto(staged, dist, root, opts.rm);
-      if (left) log(`the replaced build ${left} is still held open and was left behind; the next update removes it`);
-    } catch (e) {
-      throw new StepError("swap", e instanceof Error ? e.message : String(e));
-    }
-    staged = null;
     const { failed: _, ...rest } = readState();
     writeState(rest);
     return end({ status: "updated", from: before?.commit ?? null, to: built });
@@ -528,7 +602,7 @@ export async function selfUpdate(opts: SelfUpdateOptions): Promise<UpdateOutcome
       to: before?.commit ?? null,
     });
   } finally {
-    if (staged) removeQuietly(staged);
+    for (const dir of scratch) removeQuietly(dir);
     lock.release();
   }
 }

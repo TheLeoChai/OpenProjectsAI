@@ -483,6 +483,8 @@ export class AgentRun {
     // (src/policy/owned.ts): the inherited AGENT_HUB_OWNED_SESSION=1 alone also reaches a CLI the agent runs by hand.
     const ownedToken = this.policyFile ? newOwnedToken() : null;
     const env = buildEnv(launch);
+    // The dsh plugin tells the daemon this mode: with no policy set up, only a worker started in "auto" is let through.
+    if (this.isDsh(opts)) env.AGENT_HUB_DSH_MODE = this.permissionMode;
     if (ownedToken) {
       env[OWNED_TOKEN_ENV] = ownedToken;
       // A Codex agent's tool shells do not get the token; its hooks do (W2).

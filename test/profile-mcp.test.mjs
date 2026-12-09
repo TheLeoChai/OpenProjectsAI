@@ -1707,3 +1707,46 @@ test("review of fa48646, 5: nodemon's own options and their values are not its s
   ];
   for (const [n, spec] of drop) assert.equal(isAgentHubServer("srv", spec), true, n);
 });
+
+test("a hub-started dsh worker boots with an overlay that disables the profile's agent-hub MCP entry only (round 21, B1)", async (t) => {
+  const { workerLaunchConfig } = await import(distProfile);
+  const dir = tmp(t, "profile-mcp-dsh-");
+  const cfg = workerLaunchConfig("dsh", { command: "dsh", args: ["acp"] }, () => undefined, [], dir);
+  const at = cfg.args.indexOf("--patch");
+  assert.deepEqual(cfg.args.slice(0, at), ["acp"]);
+  const body = fs.readFileSync(cfg.args[at + 1], "utf8");
+  assert.match(body, /- id: agent-hub-mcp\n  disabled: true/);
+  assert.doesNotMatch(body, /id: agent-hub\n/, "the gate plugin (id agent-hub) stays on");
+  // Idempotent, and another provider's launch is untouched.
+  assert.deepEqual(workerLaunchConfig("dsh", { command: "dsh", args: ["acp"] }, () => undefined, [], dir).args, cfg.args);
+  assert.deepEqual(workerLaunchConfig("cursor", { command: "cursor-agent", args: ["acp"] }, () => undefined, [], dir).args, ["acp"]);
+});
+
+test("dsh worker: a profile entry that starts the hub under any id is disabled, the gate plugin and other servers are not", async () => {
+  const { dshHubEntryIds } = await import("../dist/profile-mcp.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-dshids-"));
+  try {
+    fs.writeFileSync(path.join(dir, "cordis.patch.yml"), [
+      "- insert:",
+      "    - id: agent-hub",
+      "      name: dsh-agent-hub",
+      "    - id: my-tools",
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      "      config:",
+      "        serverName: tools",
+      "        command: node",
+      "        args:",
+      "          - C:/x/mcp-agent-hub/dist/index.js",
+      "    - id: echo",
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      "      config:",
+      "        serverName: echo",
+      "        command: node",
+      "        args: ['C:/x/echo.mjs']",
+      "",
+    ].join("\n"));
+    assert.deepEqual(dshHubEntryIds(dir), ["my-tools"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

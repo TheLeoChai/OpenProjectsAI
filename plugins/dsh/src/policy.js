@@ -42,6 +42,7 @@ export function createPolicy(target, opts) {
         tool_input: input,
         cwd: input.workdir ?? header?.cwd ?? null,
         hub_owned: process.env.AGENT_HUB_OWNED_SESSION === '1',
+        mode: process.env.AGENT_HUB_DSH_MODE ?? null,
       }, opts.timeoutMs)
       let res = await ask(cli)
       if (res.status === 400 && cli === 'dsh') {
