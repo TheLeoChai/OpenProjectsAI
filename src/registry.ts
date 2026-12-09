@@ -130,6 +130,7 @@ export class AgentRegistry {
   /** A reap in progress, so a resume of the same agent waits for its adapter to be gone first. */
   private readonly reapingNow = new Map<string, Promise<void>>();
   private reapTimer: NodeJS.Timeout | null = null;
+  private ownedTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
   private reapPass: Promise<ReapReport> | null = null;
   /** The worktree lock each live agent holds (review F6): released when its adapter is stopped or reaped. */
@@ -401,6 +402,7 @@ export class AgentRegistry {
       permissionMode,
       ...(this.config.policyFile !== undefined ? { policyFile: this.config.policyFile } : {}),
       vendor: vendorOfProvider(key, cfg.env, cfg).vendor,
+      ...(this.sessionClient ? { ownedRegistry: { register: (t: string, pid: number, v: string) => this.sessionClient!.registerOwned(t, pid, v), forget: (t: string) => this.sessionClient!.forgetOwned(t) } } : {}),
       maxEvents: this.config.maxEvents,
       name: opts.name,
       runId: opts.runId,
@@ -845,6 +847,7 @@ export class AgentRegistry {
 
   /** The reaper's timer, and the stale adapter sweep's (every ten minutes). Both unref'd: neither keeps the hub up. */
   startHousekeeping(): void {
+    this.watchOwned();
     const limit = this.config.idleReapMs ?? 0;
     if (limit > 0 && !this.reapTimer) {
       const every = Math.max(5_000, Math.min(60_000, Math.floor(limit / 4)));
@@ -857,7 +860,35 @@ export class AgentRegistry {
     }
   }
 
+  /**
+   * The session daemon keeps ownership registrations in memory only (src/policy/owned.ts), so a restart forgets every
+   * adapter this hub started. The hub watches the daemon's health: a new pid, or more hook claims for tokens it does not
+   * know, and it registers its live adapters again (W3).
+   */
+  private watchOwned(everyMs = 2000): void {
+    const client = this.sessionClient;
+    if (!client || !this.config.policyFile || this.ownedTimer) return;
+    let pid: number | undefined;
+    let unknown = 0;
+    const tick = async () => {
+      let h;
+      try {
+        h = await client.health(1500);
+      } catch {
+        return; // Down: the next answer from a new daemon is a new pid.
+      }
+      const changed = (pid !== undefined && h.pid !== pid) || (h.owned_unknown ?? 0) > unknown;
+      pid = h.pid;
+      unknown = h.owned_unknown ?? 0;
+      if (changed) await Promise.allSettled(this.list().map((a) => a.registerOwned()));
+    };
+    this.ownedTimer = setInterval(() => void tick().catch(() => undefined), everyMs);
+    this.ownedTimer.unref();
+  }
+
   stopHousekeeping(): void {
+    if (this.ownedTimer) clearInterval(this.ownedTimer);
+    this.ownedTimer = null;
     if (this.reapTimer) clearInterval(this.reapTimer);
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.reapTimer = this.sweepTimer = null;

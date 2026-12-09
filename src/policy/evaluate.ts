@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { defaultConfigPath } from "../remote/callers.js";
 import { analyzeShell, canonical, normalizePath, tokenize } from "./shell-parse.js";
@@ -90,7 +91,7 @@ export function defaultPolicyPath(env: NodeJS.ProcessEnv = process.env): string 
 }
 
 /** A user's home folder however a command spells it: `~`, `$HOME`, `%USERPROFILE%`, `$env:USERPROFILE`, `C:\Users\x`, `/home/x`. */
-const HOME = String.raw`(?:~|\$\{?HOME\}?|\$env:(?:USERPROFILE|HOME)|%USERPROFILE%|%HOMEDRIVE%%HOMEPATH%|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"']+|/(?:[a-z]|mnt/[a-z])/Users/[^/\s"']+|/home/[^/\s"']+|/Users/[^/\s"']+|/root)`;
+const HOME = String.raw`(?:~|\$\{?HOME\}?|\$env:(?:USERPROFILE|HOME)|\$\{env:(?:USERPROFILE|HOME)\}|%USERPROFILE%|%HOMEDRIVE%%HOMEPATH%|(?:[\\/]{2}[?.][\\/])?[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"']+|[\\/]{2}[^\\/\s"']+[\\/]+[A-Za-z]\$[\\/]+Users[\\/]+[^\\/\s"']+|/(?:[a-z]|mnt/[a-z])/Users/[^/\s"']+|/home/[^/\s"']+|/Users/[^/\s"']+|/root)`;
 const END = String.raw`(?:[\\/]|$|[\s"'])`;
 /** The home folder or the folder that holds every home folder (`C:\Users`, `/home`, `/Users`): a search there reads login files. */
 const HOME_OR_PARENT = String.raw`(?:${HOME}|[A-Za-z]:[\\/]+Users|/(?:[a-z]|mnt/[a-z])/Users|/home|/Users)`;
@@ -136,7 +137,9 @@ export const DEFAULT_POLICY: PolicyFile = {
       id: "hub-secrets",
       decision: "refuse",
       tools: ["shell", "read", "edit"],
-      path: String.raw`\.agent-hub[\\/]+(?:owned(?:[\\/]|$)|(?:daemon|approvals)\.token$)|\.agent-hub[\\/]*$`,
+      // Anchored to the home folder: a project's own `.agent-hub` (the hub reads `<project>/.agent-hub/agents`) is not one.
+      // An 8.3 short name (`AGENT~1`, `DAEMON~1.TOK`) in the home folder's first level or inside `.agent-hub` is refused: it can stand for any file.
+      path: String.raw`^${HOME}[\\/]+(?:[^\\/]*~\d[^\\/]*(?:[\\/]|$)|\.agent-hub(?:[\\/]+(?:owned(?:[\\/]|$)|(?:daemon|approvals)\.token$|[^\\/]*~\d)|[\\/]*(?:\*(?:\.\*)?)?$))`,
       fail_closed: true,
       reason: "touches the hub's own credentials (its daemon token or its ownership records); agents never do",
     },
@@ -333,6 +336,99 @@ const READ_TOOLS = /^(read|glob|grep|ls|view_file|view_file_outline|view_code_it
 const EDIT_TOOLS = /^(edit|write|multiedit|notebookedit|apply_patch|write_to_file|replace_file_content|multi_replace_file_content|delete_file)$/i;
 const SHELL_TOOLS = /^(bash|powershell|shell|exec_command|local_shell|run_command|run_shell_command)$/i;
 
+const GLOB = /[*?]/;
+
+/** Limits on glob expansion (W1): a tool call must not stall the daemon. Beyond them a segment reads as `*`, so it over-matches. */
+export const GLOB_LIMITS = { stars: 8, segment: 256, entries: 5000 } as const;
+/** Home-level folders that hold credentials: named when a listing is cut short, so a rule still sees them (fail closed). */
+const HOME_SECRET_DIRS = [".agent-hub", ".azure", ".codex", ".claude", ".gemini"];
+
+/** `*` and `?` wildcards, case-insensitive, in one pass with one backtrack point: linear in the name, no regular expression. */
+export function wildMatch(pattern: string, name: string): boolean {
+  const p = pattern.toLowerCase();
+  const n = name.toLowerCase();
+  let pi = 0;
+  let ni = 0;
+  let star = -1;
+  let mark = 0;
+  while (ni < n.length) {
+    if (pi < p.length && (p[pi] === "?" || p[pi] === n[ni])) (pi++, ni++);
+    else if (pi < p.length && p[pi] === "*") (star = pi++, (mark = ni));
+    else if (star >= 0) (pi = star + 1, (ni = ++mark));
+    else return false;
+  }
+  while (p[pi] === "*") pi++;
+  return pi === p.length;
+}
+
+/**
+ * The concrete paths a glob path names (V2): `~/.agent-hub/daemon.tok*` is `~/.agent-hub/daemon.token`, as the shell
+ * would expand it. `*` and `?` match a leading dot too (PowerShell and cmd do). Nothing when the folder does not
+ * exist, or the path is relative and there is no working folder.
+ * Bounded (W1): a segment with more than GLOB_LIMITS.stars stars or longer than GLOB_LIMITS.segment characters reads as
+ * `*`, and at most GLOB_LIMITS.entries directory entries are read in all. A folder the limits cut short is named as
+ * `<folder>/*` (and, in the home folder, each credential folder), so a rule on a protected folder still refuses.
+ * shortcut: no `[a-z]` classes or `**`; add them when a bypass shows up.
+ */
+function expandGlob(p: string, cwd?: string): string[] {
+  // Results keep the command's own spelling of the home folder (`~/.agent-hub/daemon.token`), which is what the rules read.
+  const home = /^(?:~|\$\{?HOME\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%)(?=[\\/]|$)/i.exec(p)?.[0];
+  let rest = p.slice(home?.length ?? 0).replace(/\\/g, "/");
+  if (!home && !/^(?:[A-Za-z]:)?\//.test(rest)) {
+    if (!cwd) return [];
+    rest = `${cwd.replace(/[\\/]+$/, "")}/${rest}`.replace(/\\/g, "/");
+  }
+  const segs = rest.split("/");
+  const root = home ? { shown: home, real: os.homedir().replace(/\\/g, "/") } : { shown: segs[0], real: segs[0] };
+  if (!home) segs.shift();
+  let cur = [root];
+  const extra: string[] = [];
+  let left: number = GLOB_LIMITS.entries;
+  const cut = (c: { shown: string; real: string }) => {
+    extra.push(`${c.shown}/*`);
+    if (c.shown === home) extra.push(...HOME_SECRET_DIRS.map((d) => `${c.shown}/${d}`));
+  };
+  for (const raw of segs) {
+    if (!raw) continue;
+    if (!GLOB.test(raw)) {
+      cur = cur.map((c) => ({ shown: `${c.shown}/${raw}`, real: `${c.real}/${raw}` }));
+      continue;
+    }
+    const seg = raw.replace(/\*+/g, "*");
+    const over = seg.length > GLOB_LIMITS.segment || seg.split("*").length - 1 > GLOB_LIMITS.stars;
+    const next: typeof cur = [];
+    for (const c of cur) {
+      if (left <= 0) {
+        cut(c);
+        continue;
+      }
+      try {
+        const names = fs.readdirSync(/^[A-Za-z]:$/.test(c.real) ? `${c.real}/` : c.real || "/");
+        const seen = names.slice(0, left);
+        left -= seen.length;
+        if (seen.length < names.length) cut(c);
+        for (const name of seen) if (over || wildMatch(seg, name)) next.push({ shown: `${c.shown}/${name}`, real: `${c.real}/${name}` });
+      } catch {
+        // No such folder: no match.
+      }
+    }
+    cur = next;
+  }
+  return [...cur.map((c) => c.shown), ...extra];
+}
+
+/** A path as Windows would open it: no trailing dots or spaces on a segment, no `::$DATA` or other stream name. */
+export const cleanPath = (p: string): string => p.replace(/(?<=[^\\/.\s])[. ]+(?=[\\/]|$)/g, "").replace(/(?<=[^\\/:]{2})(?::[^\\/:]*)+$/, "");
+
+/** The hub's own folders and token files wherever this process was told they are (AGENT_HUB_HOME, AGENT_HUB_CONFIG, AGENT_HUB_DAEMON_TOKEN_FILE), which the default rule's home-anchored path cannot know. */
+function isHubSecret(p: string, env: NodeJS.ProcessEnv = process.env, home = os.homedir()): boolean {
+  const slash = (x: string) => path.resolve(x).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const dirs = [path.dirname(defaultConfigPath(env)), ...(env.AGENT_HUB_HOME ? [env.AGENT_HUB_HOME] : []), ...(env.AGENT_HUB_DAEMON_TOKEN_FILE ? [path.dirname(env.AGENT_HUB_DAEMON_TOKEN_FILE)] : [])].map(slash);
+  const files = [...dirs.flatMap((d) => [`${d}/daemon.token`, `${d}/approvals.token`]), ...(env.AGENT_HUB_DAEMON_TOKEN_FILE ? [slash(env.AGENT_HUB_DAEMON_TOKEN_FILE)] : [])];
+  const x = slash(p.replace(/^(?:~|\$\{?HOME\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%)(?=[\\/]|$)/i, home));
+  return files.includes(x) || dirs.some((d) => x === d || x === `${d}/*` || x === `${d}/*.*` || x === `${d}/owned` || x.startsWith(`${d}/owned/`));
+}
+
 /** One shape for a tool call from any CLI, so a rule is written once. */
 export function normalizeAction(a: ToolAction): NormalizedAction {
   const input = (a.input && typeof a.input === "object" ? a.input : {}) as Record<string, unknown>;
@@ -399,7 +495,12 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
   const base = cwd?.replace(/[\\/]+$/, "");
   const resolved = base ? paths.filter((p) => !/^([A-Za-z]:[\\/]|[\\/]|~|\$|%)/.test(p)).map((p) => normalizePath(`${base}/${p}`)) : [];
   const commands = line ? [line, ...shell.commands] : [];
-  return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...paths, ...resolved, ...shell.paths])], ...(mcp ? { mcp, input: a.input } : {}) };
+  const raw = [...new Set([...paths, ...resolved, ...shell.paths])];
+  // Windows reads `daemon.token.`, `daemon.token ` and `daemon.token::$DATA` as `daemon.token`.
+  const all = [...new Set([...raw, ...raw.map(cleanPath)])];
+  // A glob names the files it matches, so every path rule sees those too (the shared path check).
+  const globbed = all.filter((x) => GLOB.test(x)).flatMap((x) => expandGlob(x, cwd));
+  return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...all, ...globbed])],...(mcp ? { mcp, input: a.input } : {}) };
 }
 
 // ------------------------------------------------------------------ evaluating
@@ -419,6 +520,7 @@ function toolMatches(rule: PolicyRule, a: NormalizedAction): boolean {
 
 function ruleMatches(rule: PolicyRule, a: NormalizedAction): boolean {
   if (!toolMatches(rule, a)) return false;
+  if (rule.id === "hub-secrets" && a.paths.some((p) => isHubSecret(p))) return true;
   if (rule.command !== undefined) {
     const re = new RegExp(rule.command, "i");
     if (!a.commands.some((c) => re.test(c.trim()))) return false;
@@ -496,9 +598,12 @@ export function hookVerdict(d: PolicyDecision, cli?: PolicyCli, hubOwned = false
 }
 
 /** The reason a hook shows. For a Codex call that needs approval, it also says what happens or what to do instead. */
-export function hookReason(d: PolicyDecision, cli?: PolicyCli, hubOwned = false): string {
+export function hookReason(d: PolicyDecision, cli?: PolicyCli, hubOwned = false, unregistered = false): string {
   if (cli !== "codex" || (d.decision !== "needs_supervisor" && d.decision !== "needs_human")) return d.reason;
   const who = d.decision === "needs_human" ? "a person" : "a supervisor (the orchestrator, the manager or a person)";
+  if (unregistered) {
+    return `${d.reason}. This session claims to be hub-started, but the session daemon has no registration for it (the daemon was probably restarted); the hub registers it again within seconds, so try again`;
+  }
   if (hubOwned) return `${d.reason}. This needs approval by ${who}; the hub that started this agent parks the call for it`;
   return (
     `${d.reason}. This needs approval by ${who}, and a Codex hook cannot ask, so the hub refuses it in this hand-started session: ` +
