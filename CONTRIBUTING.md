@@ -10,7 +10,7 @@ This repository is for everyone who runs the hub. Text and code in it must not n
 
 - an absolute user home path (`C:\Users\<name>`, `/Users/<name>`, `/home/<name>`) unless the name is a placeholder such as `someone` or `user`;
 - an email address outside example domains;
-- a path on a drive other than `C:` (such as `D:\...`);
+- a path that starts with a drive letter other than `C:`;
 - a Claude session id (`session_01` followed by 8 or more characters) or environment id (`cse_01...`); an id containing `EXAMPLE` is a placeholder;
 - an Azure subscription id in a `/subscriptions/` path (any letter case), or an `AccountKey=` or `SharedAccessKey=` value;
 - a token shape (GitHub, Anthropic, AWS, Slack, npm, Google, a JWT or a private key header).
