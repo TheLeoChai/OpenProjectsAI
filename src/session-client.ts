@@ -94,6 +94,16 @@ export class DaemonError extends Error {
  * HTTP client for the local cross-CLI SessionDaemon.
  * Used by mcp-agent-hub stdio servers and agent-hub-uplink child servers.
  */
+/** `GET /v1/health`. `owned_unknown` counts the hook claims that named an adapter the daemon has no record of (W3). */
+export interface DaemonHealth {
+  ok: boolean;
+  pid: number;
+  sessions: number;
+  comms?: boolean;
+  cloud_poll?: string[];
+  owned_unknown?: number;
+}
+
 export class SessionClient {
   private readonly baseUrl: string;
 
@@ -152,10 +162,10 @@ export class SessionClient {
     return parsed as T;
   }
 
-  async health(timeoutMs = this.timeouts.health): Promise<{ ok: boolean; pid: number; sessions: number; comms?: boolean; cloud_poll?: string[] }> {
+  async health(timeoutMs = this.timeouts.health): Promise<DaemonHealth> {
     const res = await fetch(`${this.baseUrl}/v1/health`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new Error(`health HTTP ${res.status}`);
-    return (await res.json()) as { ok: boolean; pid: number; sessions: number; comms?: boolean; cloud_poll?: string[] };
+    return (await res.json()) as DaemonHealth;
   }
 
   /** Tell the daemon a hub-started adapter's ownership token (src/policy/owned.ts). Throws when the daemon refuses it. */

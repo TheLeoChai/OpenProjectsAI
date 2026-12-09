@@ -32,6 +32,25 @@ export const OWNED_TOKEN_ENV = "AGENT_HUB_OWNED_TOKEN";
  */
 export const OWNED_BUDGET_MS = 4000;
 
+/**
+ * Codex's `shell_environment_policy.exclude` keeps the token out of the environment of the shells the agent's tools run
+ * (W2), while the hook, which the CLI starts itself, still inherits it. `codexConfig` is the adapter's CODEX_CONFIG (JSON),
+ * returned with the exclusion added; undefined when it is not valid JSON (the person's own setting stays as it is).
+ */
+export function codexConfigExcludingToken(codexConfig: string | undefined): string | undefined {
+  let base: Record<string, any> = {};
+  if (codexConfig) {
+    try {
+      base = JSON.parse(codexConfig) as Record<string, any>;
+    } catch {
+      return undefined;
+    }
+  }
+  const policy = (base.shell_environment_policy ?? {}) as Record<string, any>;
+  const exclude = Array.isArray(policy.exclude) ? policy.exclude : [];
+  return JSON.stringify({ ...base, shell_environment_policy: { ...policy, exclude: [...exclude, OWNED_TOKEN_ENV] } });
+}
+
 const hash = (token: string) => createHash("sha256").update(token).digest("hex").slice(0, 32);
 
 export function newOwnedToken(): string {
@@ -42,8 +61,11 @@ export interface OwnedRecord {
   adapter_pid: number;
   /** As the daemon read it, null when the system gave none. */
   adapter_started_ms: number | null;
+  /** The executable of the adapter and of the hub as the daemon read it at registration, null when the system gave none. */
+  adapter_image: string | null;
   hub_pid: number;
   hub_started_ms: number | null;
+  hub_image: string | null;
   vendor: string;
 }
 
@@ -74,7 +96,15 @@ export class OwnedRegistry {
     const budget = opts.timeoutMs ?? OWNED_BUDGET_MS;
     const rows = await withTimeout((opts.lookup ?? ((pid, max) => lookupAncestors(pid, max, budget)))(adapterPid as number, 2), budget);
     if (!rows || rows.length < 2 || rows[0].pid !== adapterPid || rows[0].ppid !== hubPid || rows[1].pid !== hubPid) return false;
-    this.recs.set(hash(token), { adapter_pid: rows[0].pid, adapter_started_ms: rows[0].startedMs, hub_pid: rows[1].pid, hub_started_ms: rows[1].startedMs, vendor });
+    this.recs.set(hash(token), {
+      adapter_pid: rows[0].pid,
+      adapter_started_ms: rows[0].startedMs,
+      adapter_image: rows[0].image ?? null,
+      hub_pid: rows[1].pid,
+      hub_started_ms: rows[1].startedMs,
+      hub_image: rows[1].image ?? null,
+      vendor,
+    });
     return true;
   }
 
@@ -107,6 +137,8 @@ const LAUNCHERS = /^(cmd|node)$/i;
 const START_SLACK_MS = 15_000;
 
 const sameStart = (recorded: number | null, row: ProcRow) => recorded === null || row.startedMs === null || Math.abs(row.startedMs - recorded) <= START_SLACK_MS;
+/** The same executable as at registration (W2): a pid reused by another program, or a parent set by `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` onto a different image, fails. Unknown on either side is not a mismatch. */
+const sameImage = (recorded: string | null, row: ProcRow) => !recorded || !row.image || recorded.toLowerCase() === row.image.toLowerCase();
 
 /** The shape check on an ancestor chain `[hook, parent, ...]` (exported for tests). */
 export function ownedByChain(rows: ProcRow[], hookPid: number, rec: OwnedRecord): boolean {
@@ -123,7 +155,7 @@ export function ownedByChain(rows: ProcRow[], hookPid: number, rec: OwnedRecord)
   const hub = rows[i + 1];
   if (!adapter || !hub) return false;
   if (adapter.ppid !== rec.hub_pid || hub.pid !== rec.hub_pid) return false;
-  return sameStart(rec.adapter_started_ms, adapter) && sameStart(rec.hub_started_ms, hub);
+  return sameStart(rec.adapter_started_ms, adapter) && sameStart(rec.hub_started_ms, hub) && sameImage(rec.adapter_image, adapter) && sameImage(rec.hub_image, hub);
 }
 
 /**

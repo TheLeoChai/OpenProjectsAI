@@ -24,6 +24,8 @@ export interface ProcRow {
   /** The executable's base name, lower case, without `.exe`. */
   name: string;
   startedMs: number | null;
+  /** The executable's full path, or null when the system gave none (a protected process, a platform without it). */
+  image?: string | null;
 }
 
 export type AncestorLookup = (pid: number, max?: number) => Promise<ProcRow[] | null>;
@@ -67,7 +69,8 @@ const WORKER_SCRIPT = [
   "    if ($hasParent) { $q = $p.Parent; $ppid = if ($q) { $q.Id } else { 0 } }",
   "    else { $ppid = [int](Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.Id)\" -Property ParentProcessId).ParentProcessId; $q = if ($ppid) { Get-Process -Id $ppid } else { $null } }",
   "    $s = try { [string]$p.StartTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalMilliseconds } catch { '' }",
-  "    [Console]::Out.WriteLine(\"$($p.Id)`t$ppid`t$($p.ProcessName)`t$s\")",
+  "    $img = try { [string]$p.Path } catch { '' }",
+  "    [Console]::Out.WriteLine(\"$($p.Id)`t$ppid`t$($p.ProcessName)`t$s`t$img\")",
   "    if ($ppid -eq $p.Id) { break }",
   "    $p = $q",
   "  }",
@@ -113,8 +116,8 @@ class WindowsWorker {
           head.resolve(head.rows);
           continue;
         }
-        const [pid, ppid, name, started] = line.split("\t");
-        if (/^\d+$/.test(pid ?? "")) head.rows.push({ pid: Number(pid), ppid: Number(ppid) || 0, name: (name ?? "").toLowerCase(), startedMs: started ? Math.round(Number(started)) || null : null });
+        const [pid, ppid, name, started, image] = line.split("\t");
+        if (/^\d+$/.test(pid ?? "")) head.rows.push({ pid: Number(pid), ppid: Number(ppid) || 0, name: (name ?? "").toLowerCase(), startedMs: started ? Math.round(Number(started)) || null : null, image: image || null });
       }
     });
     const fail = () => {
@@ -274,7 +277,13 @@ function linuxChain(pid: number, max: number): ProcRow[] | null {
     const fields = stat.slice(close + 2).split(" ");
     const ppid = Number(fields[1]);
     const ticks = Number(fields[19]);
-    rows.push({ pid: p, ppid, name, startedMs: btime && ticks ? Math.round(btime * 1000 + (ticks * 1000) / 100) : null });
+    let image: string | null = null;
+    try {
+      image = fs.readlinkSync(`/proc/${p}/exe`);
+    } catch {
+      // Not ours to read.
+    }
+    rows.push({ pid: p, ppid, name, startedMs: btime && ticks ? Math.round(btime * 1000 + (ticks * 1000) / 100) : null, image });
     if (ppid === p) break;
     p = ppid;
   }
@@ -289,7 +298,7 @@ async function psChain(pid: number, max: number): Promise<ProcRow[] | null> {
       const m = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(stdout.trim());
       if (!m) break;
       const name = (m[3].split("/").pop() ?? "").toLowerCase();
-      rows.push({ pid: p, ppid: Number(m[1]), name, startedMs: Date.now() - Number(m[2]) * 1000 });
+      rows.push({ pid: p, ppid: Number(m[1]), name, startedMs: Date.now() - Number(m[2]) * 1000, image: m[3] });
       if (Number(m[1]) === p) break;
       p = Number(m[1]);
     } catch {

@@ -423,7 +423,9 @@ const MESSAGE_OPTS: Record<string, Set<string>> = {
 };
 const PRINTERS = new Set(["echo", "printf", "write-host", "write-output", "write", "say"]);
 /** Programs that read the names piped into them as files or commands (review of PR #15, T4; V5: also the other readers, `xargs -I{}`, a `while read` loop and `ForEach-Object`); `tee` and `--body-file -` do not. */
-const PATH_READERS = new Set(["xargs", "cat", "type", "get-content", "gc", "head", "tail", "less", "more", "tac", "nl", "source", ".", "sh", "bash", "zsh", "dash", "pwsh", "powershell", "cmd", "iex", "invoke-expression", "remove-item", "rm", "del", "copy-item", "cp", "move-item", "mv", "sed", "awk", "gawk", "grep", "egrep", "fgrep", "rg", "ag", "base64", "od", "xxd", "hexdump", "strings", "cut", "sort", "select-string", "sls", "findstr", "read", "readarray", "mapfile", "foreach-object", "foreach", "%"]);
+const PATH_READERS = new Set(["xargs", "cat", "type", "get-content", "gc", "head", "tail", "less", "more", "tac", "nl", "source", ".", "sh", "bash", "zsh", "dash", "pwsh", "powershell", "cmd", "iex", "invoke-expression", "remove-item", "rm", "del", "copy-item", "cp", "move-item", "mv", "sed", "awk", "gawk", "grep", "egrep", "fgrep", "rg", "ag", "base64", "od", "xxd", "hexdump", "strings", "cut", "sort", "select-string", "sls", "findstr", "read", "readarray", "mapfile", "foreach-object", "foreach", "%",
+  // Interpreters and network tools (W5): what is piped in can be a file name they open or a credential they send.
+  "python", "python3", "py", "node", "perl", "ruby", "php", "deno", "bun", "curl", "wget", "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "import-clixml"]);
 
 /** The canonical form of one command: `git -C /x push origin main` is `git push origin main`. */
 export function canonical(tokens: string[]): { program: string; args: string[]; text: string } {
@@ -488,7 +490,9 @@ export function analyzeShell(text: string, cwd?: string, depth = 5): ShellAnalys
   for (const [k0, { text: piece, piped }] of pieces.entries()) {
     // Piped on into a program that reads the names it is given (`echo ~/.codex/auth.json | xargs cat`), a printer's
     // words are paths; piped into `tee` or `gh ... --body-file -`, they are the message.
-    const feedsReader = piped && pieces[k0 + 1] !== undefined && PATH_READERS.has(canonical(tokenize(pieces[k0 + 1].text)).program);
+    // Any later stage of the pipeline counts, not only the next one.
+    let feedsReader = false;
+    for (let j = k0; !feedsReader && pieces[j]?.piped && pieces[j + 1] !== undefined; j++) feedsReader = PATH_READERS.has(canonical(tokenize(pieces[j + 1].text)).program);
     commands.push(piece);
     const tokens = tokenize(piece);
     // A redirection names a file whatever the program: `echo x > ~/.codex/auth.json` writes it. Glued (`>out`,

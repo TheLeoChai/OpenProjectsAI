@@ -13,7 +13,8 @@ import { SessionDaemon } from "../dist/session-daemon.js";
 import { AgentRegistry } from "../dist/registry.js";
 import { DEFAULT_POLICY, evaluate } from "../dist/policy/evaluate.js";
 const evaluateDefault = (tool, input) => evaluate(DEFAULT_POLICY, { cli: "claude", tool, input });
-import { OwnedRegistry, newOwnedToken, ownedByChain, verifyOwned } from "../dist/policy/owned.js";
+import { OwnedRegistry, codexConfigExcludingToken, newOwnedToken, ownedByChain, verifyOwned } from "../dist/policy/owned.js";
+import { SessionClient } from "../dist/session-client.js";
 import { parseInput, render } from "../hooks/policy/pre-tool-use.mjs";
 import { installClaudeHooks, installClaudePolicyHook, mergeHooks, policyHooksTemplate, removeClaudeHooks, removeClaudePolicyHook, removePolicyHooks } from "../scripts/sync-cli-configs.mjs";
 
@@ -831,4 +832,97 @@ test("hub-started auto agent with the policy: asking mode, allow approved, refus
   const policyLine = run.events.find((e) => e.kind === "policy_decision");
   assert.match(policyLine.text ?? policyLine.detail ?? JSON.stringify(policyLine), /needs_supervisor \(rule pr-merge\)/);
   assert.ok(run.events.some((e) => e.kind === "permission_denied" && /rule secrets/.test(JSON.stringify(e))));
+});
+
+// Review of PR #17, W2: the registered hub and adapter must still be the same executables, and a Codex agent's tool shells do not get the token.
+test("W2: the chain proof also checks the hub's and the adapter's executable, and registration records them", async () => {
+  const withImage = (rows, images) => chain(rows).map((r) => ({ ...r, image: images[r.pid] ?? null }));
+  const node = "C:\\Program Files\\nodejs\\node.exe";
+  const r = rec({ adapter_image: node, hub_image: node });
+  assert.equal(ownedByChain(withImage(genuine, { 20: node, 10: node.toLowerCase() }), 26, r), true, "same executables (case aside)");
+  assert.equal(ownedByChain(withImage(genuine, { 20: "C:\\tmp\\other.exe", 10: node }), 26, r), false, "the adapter pid now runs another program");
+  assert.equal(ownedByChain(withImage(genuine, { 20: node, 10: "C:\\tmp\\other.exe" }), 26, r), false, "the hub pid now runs another program");
+  assert.equal(ownedByChain(withImage(genuine, {}), 26, r), true, "an image the system does not give is not a mismatch");
+  const reg = new OwnedRegistry(() => true);
+  const lookup = async () => [{ ...chain([[20, 10, "node", HUB_T + 5_100]])[0], image: node }, { ...chain([[10, 1, "node", HUB_T + 40]])[0], image: "C:\\hub.exe" }];
+  assert.equal(await reg.register("a".repeat(32), 20, "codex", 10, { lookup }), true);
+  assert.equal(reg.get("a".repeat(32)).adapter_image, node);
+  assert.equal(reg.get("a".repeat(32)).hub_image, "C:\\hub.exe");
+  const cfg = JSON.parse(codexConfigExcludingToken(JSON.stringify({ mcp_servers: { a: { enabled: false } }, shell_environment_policy: { exclude: ["X*"], inherit: "core" } })));
+  assert.deepEqual(cfg.shell_environment_policy, { exclude: ["X*", "AGENT_HUB_OWNED_TOKEN"], inherit: "core" });
+  assert.deepEqual(cfg.mcp_servers, { a: { enabled: false } });
+  assert.deepEqual(JSON.parse(codexConfigExcludingToken(undefined)).shell_environment_policy.exclude, ["AGENT_HUB_OWNED_TOKEN"]);
+  assert.equal(codexConfigExcludingToken("{not json"), undefined);
+});
+
+// Review of PR #17, W3: a daemon restart forgets the registrations; the hub registers its adapters again and the next push parks.
+test("W3: after a daemon restart the hub registers its live adapter again, and a push then lands as hub-owned", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-restart-"));
+  const policyFile = path.join(dir, "policy.json");
+  fs.writeFileSync(policyFile, JSON.stringify(DEFAULT_POLICY));
+  const port = await closedPort();
+  let adapterPid = 0;
+  let peer = process.pid;
+  const owned = {
+    peer: async () => peer,
+    lookup: async (pid) =>
+      pid === 26
+        ? chain(genuine.map((r) => (r[0] === 20 ? [adapterPid, process.pid, "node"] : r[0] === 10 ? [process.pid, 1, "node"] : r)))
+        : chain([[pid, process.pid, "node"], [process.pid, 1, "node"]]),
+  };
+  const startDaemon = async () => {
+    const d = new SessionDaemon({ port, dbPath: path.join(dir, "sessions.db"), token: TOKEN, policyFile, owned });
+    await d.start();
+    return d;
+  };
+  let daemon = await startDaemon();
+  const client = new SessionClient(daemon.address, TOKEN);
+  const config = hubConfig(dir, policyFile, { FAKE_ACP_MODES: "auto,default" });
+  config.providers = { "codex-fake": config.providers.fake }; // its vendor is codex, as the claim says
+  config.defaultProvider = "codex-fake";
+  const registry = new AgentRegistry(config);
+  registry.setSessionContext(client, null);
+  registry.startHousekeeping();
+  t.after(async () => {
+    await registry.shutdown();
+    await daemon.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const run = await registry.spawn({ name: "w-restart" });
+  adapterPid = run.owned.pid;
+  const body = { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: true, hub_owned_token: run.owned.token, cwd: "C:/w" };
+  const until = async (cond, ms = 20_000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) if (await cond()) return true;
+    return false;
+  };
+  const verdict = async (d) => {
+    peer = 26;
+    try {
+      return await decide(d, body);
+    } finally {
+      peer = process.pid;
+    }
+  };
+  assert.equal(await until(async () => (await verdict(daemon)).json.decision === "allow"), true, "registered at spawn: the push is left to the hub, which parks it");
+  await daemon.stop();
+  daemon = await startDaemon();
+  // Until the hub notices (new daemon pid in health, or the unknown claim below), the claim has no record.
+  const first = await verdict(daemon);
+  assert.equal(first.json.owned === "unregistered" || first.json.decision === "allow", true);
+  assert.equal(await until(async () => (await verdict(daemon)).json.decision === "allow"), true, "registered again by the hub: the push lands");
+  assert.equal(run.owned.token.length > 0, true);
+});
+
+test("W3: a claim for a token the daemon does not know is denied with a reason that is not 'hand-started', and health counts it", async (t) => {
+  const { daemon } = await daemonWith(t, DEFAULT_POLICY);
+  const res = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: true, hub_owned_token: newOwnedToken() });
+  assert.equal(res.json.decision, "deny");
+  assert.equal(res.json.owned, "unregistered");
+  assert.doesNotMatch(res.json.reason, /hand-started/);
+  assert.match(res.json.reason, /no registration/);
+  assert.equal((await (await fetch(`${daemon.address}/v1/health`)).json()).owned_unknown, 1);
+  // No token at all: a hand-started session, as before.
+  const bare = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: true });
+  assert.match(bare.json.reason, /hand-started session/);
+  assert.equal(bare.json.owned, undefined);
 });

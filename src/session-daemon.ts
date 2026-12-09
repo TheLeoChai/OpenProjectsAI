@@ -422,6 +422,8 @@ export class SessionDaemon {
   private readonly owned: NonNullable<SessionDaemonOptions["owned"]>;
   /** The hub-started adapters, registered by the hub (src/policy/owned.ts). In memory only: a restart forgets them. */
   private readonly ownedReg = new OwnedRegistry();
+  /** Hook claims that named a token this daemon has no record of (after a restart, until the hub registers again). Health shows it, so the hub registers its adapters again (W3). */
+  private ownedUnknown = 0;
 
   /** An admin registered this session with a channel URL: that origin is trusted for as long as the session lives. */
   private trustChannel(sessionId: string, endpoint: Record<string, unknown> | null | undefined): void {
@@ -564,11 +566,18 @@ export class SessionDaemon {
     // The claim only changes a Codex verdict, and is believed only when proved: the adapter's token and the hook's place
     // in the process tree (src/policy/owned.ts). A Codex an agent runs by hand inherits the env var, not the proof.
     const approval = d.decision === "needs_supervisor" || d.decision === "needs_human";
-    const hubOwned =
-      cli === "codex" && approval && body.hub_owned === true
-        ? await this.proveOwned(req, body.hub_owned_token, cli)
-        : body.hub_owned === true && cli !== "codex";
-    this.sendJson(res, 200, { decision: hookVerdict(d, cli, hubOwned), class: d.decision, rule: d.rule, reason: hookReason(d, cli, hubOwned), fail_closed: d.fail_closed });
+    const claims = cli === "codex" && approval && body.hub_owned === true;
+    const unregistered = claims && typeof body.hub_owned_token === "string" && body.hub_owned_token !== "" && !this.ownedReg.get(body.hub_owned_token);
+    if (unregistered) this.ownedUnknown++;
+    const hubOwned = claims ? !unregistered && (await this.proveOwned(req, body.hub_owned_token, cli)) : body.hub_owned === true && cli !== "codex";
+    this.sendJson(res, 200, {
+      decision: hookVerdict(d, cli, hubOwned),
+      class: d.decision,
+      rule: d.rule,
+      reason: hookReason(d, cli, hubOwned, unregistered),
+      fail_closed: d.fail_closed,
+      ...(unregistered ? { owned: "unregistered" } : {}),
+    });
   }
 
   /** The owner of the connection `req` came in on: the kernel's answer (src/policy/ancestry.ts), never a pid in a body. */
@@ -1306,6 +1315,7 @@ export class SessionDaemon {
         sessions: this.db.countSessions(),
         comms: this.comms,
         cloud_poll: this.cloudPoll,
+        owned_unknown: this.ownedUnknown,
       });
       return;
     }

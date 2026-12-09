@@ -2156,10 +2156,10 @@ The default rules (R8's table, with the Azure rule of R9):
 
 | Rule | Decision | Matches |
 |---|---|---|
-| `secrets` | `refuse`, fails closed | any path, read or written, touching the Azure CLI's folder in the home folder (`~/.azure`, `$HOME`, `%USERPROFILE%`, `C:\Users\<name>`; a project's own `.azure/` folder, which azd keeps in the repo, is not matched), a Claude profile's `.credentials.json`, `.codex/auth.json` (or `$CODEX_HOME/auth.json`), `.gemini/oauth_creds.json`, or the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a search or listing there reads the login file with everything else) |
+| `secrets` | `refuse`, fails closed | any path, read or written, touching the Azure CLI's folder in the home folder (`~/.azure`, `$HOME`, `%USERPROFILE%`, `C:\Users\example`; a project's own `.azure/` folder, which azd keeps in the repo, is not matched), a Claude profile's `.credentials.json`, `.codex/auth.json` (or `$CODEX_HOME/auth.json`), `.gemini/oauth_creds.json`, or the bare `~/.codex`, `~/.claude*` and `~/.gemini` folders (a search or listing there reads the login file with everything else) |
 | `secrets-token` | `refuse`, fails closed | `az account get-access-token` |
-| `hub-secrets` | `refuse`, fails closed | any path under the home folder's `.agent-hub/owned/`, `~/.agent-hub/daemon.token`, `~/.agent-hub/approvals.token`, or the bare `~/.agent-hub` folder (a search there reads the token), however the home folder is spelled (`~`, `$HOME`, `${HOME}`, `C:\Users\<name>`), a glob included. A project's own `.agent-hub` folder is not matched. A policy.json from before this rule has to be updated by hand; the daemon says so at start |
-| `secrets-home-search` | `refuse`, fails closed | `rg`, `grep`, `ag`, `ack`, `findstr` or `Select-String` over the whole home folder or the folder that holds the homes (`rg token ~`, `rg token .` in the home folder, `rg token ..` from a project in it, `grep -r token /home`, `C:\Users`, `findstr /s token C:\Users\<name>\*`) |
+| `hub-secrets` | `refuse`, fails closed | also `${env:USERPROFILE}`/`${env:HOME}`, trailing dots or spaces and `::$DATA`, any 8.3 `~N` name in the home folder's first level or inside `.agent-hub`, UNC admin shares (`\\host\c$\Users\example\...`), and the hub's folder and token files where `AGENT_HUB_HOME`, `AGENT_HUB_CONFIG` or `AGENT_HUB_DAEMON_TOKEN_FILE` put them. A listing or glob of the home folder itself (`ls ~/*`, `ls ~/.*`, `dir $HOME\*`) is refused too, because it would name the credential folders; list a narrower folder. Globs are expanded with a linear matcher and at most 8 stars, 256 characters per segment and 5000 directory entries; past that a segment reads as `*`, so a glob that could reach a protected folder is refused. Also: | any path under the home folder's `.agent-hub/owned/`, `~/.agent-hub/daemon.token`, `~/.agent-hub/approvals.token`, or the bare `~/.agent-hub` folder (a search there reads the token), however the home folder is spelled (`~`, `$HOME`, `${HOME}`, `C:\Users\example`), a glob included. A project's own `.agent-hub` folder is not matched. A policy.json from before this rule has to be updated by hand; the daemon says so at start |
+| `secrets-home-search` | `refuse`, fails closed | `rg`, `grep`, `ag`, `ack`, `findstr` or `Select-String` over the whole home folder or the folder that holds the homes (`rg token ~`, `rg token .` in the home folder, `rg token ..` from a project in it, `grep -r token /home`, `C:\Users`, `findstr /s token C:\Users\example\*`) |
 | `secrets-home-search-tool` | `refuse`, fails closed | the Grep or Glob tool with the home folder, or the folder that holds the homes, as its path |
 | `azure` | from the Azure classifier | a shell `az` command or the Azure gate's `az` tool: a read does not match (the next rule decides), a change is `needs_human` (`allow` under a standing approval), prod and login changes are `refuse`. See [Azure gate](#azure-gate-example-9) |
 | `admin-merge` | `needs_human` | `gh pr merge ... --admin` |
@@ -2196,19 +2196,33 @@ so a Codex that a hub-started agent runs by hand would claim it too. With the po
   kernel's answer: the TCP table through the PowerShell worker on Windows, `/proc/net/tcp` on Linux, `lsof` elsewhere), checks the adapter is that
   process's live child, and keeps the pids and start times it read itself. The hub removes the registration when the adapter
   exits (`POST /v1/hooks/owned/forget`); registrations whose adapter or hub is gone are swept at each registration. A daemon
-  restart forgets them, so the claims of adapters started before it are refused (the hook then gets the hand-started
-  `deny`) until their next start.
+  restart forgets them. The hub watches the daemon's health (`GET /v1/health`: its `pid`, and `owned_unknown`, a count of
+  claims for tokens it has no record of) and registers its live adapters again when the pid changes or the count grows,
+  within about 2 s. A claim for a token the daemon does not know is denied with a reason that says the registration is
+  missing (not "hand-started"), and the hook asks once more after 3 s.
 - **No forging.** There is no file to write. A hook's pid is not taken from the request either: it is the owner of the
   hook's own connection. Agents may not read `~/.agent-hub/daemon.token` (the `hub-secrets` default rule, fail closed).
 - **The proof.** The hook sends the token. The daemon finds the owner of the hook's connection, checks the token's
   registration and that the vendor is the hook's CLI, then reads only that process's ancestor chain and checks its shape:
   `hook <- [at most 2 shells: the one the CLI runs the hook in] <- the CLI <- [only cmd or node launchers] <- adapter <- hub`.
-  The adapter's parent must be the registered hub, alive, and both must have the start times the daemon saw, so a later
-  process on a reused pid fails.
+  The adapter's parent must be the registered hub, alive, and both must have the start times and the executable images
+  (full paths) the daemon recorded at registration, so a later process on a reused pid, or a different program, fails.
+  For Codex the hub also adds the token to `shell_environment_policy.exclude` (through `CODEX_CONFIG`), so the shells
+  the agent's tools run do not receive it, while the hook, which the CLI starts itself, does.
+- **What remains open.** Same-user processes cannot be fully told apart. A process that sets its parent with
+  `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` can make itself look like a child of the adapter; the image and start time checks
+  do not stop that, since the adapter and hub it names are genuine. What stops it is that it also needs the token, which
+  a Codex tool shell no longer inherits. It can still read the token from another process's memory or environment block
+  if the system allows it, and the exclusion covers Codex only. A holder of `daemon.token` can register itself as a hub
+  (the registering process must be the adapter's real parent, but it can start one). The proof is a strong filter, not a
+  boundary against a hostile process running as the same user.
 - **A Codex run by hand fails.** It sits under the agent's tool shell, or under the agent's own CLI. Neither is a
   launcher, so the shape fails whatever the executables are called.
 - **Unknown means no.** No registration, a connection whose owner is not found, a chain that cannot be read in time, or a pid that is gone all mean "not
-  hub-started", and the call gets the hand-started `deny`.
+  hub-started", and the call is denied (with the hand-started text, or the missing-registration text when a token was sent).
+- **Windows needs `Add-Type`.** The worker compiles a small helper for the TCP table with `Add-Type`. Under PowerShell
+  constrained language mode or AppLocker that fails, the owner and the chain cannot be read, and every claim is denied
+  (fails closed). Approval calls of hub-started Codex sessions are then refused until the restriction is lifted.
 - **Timing.** On Windows the chain comes from a long-lived PowerShell 7 worker that walks `Get-Process`'s `.Parent`, not
   WMI. The daemon starts the worker when it starts and keeps it up (it is restarted if it dies, and a lookup whose worker
   died is retried once), so a lookup takes 5 to 10 ms. The daemon may spend up to 4 s on a proof. The installed hook entry
