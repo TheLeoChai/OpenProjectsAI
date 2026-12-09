@@ -24,7 +24,7 @@ import type {
 } from "./types.js";
 import type { WorktreeInfo } from "./worktree.js";
 import { killTree, treeSpawnOptions } from "./process-tree.js";
-import { descendantsOf, listProcesses, type ProcessTable } from "./process-table.js";
+import { descendantsOf, listProcesses, pidAlive, type ProcessTable } from "./process-table.js";
 import { cmdInvocation, cmdLine } from "./win-cmd.js";
 import {
   ASYNC_TASKS_CLIENT_META,
@@ -63,8 +63,8 @@ import {
 import { setupState } from "./setup-state.js";
 import { defaultPolicyPath, evaluate, loadPolicy, type PolicyDecision } from "./policy/evaluate.js";
 import { writeGrant } from "./azure/store.js";
-import { OWNED_TOKEN_ENV, forgetOwned, newOwnedToken, recordOwned } from "./policy/owned.js";
-import { agyHome, agyLiveRefusal, agyStrictOnlyRead, claudeConfigDir, claudeProfileMcpServers, isAgyProvider, isClaudeProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
+import { OWNED_TOKEN_ENV, codexConfigExcludingToken, newOwnedToken } from "./policy/owned.js";
+import { agyHome, agyLiveRefusal, agyStrictOnlyRead, claudeConfigDir, claudeProfileMcpServers, isAgyProvider, isClaudeProvider, isCodexProvider, workerLaunchConfigAsync } from "./profile-mcp.js";
 
 /** Windows requires cmd.exe to spawn a .cmd/.bat file at all (EINVAL otherwise). */
 function needsCmd(command: string): boolean {
@@ -144,8 +144,10 @@ export interface StartOptions {
    * its tool calls here, and `auto` approves only what the policy allows.
    */
   policyFile?: string | null;
-  /** The CLI behind the provider (`codex` for `codex-b`), recorded with the adapter's ownership token. */
+  /** The CLI behind the provider (`codex` for `codex-b`), registered with the adapter's ownership token. */
   vendor?: string;
+  /** Tells the session daemon the adapter's ownership token, pid and vendor (src/policy/owned.ts); unset: no registration. */
+  ownedRegistry?: { register: (token: string, adapterPid: number, vendor: string) => Promise<void>; forget: (token: string) => Promise<void> };
   maxEvents: number;
   name?: string;
   /** Caller-chosen id of the run (plan) this agent belongs to. */
@@ -263,6 +265,8 @@ export interface TurnEndPayload {
  */
 export class AgentRun {
   readonly id: string;
+  /** What the session daemon is told about this run's adapter (src/policy/owned.ts); unset without a policy. */
+  private owned?: { token: string; pid: number; vendor: string; reg: NonNullable<StartOptions["ownedRegistry"]> };
   readonly createdAt = new Date().toISOString();
   readonly provider: string;
   readonly cwd: string;
@@ -443,7 +447,14 @@ export class AgentRun {
     // (src/policy/owned.ts): the inherited AGENT_HUB_OWNED_SESSION=1 alone also reaches a CLI the agent runs by hand.
     const ownedToken = this.policyFile ? newOwnedToken() : null;
     const env = buildEnv(launch);
-    if (ownedToken) env[OWNED_TOKEN_ENV] = ownedToken;
+    if (ownedToken) {
+      env[OWNED_TOKEN_ENV] = ownedToken;
+      // A Codex agent's tool shells do not get the token; its hooks do (W2).
+      if (isCodexProvider(opts.provider, launch)) {
+        const config = codexConfigExcludingToken(env.CODEX_CONFIG);
+        if (config) env.CODEX_CONFIG = config;
+      }
+    }
     let proc: ReturnType<typeof spawn>;
     try {
       proc = spawn(invocation.command, invocation.args, {
@@ -461,12 +472,13 @@ export class AgentRun {
     this.proc = proc;
     this.owners = opts.owners;
     if (ownedToken && proc.pid !== undefined) {
-      try {
-        recordOwned(ownedToken, proc.pid, opts.vendor ?? opts.provider);
-        proc.once("exit", () => forgetOwned(ownedToken));
-      } catch (e) {
-        // Without the record the daemon treats the session as not hub-owned: stricter, never looser.
-        this.push("config_failed", `ownership record: ${e instanceof Error ? e.message : String(e)}`);
+      // Without the registration the daemon treats the session as not hub-owned: stricter, never looser. It is not
+      // awaited: the CLI needs seconds to start, and a hook that runs first is only refused (a Codex approval call).
+      const reg = opts.ownedRegistry;
+      if (reg) {
+        this.owned = { token: ownedToken, pid: proc.pid, vendor: opts.vendor ?? opts.provider, reg };
+        void this.registerOwned();
+        proc.once("exit", () => void reg.forget(ownedToken).catch(() => undefined));
       }
     }
     // Recorded before anything can go wrong with the session: the record is what a later hub
@@ -733,6 +745,23 @@ export class AgentRun {
    * would strand its own children before the kill could reach them. The kill there is
    * forceful anyway (no SIGTERM to handle), so the close bought nothing but that race.
    */
+  /**
+   * Tell the session daemon this run's adapter token (W3). At spawn, and again whenever the daemon forgot it (a restart).
+   * Retried: a daemon that has just started, on a busy machine, may not be ready to read process ids at once.
+   */
+  async registerOwned(): Promise<void> {
+    const o = this.owned;
+    if (!o || this.state === "stopped" || !pidAlive(o.pid)) return;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await o.reg.register(o.token, o.pid, o.vendor);
+      } catch (e) {
+        if (attempt >= 3 || (this.state as string) === "stopped") return this.push("config_failed", `ownership registration: ${e instanceof Error ? e.message : String(e)}`);
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+  }
+
   async stop(opts: { waitMs?: number } = {}): Promise<void> {
     this.state = "stopped";
     if (this.bgTimer) clearTimeout(this.bgTimer);
