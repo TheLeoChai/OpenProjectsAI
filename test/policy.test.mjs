@@ -1,4 +1,4 @@
-// The policy evaluator (docs/design/next-phase.md, section 1): every default rule, the shell parsing that feeds it, the
+// The policy evaluator (the tool-call policy): every default rule, the shell parsing that feeds it, the
 // tool-call shapes of each CLI, custom rules and the file's validation.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -613,4 +613,33 @@ test("W5: a credential path piped on into an interpreter or a network tool is re
   assert.equal(rule("echo ~/.codex/auth.json | tee notes.txt"), null);
   assert.equal(rule("echo ~/.codex/auth.json | gh pr comment 3 --body-file -"), null);
   assert.equal(rule("echo hello | python x.py"), null);
+});
+
+// WP3: when the evaluator is unsure it does not allow; it asks (the CLI's own prompt), and Codex, which cannot ask, refuses.
+test("an unreadable shell call is needs_human, not allow; a readable one is unchanged", () => {
+  for (const command of ['echo "never closed', "git status && echo 'x", ""]) {
+    const d = shell(command);
+    assert.equal(d.decision, "needs_human", command);
+    assert.equal(d.unsure, true);
+    assert.match(d.reason, /CLI's own permission prompt/);
+    assert.equal(hookVerdict(d, "claude"), "ask");
+    assert.equal(hookVerdict(d, "agy"), "ask");
+    assert.equal(hookVerdict(d, "codex"), "deny", "Codex has no prompt");
+  }
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Bash", input: {} }).decision, "needs_human", "a shell call with no command");
+  assert.equal(shell("git status").decision, "allow");
+  assert.equal(shell("cat > f <<EOF\nit's\nEOF").decision, "allow", "an apostrophe in a heredoc body is data");
+  assert.equal(evaluate(DEFAULT_POLICY, { cli: "claude", tool: "Read", input: { file_path: "a.txt" } }).decision, "allow");
+});
+
+test("a rule still wins over unsure: a credential read in an unreadable line is refused", () => {
+  const d = shell('cat ~/.codex/auth.json "unclosed');
+  assert.equal(d.decision, "refuse");
+});
+
+test("scripts nested deeper than the reader follows are unsure", () => {
+  let line = "git status";
+  for (let i = 0; i < 8; i++) line = `echo $(${line})`;
+  assert.equal(analyzeShell(line).unsure, "it nests scripts deeper than the reader follows");
+  assert.equal(shell(line).decision, "needs_human");
 });

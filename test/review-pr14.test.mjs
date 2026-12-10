@@ -148,7 +148,7 @@ test("round 2, L4: a policy refuse rule still stops an agy workspace read, in ev
   run.activeTurn = turn;
   await run.handlePermission({ sessionId: "s", toolCall: read(path.join(ws, ".env")), options });
   run.emitTurnEnd(turn);
-  assert.match(turn.text, /^\[agent-hub\] The hub refused a tool call of this agent, and it ended its turn without an answer:\n- File .*\.env: refused because the hub's policy rule no-env refuses it: secrets$/);
+  assert.match(turn.text, /^\[agent-hub\] The hub refused a tool call of this agent, and it ended its turn without an answer:\n- File .*\.env: refused because the hub's guardrails \(not a sandbox\) rule no-env refuses it: secrets$/);
 });
 
 test("round 2, L1: a broken agy settings.json or mcp_config.json refuses the launch with a clear message", async (t) => {

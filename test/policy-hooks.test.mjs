@@ -1,8 +1,9 @@
-// Step 0 of docs/design/next-phase.md: POST /v1/hooks/decide, the PreToolUse policy hook of Claude, Codex and agy (each
+// Step 0 of the next-phase design: POST /v1/hooks/decide, the PreToolUse policy hook of Claude, Codex and agy (each
 // vendor's input and output format, the hub-down fallback), the installer, `setup.js policy`, and the asking mode of
 // hub-started agents with the policy set up. Every CLI home here is a temp folder.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -150,14 +151,14 @@ test("hook formats: each CLI's input is read into one shape", () => {
 
 test("hook formats: each CLI's output for allow, deny and ask", () => {
   const claudeDeny = JSON.parse(render("claude", "deny", "no"));
-  assert.deepEqual(claudeDeny, { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "agent-hub policy: no" } });
+  assert.deepEqual(claudeDeny, { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "agent-hub guardrails (not a sandbox): no" } });
   assert.equal(JSON.parse(render("claude", "ask", "why")).hookSpecificOutput.permissionDecision, "ask");
   assert.equal(render("claude", "allow"), null, "Claude: allow leaves Claude's own permission rules in charge");
   assert.equal(JSON.parse(render("codex", "deny", "no")).hookSpecificOutput.permissionDecision, "deny");
   assert.equal(JSON.parse(render("codex", "ask", "why")).hookSpecificOutput.permissionDecision, "deny", "F3: Codex cannot ask, so an ask is a deny");
   assert.equal(render("codex", "allow"), null);
-  assert.deepEqual(JSON.parse(render("agy", "deny", "no")), { decision: "deny", reason: "agent-hub policy: no" });
-  assert.deepEqual(JSON.parse(render("agy", "ask", "why")), { decision: "force_ask", reason: "agent-hub policy: why" }, "F5: agy's Always Allow cannot skip it");
+  assert.deepEqual(JSON.parse(render("agy", "deny", "no")), { decision: "deny", reason: "agent-hub guardrails (not a sandbox): no" });
+  assert.deepEqual(JSON.parse(render("agy", "ask", "why")), { decision: "force_ask", reason: "agent-hub guardrails (not a sandbox): why" }, "F5: agy's Always Allow cannot skip it");
   assert.deepEqual(JSON.parse(render("agy", "allow")), { decision: "allow" });
 });
 
@@ -933,4 +934,38 @@ test("W3: a claim for a token the daemon does not know is denied with a reason t
   const bare = await decide(daemon, { cli: "codex", tool_name: "Bash", tool_input: { command: "git push origin feat" }, hub_owned: true });
   assert.match(bare.json.reason, /hand-started session/);
   assert.equal(bare.json.owned, undefined);
+});
+
+// WP3: unsure goes to the CLI's own prompt (Claude, agy) or is refused where there is none (Codex).
+test("decide endpoint: a call the evaluator cannot read is ask (Claude, agy) or deny (Codex), flagged unsure, and says it is not a sandbox", async (t) => {
+  const { daemon } = await daemonWith(t, DEFAULT_POLICY);
+  for (const [cli, tool, input, want] of [
+    ["claude", "Bash", { command: 'echo "never closed' }, "ask"],
+    ["agy", "run_command", { CommandLine: "echo 'never closed" }, "ask"],
+    ["codex", "Bash", { command: 'echo "never closed' }, "deny"],
+    ["claude", "Bash", {}, "ask"],
+  ]) {
+    const r = await decide(daemon, { cli, tool_name: tool, tool_input: input });
+    assert.deepEqual([r.json.decision, r.json.class, r.json.unsure], [want, "needs_human", true], `${cli} ${JSON.stringify(input)}`);
+  }
+  assert.equal((await decide(daemon, { cli: "claude", tool_name: "Bash", tool_input: { command: "ls" } })).json.decision, "allow");
+  assert.match(render("claude", "ask", "x"), /agent-hub guardrails \(not a sandbox\): x/);
+});
+
+test("hook script: a verdict from the daemon that it does not know is ask for Claude and a refusal for Codex, never allow", async (t) => {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ decision: "maybe", reason: "?" }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const claude = await runHook("claude", claudeIn("ls"), { url });
+  assert.equal(JSON.parse(claude.out).hookSpecificOutput.permissionDecision, "ask");
+  const codex = await runHook("codex", codexIn("ls"), { url });
+  assert.equal(JSON.parse(codex.out).hookSpecificOutput.permissionDecision, "deny");
+  assert.match(claude.out, /does not know/);
 });
