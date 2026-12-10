@@ -413,6 +413,10 @@ rl?.on("line", async (line) => {
         },
       });
       result = { stopReason: "end_turn" };
+      // FAKE_ACP_USED_PER_TURN=<n>: report a context that grows by n tokens with every prompt of the session, as usage_update does.
+      if (process.env.FAKE_ACP_USED_PER_TURN) {
+        send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "usage_update", used: Number(process.env.FAKE_ACP_USED_PER_TURN) * s.history.length, size: 200000 } } });
+      }
       let bg = /BGTASK:(\d+):(.*)$/m.exec(text);
       if (bg && /CHAIN/.test(text)) chain = { ms: bg[1], label: bg[2] };
       if (!bg && chain && /^\[agent-hub\] (A background task|\d+ background tasks)/.test(text)) bg = [null, chain.ms, chain.label];

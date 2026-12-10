@@ -58,6 +58,11 @@ export interface AgentRecord {
    */
   reaped_at?: string;
   reap_reason?: string;
+  /**
+   * Set when memory compaction replaced the session and no prompt has gone to the new one yet: the provider has nothing on
+   * disk to resume, so a resume starts another fresh session seeded from the memory. The next turn's write clears it.
+   */
+  unprimed?: boolean;
 }
 
 /**
@@ -150,6 +155,13 @@ export class AgentStore {
       records.set(agentId, on ? { ...rest, keep_alive: true } : rest);
     }, [agentId]);
     return found;
+  }
+
+  markUnprimed(agentId: string): void {
+    this.edit((records) => {
+      const r = records.get(agentId) ?? this.records.get(agentId);
+      if (r) records.set(agentId, { ...r, unprimed: true });
+    }, [agentId]);
   }
 
   markStopped(agentId: string): void {

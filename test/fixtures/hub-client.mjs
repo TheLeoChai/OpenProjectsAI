@@ -15,7 +15,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 function unpinnedEnv() {
   const env = { ...process.env };
   if (env.AGENT_HUB_TIERS_PINNED === "1") {
-    for (const k of ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_POLICY", "AGENT_HUB_LABS", "AGENT_HUB_TIERS_PINNED"]) delete env[k];
+    for (const k of ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_POLICY", "AGENT_HUB_LABS", "AGENT_HUB_MEMORY", "AGENT_HUB_TIERS_PINNED"]) delete env[k];
   }
   return env;
 }
@@ -74,7 +74,7 @@ export function removeDir(dir) {
  * or `{ error }` for a tool error. Passing the `dir` of an earlier hub (after its `close()`)
  * starts a restarted hub on the same state and provider sessions.
  */
-export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd, dir: reuse, setup = { advancedTools: true } } = {}) {
+export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd, dir: reuse, setup = { advancedTools: true }, env: extraEnv = {} } = {}) {
   // Real path: on macOS the temp dir is under the /var -> /private/var symlink, and the hub's
   // process.cwd() would not compare equal to a HOME given the unresolved form.
   const dir = reuse ?? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-client-")));
@@ -111,7 +111,13 @@ export async function startHub(t, { providers = { fake: {} }, adapters = {}, cwd
     args: [entry],
     cwd: cwd ?? dir,
     // The default allowlist would starve the spawned adapters of their environment.
-    env: { ...unpinnedEnv(), AGENT_HUB_CONFIG: config, AGENT_HUB_STATE_DIR: path.join(dir, "runs"), ...isolatedHome(dir) },
+    // The memory layer comes from the test's `setup` (or its `env`), never from the runner's environment, so a run with
+    // AGENT_HUB_MEMORY=1 in it still tests what each file says it tests.
+    env: (() => {
+      const env = { ...unpinnedEnv(), AGENT_HUB_CONFIG: config, AGENT_HUB_STATE_DIR: path.join(dir, "runs"), ...isolatedHome(dir) };
+      delete env.AGENT_HUB_MEMORY;
+      return { ...env, ...extraEnv };
+    })(),
     stderr: "ignore",
   });
   const client = new Client({ name: "test", version: "0" });

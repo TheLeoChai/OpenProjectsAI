@@ -280,6 +280,10 @@ export class AgentRun {
   toolsEnforcement?: ToolsEnforcement;
   /** What project context (instructions, knowledge index) the hub put before the first prompt; set by the hub. */
   projectContext?: Record<string, unknown>;
+  /** What memory (src/memory) the hub gave this agent and when; set by the hub. */
+  memory?: Record<string, unknown>;
+  /** Text the next turn starts with, once: the memory block of an agent that was just resumed. Set by the registry. */
+  pendingPrefix?: string;
 
   sessionId = "";
   model?: string;
@@ -949,7 +953,11 @@ export class AgentRun {
     this.clearRateLimitRetry();
     // A message sent before the reset is most likely limited again; it must not buy a fresh set of automatic retries.
     if (this.rateLimit && !this.firingRateLimitRetry && !this.beforeReset(this.rateLimit)) this.rateLimit.retries = 0;
-    return this.beginTurn(structured ? withOutputInstruction(text, structured) : text, structured, undefined, resources);
+    const lead = this.pendingPrefix ?? "";
+    const turn = this.beginTurn(structured ? withOutputInstruction(lead + text, structured) : lead + text, structured, undefined, resources);
+    // Cleared only once the turn has begun, so a refused turn leaves it for the next one.
+    this.pendingPrefix = undefined;
+    return turn;
   }
 
   private beginTurn(
@@ -987,7 +995,8 @@ export class AgentRun {
       } as never)
       .then((res: any) => {
         turn.stopReason = res?.stopReason ?? "end_turn";
-        turn.usage = res?.usage;
+        // The prompt result's usage and the context figure usage_update gave are both kept; where they overlap the result wins.
+        turn.usage = res?.usage && turn.usage ? { ...turn.usage, ...res.usage } : (res?.usage ?? turn.usage);
         // The provider is working again: what went wrong earlier is history, not status.
         this.lastError = undefined;
         this.rateLimit = undefined;
@@ -1384,6 +1393,11 @@ export class AgentRun {
   get mustQueue(): boolean {
     const t = this.activeTurn;
     return this.sendQueue.length > 0 || this.ownTurnInFlight !== undefined || (t !== null && this.queuedTurns.has(t) && !this.settled);
+  }
+
+  /** True only with no turn in flight and no send queued: the one moment the session may be replaced without cutting work off. */
+  isIdleForReplace(): boolean {
+    return this.state === "idle" && !this.activeTurn && this.sendQueue.length === 0;
   }
 
   /** Sends waiting their turn, oldest first. */
