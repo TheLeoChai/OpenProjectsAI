@@ -664,7 +664,7 @@ test("F4: a file changed between install and off keeps the change and loses only
 
 function setupRun(args, env) {
   const childEnv = { ...process.env, ...env };
-  for (const k of ["AGENT_HUB_POLICY", "AGENT_HUB_POLICY_FILE", "AGENT_HUB_TIERS_PINNED", "CODEX_HOME"]) delete childEnv[k];
+  for (const k of ["AGENT_HUB_POLICY", "AGENT_HUB_MEMORY", "AGENT_HUB_POLICY_FILE", "AGENT_HUB_TIERS_PINNED", "CODEX_HOME"]) delete childEnv[k];
   return spawnSync(process.execPath, [path.join(root, "dist", "setup.js"), ...args], { env: childEnv, encoding: "utf8", timeout: 60_000 });
 }
 
