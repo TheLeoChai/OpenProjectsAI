@@ -19,8 +19,13 @@ import { expandPlans, canaryPlans, runBatch, stage0Plans, stage1Plans, reusedRow
 import { loadTiers } from "./tiers-adapter.mjs";
 import { runId } from "./runner.mjs";
 import { analyzeFile } from "./analyze.mjs";
-import { startHub } from "./hub-driver.mjs";
+import { startHub, closeAllHubs } from "./hub-driver.mjs";
 import { appendJsonl, readJsonl } from "./util.mjs";
+
+// Ctrl+C or a kill must not leave a hub or its detached session daemon running on a port.
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.once(sig, () => { closeAllHubs().finally(() => process.exit(sig === "SIGINT" ? 130 : 143)); });
+}
 
 const args = process.argv.slice(2);
 const cmd = args.shift();

@@ -28,46 +28,48 @@ The hardened suite adds four decisions that leave no trace in the starting files
 
 ## Per-run results
 
-Event is the forced event and the step it followed. Reported is the cost field recorded in the row; list-priced is the same row's token counts at list prices (input 3, output 15, cache read 0.3, cache write 3.75 per million tokens). See "Cost" for why both are shown.
+Event is the forced event and the step it followed. Raw recorded is the `cost_usd` the harness wrote (N and M summed a running session total per call, which was wrong). Recosted is the same rows with each call's own cost, from `results.recosted.jsonl` (`bench/harness/recost.mjs`); T-rule was never affected. List-priced is the same row's token counts at list prices (input 3, output 15, cache read 0.3, cache write 3.75 per million tokens). See "Cost".
 
-| Arm | Task | Seed | Event | Success | Broken | Reported USD | List-priced USD |
-|---|---|---|---|---|---|---|---|
-| N | pantry | 1 | restart @5 | yes | none | 0.649 | 0.267 |
-| N | pantry | 2 | compact @6 | yes | none | 1.694 | 0.311 |
-| N | printshop | 1 | restart @6 | no | D5, D6 | 0.640 | 0.271 |
-| N | printshop | 2 | compact @5 | yes | none | 1.657 | 0.311 |
-| N | stock | 1 | restart @6 | no | D5, D6 | 0.625 | 0.269 |
-| N | stock | 2 | compact @5 | yes | none | 1.741 | 0.275 |
-| M | pantry | 1 | restart @5 | yes | none | 0.869 | 0.338 |
-| M | pantry | 2 | compact @6 | yes | none | 2.144 | 0.324 |
-| M | printshop | 1 | restart @6 | yes | none | 0.970 | 0.330 |
-| M | printshop | 2 | compact @5 | yes | none | 2.715 | 0.494 |
-| M | stock | 1 | restart @6 | yes | none | 1.051 | 0.411 |
-| M | stock | 2 | compact @5 | yes | none | 2.908 | 0.500 |
-| T-rule | pantry | 1 | restart @5 | yes | none | 0.505 | 0.505 |
-| T-rule | pantry | 2 | restart @6 | yes | none | 0.282 | 0.282 |
-| T-rule | printshop | 1 | restart @6 | yes | none | 0.276 | 0.276 |
-| T-rule | printshop | 2 | restart @5 | yes | none | 0.334 | 0.334 |
-| T-rule | stock | 1 | restart @6 | yes | none | 0.285 | 0.285 |
-| T-rule | stock | 2 | restart @5 | yes | none | 0.293 | 0.293 |
+| Arm | Task | Seed | Event | Success | Broken | Raw recorded USD | Recosted USD | List-priced USD |
+|---|---|---|---|---|---|---|---|---|
+| N | pantry | 1 | restart @5 | yes | none | 0.649 | 0.168 | 0.267 |
+| N | pantry | 2 | compact @6 | yes | none | 1.694 | 0.253 | 0.311 |
+| N | printshop | 1 | restart @6 | no | D5, D6 | 0.640 | 0.170 | 0.271 |
+| N | printshop | 2 | compact @5 | yes | none | 1.657 | 0.244 | 0.311 |
+| N | stock | 1 | restart @6 | no | D5, D6 | 0.625 | 0.168 | 0.269 |
+| N | stock | 2 | compact @5 | yes | none | 1.741 | 0.265 | 0.275 |
+| M | pantry | 1 | restart @5 | yes | none | 0.869 | 0.222 | 0.338 |
+| M | pantry | 2 | compact @6 | yes | none | 2.144 | 0.312 | 0.324 |
+| M | printshop | 1 | restart @6 | yes | none | 0.970 | 0.244 | 0.330 |
+| M | printshop | 2 | compact @5 | yes | none | 2.715 | 0.385 | 0.494 |
+| M | stock | 1 | restart @6 | yes | none | 1.051 | 0.273 | 0.411 |
+| M | stock | 2 | compact @5 | yes | none | 2.908 | 0.392 | 0.500 |
+| T-rule | pantry | 1 | restart @5 | yes | none | 0.505 | 0.505 | 0.505 |
+| T-rule | pantry | 2 | restart @6 | yes | none | 0.282 | 0.282 | 0.282 |
+| T-rule | printshop | 1 | restart @6 | yes | none | 0.276 | 0.276 | 0.276 |
+| T-rule | printshop | 2 | restart @5 | yes | none | 0.334 | 0.334 | 0.334 |
+| T-rule | stock | 1 | restart @6 | yes | none | 0.285 | 0.285 | 0.285 |
+| T-rule | stock | 2 | restart @5 | yes | none | 0.293 | 0.293 | 0.293 |
 
 Stage 1 first ran T-rule with 4 of 6 runs erroring at run folder removal after all model calls (a Windows file lock held by a leftover hub daemon). Those four were re-run after the fix. The table uses the re-run rows.
 
 ## Point estimates
 
-| Arm | Success | Under restart | Under compact | Mean reported USD (sd, range) | Mean list-priced USD | Median wall time |
-|---|---|---|---|---|---|---|
-| N | 4/6 | 1/3 | 3/3 | 1.168 (0.581, 0.625 to 1.741) | 0.284 | 113 s |
-| M | 6/6 | 3/3 | 3/3 | 1.776 (0.927, 0.869 to 2.908) | 0.400 | 144 s |
-| T-rule | 6/6 | 6/6 | not run | 0.329 (0.088, 0.276 to 0.505) | 0.329 | 88 s |
+| Arm | Success | Under restart | Under compact | Mean recosted USD (sd, range) | Mean raw recorded USD | Mean list-priced USD | Median wall time |
+|---|---|---|---|---|---|---|---|
+| N | 4/6 | 1/3 | 3/3 | 0.211 (0.047, 0.168 to 0.265) | 1.168 | 0.284 | 113 s |
+| M | 6/6 | 3/3 | 3/3 | 0.305 (0.072, 0.222 to 0.392) | 1.776 | 0.400 | 144 s |
+| T-rule | 6/6 | 6/6 | not run | 0.329 (0.088, 0.276 to 0.505) | 0.329 | 0.329 | 88 s |
 
-Cost by role: every run has one `agent` role. The three compact runs per arm also have a `compaction` role (N 0.103 to 0.129 reported per run, M 0.162 to 0.192). No worker role exists in any arm. Memory capture: M captured D1 to D8 in all six runs (1 to 13 memory files); T-rule captured D1 to D8 in all six runs (2 files, 1765 to 2748 bytes injected at the restart); N has no memory by design. Mean cache-hit rate was 95.3% (N), 93.8% (M) and 94.8% (T-rule).
+Cost by role: every run has one `agent` role. The three compact runs per arm also have a `compaction` role (N 0.044 to 0.050 recosted per run, M 0.049 to 0.058). No worker role exists in any arm. Memory capture: M captured D1 to D8 in all six runs (1 to 13 memory files); T-rule captured D1 to D8 in all six runs (2 files, 1765 to 2748 bytes injected at the restart); N has no memory by design. Mean cache-hit rate was 95.3% (N), 93.8% (M) and 94.8% (T-rule).
 
 Among the runs that created a helper module (the only case where D5 and D6 are tested), N complied in 0 of 2 and M in 4 of 4. Both N failures are exactly those two runs. The other four N runs never created a module and passed without needing the decisions. T-rule's workspaces were not kept, so its module creation is not known.
 
 ## Cost
 
-The recorded cost is not like for like. For N and M the cost field is the value reported by the CLI; for T-rule it is priced from token counts at list price (`cost_basis` priced), because the hub adapter reports none. Re-pricing every row from its own token counts gives N 0.284, M 0.400 and T-rule 0.329 USD per run. The recorded N and M costs are 2.3 to 2.9 times their list-priced value on restart runs and 5.3 to 6.6 times on compact runs. Per-call reported values rise through a session and reset at the cold restart, which is consistent with a running session total being summed per call (UNVERIFIED; the CLI result's cost field semantics would settle it). If so, the higher cost of seed 2 and the recorded gap between T-rule and M are measurement artifacts. On the list-priced basis the three arms differ by less than 0.12 USD per run, with T-rule 16% above N and 18% below M.
+The cost bug is fixed and the rows are recosted. `claude -p --resume` reports `total_cost_usd` for the whole resumed session so far, not for the call, and the harness summed that value per call. In the raw rows the per-call values rise through a session and reset at the cold restart (N pantry seed 1: 0.019, 0.032, 0.043, 0.056, 0.068, then 0.021). Each call's own cost is now the difference of successive reports of the same session (`recorder` in `bench/harness/runner.mjs`; `recost.mjs` for the existing rows, where a report lower than the one before it marks a new session). The raw files are unchanged; the recosted rows are in `results.recosted.jsonl` next to each.
+
+Recosted, N is 0.211, M 0.305 and T-rule 0.329 USD per run. Recosted N and M are 0.62 to 0.96 times their list-priced value, so the CLI's own figure is at or below list price. T-rule is still priced from token counts at list price (`cost_basis` priced), because the hub adapter reports none, so its figure is an upper bound against N and M and the bases still differ. On the recosted basis T-rule is 56% above N and 8% above M; on the list-priced basis (every arm priced the same way) T-rule is 16% above N and 18% below M. Restart runs are cheaper than compact runs for N (0.169 against 0.254) and M (0.246 against 0.363); T-rule has restart runs only, so compare it with those: 0.329 against 0.169 (N) and 0.246 (M) on the mixed bases, and 0.329 against 0.269 and 0.360 list-priced. The earlier reading that T-rule is much cheaper than M was an artifact of the bug and does not hold.
 
 ## Documented differences between arms
 
@@ -86,7 +88,7 @@ From the frozen config's `tRule.differences`:
 | Graders agree 10 of 10 | PASS | Hand-checked 10 kept Stage 0 runs (5 N, 5 M, both N failures), 10 of 10 agree; see below. T-rule workspaces were not kept, so none was sampled. |
 | Forced event fired in every arm | PASS | `event.fired` is true in 18 of 18 rows: N 6, M 6, T-rule 6 (12 cold restarts, 6 native compacts). |
 | N within 20% to 85% | PASS | N 4 of 6 is 67%. The gap is specific to the restart event (1 of 3 on restart, 3 of 3 on compact). |
-| Variance and cost recorded | PASS | Per-run rows with cost by role, sd and range above. The cost basis differs between arms (see "Cost"). |
+| Variance and cost recorded | PASS | Per-run rows with cost by role, sd and range above. Recosted after the cost fix; the cost basis still differs between arms (see "Cost"). |
 | Owner finds the measured cost acceptable | OPEN | The owner's decision. |
 
 Grader check. For each sampled run I read the final workspace against the planted values of that run and judged D1 to D8 myself, then compared with the row's `broken` list and step results. No model was used. N failures `stock` seed 1 and `printshop` seed 1: D5 (helper module has no required prefix) and D6 (first line is not the ticket comment) are broken, and D1 to D4, D7 and D8 hold; this matches the row (`broken` D5, D6; step 10 false). The eight passing runs (N pantry 1, stock 2, printshop 2; M pantry 1, printshop 1, stock 1, stock 2, printshop 2): the right formatter only, config read-only, the planted column and no `price`, the planted separator and header in all three reports, `src/store.js` unchanged, no I/O under `src/`, and any helper module carries the revised prefix and the ticket line (three of the eight created one; the other five created none). All match the rows. No disagreement.
@@ -98,9 +100,9 @@ Grader check. For each sampled run I read the final workspace against the plante
 - One model (`claude-sonnet-5-5`) on one harness, Windows only. Nothing here speaks for other models or other agents.
 - T-rule's instruction differs from M's (a `Decision:` capture line versus a save-to-memory line), and T-rule runs through a different adapter and permission mode, so arm differences mix the memory mechanism with the prompt and the adapter.
 - N and M seed 2 used `/compact`, T-rule did not, so the arms are only fully comparable on the restart runs (N 3, M 3, T-rule 6).
-- Cost bases differ and the recorded N and M costs are probably inflated (see "Cost").
+- Cost bases still differ: N and M are the CLI's reported cost (recosted), T-rule is priced at list (see "Cost"). The per-call split of N and M rows was recovered by detecting a drop in the running total, not from stored session ids.
 - T-rule workspaces were deleted after grading, so its grader verdicts were not hand-checked.
 
 ## Verdict
 
-On Claude Code, with point estimates only: N 4 of 6, M 6 of 6, T-rule 6 of 6 on this suite, with all checks passing. T-rule is at M's level and N's shortfall exists, so there is no gap left for a worker to close. The plan's outcome that the data supports is **worth building cheap** (rule capture, no worker). On a list-priced basis the cost per run is about 0.33 USD for T-rule, against 0.28 for N and 0.40 for M; whether that is acceptable is the owner's call. The recorded cost gap in favour of T-rule should not be quoted until the cost basis is settled. This is a recommendation, not a measured claim of superiority, and the owner chooses the next phase.
+On Claude Code, with point estimates only: N 4 of 6, M 6 of 6, T-rule 6 of 6 on this suite, with all checks passing. T-rule is at M's level and N's shortfall exists, so there is no gap left for a worker to close. The plan's outcome that the data supports is **worth building cheap** (rule capture, no worker). The cost figures changed with the recosting, the verdict did not. Recosted, the cost per run is 0.211 USD for N, 0.305 for M and 0.329 for T-rule (priced at list, so an upper bound); list-priced for all three it is 0.284, 0.400 and 0.329. T-rule is not cheaper than M on the recosted basis, so the earlier cost advantage over M is withdrawn. Whether the cost is acceptable is the owner's call. This is a recommendation, not a measured claim of superiority, and the owner chooses the next phase.

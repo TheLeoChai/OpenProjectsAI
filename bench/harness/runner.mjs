@@ -8,6 +8,7 @@ import { createArm } from "./arms.mjs";
 import { assertModel } from "./cli.mjs";
 import { scrub, sha256 } from "./util.mjs";
 import { removeTree } from "./fs-safe.mjs";
+import { deleteTranscripts } from "./transcripts.mjs";
 import { makeSpec, initialFiles, stepPrompt, readTree, runHidden, grade, parseDiff, reworkLines, repeatedCommands, stepsRedone } from "../suites/a/index.mjs";
 import * as C from "../suites/c/index.mjs";
 import * as D from "../suites/d/index.mjs";
@@ -25,12 +26,22 @@ export function priceCall(usage, p) {
 }
 
 /** Collects every model call of a run, tagged by role, and totals them. */
-function recorder(cfg) {
+export function recorder(cfg) {
   const calls = [];
+  // `claude -p --resume` reports total_cost_usd for the whole resumed session so far, not for the call: summing it
+  // counted every earlier step again. A call's own cost is the report minus what the session it resumed had reported.
+  const cumulative = new Map();
+  const ownCost = (total, resumed, session) => {
+    if (total === null) return null;
+    const before = resumed ? cumulative.get(resumed) ?? 0 : 0;
+    cumulative.set(session ?? resumed ?? "", total);
+    if (resumed) cumulative.set(resumed, total);
+    return total >= before ? total - before : total; // a lower total is a new session
+  };
   return {
     calls,
-    add({ role, step = null, harness, model, result }) {
-      const reported = result.costUsd ?? null;
+    add({ role, step = null, harness, model, result, resumed = null }) {
+      const reported = ownCost(result.costUsd ?? null, resumed, result.session);
       calls.push({ role, step, harness, model, usage: { ...zero(), ...result.usage }, cost_usd: reported ?? priceCall(result.usage, cfg.prices[harness]), cost_basis: reported === null ? "priced" : "reported", wall_ms: result.wallMs ?? 0, injected_bytes: result.injectedBytes ?? 0 });
     },
     addExtra(list, harness) { // worker and compaction calls returned by an arm
@@ -118,12 +129,13 @@ export async function executeCoding(plan, deps) {
     const r = hub
       ? await hub.turn(prompt)
       : await invoke({ harness: h, prompt, cwd: ws, model: modelOf(h), session: extra.session ?? session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs, slash: extra.slash, memoryDir: arm.nativeMemoryDir, profileDir: runDir });
+    if (!hub && r.session) deps.sessionLog?.add(r.session);
     assertModel(modelOf(h), r);
     reported = r.model ?? reported;
     if (r.isError) throw new Error(`call failed: ${r.error}`);
     const hubInjected = hub ? hub.takeInjected() : 0; // memory the hub put in front of this turn (create or resume delivery)
     r.hubInjected = hubInjected;
-    rec.add({ role, step, harness: h, model: modelOf(h), result: { ...r, injectedBytes: (extra.injectedBytes ?? 0) + hubInjected } });
+    rec.add({ role, step, harness: h, model: modelOf(h), result: { ...r, injectedBytes: (extra.injectedBytes ?? 0) + hubInjected }, resumed: hub ? null : extra.session ?? session });
     tools.push(...(r.tools ?? []));
     return r;
   };
@@ -228,10 +240,11 @@ export async function executeRecall(plan, deps) {
   let reported = null;
   const call = async (role, prompt, session = null) => {
     const r = await invoke({ harness: plan.harness, prompt, cwd: ws, model, session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs, memoryDir: arm.nativeMemoryDir, profileDir: runDir });
+    if (r.session) deps.sessionLog?.add(r.session);
     assertModel(model, r);
     reported = r.model ?? reported;
     if (r.isError) throw new Error(`call failed: ${r.error}`);
-    rec.add({ role, harness: plan.harness, model, result: r });
+    rec.add({ role, harness: plan.harness, model, result: r, resumed: session });
     return r;
   };
   // Ingest: each session in a fresh process. Arm N keeps nothing between them by construction.
@@ -268,7 +281,13 @@ export async function executeRecall(plan, deps) {
 }
 
 export async function execute(plan, deps) {
-  if (plan.suite === "B") return executeRecall(plan, deps);
-  const hubHolder = { hub: null };
-  try { return await executeCoding(plan, { ...deps, hubHolder }); } finally { await hubHolder.hub?.close(); } // a failed run must not leave its hub running
+  const sessionLog = new Set();
+  try {
+    if (plan.suite === "B") return await executeRecall(plan, { ...deps, sessionLog });
+    const hubHolder = { hub: null };
+    try { return await executeCoding(plan, { ...deps, hubHolder, sessionLog }); } finally { await hubHolder.hub?.close(); } // a failed run must not leave its hub running
+  } finally {
+    // `claude -p` keeps every session it runs; remove this run's transcripts (by session id) from the owner's Claude folder.
+    try { deleteTranscripts(sessionLog, deps.transcriptRoot); } catch (e) { process.stderr.write(`warning: could not remove run transcripts: ${e.code ?? e.message}\n`); }
+  }
 }

@@ -108,16 +108,46 @@ export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: 
  * example `{"settingSources":["project"],"tools":["Read"]}`). Applied over the hub's own options, so it can narrow what a
  * session loads; the benchmark uses it to run hub agents in the same clean profile as its direct `claude -p` calls.
  * Unset, empty, not JSON, or not an object: nothing changes.
+ *
+ * Only keys that narrow a session are honoured (CLAUDE_OPTIONS_ALLOWED). Any other key, such as `permissionMode`,
+ * `allowDangerouslySkipPermissions`, `pathToClaudeCodeExecutable` or `executable`, is dropped with a warning on stderr,
+ * and an `extraArgs` entry whose flag names permissions, "dangerously" or an executable is dropped the same way.
  */
+const CLAUDE_OPTIONS_ALLOWED = new Set(["settingSources", "tools", "allowedTools", "mcpServers", "extraArgs", "settings"]);
+const FORBIDDEN_EXTRA_ARG = /permission|dangerously|executable/i;
+
 export function envClaudeOptions(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> {
   const raw = env.AGENT_HUB_CLAUDE_OPTIONS;
   if (!raw) return {};
+  let v: unknown;
   try {
-    const v: unknown = JSON.parse(raw);
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+    v = JSON.parse(raw);
   } catch {
     return {};
   }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(v as Record<string, unknown>)) {
+    if (!CLAUDE_OPTIONS_ALLOWED.has(key)) {
+      process.stderr.write(`[agent-hub] AGENT_HUB_CLAUDE_OPTIONS: ignoring "${key}" (only ${[...CLAUDE_OPTIONS_ALLOWED].join(", ")} are honoured)\n`);
+      continue;
+    }
+    if (key === "extraArgs") {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const args: Record<string, unknown> = {};
+      for (const [flag, arg] of Object.entries(value as Record<string, unknown>)) {
+        if (FORBIDDEN_EXTRA_ARG.test(flag)) {
+          process.stderr.write(`[agent-hub] AGENT_HUB_CLAUDE_OPTIONS: ignoring extraArgs "${flag}"\n`);
+          continue;
+        }
+        args[flag] = arg;
+      }
+      out.extraArgs = args;
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
 }
 
 /** Hub or agent-started turns in a row (wakes, follow-ups, the adapter's own) allowed without a turn from an orchestrator. */

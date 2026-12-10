@@ -4,9 +4,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { executeCoding, runId, execute } from "../bench/harness/runner.mjs";
+import { executeCoding, runId, execute, recorder } from "../bench/harness/runner.mjs";
+import { recostRow } from "../bench/harness/recost.mjs";
+import { deleteTranscripts } from "../bench/harness/transcripts.mjs";
 import { stage1Plans, reusedRows } from "../bench/harness/batch.mjs";
-import { allocatePorts, hubEnv, toolFromCall, transcriptModels, HUB_MODEL_ALIAS, HUB_CLAUDE_OPTIONS, PORT_FIRST, PORT_LAST } from "../bench/harness/hub-driver.mjs";
+import { allocatePorts, sweepStaleDaemons, closeAllHubs, openHubCount, hubEnv, toolFromCall, transcriptModels, HUB_MODEL_ALIAS, HUB_CLAUDE_OPTIONS, PORT_FIRST, PORT_LAST } from "../bench/harness/hub-driver.mjs";
 import { makeSpec } from "../bench/suites/a/index.mjs";
 import { fakeAgent, baseDeps, CFG } from "./helpers/bench-fakes.mjs";
 
@@ -148,4 +150,58 @@ test("tool calls from the hub become the rows the metrics read", () => {
   assert.deepEqual(toolFromCall({ kind: "read", title: "Read src/a.js" }), { name: "Read", file: "src/a.js" });
   assert.deepEqual(toolFromCall({ kind: "edit", title: "Write src/b.js" }), { name: "Write", file: "src/b.js" });
   assert.deepEqual(toolFromCall({ kind: "search", title: "Grep x" }), { name: "Search" });
+});
+
+test("transcripts: only the files of the recorded session ids are removed, and nothing else", () => {
+  const root = tmp();
+  fs.mkdirSync(path.join(root, "projA")); fs.mkdirSync(path.join(root, "projB"));
+  const mine = "11111111-aaaa-bbbb-cccc-000000000001", other = "22222222-aaaa-bbbb-cccc-000000000002";
+  fs.writeFileSync(path.join(root, "projA", `${mine}.jsonl`), "x");
+  fs.writeFileSync(path.join(root, "projB", `${mine}.jsonl`), "x");
+  fs.writeFileSync(path.join(root, "projA", `${other}.jsonl`), "owner's own session");
+  fs.writeFileSync(path.join(root, "projA", `${mine}.txt`), "not a transcript");
+  fs.writeFileSync(path.join(root, "notes.jsonl"), "loose file");
+  const removed = deleteTranscripts([mine, "..", "../projA", "*", "", null, "short"], root);
+  assert.equal(removed.length, 2);
+  assert.deepEqual(fs.readdirSync(path.join(root, "projA")).sort(), [`${mine}.txt`, `${other}.jsonl`].sort());
+  assert.deepEqual(fs.readdirSync(path.join(root, "projB")), []);
+  assert.ok(fs.existsSync(path.join(root, "notes.jsonl")));
+  assert.deepEqual(deleteTranscripts([mine], path.join(root, "missing")), []);
+});
+
+test("sweepStaleDaemons asks stopDaemon about every daemon port this process does not hold", async () => {
+  const held = await allocatePorts();
+  const asked = [];
+  try {
+    const stopped = await sweepStaleDaemons("/runs", async ({ port, hubDir }) => { asked.push(port); assert.equal(hubDir, "/runs"); return port === 9605 ? "stopped" : "none"; });
+    assert.ok(!asked.includes(held.daemon), "a port a live hub of this process holds is skipped");
+    assert.equal(asked.length, 24, "the 25 odd ports 9601-9649 minus the held one");
+    assert.ok(asked.every((p) => p % 2 === 1 && p >= 9601 && p <= 9649));
+    assert.deepEqual(stopped, held.daemon === 9605 ? [] : [9605]);
+  } finally { held.release(); }
+  assert.equal(openHubCount(), 0);
+  await closeAllHubs();
+});
+
+test("recostRow turns an old row's running totals into per-call costs and keeps priced calls", () => {
+  const call = (role, cost_usd, cost_basis = "reported") => ({ role, cost_usd, cost_basis });
+  const row = { cost_usd: 0.31, by_role: { agent: { calls: 4, cost_usd: 0.28 }, compaction: { calls: 1, cost_usd: 0.03 } },
+    calls: [call("agent", 0.02), call("agent", 0.05), call("compaction", 0.09), call("agent", 0.03), call("agent", 0.1, "priced")] };
+  const r = recostRow(row);
+  assert.deepEqual(r.calls.map((c) => Number(c.cost_usd.toFixed(3))), [0.02, 0.03, 0.04, 0.03, 0.1]);
+  assert.equal(Number(r.cost_usd.toFixed(3)), 0.22);
+  assert.equal(Number(r.by_role.compaction.cost_usd.toFixed(3)), 0.04);
+  assert.equal(r.cost_usd_raw, 0.31);
+  assert.equal(row.calls[1].cost_usd, 0.05, "the input row is not modified");
+});
+
+test("run cost: a resumed claude -p call reports the session's running total, so a step costs the difference", () => {
+  const res = (session, costUsd) => ({ session, costUsd, usage: { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 }, wallMs: 1 });
+  const rec = recorder(CFG);
+  rec.add({ role: "agent", step: 1, harness: "claude", model: "m", result: res("s1", 0.02), resumed: null });
+  rec.add({ role: "agent", step: 2, harness: "claude", model: "m", result: res("s1b", 0.05), resumed: "s1" }); // the id may change on resume
+  rec.add({ role: "agent", step: 3, harness: "claude", model: "m", result: res("s1b", 0.09), resumed: "s1b" });
+  rec.add({ role: "agent", step: 4, harness: "claude", model: "m", result: res("s2", 0.03), resumed: null }); // a new session starts again
+  assert.deepEqual(rec.calls.map((c) => Number(c.cost_usd.toFixed(4))), [0.02, 0.03, 0.04, 0.03]);
+  assert.equal(Number(rec.totals().cost_usd.toFixed(4)), 0.12);
 });

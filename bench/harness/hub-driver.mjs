@@ -4,13 +4,13 @@
 // started in the same clean profile as the direct `claude -p` calls of arms N and M (see HUB_CLAUDE_OPTIONS).
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { UsageLimitError, looksLikeLimit } from "./cli.mjs";
 import { removeTree, stopDaemon } from "./fs-safe.mjs";
+import { deleteTranscripts, transcriptRoot } from "./transcripts.mjs";
 
 export const PORT_FIRST = 9600;
 export const PORT_LAST = 9649;
@@ -36,7 +36,7 @@ export const HUB_CLAUDE_OPTIONS = {
 export const HUB_MODEL_ALIAS = { "claude-sonnet-5-5": "sonnet" };
 
 /** Every model the session's own transcript records for an assistant message: what actually ran, not what was asked for. */
-export function transcriptModels(sessionId, root = path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude"), "projects")) {
+export function transcriptModels(sessionId, root = transcriptRoot()) {
   let file = null;
   for (const d of fs.existsSync(root) ? fs.readdirSync(root) : []) {
     const f = path.join(root, d, `${sessionId}.jsonl`);
@@ -52,6 +52,28 @@ export function transcriptModels(sessionId, root = path.join(process.env.CLAUDE_
 }
 
 const inUse = new Set();
+
+/** The shutdown function of every hub that is starting or open, so a signal can close them all. */
+const openHubs = new Set();
+
+/** Close every open hub: its agent, its session daemon, its ports and its transcripts. Used by the SIGINT and SIGTERM handlers. */
+export async function closeAllHubs() {
+  await Promise.allSettled([...openHubs].map((shutdown) => shutdown()));
+}
+export const openHubCount = () => openHubs.size;
+
+/**
+ * A hard kill (or a crash) leaves the session daemon of its hubs listening. Stop any on a port this process does not hold,
+ * as long as its database is under `root` (the batch's own run folder): anything else is not ours and is left alone.
+ */
+export async function sweepStaleDaemons(root, stop = stopDaemon) {
+  const stopped = [];
+  for (let p = PORT_FIRST + 1; p <= PORT_LAST; p += 2) {
+    if (inUse.has(p)) continue;
+    try { if ((await stop({ port: p, hubDir: root })) === "stopped") stopped.push(p); } catch { /* still running: the port check in allocatePorts skips it */ }
+  }
+  return stopped;
+}
 const portFree = (port) => new Promise((resolve) => {
   const s = net.createServer();
   s.once("error", () => resolve(false));
@@ -128,15 +150,37 @@ export async function startHub({ runDir, ws, model, restartMode = "cold", client
   if (path.relative(runDir, memDir).startsWith("..")) throw new Error("memory dir is outside the run dir");
   if (fs.existsSync(HUB_ENTRY) === false) throw new Error("dist/index.js is missing: run `npm run build` first");
 
+  await sweepStaleDaemons(path.dirname(runDir));
   const ports = await allocatePorts();
   const log = fs.createWriteStream(path.join(hubDir, "hub.log"));
   const transport = new StdioClientTransport({ command: process.execPath, args: [HUB_ENTRY], env: hubEnv({ hubDir, ports }), cwd: ws, stderr: "pipe" });
   transport.stderr?.pipe(log);
   const client = new Client({ name: clientName, version: "1" });
-  await client.connect(transport);
+  const sessionIds = new Set(); // every Claude session this hub's agents ran: their transcripts are removed on close
+  let agent = null, closed = false;
+  const shutdown = async () => {
+    if (closed) return;
+    closed = true;
+    openHubs.delete(shutdown);
+    try { if (agent) await client.callTool({ name: "agent_stop", arguments: { agent_id: agent } }); } catch { /* already gone */ }
+    try { await client.close(); } catch { /* ignore */ }
+    try { await transport.close(); } catch { /* ignore */ }
+    log.end();
+    // The detached session daemon outlives the hub and keeps the run folder locked on Windows: end it before the port goes back to the pool.
+    try { await stopDaemon({ port: ports.daemon, hubDir }); } finally { ports.release(); }
+    try { deleteTranscripts(sessionIds); } catch { /* best effort: a locked file stays */ }
+  };
+  openHubs.add(shutdown); // before connect, so a signal during start-up still stops this hub
+  try {
+    await client.connect(transport);
+  } catch (e) {
+    await shutdown().catch(() => {});
+    throw e;
+  }
   const call = async (name, args) => parse(await client.callTool({ name, arguments: args }, undefined, { timeout: 25 * 60_000 }));
 
-  let agent = null, sessionId = null, generation = 1, created = false, turns = 0, injectedNext = 0, closed = false;
+  let sessionId = null, generation = 1, created = false, turns = 0, injectedNext = 0;
+  const noteSession = (id) => { if (id) { sessionId = id; sessionIds.add(id); } };
   const readMemory = () => {
     const files = fs.existsSync(memDir) ? fs.readdirSync(memDir, { withFileTypes: true }).filter((e) => e.isFile()) : [];
     const sizes = Object.fromEntries(files.map((e) => [e.name, fs.statSync(path.join(memDir, e.name)).size]));
@@ -166,7 +210,7 @@ export async function startHub({ runDir, ws, model, restartMode = "cold", client
         const r = await call("agent_dispatch", { prompt, provider: "claude", model: HUB_MODEL_ALIAS[model] ?? model, cwd: ws, name: `${clientName}-${generation}`, permission_mode: "auto" });
         agent = r.agent_id;
         created = true;
-        sessionId = r.session_id ?? sessionId;
+        noteSession(r.session_id);
         injectedNext += r.memory?.injected_bytes ?? 0;
       } else {
         await call("agent_send", { agent_id: agent, message: prompt, mode: "turn" });
@@ -193,18 +237,10 @@ export async function startHub({ runDir, ws, model, restartMode = "cold", client
       await call("agent_stop", { agent_id: agent });
       if (restartMode === "cold") { generation++; created = false; agent = null; return; }
       const r = await call("agent_resume", { agent });
-      sessionId = r.session_id ?? sessionId;
+      noteSession(r.session_id);
       injectedNext += r.memory?.injected_bytes ?? 0;
     },
-    async close() {
-      if (closed) return;
-      closed = true;
-      try { if (agent) await call("agent_stop", { agent_id: agent }); } catch { /* already gone */ }
-      try { await client.close(); } catch { /* ignore */ }
-      log.end();
-      // The detached session daemon outlives the hub and keeps the run folder locked on Windows: end it before the port goes back to the pool.
-      try { await stopDaemon({ port: ports.daemon, hubDir }); } finally { ports.release(); }
-    },
+    close: shutdown,
   };
   return api;
 }
