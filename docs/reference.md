@@ -1970,6 +1970,14 @@ Step 0 of the next-phase design (section 1): the shared piece that directives' e
 the Azure gate (R9) will build on. Inactive until set up (design rule 3): without the step nothing below runs, the route
 answers 404 and no hook is installed.
 
+**These are guardrails, not a sandbox.** The policy is a safety net for agents that approve their own calls: it reads the
+shell text an agent writes and stops the common ways of pushing, merging and reading credentials. An agent set on getting
+round it can (`g\it push`, a script it writes first and then runs); real isolation is the operating system's job (a
+container, a separate account, a read-only token). When the evaluator is unsure, it does not allow. A shell line it cannot
+read (a quote that never closes, scripts nested deeper than it follows), a shell call with no command, a verdict the hook
+does not know, and a daemon that does not answer in time all go to the CLI's own permission prompt (`ask` in Claude and
+agy; a refusal in Codex, whose hooks cannot ask). Where the CLI has no prompt to fall back on, the call is denied.
+
 ```bash
 node dist/setup.js enable guardrails               # writes policy.json if absent, installs the hook in every CLI profile, records the step
 node dist/setup.js enable guardrails --dry-run     # shows what would change, writes nothing

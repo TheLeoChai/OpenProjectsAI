@@ -621,7 +621,7 @@ server.registerTool(
       permission_mode: z
         .enum(["auto", "deny", "ask"])
         .optional()
-        .describe("auto = approve tool calls, deny = refuse them, ask = park them for agent_permission."),
+        .describe("auto = approve tool calls, deny = refuse them, ask = park them for agent_permission. With the guardrails layer on, auto still refuses or parks pushes, merges and credential reads; those guardrails are a safety net, not a sandbox."),
       mcp_servers: z
         .array(z.record(z.any()))
         .optional()
@@ -1934,7 +1934,7 @@ server.registerTool(
     title: "Resolve a parked permission request",
     description:
       "Answer a tool-call permission request that an agent running with permission_mode='ask' is " +
-      "blocked on. Pass option_id to allow, or omit it to cancel the tool call.",
+      "blocked on. Pass option_id to allow, or omit it to cancel the tool call. Calls the guardrails are unsure about are parked here too (the guardrails are not a sandbox).",
     inputSchema: {
       agent_id: z.string().describe("Agent id or name that is blocked (state awaiting_permission)."),
       request_id: z.string().describe("The pending request's id, as agent_status reports it."),

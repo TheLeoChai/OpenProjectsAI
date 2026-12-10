@@ -476,6 +476,19 @@ export interface ShellAnalysis {
   commands: string[];
   /** Arguments of every command, as written and resolved against the working directory `cd` set. */
   paths: string[];
+  /** Set when the reader is not sure it saw everything (an unterminated quote, scripts nested deeper than it follows): why. */
+  unsure?: string;
+}
+
+/** True when a quote opened and never closed, read the way splitTop reads quotes. */
+function unterminatedQuote(line: string): boolean {
+  let quote: string | null = null;
+  for (const c of line) {
+    if (quote) {
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") quote = c;
+  }
+  return quote !== null;
 }
 
 /** The commands and paths of a shell line. `cwd` is where it starts (the session's or the tool's working folder). */
@@ -553,15 +566,17 @@ export function analyzeShell(text: string, cwd?: string, depth = 5): ShellAnalys
     }
     nested.push(...launchedCommands(c.program, c.args));
   }
+  let unsure = unterminatedQuote(line) ? "it has a quote that never closes" : undefined;
   if (depth > 0) {
     for (const script of nested) {
       if (!script.trim()) continue;
       const inner = analyzeShell(script, dir, depth - 1);
       commands.push(...inner.commands);
       paths.push(...inner.paths);
+      unsure ??= inner.unsure;
     }
-  }
-  return { commands: [...new Set(commands)], paths: [...new Set(paths)] };
+  } else if (nested.some((x) => x.trim())) unsure ??= "it nests scripts deeper than the reader follows";
+  return { commands: [...new Set(commands)], paths: [...new Set(paths)], ...(unsure ? { unsure } : {}) };
 }
 
 /** The commands in a shell line (raw pieces and canonical forms), wrappers unwrapped. */

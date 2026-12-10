@@ -1977,8 +1977,8 @@ export class AgentRun {
       if (this.policyFile) {
         const d = this.policyDecision(toolCall, title, kind);
         if (d.decision === "refuse") {
-          this.push("permission_denied", `${title} (policy${d.rule ? ` rule ${d.rule}` : ""}: ${d.reason})`, params);
-          this.noteRefusal(title, `the hub's policy${d.rule ? ` rule ${d.rule}` : ""} refuses it: ${d.reason}`);
+          this.push("permission_denied", `${title} (guardrails, not a sandbox${d.rule ? `, rule ${d.rule}` : ""}: ${d.reason})`, params);
+          this.noteRefusal(title, `the hub's guardrails (not a sandbox)${d.rule ? ` rule ${d.rule}` : ""} refuses it: ${d.reason}`);
           return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
         }
       }
@@ -2003,8 +2003,8 @@ export class AgentRun {
     } else if (this.policyFile && this.permissionMode !== "deny") {
       const d = this.policyDecision(toolCall, title, kind);
       if (d.decision === "refuse") {
-        this.push("permission_denied", `${title} (policy${d.rule ? ` rule ${d.rule}` : ""}: ${d.reason})`, params);
-        this.noteRefusal(title, `the hub's policy${d.rule ? ` rule ${d.rule}` : ""} refuses it: ${d.reason}`);
+        this.push("permission_denied", `${title} (guardrails, not a sandbox${d.rule ? `, rule ${d.rule}` : ""}: ${d.reason})`, params);
+        this.noteRefusal(title, `the hub's guardrails (not a sandbox)${d.rule ? ` rule ${d.rule}` : ""} refuses it: ${d.reason}`);
         return Promise.resolve({ outcome: { outcome: "cancelled" } } as RequestPermissionResponse);
       }
       if (d.decision !== "allow") {
