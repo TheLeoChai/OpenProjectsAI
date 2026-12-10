@@ -273,7 +273,7 @@ test("a resumed hub agent gets its uplink to this daemon and the profile's MCP s
     JSON.stringify({
       mcpServers: {
         probe: { type: "stdio", command: "node", args: ["probe.js"] },
-        "agent-hub": { type: "stdio", command: "node", args: ["C:/src/mcp-agent-hub/dist/index.js"] },
+        "agent-hub": { type: "stdio", command: "node", args: ["C:/src/openprojects/dist/index.js"] },
       },
       projects: { [os.tmpdir()]: { mcpServers: { local1: { type: "http", url: "http://127.0.0.1:9/mcp" } } } },
     }),

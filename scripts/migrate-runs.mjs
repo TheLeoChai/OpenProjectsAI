@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Safe, idempotent migration & archival of completed mcp-agent-hub runs and worktrees
+ * Safe, idempotent migration & archival of completed openprojects runs and worktrees
  * from <home>/.agent-hub/runs to an archive folder (default <home>/.agent-hub/archive, beside the state dir;
  * pass --archive-dir to use another drive).
  *

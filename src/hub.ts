@@ -92,7 +92,7 @@ const HUB_INSTRUCTIONS = [
     : []),
 ].join(String.fromCharCode(10));
 
-const server = new McpServer({ name: "mcp-agent-hub", version: HUB_VERSION }, { instructions: HUB_INSTRUCTIONS });
+const server = new McpServer({ name: "openprojects", version: HUB_VERSION }, { instructions: HUB_INSTRUCTIONS });
 
 {
   // Every tool belongs to one layer, and a layer that is not enabled is not registered. A tool in no layer is a bug: stop

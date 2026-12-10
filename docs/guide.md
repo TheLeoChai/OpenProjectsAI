@@ -70,7 +70,7 @@ claude mcp add agent-hub --scope user -- npx -y openprojects     # Claude Code
 codex mcp add agent-hub -- npx -y openprojects                   # Codex
 ```
 
-Antigravity and OpenCode are in the [reference](reference.md#connecting-it-to-antigravity). Any MCP client that can start a command works the same way: the command is `npx`, the arguments are `-y mcp-agent-hub`. The hub does not update itself. `hub_version` says which release is running and whether npm has a newer one; `npx -y openprojects@latest` in your MCP entry follows new releases.
+Antigravity and OpenCode are in the [reference](reference.md#connecting-it-to-antigravity). Any MCP client that can start a command works the same way: the command is `npx`, the arguments are `-y openprojects`. The hub does not update itself. `hub_version` says which release is running and whether npm has a newer one; `npx -y openprojects@latest` in your MCP entry follows new releases.
 
 From source, for hacking on the hub or for the installer that also sets hooks and auto compaction. Open Claude Code, Codex or `agy` and paste the prompt in [install/INSTALL-PROMPT.md](install/INSTALL-PROMPT.md). The AI clones and builds the hub. It shows you every config change, asks you once, backs up each file, applies the changes and tells you how to undo them. The changes are listed per CLI in [install/cli-settings.md](install/cli-settings.md).
 

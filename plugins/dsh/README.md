@@ -17,7 +17,7 @@ dsh plugin --profile <p> add file:<absolute path to this folder>
 
 Use an absolute path (a relative `file:` path resolves against the wrong folder). Adding it merges `cordis.patch.yml` into the profile: the plugin itself and the hub MCP entry. Re-running `add` does not refresh the installed copy; remove the plugin and add it again after a change.
 
-The MCP entry starts the hub from the file named by `AGENT_HUB_ENTRY` (an absolute path to the hub's `dist/index.js`), or from the `mcp-agent-hub` package when Node can resolve it. Set the variable in the environment dsh starts in. To change the command, replace the entry by id in the profile's own `cordis.patch.yml`.
+The MCP entry starts the hub from the file named by `AGENT_HUB_ENTRY` (an absolute path to the hub's `dist/index.js`), or from the `openprojects` package when Node can resolve it. Set the variable in the environment dsh starts in. To change the command, replace the entry by id in the profile's own `cordis.patch.yml`.
 
 ## Things to know
 

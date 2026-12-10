@@ -26,9 +26,8 @@ export function defaultProfileDir(): string {
   return path.join(process.env.AGENT_HUB_STATE_DIR ?? path.join(os.homedir(), ".agent-hub", "runs"), "profiles");
 }
 
-/** The package's names: `openprojects` on npm, `mcp-agent-hub` before the rename (its bin keeps both names). */
-const HUB_PACKAGES = ["openprojects", "mcp-agent-hub"];
-const isHubPackage = (n: unknown): boolean => typeof n === "string" && HUB_PACKAGES.includes(n);
+const HUB_PACKAGE = "openprojects";
+const isHubPackage = (n: unknown): boolean => n === HUB_PACKAGE;
 const HUB_NAME = /^(mcp[-_])?agent[-_]hub([-_].*)?$/i;
 /** Wrapper scripts read for what they start: one level deep, and only small ones. */
 const WRAPPER = /\.(cmd|bat|ps1|sh)$/i;
@@ -45,19 +44,19 @@ interface ServerSpec {
 /**
  * True for an MCP server entry that starts an agent-hub. A server is a hub by what it launches, never by the data it is
  * handed (a folder given to a filesystem or git server, `--exclude agent-hub`, a file of a checkout given to a linter):
- * - its name: `agent-hub`, `mcp-agent-hub`, `agent_hub-x`, or any name that reads `agenthub` without its separators
+ * - its name: `agent-hub`, `openprojects`, `agent_hub-x`, or any name that reads `agenthub` without its separators
  *   (`my-agent-hub`, `Agent Hub`);
  * - an `AGENT_HUB_*` variable in its env (the installer writes one into the hub's entry, and no other server reads them);
  * - `NODE_OPTIONS` in its env preloading a hub script (`--import`, `--require`, `--loader`);
- * - the command itself: the package's bin shim (`mcp-agent-hub` only), a script of a checkout of the package, or a
+ * - the command itself: the package's bin shim (`openprojects` only), a script of a checkout of the package, or a
  *   wrapper script (.cmd, .bat, .ps1, .sh) whose lines, sharing one cwd, launch the hub;
  * - the script node, tsx, bun or deno runs (its first argument that is not an option or its value, what -e/-pe import
  *   and what --import loads), resolved the way node does: relative to the entry's cwd, a Git Bash path, a folder through
  *   its package.json `main` or index.js, a missing extension as .js, .mjs or .cjs when that file is there. It is the hub
- *   when the nearest package.json above it, through junctions, is `mcp-agent-hub` and it sits under that package's
+ *   when the nearest package.json above it, through junctions, is `openprojects` and it sits under that package's
  *   dist/ or src/, or when node runs that package's folder; a path no package.json on this machine holds counts by
  *   its folder name;
- * - the package npx, bunx, `pnpm dlx`, `npm exec`, `yarn dlx` or `deno run npm:` runs: `mcp-agent-hub` by name, scope,
+ * - the package npx, bunx, `pnpm dlx`, `npm exec`, `yarn dlx` or `deno run npm:` runs: `openprojects` by name, scope,
  *   version, alias target, git ref, git or tarball URL, or a local checkout;
  * - the text of the `package.json` script `npm start` / `npm run <x>` (and pnpm, yarn, bun) runs, by `--prefix` or the cwd;
  * - a command line handed to `cmd /c`, `sh -c`, `pwsh` (`-Command`, `-File`, `-EncodedCommand`), `env`, or a launcher's
@@ -128,7 +127,7 @@ function nodeOptionsLoadHub(value: string | undefined, cwd: string | undefined):
  */
 function preloadsHub(target: string, cwd: string | undefined): boolean {
   if (isHubScript(target, cwd, false)) return true;
-  if (/^(@[^/]+\/)?(?:mcp-agent-hub|openprojects)(\/.*)?$/i.test(target)) return true;
+  if (/^(@[^/]+\/)?openprojects(\/.*)?$/i.test(target)) return true;
   const data = /^data:[^,]*?(;base64)?,(.*)$/is.exec(target);
   if (data) {
     let code = data[2];
@@ -391,7 +390,7 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   // A launcher that runs the command after `--` (mcp-proxy, dotenv and the like): the hub's bin by its exact name, or a
   // file that is a checkout's dist/ entry. A folder after `--` is data (a proxy cannot run a folder), and so are other
   // words (`grep -- agent-hub`, a linter given `-- <hub>/src/index.ts`). A search or lint tool's `--` ends its options,
-  // so what follows is its pattern or file, never a program (`mcp-ripgrep -- mcp-agent-hub`).
+  // so what follows is its pattern or file, never a program (`mcp-ripgrep -- openprojects`).
   const dash = rest.indexOf("--");
   if (dash >= 0 && rest[dash + 1] !== undefined && !SEARCHERS.test(prog) && !LAUNCHERS.has(program(rest[dash + 1])) && isHubBinOrEntry(rest[dash + 1], cwd)) return true;
   // A launcher that runs its remaining words, with or without `--` (`dotenv node <hub>`, `uvx mcp-proxy node <hub>`,
@@ -410,7 +409,7 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
     }
     if (w.startsWith("-")) continue;
     // A package manager's name given as the value of this program's own option is its data (`github-mcp --allow pnpm
-    // --repo mcp-agent-hub`: `--allow` and `--repo` are github-mcp's options, so pnpm runs nothing here). A runtime word
+    // --repo openprojects`: `--allow` and `--repo` are github-mcp's options, so pnpm runs nothing here). A runtime word
     // in that place is still a launch (`mcp-proxy --pass-environment node <hub>`), as before.
     const prev = rest[i - 1];
     if (PACKAGE_MANAGERS.has(program(w)) && prev !== undefined && /^--?[A-Za-z]/.test(prev) && !prev.includes("=") && !COMMAND_OPTIONS.test(prev)) continue;
@@ -433,15 +432,15 @@ const CONTAINERS = new Set(["docker", "podman", "nerdctl", "finch", "kubectl", "
 const COMMAND_OPTIONS = /^--?(stdio|cmd|command|exec|run|server|spawn|c)$/i;
 
 /**
- * The hub's bin (`mcp-agent-hub`, `.cmd`, `.ps1`, `.exe`, by name or path, or an extensionless shim file) or a file
+ * The hub's bin (`openprojects`, `.cmd`, `.ps1`, `.exe`, by name or path, or an extensionless shim file) or a file
  * that is a checkout's dist/ entry (with node's extensions). Never a folder: what follows a launcher's `--` is run as a
  * program, and a folder is not one.
  */
 function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
   // The bin by name, a shim with its extension, or an extensionless shim file (a folder of that name is data).
-  if (/^(?:mcp-agent-hub|openprojects)\.(cmd|ps1|exe)$/i.test(path.basename(arg.replace(/\\/g, "/")))) return true;
-  if (/^(?:mcp-agent-hub|openprojects)$/i.test(arg)) return true;
-  if (/(^|[\\/])(?:mcp-agent-hub|openprojects)$/i.test(arg)) {
+  if (/^openprojects\.(cmd|ps1|exe)$/i.test(path.basename(arg.replace(/\\/g, "/")))) return true;
+  if (/^openprojects$/i.test(arg)) return true;
+  if (/(^|[\\/])openprojects$/i.test(arg)) {
     try {
       if (fs.statSync(resolvePath(arg, cwd) ?? arg).isFile()) return true;
     } catch {
@@ -450,7 +449,7 @@ function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
   }
   // Anything else must be a path: a bare program after `--` (`dotenv -- uvx …`) is found on PATH, not in the cwd.
   if (!looksLikePath(arg) && !/^file:/i.test(arg)) return false;
-  const named = /(^|\/)(mcp-)?agent-hub(-[^/]*)?\/dist\/(index|hub)(\.(c|m)?js)?$/i.test(msysPath(arg).replace(/\\/g, "/"));
+  const named = /(^|\/)(agent-hub(-[^/]*)?|openprojects(ai)?)\/dist\/(index|hub)(\.(c|m)?js)?$/i.test(msysPath(arg).replace(/\\/g, "/"));
   const file = resolvePath(arg, cwd);
   if (!file) return named;
   try {
@@ -694,7 +693,7 @@ function runtimeLaunchesHub(args: string[], cwd: string | undefined, depth: numb
     }
     // bun and deno name a subcommand first; tsx can watch.
     if (/^(run|watch|x)$/.test(a) && i === args.findIndex((x) => !x.startsWith("-"))) continue;
-    // deno's and bun's package specifiers: `deno run npm:mcp-agent-hub`.
+    // deno's and bun's package specifiers: `deno run npm:openprojects`.
     if (/^(npm|jsr):/i.test(a)) return isHubSpec(a, cwd);
     if (isHubScript(a, cwd)) return true;
     // After an option this reader does not know, a word that neither reads as a script nor names a file is taken as
@@ -805,7 +804,7 @@ function packageManagerLaunchesHub(prog: string, args: string[], cwd: string | u
       const v = eq > 0 ? a.slice(eq + 1) : args[++i];
       if (v) dir = moved(cwd, v);
     } else if (flag === "--package") {
-      // A config option before the subcommand: `npm --package mcp-agent-hub exec mcp-agent-hub`.
+      // A config option before the subcommand: `npm --package openprojects exec openprojects`.
       const v = eq > 0 ? a.slice(eq + 1) : args[++i];
       if (v) packages.push(v);
     } else if (/^(-w|--workspace|--filter|--filter-prod|-F)$/.test(flag) && !((prog === "yarn" || prog === "pnpm") && flag === "-w")) {
@@ -867,7 +866,7 @@ function packageScriptLaunchesHub(dir: string, name: string, depth: number, prog
 
 /**
  * The workspace folders a selector names, under the root of `dir`'s package: a path (`packages/hub`, `./packages/hub`),
- * a package name (`mcp-agent-hub`, `@scope/x`), a glob (`@scope/*`, `./packages/*`), pnpm's `name...` forms; every
+ * a package name (`openprojects`, `@scope/x`), a glob (`@scope/*`, `./packages/*`), pnpm's `name...` forms; every
  * workspace for `--workspaces` or `-r`. Folders are found by walking the root three levels down (never node_modules),
  * so a workspace list in package.json or pnpm-workspace.yaml need not be parsed.
  */
@@ -969,27 +968,27 @@ function looksLikePath(a: string): boolean {
 }
 
 /**
- * A package spec npx or its kin would install: `mcp-agent-hub` (with a scope or a version), a git ref
- * (`github:owner/mcp-agent-hub#branch`, `owner/mcp-agent-hub`), a git or tarball URL with an `mcp-agent-hub` path part
- * (`git+https://…/mcp-agent-hub.git`, `https://codeload.github.com/o/mcp-agent-hub/tar.gz/main`, `…/mcp-agent-hub-1.0.0.tgz`),
+ * A package spec npx or its kin would install: `openprojects` (with a scope or a version), a git ref
+ * (`github:owner/openprojects#branch`, `owner/openprojects`), a git or tarball URL with an `openprojects` path part
+ * (`git+https://…/openprojects.git`, `https://codeload.github.com/o/openprojects/tar.gz/main`, `…/openprojects-1.0.0.tgz`),
  * or a local checkout of the package.
  */
 function isHubSpec(spec: string, cwd: string | undefined): boolean {
   let s = spec.replace(/^npm:/i, "").replace(/\\/g, "/");
-  // An alias installs its target: `hub@npm:mcp-agent-hub`, `@me/x@npm:mcp-agent-hub@1`.
+  // An alias installs its target: `hub@npm:openprojects`, `@me/x@npm:openprojects@1`.
   const alias = /^(?:@[^/@]+\/)?[^/@]+@npm:(.+)$/i.exec(s);
   if (alias) s = alias[1];
   // Only this package's own name, with any scope (a fork) or version: `agent-hub` and `@acme/agent-hub` are other products.
-  if (/^(@[^/]+\/)?(?:mcp-agent-hub|openprojects)(@.*)?$/i.test(s)) return true;
-  if (/^((github|gitlab|bitbucket|gist):)?[\w.-]+\/(?:mcp-agent-hub|openprojects(?:ai)?)(\.git)?([#@].*)?$/i.test(s)) return true;
+  if (/^(@[^/]+\/)?openprojects(@.*)?$/i.test(s)) return true;
+  if (/^((github|gitlab|bitbucket|gist):)?[\w.-]+\/openprojects(?:ai)?(\.git)?([#@].*)?$/i.test(s)) return true;
   if (/^[a-z+]+:\/\//i.test(s) || /^git@/i.test(s)) {
     const parts = s.replace(/#.*$/, "").replace(/\?.*$/, "").split(/[/:]/).map((p) => decodeURIComponent(p).toLowerCase());
-    return parts.some((p) => /^(?:mcp-agent-hub|openprojects(?:ai)?)(\.git)?$/.test(p) || /^(?:mcp-agent-hub|openprojects)-[\w.+-]*\.(tgz|tar\.gz)$/.test(p));
+    return parts.some((p) => /^openprojects(?:ai)?(\.git)?$/.test(p) || /^openprojects-[\w.+-]*\.(tgz|tar\.gz)$/.test(p));
   }
   if (/^file:/i.test(s) || looksLikePath(s)) {
     const file = resolvePath(s.replace(/^file:(?!\/\/)/i, ""), cwd);
     if (!file) return false;
-    if (/(^|[\\/])(?:mcp-agent-hub|openprojects)-[\w.+-]*\.(tgz|tar\.gz)$/i.test(file)) return true;
+    if (/(^|[\\/])openprojects-[\w.+-]*\.(tgz|tar\.gz)$/i.test(file)) return true;
     return isHubPackage(readJson(path.join(file, "package.json"))?.name);
   }
   return false;
@@ -1002,12 +1001,12 @@ function isHubSpec(spec: string, cwd: string | undefined): boolean {
  */
 function isHubScript(arg: string, cwd: string | undefined, folders = true): boolean {
   const a = msysPath(arg).replace(/\\/g, "/");
-  // A path that says so: `…/agent-hub-dev/dist/hub.js`, `…/mcp-agent-hub/dist`. Used only for a path no package on this
+  // A path that says so: `…/agent-hub-dev/dist/hub.js`, `…/openprojects/dist`. Used only for a path no package on this
   // machine owns (not here, or here without a package.json above it): a folder that is here answers from its
   // package.json (`agent-hub-bridge/dist/index.js` with its own package.json is another product).
   const named =
-    /(^|\/)(mcp-)?agent-hub(-[^/]*)?\/(dist|src)\/(index|hub)(\.(c|m)?[jt]s)?$/i.test(a) ||
-    (folders && /(^|\/)(mcp-)?agent-hub(-[^/]*)?(\/dist)?\/?$/i.test(a) && /\//.test(a));
+    /(^|\/)(agent-hub(-[^/]*)?|openprojects(ai)?)\/(dist|src)\/(index|hub)(\.(c|m)?[jt]s)?$/i.test(a) ||
+    (folders && /(^|\/)(agent-hub(-[^/]*)?|openprojects(ai)?)(\/dist)?\/?$/i.test(a) && /\//.test(a));
   const file = resolvePath(arg, cwd);
   if (!file) return named;
   if (!ownedByPackage(file)) return named;
@@ -1097,7 +1096,7 @@ function resolvePath(arg: string, cwd: string | undefined): string | null {
 
 /**
  * A script of this package: a .js/.mjs/.cjs/.ts file under the `dist/` or `src/` folder of the nearest package.json
- * above it (followed through junctions), and that package.json is `mcp-agent-hub`. A dependency has its own package.json,
+ * above it (followed through junctions), and that package.json is `openprojects`. A dependency has its own package.json,
  * and a path elsewhere in a checkout (its docs, a worktree folder handed to another server) is not the hub.
  */
 function inHubPackage(file: string, under: RegExp = /^(dist|src)\//): boolean {

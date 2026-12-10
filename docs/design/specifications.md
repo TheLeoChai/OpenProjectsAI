@@ -2,7 +2,7 @@
 
 > This is a design document, not a user guide. It records the goals the hub was built against and how far each got. For how to use the hub, start at the [README](../../README.md) and the [guide](../guide.md). Items marked designed or not built are not part of release 1.0; the plan for them is in [release 2](../roadmap/release-2.md).
 
-These are the design goals of mcp-agent-hub, each with a status and the code that backs it. Statuses were checked against the code on `main`. The guide has the short version, for anyone who wants to help.
+These are the design goals of openprojects, each with a status and the code that backs it. Statuses were checked against the code on `main`. The guide has the short version, for anyone who wants to help.
 
 Status words:
 

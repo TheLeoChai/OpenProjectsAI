@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Standardize mcp-agent-hub MCP server configuration across all installed CLIs on this machine
+ * Standardize openprojects MCP server configuration across all installed CLIs on this machine
  * (Claude Code, Codex CLI/Desktop, Antigravity CLI, and ~/.agent-hub/config.json) so every CLI
  * tags its client identity (`AGENT_HUB_CLIENT_CLI`) and connects to the shared SessionDaemon
  * for cross-CLI session trees and subagent-to-parent messaging.

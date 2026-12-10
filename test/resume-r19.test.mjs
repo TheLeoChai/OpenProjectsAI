@@ -90,8 +90,8 @@ async function waitFor(fn, ms = 15_000) {
 }
 
 /** What scripts/sync-cli-configs.mjs writes into a Codex config.toml and agy's mcp_config.json (sections 3 and 4). */
-const SYNC_CODEX_ENTRY = `\n\n[mcp_servers.agent-hub]\nstartup_timeout_sec = 60\ncommand = '${process.execPath}'\nargs = ['C:\\\\x\\\\mcp-agent-hub\\\\dist\\\\index.js']\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_CLIENT_CLI = "codex"\n`;
-const SYNC_AGY_ENTRY = { command: "node", args: ["C:/x/mcp-agent-hub/dist/index.js"], timeoutSeconds: 600, env: { AGENT_HUB_CLIENT_CLI: "antigravity" } };
+const SYNC_CODEX_ENTRY = `\n\n[mcp_servers.agent-hub]\nstartup_timeout_sec = 60\ncommand = '${process.execPath}'\nargs = ['C:\\\\x\\\\openprojects\\\\dist\\\\index.js']\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_CLIENT_CLI = "codex"\n`;
+const SYNC_AGY_ENTRY = { command: "node", args: ["C:/x/openprojects/dist/index.js"], timeoutSeconds: 600, env: { AGENT_HUB_CLIENT_CLI: "antigravity" } };
 
 // ---------------------------------------------------------------- R19-1
 
@@ -113,7 +113,7 @@ test("R19-1: a hub-started agy conversation resumes in its real home with every 
   fs.mkdirSync(path.join(work, ".agents"), { recursive: true });
   fs.writeFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { "agent-hub": SYNC_AGY_ENTRY, probe: { command: "node", args: ["probe.js"] } } }));
   // A workspace config (agy loads <workspace>/.agents/mcp_config.json too) with a hub under another name.
-  fs.writeFileSync(path.join(work, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { "team hub": { command: "node", args: ["C:/z/mcp-agent-hub/dist/index.js"] }, lint: { command: "eslint-mcp" } } }));
+  fs.writeFileSync(path.join(work, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { "team hub": { command: "node", args: ["C:/z/openprojects/dist/index.js"] }, lint: { command: "eslint-mcp" } } }));
   // The person's own rules: kept, whatever agy does with --settings.
   fs.writeFileSync(path.join(home, ".gemini", "antigravity-cli", "settings.json"), "{\n  // own rules\n  \"permissions\": { \"allow\": [\"command(git status)\"], \"deny\": [\"command(rm)\"] },\n  \"model\": \"x\",\n  \"enableTerminalSandbox\": true\n}\n");
   const log = path.join(dir, "agy.log");

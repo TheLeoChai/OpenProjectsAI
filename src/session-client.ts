@@ -92,7 +92,7 @@ export class DaemonError extends Error {
 
 /**
  * HTTP client for the local cross-CLI SessionDaemon.
- * Used by mcp-agent-hub stdio servers and agent-hub-uplink child servers.
+ * Used by openprojects stdio servers and agent-hub-uplink child servers.
  */
 /** `GET /v1/health`. `owned_unknown` counts the hook claims that named an adapter the daemon has no record of (W3). */
 export interface DaemonHealth {

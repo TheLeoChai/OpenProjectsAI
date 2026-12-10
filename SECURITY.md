@@ -18,7 +18,7 @@ You will get an acknowledgement within 7 days. Once the problem is confirmed, a 
 
 ## Supported versions
 
-Only the latest release on npm and the latest commit on `main` are supported. The hub does not update itself: update by running a newer `mcp-agent-hub` (`hub_version` says when one is out).
+Only the latest release on npm and the latest commit on `main` are supported. The hub does not update itself: update by running a newer `openprojects` (`hub_version` says when one is out).
 
 ## Scope
 

@@ -22,7 +22,7 @@ Register-ScheduledTask `
   -Action $action `
   -Trigger $trigger `
   -Settings $settings `
-  -Description "Nightly offload of completed mcp-agent-hub runs and worktrees to $ArchiveDir" `
+  -Description "Nightly offload of completed openprojects runs and worktrees to $ArchiveDir" `
   -Force | Out-Null
 
 Get-ScheduledTask -TaskName $TaskName | Select-Object TaskName, State | Format-Table -AutoSize
