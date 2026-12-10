@@ -1836,12 +1836,12 @@ reads the new tool list:
 
 | Layer | Command | Recorded as | Adds |
 |---|---|---|---|
-| core | always on | nothing | The tools above. `node dist/setup.js enable core` only says so; `disable core` is refused |
-| comms | `node dist/setup.js enable comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
-| guardrails | `node dist/setup.js enable guardrails` (turns on extras too) | `"policy": { "enabled": true }` | No tool. Writes `policy.json` when absent, installs the PreToolUse policy hook in every Claude profile, Codex and agy, makes the daemon answer `POST /v1/hooks/decide`, and checks hub-started agents' tool calls against the policy. It is a policy, not a sandbox. See [Tool-call policy](#tool-call-policy-layer-guardrails) |
-| cloud | `node dist/setup.js enable cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Claude cloud lanes: `summon`, the reply poller and the cloud push of follow-up messages. The hub itself has no cloud-only tools |
-| extras | `node dist/setup.js enable extras` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `hub_housekeeping`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
-| labs | `node dist/setup.js enable labs` | `"labs": true` | Features with no support promise, see below |
+| core | always on | nothing | The tools above. `npx mcp-agent-hub enable core` only says so; `disable core` is refused |
+| comms | `npx mcp-agent-hub enable comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
+| guardrails | `npx mcp-agent-hub enable guardrails` (turns on extras too) | `"policy": { "enabled": true }` | No tool. Writes `policy.json` when absent, installs the PreToolUse policy hook in every Claude profile, Codex and agy, makes the daemon answer `POST /v1/hooks/decide`, and checks hub-started agents' tool calls against the policy. It is a policy, not a sandbox. See [Tool-call policy](#tool-call-policy-layer-guardrails) |
+| cloud | `npx mcp-agent-hub enable cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Claude cloud lanes: `summon`, the reply poller and the cloud push of follow-up messages. The hub itself has no cloud-only tools |
+| extras | `npx mcp-agent-hub enable extras` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `hub_housekeeping`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
+| labs | `npx mcp-agent-hub enable labs` | `"labs": true` | Features with no support promise, see below |
 
 Labs holds: agy cloud lanes (the Antigravity summon and its reply poller), Routines, the remote MCP endpoint with the tunnel and
 the GitHub webhook relay (and the DB proxy and Routines tools it serves), the Azure gate (`node dist/azure/gate-server.js` and
@@ -1980,9 +1980,9 @@ does not know, and a daemon that does not answer in time all go to the CLI's own
 agy; a refusal in Codex, whose hooks cannot ask). Where the CLI has no prompt to fall back on, the call is denied.
 
 ```bash
-node dist/setup.js enable guardrails               # writes policy.json if absent, installs the hook in every CLI profile, records the step
-node dist/setup.js enable guardrails --dry-run     # shows what would change, writes nothing
-node dist/setup.js disable guardrails           # puts every profile file back as it was; policy.json is kept
+npx mcp-agent-hub enable guardrails               # writes policy.json if absent, installs the hook in every CLI profile, records the step
+npx mcp-agent-hub enable guardrails --dry-run     # shows what would change, writes nothing
+npx mcp-agent-hub disable guardrails           # puts every profile file back as it was; policy.json is kept
 ```
 
 Options for a sandbox or a daemon elsewhere: `--home <dir>` (the home whose CLI profiles get the hook; it also moves the
@@ -2208,7 +2208,7 @@ evaluator (`dist/policy/evaluate.js`); if that cannot be loaded and the file has
 denied. The default credential rules (`secrets`, `secrets-token`, `secrets-home-search`, `secrets-home-search-tool`,
 `hub-secrets`) are `fail_closed`, so they hold with the hub down too; the approval rules are not. A `policy.json` written
 before this change keeps its rules as they were, and `setup.js enable guardrails` warns about it: add `"fail_closed": true` to those
-rules (and copy `hub-secrets` from the defaults), or delete the file and run `node dist/setup.js enable guardrails` again.
+rules (and copy `hub-secrets` from the defaults), or delete the file and run `npx mcp-agent-hub enable guardrails` again.
 
 **Hub-started agents.** With the step set up, an agent in `permission_mode: "auto"` is put in its adapter's asking mode,
 as `ask` does, so its tool calls reach the hub, and each permission request is checked before the mode applies: `allow`

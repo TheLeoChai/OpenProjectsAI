@@ -1,4 +1,4 @@
-> Labs. The remote MCP endpoint, the tunnel and the webhook relay are labs features with no support promise: enable them with `node dist/setup.js enable labs` (and `enable cloud`).
+> Labs. The remote MCP endpoint, the tunnel and the webhook relay are labs features with no support promise: enable them with `npx mcp-agent-hub enable labs` (and `enable cloud`).
 
 # Exposing the hub to cloud agents with Cloudflare Tunnel
 

@@ -60,7 +60,7 @@ Core is always on. Everything else is opt in, one command each. Status is stated
 | extras | Presets, resume, permissions, housekeeping tools | Built |
 | labs | agy cloud, remote MCP and tunnel, Azure gate, DB proxy, dsh | No support promise |
 
-Enable a layer from a source checkout with `node dist/setup.js enable <layer>` (`disable` takes it back out). The [guide](docs/guide.md) has the details.
+Enable a layer with `npx mcp-agent-hub enable <layer>` (`disable` takes it back out, `status` lists them). From a source checkout the same commands run as `node dist/index.js enable <layer>`. The [guide](docs/guide.md) has the details.
 
 ## Docs
 

@@ -40,7 +40,7 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 : The provider could not start. Usually it is not signed in. Run `claude /login` (or `codex login`, or sign in to `agy`). For `cursor`, the Cursor CLI is not installed or not on PATH.
 
 `unknown agent "helper". Live agents: ...`
-: No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable`. `agent_resume` brings it back once the advanced step is set up (`node dist/setup.js enable extras`, then restart your CLI); in simple mode, dispatch a new agent instead.
+: No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable`. `agent_resume` brings it back once the advanced step is set up (`npx mcp-agent-hub enable extras`, then restart your CLI); in simple mode, dispatch a new agent instead.
 
 `Codex worker not started: its profile copy without the agent-hub (in ...) could not be built: ...` (also `agy-b worker not started: ...`)
 : Your CLI profile names an agent-hub, so the hub starts the worker on a copy of the profile without it, and that copy could not be made. The rest of the line says why. `another hub on this state dir is building the same profile copy`: dispatch again in a moment (two CLIs started workers at once; set `AGENT_HUB_MIRROR_LOCK_MS` higher to wait longer than 15 s). `permission denied on <path>`: fix that folder's permissions, or point `AGENT_HUB_STATE_DIR` at a folder you own. `held open by another process`: close the program that holds it, or wait and dispatch again. The hub refuses rather than start the worker on your plain profile, which would start a second agent-hub under it.
@@ -58,14 +58,14 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 : Your CLI gave up on a long blocking call, even though the hub was still waiting. Dispatch without `wait`, then call `agent_wait` again until it returns. See [Troubleshooting](../reference.md#troubleshooting) in the reference.
 
 An agent seems stuck
-: `agent_status()` shows its state. `awaiting_permission` means it waits for you: answer with `agent_permission`, a tool of the advanced step (`node dist/setup.js enable extras`; only an agent dispatched with `permission_mode: "ask"` can be in this state, and that dispatch needs the same step). `agent_stop` ends it.
+: `agent_status()` shows its state. `awaiting_permission` means it waits for you: answer with `agent_permission`, a tool of the advanced step (`npx mcp-agent-hub enable extras`; only an agent dispatched with `permission_mode: "ask"` can be in this state, and that dispatch needs the same step). `agent_stop` ends it.
 
 `session registry daemon is disabled or unavailable`
 : The `session_*`, `child_reply` and `parent_message` tools need the daemon. Remove `AGENT_HUB_DAEMON_PORT=0` from the hub's environment, or check that nothing else holds port 8786.
 
 ## Messaging errors (comms set up)
 
-`agent-to-agent messaging needs comms set up: run `node dist/setup.js enable comms`, then stop the session daemon so the next hub starts it with comms ...`
+`agent-to-agent messaging needs comms set up: run `npx mcp-agent-hub enable comms`, then stop the session daemon so the next hub starts it with comms ...`
 : Comms is not set up, or the daemon started before it was. Run the setup step, stop the daemon and restart your CLI, as in [guide 2](02-two-agents-talking.md), steps 1 to 3.
 
 `comms is set up here but the running daemon started without it; stop the daemon so the next hub starts it with comms`
@@ -84,10 +84,10 @@ An agent seems stuck
 : Agents kept answering each other. The session that started the chain was told. A person should decide what happens next. The numbers come from `AGENT_HUB_MAX_CHAIN_HOPS` and `AGENT_HUB_MAX_CHAIN_MESSAGES`.
 
 `agent-hub: setup: ...` (a warning at start)
-: In the hub's log, `agent_status` (`setup.warnings`) or the doctor. The config file and the environment disagree (an `AGENT_HUB_*` variable overrides the file), or the file configures a labs feature (remote callers, the DB proxy, Routines, agy cloud) while labs is off. Fix the one it names: unset the variable, or run `node dist/setup.js enable labs`, then restart your CLI. A hand-edited file is honoured; nothing is ignored silently. See [Layers](../reference.md#layers).
+: In the hub's log, `agent_status` (`setup.warnings`) or the doctor. The config file and the environment disagree (an `AGENT_HUB_*` variable overrides the file), or the file configures a labs feature (remote callers, the DB proxy, Routines, agy cloud) while labs is off. Fix the one it names: unset the variable, or run `npx mcp-agent-hub enable labs`, then restart your CLI. A hand-edited file is honoured; nothing is ignored silently. See [Layers](../reference.md#layers).
 
 `agent_notify` or `peer_send` is not a known tool
-: Comms is not set up for this hub. Run `node dist/setup.js enable comms` and restart the CLI. A tool of the extras layer (`agent_resume`, `agent_permission`, `hub_version` and the others in [Setup steps](../reference.md#setup-steps)) needs `node dist/setup.js enable extras` the same way.
+: Comms is not set up for this hub. Run `npx mcp-agent-hub enable comms` and restart the CLI. A tool of the extras layer (`agent_resume`, `agent_permission`, `hub_version` and the others in [Setup steps](../reference.md#setup-steps)) needs `npx mcp-agent-hub enable extras` the same way.
 
 `... was dispatched with permission_mode "ask", and a ... resumed by the daemon runs headless, where its permission requests cannot be parked for agent_permission; it was not resumed`
 : The agent is stopped and asks before every tool. While the hub that dispatched it runs, the message waits: call `agent_resume` there. Otherwise dispatch it again with another `permission_mode`, then send again. See [Resume permissions](../reference.md#resume-permissions).
@@ -115,7 +115,7 @@ The same message arrives twice
 
 ## Cloud errors (cloud set up)
 
-`cloud is not set up. Set it up with `node dist/setup.js enable cloud` ...`
+`cloud is not set up. Set it up with `npx mcp-agent-hub enable cloud` ...`
 : Run that command. `AGENT_HUB_REMOTE=0` in the terminal also turns it off.
 
 `remote access is switched off (remote.off exists): nothing is summoned while it does`
