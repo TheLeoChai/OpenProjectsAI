@@ -40,7 +40,7 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 : The provider could not start. Usually it is not signed in. Run `claude /login` (or `codex login`, or sign in to `agy`). For `cursor`, the Cursor CLI is not installed or not on PATH.
 
 `unknown agent "helper". Live agents: ...`
-: No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable`. `agent_resume` brings it back once the advanced step is set up (`node dist/setup.js advanced`, then restart your CLI); in simple mode, dispatch a new agent instead.
+: No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable`. `agent_resume` brings it back once the advanced step is set up (`node dist/setup.js enable extras`, then restart your CLI); in simple mode, dispatch a new agent instead.
 
 `Codex worker not started: its profile copy without the agent-hub (in ...) could not be built: ...` (also `agy-b worker not started: ...`)
 : Your CLI profile names an agent-hub, so the hub starts the worker on a copy of the profile without it, and that copy could not be made. The rest of the line says why. `another hub on this state dir is building the same profile copy`: dispatch again in a moment (two CLIs started workers at once; set `AGENT_HUB_MIRROR_LOCK_MS` higher to wait longer than 15 s). `permission denied on <path>`: fix that folder's permissions, or point `AGENT_HUB_STATE_DIR` at a folder you own. `held open by another process`: close the program that holds it, or wait and dispatch again. The hub refuses rather than start the worker on your plain profile, which would start a second agent-hub under it.
@@ -58,14 +58,14 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 : Your CLI gave up on a long blocking call, even though the hub was still waiting. Dispatch without `wait`, then call `agent_wait` again until it returns. See [Troubleshooting](../reference.md#troubleshooting) in the reference.
 
 An agent seems stuck
-: `agent_status()` shows its state. `awaiting_permission` means it waits for you: answer with `agent_permission`, a tool of the advanced step (`node dist/setup.js advanced`; only an agent dispatched with `permission_mode: "ask"` can be in this state, and that dispatch needs the same step). `agent_stop` ends it.
+: `agent_status()` shows its state. `awaiting_permission` means it waits for you: answer with `agent_permission`, a tool of the advanced step (`node dist/setup.js enable extras`; only an agent dispatched with `permission_mode: "ask"` can be in this state, and that dispatch needs the same step). `agent_stop` ends it.
 
 `session registry daemon is disabled or unavailable`
 : The `session_*`, `child_reply` and `parent_message` tools need the daemon. Remove `AGENT_HUB_DAEMON_PORT=0` from the hub's environment, or check that nothing else holds port 8786.
 
 ## Messaging errors (comms set up)
 
-`agent-to-agent messaging needs comms set up: run `node dist/setup.js comms`, then stop the session daemon so the next hub starts it with comms ...`
+`agent-to-agent messaging needs comms set up: run `node dist/setup.js enable comms`, then stop the session daemon so the next hub starts it with comms ...`
 : Comms is not set up, or the daemon started before it was. Run the setup step, stop the daemon and restart your CLI, as in [guide 2](02-two-agents-talking.md), steps 1 to 3.
 
 `comms is set up here but the running daemon started without it; stop the daemon so the next hub starts it with comms`
@@ -83,11 +83,11 @@ An agent seems stuck
 `this chain of messages reached its limit of 8 hops and was stopped`
 : Agents kept answering each other. The session that started the chain was told. A person should decide what happens next. The numbers come from `AGENT_HUB_MAX_CHAIN_HOPS` and `AGENT_HUB_MAX_CHAIN_MESSAGES`.
 
-`ignored: the config file turns on ..., but that was not recorded by setup.js`
-: In the hub's log, `agent_status` (`setup.warning`) or the doctor. A step is on in the config file but `setup.js` did not record it, so the hub leaves it off. A config from before this check, or one edited by hand, does this. Run `node dist/setup.js accept` to accept the file as it is, or `node dist/setup.js <step>` for each step you want, then restart your CLI. If you did not change the file, find out what did (a worker can write it). See [Setup steps](../reference.md#setup-steps).
+`agent-hub: setup: ...` (a warning at start)
+: In the hub's log, `agent_status` (`setup.warnings`) or the doctor. The config file and the environment disagree (an `AGENT_HUB_*` variable overrides the file), or the file configures a labs feature (remote callers, the DB proxy, Routines, agy cloud) while labs is off. Fix the one it names: unset the variable, or run `node dist/setup.js enable labs`, then restart your CLI. A hand-edited file is honoured; nothing is ignored silently. See [Layers](../reference.md#layers).
 
 `agent_notify` or `peer_send` is not a known tool
-: Comms is not set up for this hub. Run `node dist/setup.js comms` and restart the CLI. A tool of the advanced step (`agent_resume`, `agent_permission`, `hub_version` and the others in [Setup steps](../reference.md#setup-steps)) needs `node dist/setup.js advanced` the same way.
+: Comms is not set up for this hub. Run `node dist/setup.js enable comms` and restart the CLI. A tool of the extras layer (`agent_resume`, `agent_permission`, `hub_version` and the others in [Setup steps](../reference.md#setup-steps)) needs `node dist/setup.js enable extras` the same way.
 
 `... was dispatched with permission_mode "ask", and a ... resumed by the daemon runs headless, where its permission requests cannot be parked for agent_permission; it was not resumed`
 : The agent is stopped and asks before every tool. While the hub that dispatched it runs, the message waits: call `agent_resume` there. Otherwise dispatch it again with another `permission_mode`, then send again. See [Resume permissions](../reference.md#resume-permissions).
@@ -115,23 +115,17 @@ The same message arrives twice
 
 ## Cloud errors (cloud set up)
 
-`cloud is not set up. Set it up with `node dist/setup.js cloud` ...`
+`cloud is not set up. Set it up with `node dist/setup.js enable cloud` ...`
 : Run that command. `AGENT_HUB_REMOTE=0` in the terminal also turns it off.
 
 `remote access is switched off (remote.off exists): nothing is summoned while it does`
 : The kill switch file exists. The doctor's `kill switch` line names it.
-
-`Codex Cloud needs an environment id and none is configured. ...`
-: Create one at https://chatgpt.com/codex/settings/environments and set `cloud.codex.environment_id` in `~/.agent-hub/config.json`, or `AGENT_HUB_CODEX_CLOUD_ENV`, or pass `--env`.
 
 `agy is not signed in (...): a person must run `agy acp --login` (Google sign-in in the terminal, then it exits), then summon again`
 : Run `agy acp --login`.
 
 `Claude account "main" does not trust <folder>. ...`
 : Run the command the message prints, choose "Yes, I trust this folder", then `/exit`.
-
-`Codex Cloud tasks do not accept follow-ups: ...`
-: By design. Summon a new Codex Cloud lane with the message.
 
 No reply notice from a cloud lane
 : Check that the summon ran with `AGENT_HUB_DAEMON_URL` and `AGENT_HUB_DAEMON_TOKEN` set (its JSON has a `session_id`), that `cloud_poll` in the health answer names the provider, and that you called `agent_notify` on the lane. If the vendor API changed, the lane's `channel_endpoint.reply_path_note` says `reply path unavailable: ...`. The doctor's `agy reply path` and `codex reply path` lines say whether the poller would read those lanes.

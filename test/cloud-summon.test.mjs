@@ -1,6 +1,8 @@
 // WP5: start_cloud for every provider through one operation, with declared fallbacks. The CLIs are
 // replaced by a recording runner: nothing here creates a cloud session or spends anything. The real
 // commands are in docs/cloudflare-setup.md section 10 and were run by hand, as the PR body reports.
+// agy cloud is a labs feature.
+process.env.AGENT_HUB_LABS = "1";
 import assert from "node:assert/strict";
 // A real remote.off on this machine must not change what these tests see.
 process.env.AGENT_HUB_REMOTE_OFF_FILE = new URL("./no-such-remote.off", import.meta.url).pathname;
@@ -15,12 +17,10 @@ import { SessionClient } from "../dist/session-client.js";
 import { createGateway } from "../dist/remote/gateway.js";
 import { buildLanePrompt, cloudChannels, cloudProviders, startCloudLane, withCloudPush } from "../dist/cloud/index.js";
 import { accountIdForDir, claudeAccountDirs, claudeEnvToScrub, claudeFolderTrust, claudeStateFile, claudeTrustCommand, classifyClaudeScreen, parseClaudeCloudOutput } from "../dist/cloud/claude-cloud.js";
-import { CODEX_ENV_KEY, codexEnvMissing, loadCloudSettings } from "../dist/cloud/config.js";
-import { parseCodexCloudOutput, codexCloudStatus } from "../dist/cloud/codex-cloud.js";
+import { loadCloudSettings } from "../dist/cloud/config.js";
 import { AGY_NO_REPLY_PATH, agySignInCheck, antigravityStartArgs, parseAntigravityLog, parseAntigravityOutput, removeLogDir } from "../dist/cloud/antigravity-remote.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
 import * as exec from "../dist/cloud/exec.js";
-import { stampSetup } from "../dist/setup-stamp.js";
 const { renderScreen, runCli, runInPty, stripTerminal } = exec;
 
 const DAEMON_TOKEN = "daemon-token-for-cloud-tests-123456";
@@ -336,50 +336,16 @@ test("renderScreen turns cursor addressed painting into the words a person would
   assert.doesNotThrow(() => renderScreen("\u001b[99999999C\u001b[999999999;999999999Hx\u001b[K\u001b[?25l\u001b[:::m"), "hostile sequences cannot size an array");
 });
 
-test("Codex: a missing environment id is a configuration error that names the config key, before any lane is registered", async () => {
-  const rec = recorder({ codex: { stdout: "should never run" } });
-  const r = await startCloudLane({ providers: cloudProviders(rec.run), settings: {}, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
-  assert.equal(r.ok, false);
-  assert.ok(r.error.includes(CODEX_ENV_KEY), "the error names the key");
-  assert.equal(CODEX_ENV_KEY, "cloud.codex.environment_id");
-  assert.match(r.error, /AGENT_HUB_CODEX_CLOUD_ENV/);
-  assert.match(r.error, /--env/);
-  assert.match(r.error, /chatgpt\.com\/codex\/settings\/environments/);
-  assert.equal(rec.calls.length, 0);
-  assert.equal(r.session_id, undefined, "no lane row was registered for a configuration error");
-});
-
-test("Codex: the missing environment id error names the config file in use, AGENT_HUB_CONFIG when it is set", async (t) => {
-  const before = process.env.AGENT_HUB_CONFIG;
-  t.after(() => (before === undefined ? delete process.env.AGENT_HUB_CONFIG : (process.env.AGENT_HUB_CONFIG = before)));
-  const custom = path.join(os.tmpdir(), "elsewhere", "hub-config.json");
-  process.env.AGENT_HUB_CONFIG = custom;
-  const rec = recorder({ codex: { stdout: "should never run" } });
-  const r = await startCloudLane({ providers: cloudProviders(rec.run), settings: {}, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
-  assert.ok(r.error.includes(custom), r.error);
-  assert.doesNotMatch(r.error, /~\/\.agent-hub\/config\.json/);
-  delete process.env.AGENT_HUB_CONFIG;
-  assert.ok(codexEnvMissing().includes(path.join(os.homedir(), ".agent-hub", "config.json")), "without the variable it names the default file");
-});
-
-test("Codex: the environment id comes from the config file or the variable, and --env wins over both", async (t) => {
+test("cloud settings come from the config file or the variable, the variable winning", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloudcfg-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "config.json");
-  fs.writeFileSync(file, JSON.stringify({ cloud: { codex: { environment_id: "env_from_file" }, antigravity: { project: "proj_file" } } }));
-  assert.equal(loadCloudSettings(file, {}).codexEnvironmentId, "env_from_file");
-  assert.equal(loadCloudSettings(file, { AGENT_HUB_CODEX_CLOUD_ENV: "env_from_var" }).codexEnvironmentId, "env_from_var", "the variable beats the file");
-  assert.equal(loadCloudSettings(path.join(dir, "none.json"), {}).codexEnvironmentId, undefined);
+  fs.writeFileSync(file, JSON.stringify({ cloud: { claude: { environment_id: "ccpool_file" }, antigravity: { project: "proj_file" } } }));
   assert.equal(loadCloudSettings(file, {}).antigravityProject, "proj_file");
-
-  const rec = recorder({ codex: { stdout: "Submitted https://chatgpt.com/codex/tasks/task_e_1" } });
-  const settings = loadCloudSettings(file, {});
-  const fromFile = await startCloudLane({ providers: cloudProviders(rec.run), settings, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p" });
-  assert.equal(fromFile.ok, true);
-  assert.equal(rec.calls[0].args[3], "env_from_file");
-  const explicit = await startCloudLane({ providers: cloudProviders(rec.run), settings, killed: () => false }, { provider: "codex", task: "t", cwd: process.cwd(), project: "github.com/acme/p", environmentId: "env_flag" });
-  assert.equal(explicit.ok, true);
-  assert.equal(rec.calls[1].args[3], "env_flag");
+  assert.equal(loadCloudSettings(file, { AGENT_HUB_ANTIGRAVITY_PROJECT: "proj_var" }).antigravityProject, "proj_var", "the variable beats the file");
+  assert.equal(loadCloudSettings(file, {}).claudeEnvironmentId, "ccpool_file");
+  assert.equal(loadCloudSettings(path.join(dir, "none.json"), {}).claudeEnvironmentId, undefined);
+  assert.equal(loadCloudSettings(file, {}).codexEnvironmentId, undefined, "Codex Cloud is gone");
 });
 
 test("Antigravity: the command line never combines --remote-agent with --print or --output-format", async () => {
@@ -432,35 +398,6 @@ test("Claude: an unknown account is refused before any command runs", async () =
   assert.equal(r.ok, false);
   assert.match(r.error, /unknown claude account/);
   assert.equal(calls.length, 0);
-});
-
-test("Codex: summon needs an environment id and runs `codex cloud exec --env <id> [--branch b] -` with the envelope on stdin", async () => {
-  const { run, calls } = recorder({ codex: { stdout: "Submitted https://chatgpt.com/codex/tasks/task_e_0123abcd\n" } });
-  const providers = cloudProviders(run);
-  const noEnv = await startCloudLane({ providers, settings: {} }, { provider: "codex", task: "t", cwd: process.cwd() });
-  assert.equal(noEnv.ok, false);
-  assert.match(noEnv.error, /environment id/);
-  assert.equal(calls.length, 0, "nothing is submitted without an environment");
-
-  const r = await startCloudLane({ providers }, { provider: "codex", task: "t", cwd: process.cwd(), environmentId: "env_123", branch: "main" });
-  assert.equal(r.ok, true);
-  assert.equal(r.cloud_session_id, "task_e_0123abcd");
-  assert.equal(r.verified, "unverified", "declared unverified until a real task has run");
-  assert.deepEqual(calls[0].args.slice(0, 6), ["cloud", "exec", "--env", "env_123", "--branch", "main"]);
-  assert.equal(calls[0].args[6], "-", "QUERY `-` makes codex read the task from stdin");
-  assert.equal(calls[0].args.length, 7, "nothing of the task is on the command line");
-  assert.match(calls[0].input, /^\[agent-hub\] lane=/);
-  assert.match(calls[0].input, /agent-hub:[0-9a-f]{8}\]/, "the PR-title marker the relay maps by is in the envelope");
-});
-
-test("Codex: pushing a message into a running task is declared unsupported with start_cloud as the fallback", () => {
-  const p = cloudProviders(recorder().run).codex;
-  assert.equal(p.cloud_deliver.supported, false);
-  assert.equal(p.cloud_deliver.fallback, "start_cloud");
-  assert.match(p.cloud_deliver.reason, /do not accept follow-ups.*Summon a new Codex Cloud lane/s);
-  const ch = cloudChannels(cloudProviders(recorder().run)).find((c) => c.key === "codex");
-  assert.equal(ch.ops.cloud_push.supported, false);
-  assert.ok(ch.ops.cloud_push.reason);
 });
 
 test("Antigravity: summon runs `agy --remote-agent -i <envelope>` under a pseudo terminal; a missing, signed-out or silent agy is reported, not thrown or guessed at", async () => {
@@ -630,8 +567,6 @@ test("output parsers keep working on the shapes the CLIs are documented or seen 
   assert.deepEqual(parseClaudeCloudOutput("nothing useful"), { cloudSessionId: null, url: null });
   assert.equal(parseClaudeCloudOutput("call session_whoami with lane x").cloudSessionId, null, "a bare session_ word, such as an echoed tool name, is not a session id");
   assert.equal(parseClaudeCloudOutput("Resume with: claude --teleport session_01ABC").cloudSessionId, "session_01ABC");
-  assert.equal(parseCodexCloudOutput("task_abc123 queued").cloudSessionId, "task_abc123");
-  assert.equal(parseCodexCloudOutput("ok").cloudSessionId, null);
   assert.equal(parseAntigravityOutput("none").cloudSessionId, null);
 });
 
@@ -697,7 +632,7 @@ test("withCloudPush joins the cloud rung to a provider module already loaded for
 test("POST /v1/cloud/start summons through the daemon, needs the daemon token, and is refused when it is not given", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-cloud-http-"));
   const configPath = path.join(dir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify(stampSetup({ remoteMcp: { enabled: true } })));
+  fs.writeFileSync(configPath, JSON.stringify(({ remoteMcp: { enabled: true } })));
   const good = recorder({ claude: { stdout: '{"session_id":"session_01HTTP","url":"https://claude.ai/code/session_01HTTP"}' } });
   const daemon = new SessionDaemon({
     port: 0,
@@ -734,17 +669,10 @@ test("runCli passes arguments as argv, never through a shell, and reports a miss
   assert.equal(gone.code, null);
 });
 
-test("codexCloudStatus is one bounded call", async () => {
-  const { run, calls } = recorder({ codex: { stdout: "task_1: completed" } });
-  const s = await codexCloudStatus("task_1", run);
-  assert.equal(s.ok, true);
-  assert.deepEqual(calls[0].args, ["cloud", "status", "task_1"]);
-});
-
 test("doctor reports the switch, callers, relay secret and what it cannot check from here", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-doctor-"));
   const configPath = path.join(dir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify(stampSetup({ remoteMcp: { enabled: true }, remote_callers: [] })));
+  fs.writeFileSync(configPath, JSON.stringify(({ remoteMcp: { enabled: true }, labs: true, remote_callers: [] })));
   let asked = 0;
   const agySignIn = async () => (asked++, { ok: false, notFound: false, detail: "agy is not signed in (agy usage: Please sign in)" });
   const lines = await cloudDoctor({ AGENT_HUB_CONFIG: configPath, AGENT_HUB_REMOTE_OFF_FILE: path.join(dir, "off"), PATH: process.env.PATH }, { agySignIn });
@@ -758,13 +686,13 @@ test("doctor reports the switch, callers, relay secret and what it cannot check 
     assert.equal(by("agy reply path").status, "WARN", "no tunnel configured here");
     // Audit round 9 N3: the line printed "agy reply path: reply path: none ...".
     const line = `${by("agy reply path").name}: ${by("agy reply path").detail}`;
-    assert.equal(line, "agy reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, cloud set up (node dist/setup.js cloud), and AGENT_HUB_CLOUD_POLL not 0)");
+    assert.equal(line, "agy reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, cloud enabled (node dist/setup.js enable cloud), and AGENT_HUB_CLOUD_POLL not 0)");
   }
   // With the poller reading agy lanes (Windows, remote access and comms on) the reply path is there.
   if (by("agy").status === "ok" && process.platform === "win32") {
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-doctor-"));
     const cfg2 = path.join(dir2, "config.json");
-    fs.writeFileSync(cfg2, JSON.stringify(stampSetup({ remoteMcp: { enabled: true }, remote_callers: [] })));
+    fs.writeFileSync(cfg2, JSON.stringify(({ remoteMcp: { enabled: true }, labs: true, remote_callers: [] })));
     const polled = await cloudDoctor({ AGENT_HUB_CONFIG: cfg2, AGENT_HUB_REMOTE_OFF_FILE: path.join(dir2, "off"), AGENT_HUB_COMMS: "1", PATH: process.env.PATH }, { agySignIn });
     fs.rmSync(dir2, { recursive: true, force: true });
     const reply = polled.find((l) => l.name === "agy reply path");
@@ -928,7 +856,7 @@ test("Antigravity: with no tunnel the summon result and the lane say plainly the
   const savedComms = process.env.AGENT_HUB_COMMS;
   delete process.env.AGENT_HUB_COMMS;
   t.after(() => (savedComms === undefined ? delete process.env.AGENT_HUB_COMMS : (process.env.AGENT_HUB_COMMS = savedComms)));
-  assert.equal(AGY_NO_REPLY_PATH, "reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, cloud set up (node dist/setup.js cloud), and AGENT_HUB_CLOUD_POLL not 0)");
+  assert.equal(AGY_NO_REPLY_PATH, "reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (it needs Windows, cloud enabled (node dist/setup.js enable cloud), and AGENT_HUB_CLOUD_POLL not 0)");
   const usage = { stdout: "Gemini Models\tWeekly Limit Remaining\t99%" };
   const writeLog = (args, lines) => fs.writeFileSync(args[args.indexOf("--log-file") + 1], lines.join("\n"));
   const agy = recorder({ agy: (args) => (args[0] === "usage" ? usage : (writeLog(args, REAL_LOG_LINES), { code: 123, idle: true, stdout: REAL_PICKER_SCREEN })) });

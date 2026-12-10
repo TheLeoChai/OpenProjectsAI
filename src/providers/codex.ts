@@ -9,10 +9,7 @@ export const codexDescriptor: ProviderDescriptor = defineProvider({
       evidence: "config.ts, production use",
       alternatives: [{ mechanism: "codex exec \"<prompt>\" --json", verified: "confirmed", evidence: "--help" }],
     }),
-    start_cloud: ok("codex cloud exec --env <ENV_ID> [--branch <b>] - (the query on stdin); codex cloud list, status, diff, apply", "unverified", {
-      evidence: "subcommands exist in --help 0.165.0, marked experimental",
-      test: "codex cloud exec --env <id> \"print hello\" then codex cloud status (needs a Codex Cloud environment on the ChatGPT account)",
-    }),
+    start_cloud: no("none", "the hub does not start Codex cloud tasks", { evidence: "release 1.0: Codex Cloud removed, it never completed a live run" }),
     resume: ok("ACP session/resume or session/load on a hub-held adapter", "confirmed", {
       evidence: "agent-run.ts reattach(), production use",
       scope: "hub_started",
@@ -82,15 +79,5 @@ export const codexDescriptor: ProviderDescriptor = defineProvider({
       { event: "Stop", file: "~/.codex/hooks.json", purpose: "drain unread messages as the queue fallback", verified: "confirmed" },
       { event: "PermissionRequest", file: "~/.codex/hooks.json", purpose: "post waiting_input", verified: "confirmed" },
     ],
-  },
-  cloud: {
-    callback: "webhook_relay",
-    callbackVerified: "unverified",
-    callbackTest: "notes/v7 2a: whether MCP servers are exposed in Codex cloud tasks; until then the relay, last resort one bounded codex cloud status per wake",
-    deliver: no("start_cloud", "no documented way to message a running cloud task; a follow-up is a new task", {
-      verified: "unverified",
-      test: "read codex cloud --help for a send or follow-up subcommand",
-    }),
-    needs: ["a Codex Cloud environment on the ChatGPT account", "the GitHub webhook relay (contract 4.3)"],
   },
 });

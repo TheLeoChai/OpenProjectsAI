@@ -85,7 +85,7 @@ test("decide endpoint: 404 until the policy is set up, 401 without the token, 40
   const off = await daemonWith(t, null);
   const r404 = await decide(off.daemon, { cli: "claude", tool_name: "Bash", tool_input: { command: "ls" } });
   assert.equal(r404.status, 404);
-  assert.match(r404.json.error, /not set up/);
+  assert.match(r404.json.error, /not enabled/);
   // dsh's plugin is installed by `setup dsh` alone, so with no policy the daemon answers it allow (the other CLIs have no hook then).
   const dshAsk = await decide(off.daemon, { cli: "dsh", mode: "ask", tool_name: "pwsh", tool_input: { command: "ls" } });
   assert.equal(dshAsk.status, 404); // not "auto": still refused, as before
@@ -678,25 +678,22 @@ test("setup.js policy: writes the policy and stamp, installs the hook in every C
   const cursorBefore = JSON.stringify({ mcpServers: { other: { command: "x" } } });
   fs.writeFileSync(path.join(home, ".cursor", "mcp.json"), cursorBefore);
 
-  // Parked calls are answered with agent_permission, so the advanced step comes first.
-  const early = setupRun(["policy", "--home", home], env);
-  assert.equal(early.status, 1);
-  assert.match(early.stderr, /needs the advanced step first/);
-  assert.equal(setupRun(["advanced"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
+  // Parked calls are answered with agent_permission, so enabling guardrails enables extras with it.
+  assert.equal(setupRun(["enable", "extras"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
   const before = snapshot(home);
 
-  const dry = setupRun(["policy", "--home", home, "--dry-run"], env);
+  const dry = setupRun(["enable", "guardrails", "--home", home, "--dry-run"], env);
   assert.equal(dry.status, 0, dry.stderr);
   assert.match(dry.stdout, /would write the default policy/);
   assert.deepEqual(snapshot(home), before, "a dry run writes nothing");
 
-  const on = setupRun(["policy", "--home", home, "--daemon-url", "http://127.0.0.1:9703"], env);
+  const on = setupRun(["enable", "guardrails", "--home", home, "--daemon-url", "http://127.0.0.1:9703"], env);
   assert.equal(on.status, 0, on.stderr);
-  assert.match(on.stdout, /policy is set up/);
-  assert.match(on.stdout, /policy: set up/);
+  assert.match(on.stdout, /guardrails is enabled/);
+  assert.match(on.stdout, /guardrails: enabled/);
   const cfg = JSON.parse(fs.readFileSync(path.join(hub, "config.json"), "utf8"));
   assert.equal(cfg.policy.enabled, true);
-  assert.equal(cfg.setupStamp.policy, true);
+  assert.equal(cfg.setupStamp, undefined);
   assert.equal(fs.existsSync(path.dirname(elsewhere)), false, "the hub config named by the environment is not touched");
   assert.equal(JSON.parse(fs.readFileSync(path.join(hub, "policy.json"), "utf8")).rules.length, DEFAULT_POLICY.rules.length);
   const claudeHook = JSON.parse(fs.readFileSync(path.join(home, ".claude-2", "settings.json"), "utf8")).hooks.PreToolUse[0].hooks[0];
@@ -708,9 +705,9 @@ test("setup.js policy: writes the policy and stamp, installs the hook in every C
   assert.equal(fs.existsSync(path.join(home, ".codex", "config.toml")), false, "no MCP entry or notify line is written");
   assert.equal(fs.readFileSync(path.join(home, ".cursor", "mcp.json"), "utf8"), cursorBefore, "other CLIs' MCP configs are left alone");
 
-  const off = setupRun(["off", "policy", "--home", home], env);
+  const off = setupRun(["disable", "guardrails", "--home", home], env);
   assert.equal(off.status, 0, off.stderr);
-  assert.match(off.stdout, /policy is no longer set up/);
+  assert.match(off.stdout, /guardrails is disabled/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(hub, "config.json"), "utf8")).policy.enabled, false);
   // Every profile file is back byte for byte; only the hub's own files changed (config, the kept policy.json).
   const after = snapshot(home);
@@ -727,8 +724,8 @@ test("setup.js policy: an invalid existing policy stops the step before anything
   const hub = path.join(home, ".agent-hub");
   fs.mkdirSync(hub);
   fs.writeFileSync(path.join(hub, "policy.json"), JSON.stringify({ version: 1, rules: [{ id: "x", decision: "nope" }] }));
-  assert.equal(setupRun(["advanced"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
-  const r = setupRun(["policy", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
+  assert.equal(setupRun(["enable", "extras"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
+  const r = setupRun(["enable", "guardrails", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
   assert.equal(r.status, 1);
   assert.match(r.stdout, /not a valid policy/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(hub, "config.json"), "utf8")).policy, undefined);
@@ -742,8 +739,8 @@ test("T6: setup warns when an existing policy.json lacks the fail-closed credent
   const old = { ...DEFAULT_POLICY, rules: DEFAULT_POLICY.rules.filter((r) => r.id !== "hub-secrets").map(({ fail_closed, ...r }) => r) };
   const text = JSON.stringify(old, null, 2);
   fs.writeFileSync(path.join(hub, "policy.json"), text);
-  assert.equal(setupRun(["advanced"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
-  const r = setupRun(["policy", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
+  assert.equal(setupRun(["enable", "extras"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
+  const r = setupRun(["enable", "guardrails", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /warning: in .*policy\.json the credential rules secrets, secrets-token, secrets-home-search, secrets-home-search-tool do not fail closed/);
   assert.match(r.stdout, /Add "fail_closed": true to each of them, or delete the file and run this step again/);
@@ -751,7 +748,7 @@ test("T6: setup warns when an existing policy.json lacks the fail-closed credent
   assert.equal(fs.readFileSync(path.join(hub, "policy.json"), "utf8"), text, "the user's rules are never rewritten");
   // A current file: no warning.
   fs.writeFileSync(path.join(hub, "policy.json"), JSON.stringify(DEFAULT_POLICY));
-  const again = setupRun(["policy", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
+  const again = setupRun(["enable", "guardrails", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
   assert.doesNotMatch(again.stdout, /warning:/);
 });
 
@@ -760,9 +757,9 @@ test("follow-up S5: one profile that is not valid JSON stops setup.js policy bef
   fs.mkdirSync(path.join(home, ".claude-2"), { recursive: true });
   fs.writeFileSync(path.join(home, ".claude-2", "settings.json"), "{ not json");
   const hub = path.join(home, ".agent-hub");
-  assert.equal(setupRun(["advanced"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
+  assert.equal(setupRun(["enable", "extras"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
   const before = snapshot(home);
-  const r = setupRun(["policy", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
+  const r = setupRun(["enable", "guardrails", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });
   assert.equal(r.status, 1);
   assert.match(r.stdout, /skipped_invalid_json .*claude-2/);
   assert.match(r.stdout, /Nothing was changed: fix the file\(s\) above/);

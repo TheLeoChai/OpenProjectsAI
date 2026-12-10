@@ -479,20 +479,13 @@ test("the default file is written once, read back, and re-read when it changes",
   assert.equal(defaultPolicyPath({ AGENT_HUB_POLICY_FILE: "/x/p.json" }), "/x/p.json");
 });
 
-test("setup stamps written before the policy step existed stay valid; policy needs its own stamp", async () => {
-  const { createHash } = await import("node:crypto");
-  const { stampSetup, trustedFileTiers } = await import("../dist/setup-stamp.js");
-  // A stamp as setup.js wrote it before this change: three values and the hash of the old text.
-  const sha256 = createHash("sha256").update("agent-hub setup v1|comms=true|cloud=false|advanced=true").digest("hex");
-  const old = { comms: true, advancedTools: true, setupStamp: { comms: true, cloud: false, advanced: true, sha256 } };
-  const t = trustedFileTiers(old, {});
-  assert.deepEqual([t.comms, t.advanced, t.policy, t.ignored], [true, true, false, []]);
-  assert.equal(stampSetup({ comms: true, advancedTools: true }).setupStamp.sha256, sha256, "a stamp without policy hashes as before");
-  // Policy turned on by hand under an old stamp is ignored; setup.js stamps it.
-  const hand = trustedFileTiers({ ...old, policy: { enabled: true } }, {});
-  assert.deepEqual([hand.policy, hand.ignored], [false, ["policy"]]);
-  assert.equal(trustedFileTiers(stampSetup({ policy: { enabled: true } }), {}).policy, true);
-  assert.equal(trustedFileTiers(stampSetup({ policy: { enabled: true } }), { AGENT_HUB_TIERS_PINNED: "1" }).policy, false);
+test("fileLayers reads the policy layer from the file, and a nested hub's file counts for nothing", async () => {
+  const { fileLayers } = await import("../dist/layer-flags.js");
+  assert.equal(fileLayers({ policy: { enabled: true } }, {}).guardrails, true);
+  assert.equal(fileLayers({ policy: { enabled: true } }, { AGENT_HUB_TIERS_PINNED: "1" }).guardrails, false);
+  // A config written by an earlier version, with its stamp, means the same layers.
+  const old = fileLayers({ comms: true, advancedTools: true, setupStamp: { comms: true, cloud: false, advanced: true, sha256: "x" } }, {});
+  assert.deepEqual([old.comms, old.extras, old.guardrails, old.cloud, old.labs], [true, true, false, false, false]);
 });
 
 // Re-review of PR #15, V2: a glob names the files it matches, in every path rule (the shared path check).

@@ -1832,7 +1832,7 @@ export class DeliveryEngine {
             bounded: c.permanent !== true,
           });
         }
-        // A provider that declares it cannot push into a running cloud task (Codex Cloud) never will: waiting for the lane
+        // A provider that declares it cannot push into a running cloud task never will: waiting for the lane
         // to change state would only hold the message, so it is failed now with one notice that carries the provider's
         // reason. A provider with no cloud_push op at all (say, a module that failed to load) keeps the message queued.
         const declared = ctx.ops.cloud_push !== undefined && !ctx.ops.cloud_push.supported;

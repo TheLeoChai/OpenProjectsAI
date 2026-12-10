@@ -7,22 +7,29 @@ import type { SessionClient } from "../session-client.js";
 import type { ProviderChannels } from "../wake.js";
 import { antigravityRemote } from "./antigravity-remote.js";
 import { claudeCloud, type ClaudeTrustCheck } from "./claude-cloud.js";
-import { codexCloud } from "./codex-cloud.js";
-import { codexEnvMissing, configuredEnvironment, loadCloudSettings, type CloudSettings } from "./config.js";
+import { configuredEnvironment, loadCloudSettings, type CloudSettings } from "./config.js";
+import { processSetup } from "../setup-state.js";
 import { runCli, runInPty, type CliRunner } from "./exec.js";
 import type { CallbackKind, CloudProvider } from "./types.js";
 
-export { claudeCloud, codexCloud, antigravityRemote };
+export { claudeCloud, antigravityRemote };
 export type { CloudProvider } from "./types.js";
 
-/** Providers with a declared answer to `start_cloud`. Gemini and the rest declare none and fall back to nothing. */
+/**
+ * Providers with a declared answer to `start_cloud`: Claude, and agy when labs is enabled. Gemini and the rest declare none
+ * and fall back to nothing.
+ */
 export function cloudProviders(
   run: CliRunner = runCli,
   pty: CliRunner = run === runCli ? runInPty : run,
   // A test double for the runner also gets "unknown" for trust, so tests never read a real account's state file.
   trust?: ClaudeTrustCheck,
+  labs: boolean = processSetup().labs.on,
 ): Record<string, CloudProvider> {
-  return { claude: claudeCloud(run, undefined, pty, trust ?? (run === runCli ? undefined : () => "unknown")), codex: codexCloud(run), antigravity: antigravityRemote(run, undefined, pty) };
+  return {
+    claude: claudeCloud(run, undefined, pty, trust ?? (run === runCli ? undefined : () => "unknown")),
+    ...(labs ? { antigravity: antigravityRemote(run, undefined, pty) } : {}),
+  };
 }
 
 export interface LaneSpec {
@@ -143,7 +150,6 @@ export async function startCloudLane(
 
   // A required setting that is missing is a configuration error: say so before any lane is registered or anything runs.
   const environmentId = spec.environmentId ?? configuredEnvironment(spec.provider, deps.settings ?? loadCloudSettings());
-  if (spec.provider === "codex" && !environmentId) return { ok: false, provider: spec.provider, account, error: codexEnvMissing() };
 
   const agentId = randomBytes(4).toString("hex");
   const laneKey = randomBytes(16).toString("hex");

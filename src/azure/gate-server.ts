@@ -12,12 +12,19 @@ import { HUB_VERSION } from "../build-info.js";
 import { defaultPolicyPath, loadPolicy } from "../policy/evaluate.js";
 import { DEFAULT_AZURE_SETTINGS, type AzureSettings } from "./classify.js";
 import { AzureGate } from "./gate.js";
+import { setupCommand, setupState } from "../setup-state.js";
 
 /** The gate works without a policy file (defaults: the user's login, no dev list, no standing approvals); a broken file is an error, not a silent default. */
 function settings(): AzureSettings {
   const file = defaultPolicyPath();
   if (!fs.existsSync(file)) return DEFAULT_AZURE_SETTINGS;
   return loadPolicy(file).azure ?? DEFAULT_AZURE_SETTINGS;
+}
+
+// The Azure gate is a labs feature: it does not start unless labs is enabled.
+if (!setupState().labs.on) {
+  console.error(`the Azure gate is a labs feature and labs is not enabled. Enable it with: ${setupCommand("labs")}`);
+  process.exit(1);
 }
 
 const gate = new AzureGate({ settings });

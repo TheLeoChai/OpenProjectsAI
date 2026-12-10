@@ -16,7 +16,7 @@ for (let i = 0; i < rest.length; i++) if (rest[i].startsWith("--")) flags[rest[i
 function usage(code: number): never {
   console.error(
     "usage:\n" +
-      "  cloud/cli.js summon --provider claude|codex|antigravity --task <text> [--account main|second] [--cwd <checkout>]\n" +
+      "  cloud/cli.js summon --provider claude|antigravity --task <text> [--account main|second] [--cwd <checkout>]\n" +
       "                      [--env <environment id>] [--branch <b>] [--callback mcp|relay|none] [--project <name>] [--parent <session id>] [--dry-run]\n" +
       "  cloud/cli.js doctor [--read-only]   (--read-only: starts no CLI and writes no file; the install runs it this way)",
   );
@@ -32,7 +32,7 @@ if (command === "doctor") {
 if (command !== "summon" || !flags.provider || !flags.task) usage(command ? 2 : 0);
 
 if (!loadRemoteConfig().enabled) {
-  console.error("cloud is not set up. Set it up with `node dist/setup.js cloud` (it records remoteMcp.enabled and comms in the config file; AGENT_HUB_REMOTE=1 overrides) before summoning cloud sessions.");
+  console.error("cloud is not enabled. Enable it with `node dist/setup.js enable cloud` (it records remoteMcp.enabled and comms in the config file; AGENT_HUB_REMOTE=1 overrides) before summoning cloud sessions (agy needs `enable labs` too).");
   process.exit(3);
 }
 const cwd = flags.cwd ?? process.cwd();

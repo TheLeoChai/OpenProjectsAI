@@ -13,7 +13,6 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 import { createGateway } from "../dist/remote/gateway.js";
-import { stampSetup } from "../dist/setup-stamp.js";
 import {
   RateLimiter,
   generateToken,
@@ -47,7 +46,7 @@ const caller = (id, token, over = {}) =>
 async function startRemote(t, { rows = [], extra = {}, gateway = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-remote-"));
   const configPath = path.join(dir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify(stampSetup({ remoteMcp: { enabled: true }, remote_callers: rows })));
+  fs.writeFileSync(configPath, JSON.stringify(({ remoteMcp: { enabled: true }, labs: true, remote_callers: rows })));
   const auditFile = path.join(dir, "audit.jsonl");
   const killSwitchFile = path.join(dir, "remote.off");
   const daemon = new SessionDaemon({
@@ -118,7 +117,7 @@ test("remote access is off by default: a daemon without the gateway serves no /m
   assert.equal((await post(`${daemon.address}/v1/webhooks/github`)).status, 401, "with no extension the path is just an unknown authenticated route");
   const switchCfg = path.join(dir, "config.json");
   assert.equal(loadRemoteConfig(switchCfg, {}).enabled, false, "no file: off");
-  fs.writeFileSync(switchCfg, JSON.stringify(stampSetup({ remoteMcp: { enabled: true } })));
+  fs.writeFileSync(switchCfg, JSON.stringify(({ remoteMcp: { enabled: true } })));
   assert.equal(loadRemoteConfig(switchCfg, {}).enabled, true);
   assert.equal(loadRemoteConfig(switchCfg, { AGENT_HUB_REMOTE: "0" }).enabled, false, "the environment can force it off");
   fs.writeFileSync(switchCfg, "{}");
@@ -284,7 +283,7 @@ test("revoking a caller takes effect on the next request without a restart", asy
   const token = generateToken();
   const r = await startRemote(t, { rows: [caller("lane", token)] });
   assert.equal((await post(r.url, { authorization: `Bearer ${token}` })).status, 200);
-  fs.writeFileSync(r.configPath, JSON.stringify(stampSetup({ remoteMcp: { enabled: true }, remote_callers: [] })));
+  fs.writeFileSync(r.configPath, JSON.stringify(({ remoteMcp: { enabled: true }, remote_callers: [] })));
   const later = new Date(Date.now() + 5000);
   fs.utimesSync(r.configPath, later, later);
   assert.equal((await post(r.url, { authorization: `Bearer ${token}` })).status, 401);

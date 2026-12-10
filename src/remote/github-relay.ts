@@ -11,7 +11,7 @@ import type { AuditLog } from "./audit.js";
 
 /**
  * The GitHub webhook relay (comms-contract.md 4.3). A cloud lane that cannot load the hub MCP
- * (Codex cloud today) reports back by its pull request; GitHub tells the hub, the hub tells the
+ * reports back by its pull request; GitHub tells the hub, the hub tells the
  * lane's parent. GitHub cannot send a bearer token, so this is its own path, not `/v1/notify`:
  * the only way in is a valid HMAC-SHA256 signature over the exact bytes received, plus replay
  * protection. Nothing else on the daemon is reachable by signature.

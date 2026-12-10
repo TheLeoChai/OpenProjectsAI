@@ -1,9 +1,8 @@
-import { describeSetup, setupState, setupWarning } from "../setup-state.js";
+import { describeSetup, setupCommand, setupState, setupWarnings } from "../setup-state.js";
 import { githubSecret, defaultConfigPath, defaultKillSwitchPath, killSwitchActive, loadRemoteConfig } from "../remote/callers.js";
 import { AGY_NO_REPLY_PATH, agyCommand, agySignInCheck } from "./antigravity-remote.js";
-import { CODEX_ENV_KEY, CODEX_ENV_VAR, loadCloudSettings } from "./config.js";
 import { resolveOnPath } from "./exec.js";
-import { agyPollerActive, codexPollerActive } from "./poller.js";
+import { agyPollerActive } from "./poller.js";
 
 export interface DoctorLine {
   status: "ok" | "WARN" | "FAIL" | "UNVERIFIED" | "info";
@@ -32,33 +31,36 @@ export async function cloudDoctor(
   } catch (e) {
     return [{ status: "FAIL", name: "config", detail: e instanceof Error ? e.message : String(e) }];
   }
-  // What is set up (design rule 3): each step that is not, with the command that sets it up.
-  for (const [step, line] of Object.entries(describeSetup(setupState(defaultConfigPath(env), env)))) {
-    out.push({ status: line.startsWith("set up") ? "ok" : step === "cloud" ? "WARN" : "info", name: `setup ${step}`, detail: line });
+  // Which layers are enabled, each one that is not with the command that enables it.
+  const state = setupState(defaultConfigPath(env), env);
+  const labs = state.labs.on;
+  for (const [step, line] of Object.entries(describeSetup(state))) {
+    out.push({ status: line.startsWith("enabled") || line.startsWith("always") ? "ok" : step === "cloud" ? "WARN" : "info", name: `layer ${step}`, detail: line });
   }
-  const ignored = setupWarning(defaultConfigPath(env), env);
-  if (ignored) out.push({ status: "WARN", name: "setup", detail: ignored });
-  out.push({ status: "info", name: "remote access", detail: cfg.enabled ? "ON (cloud set up: remoteMcp.enabled, or AGENT_HUB_REMOTE=1)" : "off (cloud not set up): the daemon serves no remote route" });
+  for (const w of setupWarnings(defaultConfigPath(env), env)) out.push({ status: "WARN", name: "setup", detail: w });
+  out.push({ status: "info", name: "remote access", detail: cfg.enabled ? "ON (cloud enabled: remoteMcp.enabled, or AGENT_HUB_REMOTE=1)" : "off (cloud not enabled): the daemon serves no remote route" });
   const killFile = defaultKillSwitchPath(env);
   const killed = killSwitchActive(killFile);
   out.push({ status: killed ? "WARN" : "ok", name: "kill switch", detail: killed ? `${killFile} exists: every remote request is refused` : "no remote.off file" });
 
-  const live = cfg.callers.filter((c) => !c.expires_at || Date.parse(c.expires_at) > Date.now());
-  if (cfg.enabled && live.length === 0) out.push({ status: "FAIL", name: "remote callers", detail: "none valid: node scripts/remote-caller.mjs add <id> --tools ... --projects ..." });
-  else out.push({ status: "info", name: "remote callers", detail: `${live.length} valid of ${cfg.callers.length}` });
-  for (const c of live) {
-    if (c.expires_at && Date.parse(c.expires_at) - Date.now() < 14 * DAY) {
-      out.push({ status: "WARN", name: `token ${c.id}`, detail: `expires ${c.expires_at}: rotate it and the cloud environment's AGENT_HUB_REMOTE_TOKEN` });
+  if (labs) {
+    const live = cfg.callers.filter((c) => !c.expires_at || Date.parse(c.expires_at) > Date.now());
+    if (cfg.enabled && live.length === 0) out.push({ status: "FAIL", name: "remote callers", detail: "none valid: node scripts/remote-caller.mjs add <id> --tools ... --projects ..." });
+    else out.push({ status: "info", name: "remote callers", detail: `${live.length} valid of ${cfg.callers.length}` });
+    for (const c of live) {
+      if (c.expires_at && Date.parse(c.expires_at) - Date.now() < 14 * DAY) {
+        out.push({ status: "WARN", name: `token ${c.id}`, detail: `expires ${c.expires_at}: rotate it and the cloud environment's AGENT_HUB_REMOTE_TOKEN` });
+      }
     }
+
+    out.push(
+      githubSecret(cfg, env)
+        ? { status: "ok", name: "github relay secret", detail: "configured" }
+        : { status: "WARN", name: "github relay secret", detail: "not set: the webhook path answers 503 (set AGENT_HUB_GITHUB_WEBHOOK_SECRET)" },
+    );
   }
 
-  out.push(
-    githubSecret(cfg, env)
-      ? { status: "ok", name: "github relay secret", detail: "configured" }
-      : { status: "WARN", name: "github relay secret", detail: "not set: the webhook path answers 503 (set AGENT_HUB_GITHUB_WEBHOOK_SECRET)" },
-  );
-
-  for (const [bin, why] of [["claude", "Claude cloud"], ["codex", "Codex cloud"], ["agy", "Antigravity Remote Agents"], ["cloudflared", "the tunnel"]] as const) {
+  for (const [bin, why] of [["claude", "Claude cloud"], ...(labs ? ([["agy", "Antigravity Remote Agents"], ["cloudflared", "the tunnel"]] as const) : [])] as const) {
     const found = resolveOnPath(bin === "agy" ? agyCommand() : bin);
     out.push({ status: found ? "ok" : "WARN", name: bin, detail: found ? (bin === "agy" ? `found at ${found}` : "on PATH") : `not found (needed for ${why})` });
     if (bin === "agy" && found) {
@@ -76,29 +78,11 @@ export async function cloudDoctor(
     }
   }
 
-  const codexEnv = loadCloudSettings(defaultConfigPath(env), env).codexEnvironmentId;
-  out.push(
-    codexEnv
-      ? { status: "ok", name: "codex environment", detail: `${CODEX_ENV_KEY} is set` }
-      : { status: "WARN", name: "codex environment", detail: `not set: Codex Cloud lanes cannot start. Set "${CODEX_ENV_KEY}" in the config file or ${CODEX_ENV_VAR} (the id is listed by \`codex cloud\`)` },
-  );
-  // How a Codex Cloud lane's result comes back. The reader starts no CLI here; it runs in the daemon.
-  out.push(
-    codexPollerActive(env)
-      ? {
-          status: codexEnv ? "ok" : "WARN",
-          name: "codex reply path",
-          detail:
-            "the daemon's cloud reply poller reads Codex Cloud tasks with `codex cloud list --json` and `codex cloud status` (a finished task arrives as a completed or failed notice; tasks take no follow-ups)" +
-            (codexEnv ? "" : `; it has nothing to read until an environment id is set (${CODEX_ENV_KEY} or ${CODEX_ENV_VAR})`),
-        }
-      : {
-          status: "WARN",
-          name: "codex reply path",
-          detail: `the daemon's cloud reply poller is off (it needs cloud set up (node dist/setup.js cloud), and AGENT_HUB_CLOUD_POLL not 0): a Codex Cloud task's result arrives only through the GitHub relay`,
-        },
-  );
-
+  // The rest is the remote MCP endpoint, the tunnel and the webhook relay: labs.
+  if (!labs) {
+    out.push({ status: "info", name: "labs", detail: `the remote MCP endpoint, the tunnel and the webhook relay are not checked: they are labs features (${setupCommand("labs")})` });
+    return out;
+  }
   const publicUrl = env.AGENT_HUB_PUBLIC_URL?.replace(/\/$/, "");
   if (!publicUrl) {
     out.push({ status: "UNVERIFIED", name: "tunnel", detail: "set AGENT_HUB_PUBLIC_URL=https://hub.<domain> to probe it; or `cloudflared tunnel info agent-hub`" });
