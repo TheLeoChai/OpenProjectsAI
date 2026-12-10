@@ -1,6 +1,6 @@
 # Release 2: the Projects beta
 
-Status: plan. Nothing in this document is built yet, and every size is an estimate to be replaced by measurements.
+Status: in progress, nothing released. Work on the first milestones is on `main`: the memory layer under `src/memory/` and the benchmark harness with a first pilot report under `bench/`. None of it is part of the supported 1.0 surface, the go/no-go decision of milestone 3 is not made, and every size is an estimate to be replaced by measurements.
 
 ## Goal and positioning
 

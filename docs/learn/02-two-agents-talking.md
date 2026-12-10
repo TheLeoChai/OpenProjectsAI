@@ -9,13 +9,13 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 
 ## Steps
 
-1. Set up comms. In a terminal, in the hub's checkout, run:
+1. Set up comms. In a terminal, run:
 
    ```
    npx openprojects enable comms
    ```
 
-   It writes `"comms": true` into `~/.agent-hub/config.json` and keeps everything else in that file. The hub and the daemon both read it. `node dist/setup.js` alone shows what is set up, and `node dist/setup.js off comms` takes it back out. (`AGENT_HUB_COMMS=1` in the environment of the agent-hub MCP entry still works too, as an override of the file.)
+   It writes `"comms": true` into `~/.agent-hub/config.json` and keeps everything else in that file. The hub and the daemon both read it. `npx openprojects status` shows what is enabled, and `npx openprojects disable comms` takes it back out. (`AGENT_HUB_COMMS=1` in the environment of the agent-hub MCP entry still works too, as an override of the file.)
 
 2. Make sure the daemon runs with comms. A daemon that is already running keeps the setting it started with. Check it:
 
@@ -87,7 +87,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 
 - Your own Claude Code, Codex or `agy` session can be woken by a message too, once its hooks are installed: `node scripts/sync-cli-configs.mjs --claude-hooks --hooks --apply`. A plain `codex` TUI and an `agy` terminal get the message at their next turn end. [Codex and Antigravity channels and hooks](../reference.md#codex-and-antigravity-channels-and-hooks) has the details.
 - A subagent can ask its parent and wait: `parent_message(kind: "question", message: "...", wait_for_reply: true)`. The parent answers with `child_reply`.
-- Dispatch with `permission_mode: "ask"` to hold an agent's tool requests for you. `agent_status` shows them, `agent_permission` answers them, and a watcher gets a `waiting_for_input` notice. This needs the advanced step as well as comms: run `npx openprojects enable extras` and restart your CLI first. Without it the hub refuses the dispatch, because `agent_permission` is an advanced tool.
+- Dispatch with `permission_mode: "ask"` to hold an agent's tool requests for you. `agent_status` shows them, `agent_permission` answers them, and a watcher gets a `waiting_for_input` notice. This needs the extras layer as well as comms: run `npx openprojects enable extras` and restart your CLI first. Without it the hub refuses the dispatch, because `agent_permission` is an extras tool.
 - Loops are limited: after 8 hops or 24 messages on one chain, sends are refused. The limits are in [Agents talking to each other](../reference.md#agents-talking-to-each-other).
 
 Next: [A cloud session](03-cloud-session.md).

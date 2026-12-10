@@ -80,7 +80,7 @@ const HUB_INSTRUCTIONS = [
   "- Follow up on an agent: agent_send (mode 'turn' for a new turn once it is idle, 'steer' to redirect a running turn).",
   "- List agents and their state: agent_status. Read what was said: agent_transcript.",
   "- Finished with an agent: agent_stop. Each one holds a live process; do not leave them running.",
-  "Providers: codex is the default. `claude` is Claude on the main account, `claude-2` is Claude on the second account (use it to spread load). agent_models lists models for a provider.",
+  "Providers: codex is the default. codex, claude and antigravity are tested; cursor and gemini are not tested yet. agent_status lists the providers configured here, including any extra ones (for example a second account). agent_models lists models for a provider.",
   "Parallel builders that edit files: pass isolation: 'worktree' so each gets its own git worktree and branch; an untouched worktree is removed on agent_stop.",
   "A dispatched agent cannot see your conversation. Put what it needs in the prompt, prompt_file or context, and cap reply length.",
   "A busy agent refuses agent_ask and agent_send(mode 'turn'). agent_wait for it, or steer it.",

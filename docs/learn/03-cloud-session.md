@@ -15,7 +15,7 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
 
 ## Steps
 
-1. Enable cloud. In the hub's checkout run `npx openprojects enable cloud`. It writes `"remoteMcp": { "enabled": true }` and `"comms": true` into `~/.agent-hub/config.json`. Then stop the running daemon and restart your CLI, as in guide 2, steps 2 and 3. Check:
+1. Enable cloud. Run `npx openprojects enable cloud`. It writes `"remoteMcp": { "enabled": true }` and `"comms": true` into `~/.agent-hub/config.json`. Then stop the running daemon and restart your CLI, as in guide 2, steps 2 and 3. Check:
 
    ```
    curl http://127.0.0.1:8786/v1/health

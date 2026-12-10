@@ -54,7 +54,7 @@ Each item says what is missing and where the code would go. Items marked "needs 
 
 ## Part 1. Simple mode: orchestrate other agents
 
-Simple mode is the hub as installed, with nothing enabled: the core tools. The other parts of this README each start with the layer they need. `agent_status()` lists the layers and the command for each.
+Simple mode is the hub as installed, with nothing enabled: the core tools. The other parts of this guide each start with the layer they need. `agent_status()` lists the layers and the command for each.
 
 ### Install
 
@@ -144,7 +144,7 @@ The hub also gives its own short guide to your CLI when it connects (MCP server 
 
 ## Part 2. Agents talking to each other
 
-This part needs the comms layer. From the hub's checkout run `npx openprojects enable comms`, then restart your CLI. It records `"comms": true` in `~/.agent-hub/config.json`, and the hub and the daemon both read it (writing it by hand works the same). A daemon that was already running keeps the setting it started with, so stop it once. [Guide 2](learn/02-two-agents-talking.md) has the steps. (`AGENT_HUB_COMMS=1` still works, as an override of the file.)
+This part needs the comms layer. Run `npx openprojects enable comms`, then restart your CLI. It records `"comms": true` in `~/.agent-hub/config.json`, and the hub and the daemon both read it (writing it by hand works the same). A daemon that was already running keeps the setting it started with, so stop it once. [Guide 2](learn/02-two-agents-talking.md) has the steps. (`AGENT_HUB_COMMS=1` still works, as an override of the file.)
 
 Once it is enabled:
 

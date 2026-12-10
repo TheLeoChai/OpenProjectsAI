@@ -9,8 +9,8 @@ Two different things can live in this file, and it is worth keeping them apart:
 1. **How to work on *this repo*** — the section below marked *Working on this repository*.
 2. **How to use the agent-hub tools in *your own* project** — the section marked
    *Using agent-hub*. Copy that section into your project's `AGENTS.md` if you have
-   agent-hub connected there. See the README's "What to put in AGENTS.md" for the
-   full list of what is and isn't worth putting here.
+   agent-hub connected there. See "What to put in AGENTS.md" in `docs/reference.md` for
+   the full list of what is and isn't worth putting here.
 
 ---
 
@@ -67,7 +67,7 @@ agent_ask(agent: "gpt",
 
 ### Talking to another agent by name
 
-Once comms is set up (`node dist/setup.js enable comms`; `AGENT_HUB_COMMS=1` still overrides), any agent the hub knows can be messaged by name, across providers:
+Once comms is set up (`npx openprojects enable comms`; `AGENT_HUB_COMMS=1` still overrides), any agent the hub knows can be messaged by name, across providers:
 
 ```
 agent_send(to: "reviewer", message: "...", notify_on: ["done"])   // wakes it if idle, queues if running
@@ -94,7 +94,7 @@ to report what they concluded, and don't expect to steer them yourself.
 
 ### Long jobs
 
-Don't block on real work. `agent_dispatch(..., wait: false)` returns immediately, then (with the advanced step, `node dist/setup.js enable extras`):
+Don't block on real work. `agent_dispatch(..., wait: false)` returns immediately, then (with the labs layer, `npx openprojects enable labs`):
 
 ```
 agent_wake(action: "register", kind: "opencode",

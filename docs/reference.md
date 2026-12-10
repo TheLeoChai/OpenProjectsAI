@@ -105,6 +105,8 @@ separately distributed native binaries that speak ACP directly.
 
 ## Install
 
+Most people need no clone: register `npx -y openprojects` with your CLI, as in the [README](../README.md#quickstart-under-five-minutes). The steps below build the hub from source, and the examples after them point at a source checkout; with the npm package the command is `npx` and the arguments are `-y openprojects`.
+
 ```bash
 git clone https://github.com/TheLeoChai/OpenProjectsAI.git
 cd OpenProjectsAI
@@ -133,7 +135,7 @@ release, run `npx -y openprojects@latest` once or pin the new version in your MC
 ## Connecting it to Claude Code
 
 ```bash
-claude mcp add agent-hub --scope user -- node /absolute/path/to/openprojects/dist/index.js
+claude mcp add agent-hub --scope user -- node /absolute/path/to/OpenProjectsAI/dist/index.js
 ```
 
 `--scope user` makes it available in every project. Use `--scope project` to limit it to one repo.
@@ -161,7 +163,7 @@ workspace file's entry; see "Which MCP servers a dispatched agent has" under [Ne
   "mcpServers": {
     "agent-hub": {
       "command": "node",
-      "args": ["/absolute/path/to/openprojects/dist/index.js"],
+      "args": ["/absolute/path/to/OpenProjectsAI/dist/index.js"],
       "timeoutSeconds": 600
     }
   }
@@ -178,7 +180,7 @@ workspace file's entry; see "Which MCP servers a dispatched agent has" under [Ne
   "mcp": {
     "agent-hub": {
       "type": "local",
-      "command": ["node", "/absolute/path/to/openprojects/dist/index.js"],
+      "command": ["node", "/absolute/path/to/OpenProjectsAI/dist/index.js"],
       "enabled": true
     }
   }
@@ -1488,7 +1490,7 @@ Credentials. With the contract on, the daemon token (`~/.agent-hub/daemon.token`
 
 A send returns once the message is stored. `POST /v1/messages` takes `wait_ms`: the daemon answers when delivery finishes or after that long, whichever is first (the hub's tools use 1000 ms; without it the answer waits for delivery, as before). `msg_id` is the idempotency key: the hub's tools make one per send, retry a timeout once with the same id, and report an unanswered send as "unknown, msg_id X", which is safe to send again. The client's timeouts are 30 s for a request and 10 s for the health check, sized for a loaded machine, and a daemon that answered once is not probed again for a minute. Several `waiting_input` events in one turn make one notice and then one summary with the count when the turn ends. `reply_to` must name an existing message that was sent to the replier, otherwise the send is refused (400 or 403). A hub agent's idle death is reported as `failed`, an `agent_stop` as `completed`, a parked permission request as `waiting_input`, and an uplink `parent_message(wait_for_reply)` (status `awaiting_reply`) as `waiting_input`; a subscription survives a daemon restart (it lives in the database) and lapses at its expiry.
 
-The sender of a message is the session making the call: the hub's own session for `agent_send`, or `AGENT_HUB_SELF_SESSION_ID` for the uplink. The hub's own session has no live channel of its own, so replies and notices addressed to it wait in its inbox (`session_inbox`) and are pushed on the websocket that `agent_events` returns as `session_inbox`. A session whose CLI registers a real channel through its hook is woken directly: Claude's inbox socket, a Codex TUI started with `--remote` (a plain one waits for its next turn), and Antigravity's Stop hook. See [Codex and Antigravity channels and hooks](#codex-and-antigravity-channels-and-hooks) and [Claude channel and hooks](#claude-channel-and-hooks-both-accounts).
+The sender of a message is the session making the call: the hub's own session for `agent_send`, or `AGENT_HUB_SELF_SESSION_ID` for the uplink. The hub's own session has no live channel of its own, so replies and notices addressed to it wait in its inbox (`session_inbox`) and are pushed on the websocket that `agent_events` returns as `session_inbox`. A session whose CLI registers a real channel through its hook is woken directly: Claude's inbox socket, a Codex TUI started with `--remote` (a plain one waits for its next turn), and Antigravity's Stop hook. See [Codex and Antigravity channels and hooks](#codex-and-antigravity-channels-and-hooks) and [Claude channel and hooks](#claude-channel-and-hooks-every-account).
 
 Not built yet: `wait` and `output_schema` on a send by name; steering a running agent by name (a message to a running agent is queued behind its turn, and `mode_used` says so); `agent_status` reporting which delivery operations a provider supports (steering, resume, reply relay); the adapter's own ACP capabilities are reported by `agent_models`.
 
@@ -1899,7 +1901,7 @@ without blocking, for another hub building the same profile copy; default 15000)
 `AGENT_HUB_MAX_EVENTS`, `AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`, `AGENT_HUB_UPDATE_CHECK` (`0` disables),
 `AGENT_HUB_COMMS` (`1` sets up comms, `0` takes it out, over the file),
 `AGENT_HUB_REMOTE` (`1` sets up cloud, `0` takes it out), `AGENT_HUB_ADVANCED` (`1` sets up the advanced tools, `0` takes
-them out), `AGENT_HUB_MEMORY` (`1` turns hub memory on; see [Setup steps](#setup-steps)),
+them out), `AGENT_HUB_MEMORY` (`1` turns hub memory on; see [Layers](#layers)),
 `AGENT_HUB_CLAUDE_OPTIONS` (a JSON object of Agent SDK options applied over the hub's own for every Claude session, for
 example `{"settingSources":["project"],"tools":["Read"],"mcpServers":{}}` to start agents without the user's plugins,
 skills and servers; unset or invalid changes nothing; only `settingSources`, `tools`, `allowedTools`, `mcpServers`,
@@ -1950,7 +1952,7 @@ Session daemon and archive settings (each also readable from `config.json` as `d
 | `AGENT_HUB_PAIR_RATE_MAX`, `AGENT_HUB_PAIR_RATE_HOURLY`, `AGENT_HUB_PAIR_RATE_DAILY` | With the contract on: real messages per minute, per hour and per day from one session to one other. Defaults 6, 60 and 200. |
 | `AGENT_HUB_WEBHOOK_ALLOW` | With the contract on: comma separated origins or hosts a session credential may point a channel URL at, besides the hub's own inbox. Default none. |
 | `AGENT_HUB_SESSIONS_DB` | SQLite file for the registry. Default `~/.agent-hub/sessions.db`. |
-| `AGENT_HUB_COMMS` | Overrides the comms setup step (`"comms": true`, see [Setup steps](#setup-steps)): `1` on, any other value off. With comms on the daemon starts with the communication contract: delivery ladder, liveness, idempotent and ordered delivery, sender notices, and the event bus on the daemon's port. Off by default. Read by the daemon process (`dist/daemon-entry.js`), so set it where the daemon is started. The hub reads it too: with it on, the hub serves an inbox for the agents it holds and registers `agent_notify`; agents it spawns get it in their environment. See [Delivery daemon](#delivery-daemon-communication-contract-off-by-default) and [Agents talking to each other](#agents-talking-to-each-other). In the hub's own environment it also turns on the wake of a hub-run agent whose background task finished while it was idle ([Claude channel and hooks](#claude-channel-and-hooks-both-accounts)). |
+| `AGENT_HUB_COMMS` | Overrides the comms setup step (`"comms": true`, see [Layers](#layers)): `1` on, any other value off. With comms on the daemon starts with the communication contract: delivery ladder, liveness, idempotent and ordered delivery, sender notices, and the event bus on the daemon's port. Off by default. Read by the daemon process (`dist/daemon-entry.js`), so set it where the daemon is started. The hub reads it too: with it on, the hub serves an inbox for the agents it holds and registers `agent_notify`; agents it spawns get it in their environment. See [Delivery daemon](#delivery-daemon-communication-contract-off-by-default) and [Agents talking to each other](#agents-talking-to-each-other). In the hub's own environment it also turns on the wake of a hub-run agent whose background task finished while it was idle ([Claude channel and hooks](#claude-channel-and-hooks-every-account)). |
 | `AGENT_HUB_CLAUDE_BIN`, `AGENT_HUB_CLAUDE_BIN_ARGS` | The `claude` command the Claude channel and the Claude hooks run (default `claude`), and a JSON array of arguments placed before theirs. For tests. |
 | `AGENT_HUB_HOME` | Where the Claude hooks look for `config.json` (the daemon port) and `daemon.token` (default `~/.agent-hub`). `AGENT_HUB_DAEMON_URL`, `AGENT_HUB_DAEMON_TOKEN` and `AGENT_HUB_DAEMON_TOKEN_FILE` override them. |
 | `AGENT_HUB_HOOK_LOG` | A file the Claude hooks append one line per step to, for finding out why a hook did nothing. Off unless set. |
@@ -2268,7 +2270,7 @@ It also adds the `azure` rule to a `policy.json` written before the rule existed
 
 The gate reads the default subscription once with `az account show` when a change names none, and keeps it in `~/.agent-hub/azure-context.json` for an hour so the policy can judge calls that name no subscription. It appends one line per call to `~/.agent-hub/azure-audit.jsonl` with the command words, class, subscription and outcome, never option values. `AGENT_HUB_AZURE_DIR` moves these files; `AGENT_HUB_AZ_BIN` and `AGENT_HUB_AZURE_TIMEOUT_MS` (default 120000) are for tests and slow commands.
 
-Known limits: like every policy rule, a deliberately disguised shell `az` call (see the reader's known limits above) passes the rule; the gate itself does not depend on the reader. The files under `~/.agent-hub` guard against a careless or prompt-injected agent, not a process with your rights (see [Setup steps](#setup-steps)); prod refusal is in the classifier and no file can grant it.
+Known limits: like every policy rule, a deliberately disguised shell `az` call (see the reader's known limits above) passes the rule; the gate itself does not depend on the reader. The files under `~/.agent-hub` guard against a careless or prompt-injected agent, not a process with your rights (see [Layers](#layers)); prod refusal is in the classifier and no file can grant it.
 
 ---
 

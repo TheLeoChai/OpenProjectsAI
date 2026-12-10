@@ -16,7 +16,7 @@ labels: bug
 
 ## Versions
 
-- agent-hub build (the `build` field of `agent_status`, or the commit you built):
+- `openprojects` version (ask your CLI to call `hub_version`; for a source build, the `build` field of `agent_status` or the commit):
 - Operating system:
 - Node.js (`node --version`):
 - Host CLI and version (Claude Code, Codex, agy):
