@@ -335,6 +335,8 @@ test("setup.js azure: writes the dev list into policy.json, adds the rule to an 
   const old = { ...DEFAULT_POLICY, rules: DEFAULT_POLICY.rules.filter((r) => r.id !== "azure") };
   delete old.azure;
   fs.writeFileSync(path.join(hub, "policy.json"), JSON.stringify(old));
+  // The Azure gate is a labs feature: `setup.js azure` refuses until labs is enabled.
+  fs.writeFileSync(path.join(hub, "config.json"), JSON.stringify({ labs: true }));
   const setup = (args) => spawnSync(process.execPath, [path.join(root, "dist", "setup.js"), "azure", ...args, "--home", home], { encoding: "utf8", env: { ...process.env, AGENT_HUB_CONFIG: path.join(hub, "config.json") } });
   const r = setup(["--dev-subscription", "sub-dev-1", "--prod-subscription", "sub-prod-1"]);
   assert.equal(r.status, 0, r.stderr);

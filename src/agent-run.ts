@@ -388,7 +388,7 @@ export class AgentRun {
     this.cwd = opts.cwd;
     this.model = opts.model;
     this.permissionMode = opts.permissionMode;
-    this.policyFile = opts.policyFile !== undefined ? opts.policyFile : setupState().policy.on ? defaultPolicyPath() : null;
+    this.policyFile = opts.policyFile !== undefined ? opts.policyFile : setupState().guardrails.on ? defaultPolicyPath() : null;
     this.maxEvents = opts.maxEvents;
     this.name = opts.name;
     this.runId = opts.runId;
@@ -1220,12 +1220,6 @@ export class AgentRun {
       this.configOptions = res.configOptions;
     }
     this.push("config_changed", `${configId}=${String(value)}`);
-  }
-
-  async authenticate(methodId: string): Promise<void> {
-    if (!this.ctx) throw new Error("no live connection");
-    await this.ctx.request(AGENT_METHODS.authenticate, { methodId } as never);
-    this.push("authenticated", methodId);
   }
 
   /**

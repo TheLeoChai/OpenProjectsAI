@@ -11,6 +11,7 @@ import { DbProxy, readDbProxyConfig, resolveDbServer, DB_READ_TOOLS } from "./db
 import { RoutineService, readRoutineSettings } from "../cloud/routines.js";
 import { claudeAccountDirs } from "../cloud/claude-cloud.js";
 import { readOrg, readToken } from "../cloud/poller.js";
+import { setupCommand, setupState } from "../setup-state.js";
 
 export interface GatewayOptions {
   configPath?: string;
@@ -25,6 +26,8 @@ export interface GatewayOptions {
   db?: DbProxy | null;
   /** The Routine service for `routine_start` and `routine_list` (tests). */
   routines?: RoutineService;
+  /** Whether labs is enabled: the MCP endpoint (with the DB proxy and Routines) and the webhook relay are labs features. Default: the config and the environment. */
+  labs?: boolean;
 }
 
 /** Paths a request that came through Cloudflare may reach. Everything else on the daemon is local-only. */
@@ -33,12 +36,14 @@ const TUNNEL_PATHS = new Set([MCP_PATH, GITHUB_WEBHOOK_PATH, "/v1/health"]);
 /**
  * The daemon extension for everything remote (comms-contract.md 4): the MCP endpoint, the GitHub
  * relay, and the local `POST /v1/cloud/start` that summons a lane. The daemon only mounts it when
- * the off-by-default switch is on (`loadRemoteConfig().enabled`); with it off none of these routes exist.
+ * the off-by-default switch is on (`loadRemoteConfig().enabled`); with it off none of these routes exist. The MCP
+ * endpoint and the relay are labs features: with labs off they answer 404 and only the summon route works.
  */
 export function createGateway(options: GatewayOptions = {}): DaemonExtensionFactory {
   return (ctx): DaemonExtension => {
     const env = options.env ?? process.env;
     const configPath = options.configPath ?? defaultConfigPath();
+    const labs = options.labs ?? setupState(configPath, env).labs.on;
     const callers = new CallerStore(configPath, env);
     const killFile = options.killSwitchFile ?? defaultKillSwitchPath();
     const killSwitch = () => killSwitchActive(killFile);
@@ -105,6 +110,10 @@ export function createGateway(options: GatewayOptions = {}): DaemonExtensionFact
         // plus a leaked daemon token still opens nothing but these three paths.
         if (viaTunnel(req) && !TUNNEL_PATHS.has(p)) {
           sendJson(res, 403, { error: "this path is not served through the tunnel" });
+          return true;
+        }
+        if ((p === MCP_PATH || p === GITHUB_WEBHOOK_PATH) && !labs) {
+          sendJson(res, 404, { error: `the remote MCP endpoint and the webhook relay are labs features and labs is not enabled (${setupCommand("labs")})` });
           return true;
         }
         if (p === MCP_PATH) {

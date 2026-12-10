@@ -20,7 +20,7 @@ This page names each piece of the hub and what it does. You do not need it to us
         |-- cloud reply pollers                       (cloud set up)
                 |
                 v
-           Claude sessions API, agy remote agent API, codex cloud
+           Claude sessions API, agy remote agent API (labs)
 ```
 
 ## Your CLI
@@ -44,8 +44,8 @@ One process per agent, speaking the Agent Client Protocol. Codex uses `codex-acp
 `dist/daemon-entry.js`, on `127.0.0.1:8786`. The first hub to start launches it, with the hub's environment, and every hub on the machine shares it. `AGENT_HUB_DAEMON_PORT=0` turns it off.
 
 - Always: a registry of sessions with a parent and child tree and an inbox for each session, in `~/.agent-hub/sessions.db`. `session_tree`, `session_list`, `session_inbox`, `parent_message` and `child_reply` use it.
-- With comms set up (`node dist/setup.js comms`): it delivers messages between sessions. It stores each message first, then picks a way to deliver it from the recipient's state. An idle session is woken, a running one gets it at its turn end, a stopped one is resumed by its own vendor. A resume keeps the permissions the agent was dispatched with, held to the most restrictive ones when none were recorded, and an `ask` agent is held for `agent_resume` while its hub runs (see [Resume permissions](../reference.md#resume-permissions)). The ways for each provider live in `src/channels/`. It also sends notices to subscribers and enforces the loop limits.
-- With cloud set up (`node dist/setup.js cloud`): it serves a token guarded MCP endpoint for cloud lanes, a signed GitHub webhook path, and the cloud reply pollers (cloud sets up comms too).
+- With comms set up (`node dist/setup.js enable comms`): it delivers messages between sessions. It stores each message first, then picks a way to deliver it from the recipient's state. An idle session is woken, a running one gets it at its turn end, a stopped one is resumed by its own vendor. A resume keeps the permissions the agent was dispatched with, held to the most restrictive ones when none were recorded, and an `ask` agent is held for `agent_resume` while its hub runs (see [Resume permissions](../reference.md#resume-permissions)). The ways for each provider live in `src/channels/`. It also sends notices to subscribers and enforces the loop limits.
+- With cloud enabled (`node dist/setup.js enable cloud`): it summons Claude cloud lanes and runs the cloud reply poller (cloud enables comms too). With labs also enabled it serves a token guarded MCP endpoint for cloud lanes and a signed GitHub webhook path, and reads agy lanes.
 
 ## Hooks
 
@@ -57,7 +57,6 @@ Part of the daemon. Every 15 seconds (60 seconds after an hour of quiet) they re
 
 - Claude lanes: Anthropic's sessions API. Undocumented.
 - Antigravity lanes: agy's remote agent API at `aicode.googleapis.com`, on Windows. Undocumented.
-- Codex Cloud lanes: `codex cloud list --json` and `codex cloud status`. Documented.
 
 `AGENT_HUB_CLOUD_POLL=0` turns them off.
 

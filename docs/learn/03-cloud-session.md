@@ -1,8 +1,8 @@
 # 3. A cloud session
 
-Goal: start one cloud session (a "lane") on Claude, Antigravity or Codex Cloud, and get its reply back as a notice, without a tunnel.
+Goal: start one cloud session (a "lane") on Claude (or Antigravity, a labs feature), and get its reply back as a notice, without a tunnel.
 
-What is tested live: Claude lanes (start, reply, follow-up) and Antigravity lanes on Windows (start, reply, follow-up). Codex Cloud lanes are built and covered by tests, but have not been run against a live Codex Cloud task, because they need an environment id.
+What is tested live: Claude lanes (start, reply, follow-up) and Antigravity lanes on Windows (start, reply, follow-up).
 
 ## Prerequisites
 
@@ -10,13 +10,12 @@ What is tested live: Claude lanes (start, reply, follow-up) and Antigravity lane
 - One of:
   - Claude: a Claude account that trusts the folder you summon from.
   - Antigravity: `agy` signed in, on Windows. The reply poller reads agy lanes on Windows only.
-  - Codex Cloud: a Codex Cloud environment id, created at https://chatgpt.com/codex/settings/environments.
 
 Two of the reply paths use APIs that the vendors do not document. Claude lanes are read from Anthropic's sessions API, the one `claude --teleport` calls. Antigravity lanes are read and written through agy's remote agent API at `aicode.googleapis.com`, worked out from the agy binary and its traffic. Either may change or be blocked without notice. Codex lanes use the documented `codex cloud` commands.
 
 ## Steps
 
-1. Set up cloud. In the hub's checkout run `node dist/setup.js cloud`. It writes `"remoteMcp": { "enabled": true }` and `"comms": true` into `~/.agent-hub/config.json`. Then stop the running daemon and restart your CLI, as in guide 2, steps 2 and 3. Check:
+1. Enable cloud. In the hub's checkout run `node dist/setup.js enable cloud`. It writes `"remoteMcp": { "enabled": true }` and `"comms": true` into `~/.agent-hub/config.json`. Then stop the running daemon and restart your CLI, as in guide 2, steps 2 and 3. Check:
 
    ```
    curl http://127.0.0.1:8786/v1/health
@@ -36,7 +35,6 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
 
 3. Meet your provider's precondition.
 
-   - Codex Cloud: set `cloud.codex.environment_id` in `~/.agent-hub/config.json`, or `AGENT_HUB_CODEX_CLOUD_ENV`, or pass `--env <id>` to the summon.
    - Antigravity: if the doctor says agy is not signed in, run `agy acp --login`.
    - Claude: the summon checks folder trust itself and prints the command to run if needed.
 
@@ -60,7 +58,7 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
    node dist/cloud/cli.js summon --provider claude --task "Reply with the word PONG and nothing else." --callback none
    ```
 
-   Use `--provider antigravity` or `--provider codex` for the others. For a second Claude account add `--account second`. `--callback none` tells the lane not to call the hub back, which needs a tunnel.
+   Use `--provider antigravity` for agy (needs `node dist/setup.js enable labs`). For a second Claude account add `--account second`. `--callback none` tells the lane not to call the hub back, which needs a tunnel.
 
 6. Watch the lane from your CLI. The summon prints JSON with a `session_id` like `cloud-1a2b3c4d`. Ask your CLI:
 
@@ -85,19 +83,17 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
 ## What you should see
 
 - Step 5 prints JSON with `"ok": true`, the `session_id` and the provider's cloud session id.
-- Step 7 shows a notice from the lane. Its "Last message" is the reply. Claude and Antigravity lanes send `turn_end`. A finished Codex Cloud task sends `completed` with its title, diff summary and task URL, and the lane ends.
+- Step 7 shows a notice from the lane. Its "Last message" is the reply. Claude and Antigravity lanes send `turn_end`.
 - Step 8 gives a second notice with the new reply.
 
 The live tests of the reply poller subscribed the parent through the daemon directly. Subscribing with `agent_notify` from your CLI, as in step 6, uses the same daemon route but has not been run live yet.
 
 ## If it does not work
 
-- `cloud is not set up. Set it up with `node dist/setup.js cloud` ...` Step 1. `AGENT_HUB_REMOTE=0` in the terminal also turns it off; remove it.
+- `cloud is not set up. Set it up with `node dist/setup.js enable cloud` ...` Step 1. `AGENT_HUB_REMOTE=0` in the terminal also turns it off; remove it.
 - `remote access is switched off (remote.off exists): nothing is summoned while it does`. The kill switch file is there. The doctor's `kill switch` line names it. Remove it only if you put it there on purpose and now want remote access back.
-- `Codex Cloud needs an environment id and none is configured. ...` Step 3.
 - `agy is not signed in (...): a person must run `agy acp --login` (Google sign-in in the terminal, then it exits), then summon again`. Run `agy acp --login`.
 - `Claude account "main" does not trust <folder>. ...` Run the command it prints once, choose "Yes, I trust this folder", then `/exit`.
 - The summon worked but no notice comes. Check that step 4 was done before the summon (the JSON should have a `session_id`), that `cloud_poll` in the health answer names your provider, and that you subscribed in step 6. If the vendor API changed, the daemon logs one warning and the lane's `channel_endpoint.reply_path_note` says "reply path unavailable: ...". `session_list` shows the lane.
-- `agent_send` to a Codex Cloud lane fails with `Codex Cloud tasks do not accept follow-ups: ...`. That is by design. Summon a new lane with the message.
 
 The full rules, timings and switches are in [Cloud sessions](../reference.md#cloud-sessions-summon) and [Replies without a tunnel](../reference.md#replies-without-a-tunnel).

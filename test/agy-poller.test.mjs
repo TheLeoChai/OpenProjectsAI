@@ -102,7 +102,7 @@ async function setup(t, { laneStatus = "cloud", endpoint = {}, token = "good-tok
     },
     version,
   };
-  const make = () => new CloudPoller({ client: c, accountDirs: () => ({}), now: () => now, warn: (m) => warnings.push(m), agy });
+  const make = () => new CloudPoller({ client: c, accountDirs: () => ({}), now: () => now, warn: (m) => warnings.push(m), agy, labs: true });
   const poller = make();
   t.after(async () => {
     await poller.stop();
@@ -512,11 +512,12 @@ test("agy-remote-api: the parser reads the live shape and refuses others with Sh
   assert.equal(agyUserAgent("1.5.23", "consumer", "win32", "x64"), "antigravity/cli/1.5.23 (aidev_client; os_type=windows; arch=amd64; auth_method=consumer)");
 });
 
-test("agyPollerActive: only on Windows, with remote access and comms on, and AGENT_HUB_CLOUD_POLL not 0", () => {
-  const on = { AGENT_HUB_REMOTE: "1", AGENT_HUB_COMMS: "1" };
+test("agyPollerActive: only on Windows, with labs, remote access and comms on, and AGENT_HUB_CLOUD_POLL not 0", () => {
+  const on = { AGENT_HUB_REMOTE: "1", AGENT_HUB_COMMS: "1", AGENT_HUB_LABS: "1" };
   assert.equal(agyPollerActive(on, "win32"), true);
   assert.equal(agyPollerActive(on, "linux"), false);
   assert.equal(agyPollerActive({ ...on, AGENT_HUB_CLOUD_POLL: "0" }, "win32"), false);
   assert.equal(agyPollerActive({ ...on, AGENT_HUB_COMMS: "0" }, "win32"), false);
   assert.equal(agyPollerActive({ ...on, AGENT_HUB_REMOTE: "0" }, "win32"), false);
+  assert.equal(agyPollerActive({ ...on, AGENT_HUB_LABS: "0" }, "win32"), false, "agy cloud is a labs feature");
 });

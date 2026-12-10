@@ -21,7 +21,6 @@ import { AuditLog } from "../dist/remote/audit.js";
 import { clientKey } from "../dist/remote/http.js";
 import { normalizeRepoId } from "../dist/remote/repo.js";
 import { watchKillSwitch } from "../dist/remote/kill.js";
-import { stampSetup } from "../dist/setup-stamp.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DT = "daemon-token-round2-123456789";
@@ -44,7 +43,7 @@ const lane = (id, parent, key, extra = {}) => ({ session_id: `cloud-${id}`, pare
 async function boot(t, tok = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr34r2-"));
   const configPath = path.join(dir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true }, remote_callers: tok ? [caller("c", tok)] : [] }));
+  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true }, labs: true, remote_callers: tok ? [caller("c", tok)] : [] }));
   const auditFile = path.join(dir, "a.jsonl");
   const daemon = new SessionDaemon({ port: 0, dbPath: path.join(dir, "s.db"), token: DT, stateDir: dir, extension: createGateway({ configPath, auditFile, killSwitchFile: path.join(dir, "remote.off"), env: {}, githubSecret: SECRET }) });
   await daemon.start();
@@ -302,7 +301,7 @@ test("a malformed remote_callers list does not stop a daemon with remote access 
   const bad = [{ id: "x", token_sha256: "plaintext", tools: ["agent_dispatch"], projects: ["*"] }];
   const cfg = (enabled) => {
     const p = path.join(dir, enabled ? "on.json" : "off.json");
-    fs.writeFileSync(p, JSON.stringify(stampSetup({ remoteMcp: { enabled }, remote_callers: bad })));
+    fs.writeFileSync(p, JSON.stringify(({ remoteMcp: { enabled }, labs: true, remote_callers: bad })));
     return p;
   };
   assert.equal(remoteEnabled(cfg(false), {}), false);

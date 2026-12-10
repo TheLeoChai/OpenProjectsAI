@@ -34,7 +34,7 @@ const caller = (id, token, over = {}) =>
 async function boot(t, rows = [], gateway = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr34-"));
   const configPath = path.join(dir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true }, remote_callers: rows }));
+  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true }, labs: true, remote_callers: rows }));
   const auditFile = path.join(dir, "audit.jsonl");
   const killSwitchFile = path.join(dir, "remote.off");
   const daemon = new SessionDaemon({ port: 0, dbPath: path.join(dir, "s.db"), token: DT, stateDir: dir, extension: createGateway({ configPath, auditFile, killSwitchFile, env: {}, githubSecret: SECRET, ...gateway }) });

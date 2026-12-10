@@ -15,13 +15,12 @@ Status words:
 |---|---|---|
 | A1 | Works on the three big CLIs, new providers need little code | Built and audited, with gaps listed below |
 | A2 | Communication first | Built and audited |
-| A3 | Summon cloud sessions on all three CLIs | Built and audited for Claude and agy. Codex start and reply: built, not tested live. Codex follow-ups: not supported by the Codex CLI |
+| A3 | Summon cloud sessions | Claude (cloud layer) and agy (labs): built and audited. Codex Cloud was removed in release 1.0: it never completed a live run |
 | A4 | Wake a waiting agent, agents talk, everyone notified | Built and audited for hub-started agents on all three. A CLI's own terminal session: partly |
 | A5 | Several audit rounds before done | Followed |
 | A6 | Complex features inactive until set up | Built: setup steps record what is on. Not audited |
 | B1 | Install through an AI session that lists every change | Built and audited (sandbox only) |
 | B2 | Install sets auto compaction to 70% | Built and audited for Claude and Codex. agy has no setting |
-| C1 | Only 1M+ context models | Built: refuse under 1M with hub memory on, warn otherwise. Not audited |
 | C2 | Choose between hub memory and CLI compaction | Decided: CLI compaction is the default, hub memory is opt-in. The opt-in exists; hub memory is not built |
 | C3 | Context budget on a 1M model, compact at 70%, force at 80% | Not started. The 70% trigger exists through B2 |
 | C4 | Custom compaction, fresh session seeded from memory | Designed, not built |
@@ -47,7 +46,6 @@ Status: built and audited, with gaps.
 Gaps, where a feature does not work the same on all three:
 
 - Code is still needed per provider for anything outside a hub-started session: waking a CLI's own terminal, resuming a stopped session by its vendor command, and cloud sessions. Those live in `src/channels/` (one file per provider) and `src/cloud/`. Cursor, Gemini and OpenCode have no channel.
-- Codex Cloud cannot take a follow-up message, because `codex cloud` has no command for it. The hub declines with one notice.
 - The agy cloud reply poller runs on Windows only.
 - agy has no compaction setting (see B2).
 
@@ -63,9 +61,8 @@ Actively summon cloud sessions for each of the three CLIs.
 
 Status: built and audited for Claude and agy. Codex: built, not tested live.
 
-- `src/cloud/claude-cloud.ts`, `src/cloud/antigravity-remote.ts` and `src/cloud/codex-cloud.ts`, started by `node dist/cloud/cli.js summon`.
+- `src/cloud/claude-cloud.ts` and `src/cloud/antigravity-remote.ts`, started by `node dist/cloud/cli.js summon`.
 - Replies without a tunnel: `src/cloud/poller.ts`, with `src/cloud/claude-sessions-api.ts` and `src/cloud/agy-remote-api.ts`. Follow-ups: `claude -p --cloud` and `src/cloud/agy-remote-send.ts`.
-- Codex Cloud start and reply need an environment id and have tests only. The Codex CLI has no command to send a follow-up to a task, so the hub declines them with one notice.
 
 ### A4
 
@@ -87,7 +84,7 @@ Status: followed.
 
 Complex features stay inactive until set up.
 
-Status: built, not audited. The simple tools are always there. Comms, cloud, the advanced tools and the policy step appear once a setup step is recorded in `~/.agent-hub/config.json` (`node dist/setup.js comms|cloud|advanced|policy`, `src/setup.ts`, `src/setup-state.ts`). The steps write the keys the environment switches already read (`comms`, `remoteMcp.enabled`), and the top hub trusts a step only when `setup.js` recorded it in `setupStamp` (`src/setup-stamp.ts`). The hub updates itself at startup when it runs from a git checkout of `main`, unless `AGENT_HUB_SELF_UPDATE=0` or `selfUpdate: false` is set.
+Status: built, covered by tests. Core is always there. Comms, guardrails, cloud, extras and labs appear once `node dist/setup.js enable <layer>` has recorded them in `~/.agent-hub/config.json` (`src/setup.ts`, `src/setup-state.ts`); `disable <layer>` takes one out. A config edited by hand is honoured, and the hub warns at start about anything in it that will not take effect. Details: `docs/reference.md`, "Layers".
 
 ## B. Install
 
@@ -109,13 +106,13 @@ Status: built and audited for Claude and Codex. agy has no setting to change. Wi
 
 Support only 1M+ context models.
 
-Status: built, covered by tests, not audited. `src/model-window.ts` and `spawnAgent` in `src/hub.ts`. With hub memory on (`"memory": true` in the config file or `AGENT_HUB_MEMORY=1`), `agent_dispatch`, `agent_ask` and `agent_resume` refuse an agent whose model has under 1M tokens. With hub memory off the hub warns once per provider and model.
+Status: removed in release 1.0. The check guarded hub memory, which is not built, so it never refused anything. It returns with release 2 if it is needed.
 
 ### C2
 
 A switch chooses the hub memory system or the CLI's default compaction.
 
-Status: decided. The default is each CLI's own compaction, with the 70% trigger from B2 for Claude and Codex. The opt-in is `memory` in the config file or `AGENT_HUB_MEMORY=1` (`src/config.ts`); today it only switches on the 1M check of C1, because hub memory is not built. Documented in `docs/reference.md`, "Setup steps".
+Status: decided. The default is each CLI's own compaction, with the 70% trigger from B2 for Claude and Codex. The opt-in is `memory` in the config file or `AGENT_HUB_MEMORY=1` (`src/config.ts`); today it switches nothing on, because hub memory is not built. Documented in `docs/reference.md`, "Setup steps".
 
 ### C3
 
@@ -183,11 +180,9 @@ Status: built, not tested with a new user. The README is in layers and `docs/lea
 
 1. Waking a CLI's own terminal session, resuming by vendor command and cloud sessions need code per provider (`src/channels/`, `src/cloud/`). Only hub-started sessions work with no code for a new ACP provider.
 2. The agy terminal wake through its Stop hook is UNVERIFIED, and the main Claude account's inbox socket wake is covered by tests only.
-3. Codex Cloud is not tested live and cannot take follow-up messages. The agy cloud reply poller is Windows only.
 4. agy gets no compaction setting, because agy documents none (`docs/install/cli-settings.md`, Antigravity section).
 5. On Claude models with a native 1M window, the 70% override means about 700K tokens, while Claude's own default compacts near 400K, so on those models the install delays compaction (`docs/install/cli-settings.md`, caveat 1).
 6. Codex takes an absolute token count. The 70% value is tied to the model in `config.toml` at install time and is stale after a model change until the script runs again.
 7. The installer was audited in a sandbox only.
-8. Model windows for agy, Gemini, Cursor and Claude Code aliases are UNKNOWN: those agents are warned about and never refused, also with hub memory on. The Claude windows come from a table in `src/model-window.ts` and need updating when Anthropic ships a model.
-9. A worker the hub starts runs as the user and can write the config file. Nested hubs take their steps from the parent through the environment, and the top hub trusts a step only when `setup.js` recorded it in `setupStamp`. A config with `comms`, `remoteMcp.enabled` or `advancedTools` turned on by hand needs `node dist/setup.js accept` once after an upgrade.
+9. A worker the hub starts runs as the user and can write the config file. Nested hubs take their steps from the parent through the environment, and the top hub reads the file as it is. A config with a layer turned on by hand is honoured as it is; the hub warns at start about anything that will not take effect. `node dist/setup.js accept` and the `setupStamp` are gone.
 10. Idle agents are stopped after `idleReapMs` (30 minutes) and stay resumable with their history; old worktrees and files are cleaned up by the daemon (`src/housekeeping.ts`). Details and exclusions are in `docs/reference.md`, "Idle agents and cleanup".

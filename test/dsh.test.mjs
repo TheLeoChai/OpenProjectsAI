@@ -590,12 +590,12 @@ test("node dist/setup.js dsh --dry-run runs end to end and writes nothing", (t) 
   const dir = tempDir(t, "dshcli");
   const home = path.join(dir, "h");
   const plugin = fixturePlugin(dir);
-  const r = spawnSync(process.execPath, [path.join(root, "dist", "setup.js"), "dsh", "--dsh-home", home, "--plugin", plugin, "--dry-run"], { encoding: "utf8", env: { ...process.env, AGENT_HUB_CONFIG: path.join(dir, "config.json") } });
+  const r = spawnSync(process.execPath, [path.join(root, "dist", "setup.js"), "dsh", "--dsh-home", home, "--plugin", plugin, "--dry-run"], { encoding: "utf8", env: { ...process.env, AGENT_HUB_CONFIG: path.join(dir, "config.json"), AGENT_HUB_LABS: "1" } });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /would install the plugin @scope\/dsh-agent-hub@0.1.0/);
   assert.ok(!fs.existsSync(home), "nothing was created");
   assert.ok(!fs.existsSync(path.join(dir, "config.json")), "no hub config was written: dsh is not a step");
-  const bad = spawnSync(process.execPath, [path.join(root, "dist", "setup.js"), "dsh", "--profile"], { encoding: "utf8" });
+  const bad = spawnSync(process.execPath, [path.join(root, "dist", "setup.js"), "dsh", "--profile"], { encoding: "utf8", env: { ...process.env, AGENT_HUB_LABS: "1" } });
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /usage/);
 });

@@ -8,15 +8,14 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { withStamp } from "./hub-client.mjs";
 
-export async function dumpTools(root, setup = {}, extraEnv = {}, { stamp } = {}) {
+export async function dumpTools(root, setup = {}, extraEnv = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-dump-")));
   const config = path.join(dir, "config.json");
   fs.writeFileSync(
     config,
     JSON.stringify(
-      withStamp(stamp, {
+      ({
         defaultProvider: "fake",
         eventsPort: 0,
         updateCheck: false,
@@ -30,6 +29,8 @@ export async function dumpTools(root, setup = {}, extraEnv = {}, { stamp } = {})
   delete base.AGENT_HUB_COMMS;
   delete base.AGENT_HUB_REMOTE;
   delete base.AGENT_HUB_ADVANCED;
+  delete base.AGENT_HUB_POLICY;
+  delete base.AGENT_HUB_LABS;
   delete base.AGENT_HUB_TIERS_PINNED;
   Object.assign(base, extraEnv);
   const list = async (env) => {

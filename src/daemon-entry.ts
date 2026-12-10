@@ -21,7 +21,7 @@ const host = process.env.AGENT_HUB_DAEMON_HOST ?? "127.0.0.1";
 const dbPath = process.env.AGENT_HUB_SESSIONS_DB ?? path.join(baseDir, "sessions.db");
 const tokenFile = process.env.AGENT_HUB_DAEMON_TOKEN_FILE ?? path.join(baseDir, "daemon.token");
 // The communication contract (delivery ladder, liveness, the bus on this port) is off until comms is set up: `comms: true`
-// in the config file (`node dist/setup.js comms`), with AGENT_HUB_COMMS as the override, the same rule as the hub.
+// in the config file (`node dist/setup.js enable comms`), with AGENT_HUB_COMMS as the override, the same rule as the hub.
 const comms = setupState().comms.on;
 // Resume claims and the embedded bus's wake targets live here; the same state dir the hub uses.
 const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
@@ -62,7 +62,7 @@ const daemon = new SessionDaemon({
   ...(pairRateMax > 0 ? { pairRate: { max: pairRateMax, windowMs: 60_000, hourly: pairRateHourly > 0 ? pairRateHourly : Infinity, daily: pairRateDaily > 0 ? pairRateDaily : Infinity } } : {}),
   webhookAllow,
   // POST /v1/hooks/decide answers only once the policy step is set up (design rule 3).
-  policyFile: setupState().policy.on ? defaultPolicyPath() : null,
+  policyFile: setupState().guardrails.on ? defaultPolicyPath() : null,
 });
 
 /**

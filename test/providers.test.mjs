@@ -20,7 +20,6 @@ import {
   validateDescriptor,
 } from "../dist/providers/index.js";
 import { claudeAccounts } from "../dist/providers/claude.js";
-import { stampSetup } from "../dist/setup-stamp.js";
 
 const ALL = [...Object.values(DESCRIPTORS), acpDescriptor];
 const providersWithClaudeB = {
@@ -86,9 +85,8 @@ test("the contract's matrix is encoded where it says unsupported", () => {
     { supported: DESCRIPTORS.gemini.ops.start_cloud.supported, fallback: DESCRIPTORS.gemini.ops.start_cloud.fallback },
     { supported: false, fallback: "none" },
   );
-  assert.equal(DESCRIPTORS.codex.cloud.deliver.supported, false);
-  assert.equal(DESCRIPTORS.codex.cloud.deliver.fallback, "start_cloud");
-  assert.equal(DESCRIPTORS.codex.ops.start_cloud.verified, "unverified");
+  assert.equal(DESCRIPTORS.codex.ops.start_cloud.supported, false, "Codex Cloud is removed");
+  assert.equal(DESCRIPTORS.codex.cloud, undefined);
   const agyWake = DESCRIPTORS.antigravity.ops.wake_idle;
   assert.equal(agyWake.scope, "hub_started");
   assert.equal(agyWake.elsewhere.fallback, "deliver_running");
@@ -230,7 +228,7 @@ test("an unknown ACP provider gets the generic descriptor and a descriptor in co
 });
 
 test("claims in a config.json descriptor are never read as confirmed", () => {
-  const capabilities = JSON.parse(JSON.stringify({ ...DESCRIPTORS.codex, key: "mine", label: "Mine" }));
+  const capabilities = JSON.parse(JSON.stringify({ ...DESCRIPTORS.antigravity, key: "mine", label: "Mine" }));
   assert.ok(Object.values(capabilities.ops).some((o) => o.verified === "confirmed"), "the source claims confirmed");
   capabilities.ops.stop = { supported: false, fallback: "none", reason: "r" }; // a negative is a claim too
   const { descriptor } = resolveProvider("mine", { mine: { command: "x", args: [], capabilities } });
@@ -275,7 +273,7 @@ test("with the switch on, capabilities list every provider as plain JSON", () =>
   assert.equal(list[1].account.id, "claude-2");
   assert.equal(list[1].accounts, undefined);
   for (const op of OP_NAMES) assert.ok(claude.ops[op], op);
-  assert.equal(summarize("codex", providersWithClaudeB).ops.start_cloud.verified, "unverified");
+  assert.equal(summarize("codex", providersWithClaudeB).ops.start_cloud.supported, false);
 });
 
 function loadSwitch(env, configJson) {
@@ -283,7 +281,7 @@ function loadSwitch(env, configJson) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-caps-"));
   try {
     const cfg = path.join(dir, "config.json");
-    if (configJson !== undefined) fs.writeFileSync(cfg, JSON.stringify(stampSetup(configJson)));
+    if (configJson !== undefined) fs.writeFileSync(cfg, JSON.stringify((configJson)));
     const out = execFileSync(
       process.execPath,
       ["--input-type=module", "-e", 'import { loadConfig } from "./dist/config.js"; console.log(String(loadConfig().comms));'],
@@ -344,9 +342,9 @@ test("the channel view maps descriptor operations onto the delivery ladder's v2 
 
   // A fallback outside the ladder's operations becomes "none", with the reason kept
   const codex = channelView(DESCRIPTORS.codex, { hubStarted: false });
-  assert.equal(codex.ops.cloud_push.supported, false);
-  assert.equal(codex.ops.cloud_push.fallback, "none");
-  assert.match(codex.ops.cloud_push.reason, /new task/);
+  assert.equal(codex.ops.cloud_push.supported, false, "Codex declares no cloud block");
+  const agyCloud = channelView(DESCRIPTORS.antigravity, { hubStarted: false });
+  assert.equal(agyCloud.ops.cloud_push?.supported, true);
 
   // No cloud, no cloud_push; an OpenCode session has no start, no stop, and cannot steer
   const gemini = channelView(DESCRIPTORS.gemini, { hubStarted: true });

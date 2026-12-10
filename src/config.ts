@@ -6,7 +6,7 @@ import { DEFAULT_MAX_NESTING_DEPTH, parseDepth } from "./nesting.js";
 import { DEFAULT_MESSAGE_FILE_MAX_BYTES } from "./message-file.js";
 import { DEFAULT_DAEMON_PORT } from "./session-daemon.js";
 import type { HubConfig, ProviderConfig } from "./types.js";
-import { trustedFileTiers } from "./setup-stamp.js";
+import { processSetup } from "./setup-state.js";
 
 const require_ = createRequire(import.meta.url);
 
@@ -151,7 +151,7 @@ function builtinProviders(): Record<string, ProviderConfig> {
     },
     // Google Antigravity CLI speaks ACP natively (`agy acp`), exposing Gemini 4 Argon,
     // Gemini 3.8 Flash, and partner models. Requires `agy` on PATH; authenticate with
-    // an interactive `agy` session, `agy acp --login`, or agent_auth(provider="antigravity").
+    // an interactive `agy` session or `agy acp --login`.
     antigravity: {
       command: resolveAntigravityCommand(),
       args: ["acp"],
@@ -159,22 +159,24 @@ function builtinProviders(): Record<string, ProviderConfig> {
     },
     // Cursor CLI speaks ACP natively (`cursor-agent acp`), so a Cursor
     // subscription reaches Grok/Composer/etc through the same tools. Requires
-    // the cursor-agent binary on PATH; authenticate with `cursor-agent login`
-    // or agent_auth(provider="cursor", method_id="cursor_login").
+    // the cursor-agent binary on PATH; sign in with `cursor-agent login`.
     cursor: {
       command: resolveCursorCommand(),
       args: ["acp"],
       label: "Cursor CLI (Grok, Composer, and the rest of the Cursor pool)",
     },
-    // DeepSeek Harness speaks ACP natively (`dsh acp`, the profile named acp). Models, keys and the plugin come from the
-    // dsh home ($DSH_HOME, else ~/.dsh); `node dist/setup.js dsh` installs the hub's plugin and MCP entry there.
-    dsh: {
+  };
+  // DeepSeek Harness speaks ACP natively (`dsh acp`, the profile named acp). A labs feature: the built-in entry exists only
+  // when labs is enabled (an entry named dsh in the config file always works). Models, keys and the plugin come from the
+  // dsh home ($DSH_HOME, else ~/.dsh); `node dist/setup.js dsh` installs the hub's plugin and MCP entry there.
+  if (processSetup().labs.on) {
+    providers.dsh = {
       command: resolveDshCommand(),
       args: ["acp"],
       label: "DeepSeek Harness (dsh acp)",
       ...(dshWorkerEnv() ? { env: dshWorkerEnv() } : {}),
-    },
-  };
+    };
+  }
 
   providers.codex =
     bundledAdapter("@agentclientprotocol/codex-acp", "OpenAI Codex (ChatGPT sub or API key)") ??
@@ -262,8 +264,8 @@ export function loadConfig(): HubConfig {
     if (raw.updateCheck !== undefined) base.updateCheck = raw.updateCheck;
     if (raw.autoUpdate !== undefined) base.autoUpdate = raw.autoUpdate;
     if (raw.comms !== undefined && process.env.AGENT_HUB_COMMS === undefined) {
-      // Audit round 15, F2: on only when setup.js recorded it (src/setup-stamp.ts).
-      base.comms = raw.comms === true ? trustedFileTiers(raw as Record<string, unknown>).comms : raw.comms;
+      // A nested hub's layers are pinned by its parent in the env, so the file does not turn comms on there (src/layer-flags.ts).
+      base.comms = process.env.AGENT_HUB_TIERS_PINNED === "1" ? false : raw.comms;
     }
     if (raw.memory !== undefined && process.env.AGENT_HUB_MEMORY === undefined) base.memory = raw.memory === true;
     // Audit round 15, F2: a nested hub keeps the limit its parent passed in AGENT_HUB_MAX_NESTING_DEPTH; the worker it
