@@ -20,8 +20,8 @@ vendor CLIs still start, and opens an issue when they do not.
 | Claude | Claude Code (`claude`) | 2.1.341 | through the Claude adapter, signed in on the machine |
 | Codex | Codex CLI (`codex`) | 0.165.0 | through the Codex adapter, signed in on the machine |
 | Antigravity | `agy` | 1.5.27 | its own ACP mode |
-| Cursor | `cursor-agent` | not tested for this release | |
-| Gemini | `gemini` | not tested for this release | |
+| Cursor | `cursor-agent` | not tested yet (experimental) | the code path exists; its sign-in check is unverified |
+| Gemini | `gemini` | not tested yet (experimental) | the code path exists |
 
 Runtime: Node 22 and 24 on Windows, Linux and macOS (the CI matrix).
 

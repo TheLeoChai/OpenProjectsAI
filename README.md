@@ -16,6 +16,8 @@ You already live in one coding CLI. OpenProjects lets that CLI **ask or delegate
 
 Release 1.0 is two things: the **hub** (`openprojects` on npm, an MCP server) and **portable project context**. Memory, templates and routing are release 2: see the [roadmap](docs/roadmap/release-2.md).
 
+**Supported in 1.0:** Claude Code, Codex and agy (Antigravity), tested live as host and as worker. Cursor CLI (`cursor-agent`) and Gemini have code paths but are **not tested yet**. See the [vendor matrix](docs/vendor-matrix.md).
+
 ## Quickstart (under five minutes)
 
 Requirements:
