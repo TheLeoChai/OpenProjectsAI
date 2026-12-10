@@ -158,10 +158,8 @@ export interface HubConfig {
   policyFile?: string | null;
   /** Optional bearer token for the event bus. */
   eventsToken?: string;
-  /** Check npm for newer provider adapters at startup. Off means never phone home. */
+  /** Ask npm whether a newer release exists (hub_version). Off means never phone home. */
   updateCheck: boolean;
-  /** Install newer adapters automatically at startup. Off by default. */
-  autoUpdate: boolean;
   /** 0 for a hub started by a human's MCP client, 1 for one running inside a dispatched agent. */
   hubDepth: number;
   /** How deep dispatched agents may orchestrate agents of their own. 0 forbids it. */

@@ -45,7 +45,7 @@ export const SIMPLE_TOOLS = [
 export const COMMS_TOOLS = ["agent_notify", "session_tree", "session_list", "session_inbox", "child_reply", "parent_message"] as const;
 
 /** Registered once extras is enabled. */
-export const EXTRAS_TOOLS = ["agent_types", "agent_resume", "agent_permission", "agent_release_claim", "agent_update", "hub_housekeeping"] as const;
+export const EXTRAS_TOOLS = ["agent_types", "agent_resume", "agent_permission", "agent_release_claim", "hub_housekeeping"] as const;
 
 /** Registered once labs is enabled. */
 export const LABS_TOOLS = ["agent_events", "agent_wake"] as const;

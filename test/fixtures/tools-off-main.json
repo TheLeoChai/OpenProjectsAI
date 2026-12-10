@@ -581,27 +581,6 @@
         }
       },
       {
-        "name": "agent_update",
-        "title": "Check for or install newer provider adapters",
-        "description": "Update the provider adapter packages so newer models become visible. action='check' compares installed against the npm registry; action='apply' installs the newest adapters. No restart is needed: the next agent spawned uses the new one. Run agent_models afterwards to see what appeared. (The model list comes from the adapter, so an out-of-date adapter hides models that already exist.)",
-        "inputSchema": {
-          "type": "object",
-          "properties": {
-            "action": {
-              "type": "string",
-              "enum": [
-                "check",
-                "apply"
-              ],
-              "default": "check",
-              "description": "check = report only, apply = install newest adapters."
-            }
-          },
-          "additionalProperties": false,
-          "$schema": "http://json-schema.org/draft-07/schema#"
-        }
-      },
-      {
         "name": "agent_wait",
         "title": "Wait for one or several agents to reply",
         "description": "Block until the agent finishes its current turn, then return the reply. This is how the orchestrator pauses and is woken by the agent: the tool call returns the moment the agent responds. Returns immediately with the last reply if the agent is already idle. On timeout it returns timed_out=true and the agent keeps running — call again to keep waiting. Pass agent_ids instead of agent_id to wait on several: mode='all' (default) returns every result once the slowest finishes or the timeout runs out; mode='any' returns the first to finish plus the ids still running.",
@@ -791,17 +770,10 @@
       {
         "name": "hub_version",
         "title": "Which hub build is running",
-        "description": "Report the build this hub process is running — version, git commit, build time — and whether it is stale: a newer build is in dist/ than the one loaded, or its commit is behind origin/main. Use it to check that a feature has been deployed before relying on it. Also reports what the startup self-update did (startup_update). A stale hub picks up the new build when the client reconnects the MCP server.",
+        "description": "Report the release this hub is running and whether npm has a newer one (latest, newer_available). Use it to check that a feature has been released before relying on it. An unreachable registry is reported as unknown, never as up to date.",
         "inputSchema": {
           "type": "object",
-          "properties": {
-            "fetch": {
-              "type": "boolean",
-              "default": false,
-              "description": "Fetch origin/main first (bounded to 15s) instead of comparing against the last fetch."
-            }
-          },
-          "additionalProperties": false,
+          "properties": {},
           "$schema": "http://json-schema.org/draft-07/schema#"
         }
       },

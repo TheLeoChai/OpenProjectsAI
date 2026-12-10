@@ -1,0 +1,20 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "rangeStrategy": "pin",
+  "schedule": ["before 6am on monday"],
+  "labels": ["dependencies"],
+  "packageRules": [
+    {
+      "description": "The ACP adapters and their SDK move together, so one pull request is tested against docs/vendor-matrix.md at once.",
+      "matchPackageNames": ["@agentclientprotocol/**"],
+      "groupName": "ACP adapters",
+      "automerge": false
+    },
+    {
+      "description": "Dev tooling in one weekly pull request.",
+      "matchDepTypes": ["devDependencies"],
+      "groupName": "dev tooling"
+    }
+  ]
+}

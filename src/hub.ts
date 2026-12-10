@@ -14,7 +14,6 @@ import { EventBus } from "./events.js";
 import { SessionClient } from "./session-client.js";
 import { ensureDaemon } from "./session-daemon.js";
 import type { WakeTarget } from "./wake.js";
-import { ADAPTER_PACKAGES, applyUpdates, checkForUpdates, type UpdateReport } from "./updates.js";
 import type { RecoveryOutcome } from "./adapter-owners.js";
 import { ORCHESTRATION_SERVER_NAME, nestedStateDir, orchestrationRefusal } from "./nesting.js";
 import type { AgentRun, TurnEndPayload } from "./agent-run.js";
@@ -52,8 +51,6 @@ let sessionClient: SessionClient | null = null;
 const hubSessionId = config.selfSessionId ?? randomUUID();
 /** This hub session's own credential for the daemon (contract on); the daemon token stays with the hub process. */
 const hubSecret = randomBytes(24).toString("hex");
-/** Filled in by a background check at startup; surfaced through agent_status. */
-let updateReport: UpdateReport | null = null;
 /** What startup orphan recovery did, for agent_status. Null until it has run. */
 let orphanRecovery: RecoveryOutcome | null = null;
 const registry = new AgentRegistry(config);
@@ -260,35 +257,6 @@ function runProgress(run: AgentRun): string {
     `agent ${run.name ?? run.id.slice(0, 8)} is ${run.state}` +
     (h.quietForS !== undefined ? `, quiet for ${h.quietForS}s` : "")
   );
-}
-
-/**
- * Adapter freshness, in the shape an orchestrator should act on. Absent versions mean
- * the registry was unreachable, which is reported as unknown rather than up to date.
- */
-function describeUpdates() {
-  if (!updateReport) return { checked: false, note: "update check disabled or still running" };
-  if (!updateReport.anyKnown) {
-    return { checked: false, note: "npm registry unreachable — adapter freshness unknown" };
-  }
-  return {
-    checked: true,
-    checked_at: updateReport.checkedAt,
-    outdated: updateReport.outdated,
-    packages: updateReport.packages.map((p) => ({
-      name: p.name,
-      installed: p.installed,
-      latest: p.latest,
-      outdated: p.outdated,
-    })),
-    ...(updateReport.outdated.length
-      ? {
-          action:
-            "A newer adapter is available, which usually means newer models exist that this " +
-            "server cannot see. Run agent_update(action: \"apply\").",
-        }
-      : {}),
-  };
 }
 
 /** Per-provider session settings — reasoning level, permission mode, and the like. */
@@ -1319,8 +1287,7 @@ server.registerTool(
         setup: { ...describeSetup(setup), ...(setupIgnored.length ? { warnings: setupIgnored } : {}) },
         event_bus: bus ? bus.address : null,
         orchestration: describeOrchestrationPolicy(),
-        build: await describeBuild(),
-        adapter_updates: describeUpdates(),
+        build: await describeBuild({ check: false }),
         ...(orphanRecovery && Object.values(orphanRecovery).some((v) => v.length)
           ? { orphan_recovery: orphanRecovery }
           : {}),
@@ -1695,81 +1662,17 @@ server.registerTool(
   },
 );
 
-// ---------------------------------------------------------------------------
-// 9. update — keep the model catalogues current
-// ---------------------------------------------------------------------------
-server.registerTool(
-  "agent_update",
-  {
-    title: "Check for or install newer provider adapters",
-    description:
-      "Update the provider adapter packages so newer models become visible. " +
-      "action='check' compares installed against the npm registry; action='apply' installs " +
-      "the newest adapters. No restart is needed: the next agent spawned uses the new one. " +
-      "Run agent_models afterwards to see what appeared. (The model list comes from the adapter, " +
-      "so an out-of-date adapter hides models that already exist.)",
-    inputSchema: {
-      action: z.enum(["check", "apply"]).default("check").describe("check = report only, apply = install newest adapters."),
-    },
-  },
-  async (args) => {
-    if (args.action === "check") {
-      updateReport = await checkForUpdates();
-      return json(describeUpdates());
-    }
-
-    const before = updateReport?.packages ?? [];
-    const result = await applyUpdates();
-    updateReport = await checkForUpdates();
-    const changed = result.updated.filter((u) => u.from !== u.to);
-    // `outcome` is the honest answer: a timeout or a failed npm can still have moved some
-    // versions, and must not be reported as a completed update.
-    const note =
-      result.outcome === "timeout"
-        ? `npm did not finish within ${result.stillRunning?.afterMs} ms. It was left running rather than ` +
-          "killed, because interrupting an install leaves node_modules half-written — so the update is " +
-          "neither applied nor rolled back yet. Wait, then call agent_update(action: \"check\") again. " +
-          "The install can outlive this hub."
-        : result.outcome === "failed"
-          ? "npm failed; nothing can be assumed about the versions listed above. See npm_output_tail."
-          : changed.length
-            ? "New adapters are live for the next agent spawned — no restart needed. Call " +
-              "agent_models to see the refreshed catalogue."
-            : "Everything was already current." + (before.length ? "" : " (No prior check to compare against.)");
-    return json({
-      ok: result.ok,
-      outcome: result.outcome,
-      ...(result.stillRunning ? { npm_still_running: result.stillRunning } : {}),
-      ...(result.exitCode !== undefined && result.exitCode !== 0 ? { npm_exit_code: result.exitCode } : {}),
-      changed: changed.length
-        ? changed.map((u) => `${u.name}: ${u.from ?? "(absent)"} -> ${u.to ?? "(absent)"}`)
-        : [],
-      unchanged: result.updated.filter((u) => u.from === u.to).map((u) => `${u.name}@${u.to}`),
-      now: describeUpdates(),
-      note,
-      npm_output_tail: result.output.slice(-600),
-    });
-  },
-);
-
 server.registerTool(
   "hub_version",
   {
     title: "Which hub build is running",
     description:
-      "Report the build this hub process is running — version, git commit, build time — and whether " +
-      "it is stale: a newer build is in dist/ than the one loaded, or its commit is behind origin/main. " +
-      "Use it to check that a feature has been deployed before relying on it. Also reports what the " +
-      "startup self-update did (startup_update). A stale hub picks up the new build when the client " +
-      "reconnects the MCP server.",
-    inputSchema: {
-      fetch: z
-        .boolean()
-        .default(false)
-        .describe("Fetch origin/main first (bounded to 15s) instead of comparing against the last fetch."),
-    },
+      "Report the release this hub is running and whether npm has a newer one (latest, newer_available). " +
+      "Use it to check that a feature has been released before relying on it. An unreachable registry " +
+      "is reported as unknown, never as up to date.",
+    inputSchema: {},
   },
-  async (args) => json(await describeBuild({ fetch: args.fetch })),
+  async () => json(await describeBuild({ check: config.updateCheck })),
 );
 
 // ---------------------------------------------------------------------------
@@ -2356,41 +2259,6 @@ async function recoverOrphansInBackground() {
   }
 }
 
-/**
- * Runs after the transport is up so a slow or offline registry can never delay or break
- * startup. A failed check leaves the report unknown rather than claiming freshness.
- */
-async function checkAdaptersInBackground() {
-  if (!config.updateCheck) return;
-  try {
-    updateReport = await checkForUpdates();
-    if (!updateReport.outdated.length) return;
-
-    console.error(
-      `[agent-hub] newer provider adapters available: ${updateReport.outdated.join(", ")} — ` +
-        `newer models may exist that this server cannot see. ` +
-        (config.autoUpdate ? "installing (autoUpdate)..." : "run agent_update(action: \"apply\")."),
-    );
-    if (!config.autoUpdate) return;
-
-    const result = await applyUpdates(ADAPTER_PACKAGES);
-    updateReport = await checkForUpdates();
-    const changed = result.updated.filter((u) => u.from !== u.to);
-    console.error(
-      result.outcome === "timeout"
-        ? `[agent-hub] auto-update did not finish within ${result.stillRunning?.afterMs} ms; npm was left ` +
-          "running, so the adapter tree may be part-way through an install."
-        : result.outcome === "failed"
-          ? "[agent-hub] auto-update failed; adapter versions are unchanged or partly applied."
-          : changed.length
-            ? `[agent-hub] adapters updated: ${changed.map((u) => `${u.name} ${u.from}->${u.to}`).join(", ")}`
-            : "[agent-hub] auto-update made no changes.",
-    );
-  } catch (e) {
-    console.error("[agent-hub] adapter update check failed:", e);
-  }
-}
-
 async function main() {
   bus = await startBus();
   registry.setBus(bus);
@@ -2470,7 +2338,6 @@ async function main() {
   const transport = new StdioServerTransport();
   transport.onclose = () => void shutdown();
   await server.connect(transport);
-  void checkAdaptersInBackground();
   void recoverOrphansInBackground();
 
   console.error(

@@ -158,7 +158,6 @@ export function uplinkMcpServer(link: SessionLinkEnv): StdioMcpServer {
     AGENT_HUB_DAEMON_TOKEN: link.uplinkToken ?? link.daemonToken,
     AGENT_HUB_PARENT_SESSION_ID: link.parentSessionId,
     AGENT_HUB_SELF_SESSION_ID: link.selfSessionId,
-    AGENT_HUB_SELF_UPDATE: "0",
     ...(link.comms ? { AGENT_HUB_COMMS: "1" } : {}),
   };
   return {

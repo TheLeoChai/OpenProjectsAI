@@ -214,7 +214,6 @@ export function loadConfig(): HubConfig {
     eventsPort: Number(process.env.AGENT_HUB_EVENTS_PORT ?? 8787),
     eventsToken: process.env.AGENT_HUB_EVENTS_TOKEN,
     updateCheck: process.env.AGENT_HUB_UPDATE_CHECK !== "0",
-    autoUpdate: process.env.AGENT_HUB_AUTO_UPDATE === "1",
     comms: process.env.AGENT_HUB_COMMS === "1",
     memory: process.env.AGENT_HUB_MEMORY === "1",
     hubDepth,
@@ -262,7 +261,6 @@ export function loadConfig(): HubConfig {
     if (raw.eventsPort !== undefined) base.eventsPort = raw.eventsPort;
     if (raw.eventsToken !== undefined) base.eventsToken = raw.eventsToken;
     if (raw.updateCheck !== undefined) base.updateCheck = raw.updateCheck;
-    if (raw.autoUpdate !== undefined) base.autoUpdate = raw.autoUpdate;
     if (raw.comms !== undefined && process.env.AGENT_HUB_COMMS === undefined) {
       // A nested hub's layers are pinned by its parent in the env, so the file does not turn comms on there (src/layer-flags.ts).
       base.comms = process.env.AGENT_HUB_TIERS_PINNED === "1" ? false : raw.comms;
@@ -335,7 +333,6 @@ export function loadConfig(): HubConfig {
     base.eventsPort = 0;
     base.daemonPort = 0;
     base.updateCheck = false;
-    base.autoUpdate = false;
   }
 
   fs.mkdirSync(base.stateDir, { recursive: true });

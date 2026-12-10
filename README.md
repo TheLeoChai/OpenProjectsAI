@@ -222,7 +222,7 @@ A second account for the same vendor is one more provider entry, whose `env` nam
 
 ### More features
 
-Several of these come with the extras layer (`node dist/setup.js enable extras`): `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `agent_update` and `hub_housekeeping`. `agent_wake` and `agent_events` are labs. The session tools come with comms.
+Several of these come with the extras layer (`node dist/setup.js enable extras`): `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim` and `hub_housekeeping`. `agent_wake` and `agent_events` are labs. The session tools come with comms.
 
 - `context` seeds a new agent with a brief, files, or another agent's history. `agent_type` starts an agent from a Markdown preset in `.agent-hub/agents/` or `.claude/agents/`.
 - `orchestration: true` gives an agent the hub's own tools, so it can run workers of its own, one level deep.
@@ -236,7 +236,7 @@ Several of these come with the extras layer (`node dist/setup.js enable extras`)
 
 ### Configuration and updates
 
-Settings live in `~/.agent-hub/config.json`, and most have an `AGENT_HUB_*` environment variable. When the hub runs from a git checkout of `main`, it updates itself at startup and keeps the existing build if anything fails. `agent_status` (its `build` field) and `hub_version` report which build is running. `agent_update` installs newer provider adapters. The full list is in the [reference](docs/reference.md#configuration).
+Settings live in `~/.agent-hub/config.json`, and most have an `AGENT_HUB_*` environment variable. The hub does not update itself: `hub_version` reports the running release and whether npm has a newer one. The full list is in the [reference](docs/reference.md#configuration).
 
 ### After upgrading from a config with a setup stamp
 
