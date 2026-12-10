@@ -216,6 +216,8 @@ export function loadConfig(): HubConfig {
     updateCheck: process.env.AGENT_HUB_UPDATE_CHECK !== "0",
     comms: process.env.AGENT_HUB_COMMS === "1",
     memory: process.env.AGENT_HUB_MEMORY === "1",
+    memoryCapture: process.env.AGENT_HUB_MEMORY_CAPTURE,
+    memoryCompactTokens: process.env.AGENT_HUB_MEMORY_COMPACT_TOKENS !== undefined ? Number(process.env.AGENT_HUB_MEMORY_COMPACT_TOKENS) : undefined,
     hubDepth,
     maxNestingDepth: parseDepth(
       process.env.AGENT_HUB_MAX_NESTING_DEPTH,
@@ -266,6 +268,8 @@ export function loadConfig(): HubConfig {
       base.comms = process.env.AGENT_HUB_TIERS_PINNED === "1" ? false : raw.comms;
     }
     if (raw.memory !== undefined && process.env.AGENT_HUB_MEMORY === undefined) base.memory = raw.memory === true;
+    if (raw.memoryCapture !== undefined && process.env.AGENT_HUB_MEMORY_CAPTURE === undefined) base.memoryCapture = raw.memoryCapture;
+    if (raw.memoryCompactTokens !== undefined && process.env.AGENT_HUB_MEMORY_COMPACT_TOKENS === undefined) base.memoryCompactTokens = raw.memoryCompactTokens;
     // Audit round 15, F2: a nested hub keeps the limit its parent passed in AGENT_HUB_MAX_NESTING_DEPTH; the worker it
     // serves can write this file.
     if (raw.maxNestingDepth !== undefined && process.env.AGENT_HUB_TIERS_PINNED !== "1") base.maxNestingDepth = raw.maxNestingDepth;

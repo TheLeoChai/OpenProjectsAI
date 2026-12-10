@@ -9,6 +9,11 @@ import type { SessionClient } from "./session-client.js";
 import { AgentStore, type AgentRecord } from "./store.js";
 import { ClaimStore, TurnGate } from "./claims.js";
 import { deliveryNote, memoryDelivery } from "./memory/delivery.js";
+import { foldMemory, ruleFold, type Fold } from "./memory/compact.js";
+import { memoryOptions } from "./memory/config.js";
+import { memoryDir } from "./memory/dir.js";
+import { contextTokens, logCall } from "./memory/metrics.js";
+import { processSetup } from "./setup-state.js";
 import { AdapterOwners, type RecoveryOutcome } from "./adapter-owners.js";
 import fs from "node:fs";
 import { listProcesses, type ProcessTable } from "./process-table.js";
@@ -25,7 +30,7 @@ import type { HubInbox } from "./comms.js";
 import { accountOfConfigDir } from "./channels/claude-cli.js";
 import { confirmAgyRateLimit } from "./channels/antigravity.js";
 import { claudeConfigDir, isAgyProvider, isClaudeProvider, isCodexProvider, isDshProvider } from "./profile-mcp.js";
-import type { HubConfig, PermissionMode } from "./types.js";
+import type { HubConfig, PermissionMode, Turn } from "./types.js";
 import type { ToolKind } from "./tool-kinds.js";
 
 export interface DispatchOptions {
@@ -121,6 +126,8 @@ export class AgentRegistry {
   private starting = new Set<AgentRun>();
   private shuttingDown = false;
   private resuming = new Map<string, Promise<AgentRun>>();
+  /** Sessions being replaced by compaction, by agent id: a message for one waits for its new session. */
+  private replacing = new Map<string, Promise<void>>();
   readonly store: AgentStore;
   readonly claims: ClaimStore;
   readonly owners: AdapterOwners;
@@ -257,6 +264,7 @@ export class AgentRegistry {
    * under it — is resumed transparently. Agents removed with agent_stop are not.
    */
   async resolve(ref: string): Promise<AgentRun> {
+    await this.settleReplacements();
     const live = this.find(ref);
     if (live) return live;
     const record = this.store.find(ref);
@@ -270,6 +278,7 @@ export class AgentRegistry {
    * fresh agent instead of continuing the old one.
    */
   async findOrResume(ref: string, runId?: string): Promise<AgentRun | null> {
+    await this.settleReplacements();
     if (runId !== undefined) {
       const matches = (id: string, name?: string) => id === ref || name === ref;
       const live = this.list().find((a) => a.runId === runId && a.state !== "stopped" && matches(a.id, a.name));
@@ -284,7 +293,7 @@ export class AgentRegistry {
   }
 
   /** Reattach to a stored agent's provider session under its original agent_id. */
-  async resume(given: AgentRecord, overrides: Partial<DispatchOptions> = {}): Promise<AgentRun> {
+  async resume(given: AgentRecord, overrides: Partial<DispatchOptions> = {}, opts: { fresh?: boolean } = {}): Promise<AgentRun> {
     // The record as it is on disk now: another process may have changed it (migrate-runs moving or restoring its tree).
     this.store.reload();
     const record = this.store.find(given.agent_id, { includeStopped: true }) ?? given;
@@ -298,7 +307,10 @@ export class AgentRegistry {
     const attempt = (async () => {
       await this.reapingNow.get(record.agent_id);
       if (live) await this.remove(live.id).catch(() => undefined);
-      return this.spawn({
+      // A fresh session (compaction, or a replacement never prompted, which the provider cannot resume) keeps the agent's
+      // id and turn numbering but not the provider's conversation; the memory block is what it starts from.
+      const fresh = Boolean(opts.fresh || record.unprimed);
+      const run = await this.spawn({
         provider: record.provider,
         model: record.model,
         cwd: record.cwd,
@@ -312,9 +324,17 @@ export class AgentRegistry {
         keepAlive: record.keep_alive,
         ...overrides,
         id: record.agent_id,
-        resumeSessionId: record.session_id,
+        resumeSessionId: fresh ? undefined : record.session_id,
         priorTurns: overrides.priorTurns ?? record.turns,
       });
+      if (fresh) {
+        const delivery = memoryDelivery(run.cwd, this.config.stateDir);
+        if (delivery) {
+          run.pendingPrefix = delivery.block;
+          run.memory = { ...deliveryNote(delivery, "resume") };
+        }
+      }
+      return run;
     })();
     this.resuming.set(record.agent_id, attempt);
     try {
@@ -326,6 +346,64 @@ export class AgentRegistry {
       );
     } finally {
       this.resuming.delete(record.agent_id);
+    }
+  }
+
+  /** How old turns are folded when a session is compacted. A later release's worker plugs in here. */
+  private fold: Fold = ruleFold;
+  setFold(fold: Fold): void {
+    this.fold = fold;
+  }
+
+  private async settleReplacements(): Promise<void> {
+    if (this.replacing.size) await Promise.allSettled([...this.replacing.values()]);
+  }
+
+  /**
+   * Forced compaction (memory layer): once an idle agent's context passes `memoryCompactTokens`, fold its old turns into the
+   * memory and replace its session with a fresh one seeded from the rendered block. Starts at the turn end and returns at
+   * once; a message for the agent waits for the new session (`settleReplacements`). Never throws.
+   */
+  private maybeCompact(run: AgentRun, turn: Turn, state: string): void {
+    try {
+      if (state !== "idle" || turn.error || turn.backgroundJobs?.length || this.replacing.has(run.id) || this.agents.get(run.id) !== run || !run.isIdleForReplace()) return;
+      if (!processSetup().memory.on) return;
+      const { compactTokens } = memoryOptions(this.config);
+      const tokens = contextTokens(turn.usage);
+      if (compactTokens <= 0 || tokens < compactTokens) return;
+      const job = this.replaceSession(run, turn.index, tokens)
+        .catch((e) => console.error("[agent-hub] memory compaction failed:", e instanceof Error ? e.message : e))
+        .finally(() => this.replacing.delete(run.id));
+      this.replacing.set(run.id, job);
+    } catch (e) {
+      console.error("[agent-hub] memory compaction skipped:", e instanceof Error ? e.message : e);
+    }
+  }
+
+  private async replaceSession(run: AgentRun, through: number, tokens: number): Promise<void> {
+    const started = Date.now();
+    const dir = memoryDir(run.cwd, this.config.stateDir);
+    const folded = await foldMemory(dir, through, this.fold);
+    if (!folded.ok) throw new Error(`fold failed: ${folded.message}`);
+    // The record is the agent as the store knows it; the run is stopped, then the same agent starts again on a new session.
+    this.store.reload();
+    const record = this.store.find(run.id, { includeStopped: true });
+    if (!record) throw new Error(`no stored record for agent ${run.id}`);
+    // A send queued, or a turn started, while the fold ran: stopping now would kill it. The context is still over the
+    // cap, so the next idle turn end tries again.
+    if (!run.isIdleForReplace()) return;
+    const before = run.sessionId;
+    await run.stop();
+    this.agents.delete(run.id);
+    this.releaseWorktreeLock(run.id);
+    const fresh = await this.resume(record, { priorTurns: run.totalTurns }, { fresh: true });
+    // resume() seeded the block; this run has had no prompt, so a restart before its first turn must not try to resume it.
+    this.store.markUnprimed(fresh.id);
+    if (fresh.memory) fresh.memory = { ...fresh.memory, at: "compact", compacted_through: through };
+    try {
+      logCall(dir, { at: new Date().toISOString(), role: "compaction", agent_id: run.id, turn: through, context_tokens: tokens, session_before: before, session_after: fresh.sessionId, version: folded.doc.version, ms: Date.now() - started });
+    } catch {
+      // A metric that cannot be written never undoes a compaction.
     }
   }
 
@@ -494,7 +572,8 @@ export class AgentRegistry {
         ...(jobs ? { warning: "background_jobs_running", background_jobs: jobs } : {}),
         ...(limited ? { rate_limited: limited } : {}),
       };
-      publishTurnEnd(this.config, payload, meta);
+      publishTurnEnd(this.config, payload, meta, run.cwd);
+      this.maybeCompact(run, payload.turn, payload.state);
       this.bus?.publish({
         type: "turn_end",
         agent_id: payload.agentId,

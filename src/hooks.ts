@@ -4,6 +4,10 @@ import path from "node:path";
 import type { HubConfig } from "./types.js";
 import type { TurnEndPayload } from "./agent-run.js";
 import { cmdInvocation } from "./win-cmd.js";
+import { memoryOptions } from "./memory/config.js";
+import { memoryDir } from "./memory/dir.js";
+import { recordTurn } from "./memory/record.js";
+import { processSetup } from "./setup-state.js";
 
 /**
  * Fan out a completed turn to every out-of-band channel that is configured.
@@ -18,7 +22,15 @@ import { cmdInvocation } from "./win-cmd.js";
  * The in-band path (`agent_wait` blocking until the turn ends) stays the
  * primary mechanism; these are for fire-and-forget dispatch.
  */
-export function publishTurnEnd(config: HubConfig, payload: TurnEndPayload, meta: Record<string, unknown>) {
+export function publishTurnEnd(config: HubConfig, payload: TurnEndPayload, meta: Record<string, unknown>, cwd?: string) {
+  // Memory layer: log the turn and capture rules. Off, nothing runs; on, nothing here can fail or hold up the turn.
+  if (cwd !== undefined && processSetup().memory.on) {
+    try {
+      recordTurn({ dir: memoryDir(cwd, config.stateDir), agentId: payload.agentId, turn: payload.turn, state: payload.state, options: memoryOptions(config) });
+    } catch (e) {
+      console.error("[agent-hub] memory skipped:", e instanceof Error ? e.message : e);
+    }
+  }
   const record = {
     agent_id: payload.agentId,
     state: payload.state,
