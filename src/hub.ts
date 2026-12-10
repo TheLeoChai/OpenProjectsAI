@@ -37,6 +37,7 @@ import {
   sendByName,
   watchAgent,
 } from "./comms.js";
+import { deliveryNote, memoryDelivery } from "./memory/delivery.js";
 import { CLOUD_TOOLS, COMMS_TOOLS, EXTRAS_TOOLS, LABS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarnings } from "./setup-state.js";
 import { isCodexProvider, sweepAgyResumeHomes, sweepCodexMirrorAuth } from "./profile-mcp.js";
 import { cloudProviders, startCloudLane } from "./cloud/index.js";
@@ -203,6 +204,7 @@ function summary(run: AgentRun) {
     ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
     ...(run.tools ? { tools: run.tools, tools_enforcement: run.toolsEnforcement } : {}),
     ...(run.projectContext ? { project_context: run.projectContext } : {}),
+    ...(run.memory ? { memory: run.memory } : {}),
     turns: run.totalTurns,
     ...(registry.store.find(run.id, { includeStopped: true })?.keep_alive ? { keep_alive: true } : {}),
     ...(claim ? { pending_claim: claim } : {}),
@@ -541,6 +543,14 @@ function applyProjectContext(run: AgentRun, cwd: string | undefined, enabled: bo
   }
 }
 
+/** The project's memory block for a new agent (memory layer; empty when the layer is off or there are no notes), noted on the run for agent_status. */
+function applyMemory(run: AgentRun, cwd: string | undefined): string {
+  const delivery = memoryDelivery(cwd ?? process.cwd(), config.stateDir);
+  if (!delivery) return "";
+  run.memory = { ...deliveryNote(delivery, "create") };
+  return delivery.block;
+}
+
 /** A plain fix line when the provider's CLI is missing or signed out; never blocks the start. */
 async function signinWarning(provider: string | undefined): Promise<{ signin_warning?: Signin }> {
   const s = await signinOf(provider ?? config.defaultProvider).catch(() => null);
@@ -713,9 +723,10 @@ server.registerTool(
 
     const seeded = seed ? renderContext(seed, run.acceptsEmbeddedContext) : undefined;
     const projectPrefix = applyProjectContext(run, args.cwd, args.project_context);
+    const memoryBlock = applyMemory(run, args.cwd);
     try {
       const turn = run.startTurn(
-        withPersona(projectPrefix + (seeded?.prefix ?? "") + body.text, args.persona ?? def?.persona),
+        withPersona(projectPrefix + (seeded?.prefix ?? "") + memoryBlock + body.text, args.persona ?? def?.persona),
         structured,
         seeded?.resources,
       );
@@ -871,8 +882,9 @@ server.registerTool(
 
     const seeded = seed ? renderContext(seed, run.acceptsEmbeddedContext) : undefined;
     const projectPrefix = created ? applyProjectContext(run, args.cwd, args.project_context) : "";
+    const memoryBlock = created ? applyMemory(run, args.cwd) : "";
     const text = created
-      ? withPersona(projectPrefix + (seeded?.prefix ?? "") + body.text, args.persona ?? def?.persona)
+      ? withPersona(projectPrefix + (seeded?.prefix ?? "") + memoryBlock + body.text, args.persona ?? def?.persona)
       : body.text;
     const warn = created ? await signinWarning(args.provider ?? def?.provider) : {};
 
@@ -904,6 +916,7 @@ server.registerTool(
         created,
         ...warn,
         ...(created && run.projectContext ? { project_context: run.projectContext } : {}),
+        ...(created && run.memory ? { memory: run.memory } : {}),
         ...describeDefinition(def),
         ...(seed ? describeContext(seed, run.acceptsEmbeddedContext) : {}),
         ...(body.source ? { prompt_source: body.source } : {}),

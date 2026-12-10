@@ -8,6 +8,7 @@ import type { EventBus } from "./events.js";
 import type { SessionClient } from "./session-client.js";
 import { AgentStore, type AgentRecord } from "./store.js";
 import { ClaimStore, TurnGate } from "./claims.js";
+import { deliveryNote, memoryDelivery } from "./memory/delivery.js";
 import { AdapterOwners, type RecoveryOutcome } from "./adapter-owners.js";
 import fs from "node:fs";
 import { listProcesses, type ProcessTable } from "./process-table.js";
@@ -424,6 +425,14 @@ export class AgentRegistry {
     };
 
     const run = new AgentRun(start);
+    // A resumed agent gets the project's memory with its next prompt (memory layer; src/memory/delivery.ts).
+    if (opts.resumeSessionId && !opts.ephemeral) {
+      const delivery = memoryDelivery(cwd, this.config.stateDir);
+      if (delivery) {
+        run.pendingPrefix = delivery.block;
+        run.memory = { ...deliveryNote(delivery, "resume") };
+      }
+    }
     if (!opts.ephemeral) run.gate = new TurnGate(this.claims, (sessionId) => this.store.turnsForSession(sessionId));
     const prior = this.store.find(run.id, { includeStopped: true });
     const createdAt = prior?.created_at ?? run.createdAt;
