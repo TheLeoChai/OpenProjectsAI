@@ -83,7 +83,7 @@ const WHAT: Record<Layer, string> = {
 };
 
 /**
- * What is enabled. An env var that is set decides its layer (`1` on, anything else off); AGENT_HUB_REMOTE keeps its own
+ * What is enabled. An env var that is set decides its layer (`1` on, anything else off); OPENPROJECTS_REMOTE keeps its own
  * rule (`1` on, `0` off, else the file). A nested hub reads its layers from the env its parent pinned, never from the file.
  */
 export function setupState(configPath = defaultConfigPath(), env: NodeJS.ProcessEnv = process.env): SetupState {

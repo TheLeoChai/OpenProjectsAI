@@ -42,7 +42,7 @@ Any feature should work for the three big CLIs (agy, Claude Code, Codex) and for
 
 Status: built and checked independently, with gaps.
 
-- `src/providers/index.ts` lists the shipped providers: claude, codex, antigravity, gemini, cursor, opencode. `resolveProvider` picks a provider's descriptor. A new entry under `providers` in `~/.agent-hub/config.json` whose command speaks ACP gets the generic descriptor in `src/providers/acp.ts` with no new code. It can then be started, resumed, woken, steered, watched for turn ends and stopped, as long as the hub started it.
+- `src/providers/index.ts` lists the shipped providers: claude, codex, antigravity, gemini, cursor, opencode. `resolveProvider` picks a provider's descriptor. A new entry under `providers` in `~/.openprojects/config.json` whose command speaks ACP gets the generic descriptor in `src/providers/acp.ts` with no new code. It can then be started, resumed, woken, steered, watched for turn ends and stopped, as long as the hub started it.
 - A second account of a known vendor is one more config entry. An entry that sets `CLAUDE_CONFIG_DIR` is treated as Claude.
 
 Gaps, where a feature does not work the same on all three:
@@ -86,7 +86,7 @@ Status: followed.
 
 Complex features stay inactive until set up.
 
-Status: built, covered by tests. Core is always there. Comms, guardrails, cloud, extras and labs appear once `node dist/setup.js enable <layer>` has recorded them in `~/.agent-hub/config.json` (`src/setup.ts`, `src/setup-state.ts`); `disable <layer>` takes one out. A config edited by hand is honoured, and the hub warns at start about anything in it that will not take effect. Details: `docs/reference.md`, "Layers".
+Status: built, covered by tests. Core is always there. Comms, guardrails, cloud, extras and labs appear once `node dist/setup.js enable <layer>` has recorded them in `~/.openprojects/config.json` (`src/setup.ts`, `src/setup-state.ts`); `disable <layer>` takes one out. A config edited by hand is honoured, and the hub warns at start about anything in it that will not take effect. Details: `docs/reference.md`, "Layers".
 
 ## B. Install
 
@@ -114,7 +114,7 @@ Status: removed in release 1.0. The check guarded hub memory, which is not built
 
 A switch chooses the hub memory system or the CLI's default compaction.
 
-Status: decided. The default is each CLI's own compaction, with the 70% trigger from B2 for Claude and Codex. The opt-in is `memory` in the config file or `AGENT_HUB_MEMORY=1` (`src/config.ts`); today it switches nothing on, because hub memory is not built. Documented in `docs/reference.md`, "Setup steps".
+Status: decided. The default is each CLI's own compaction, with the 70% trigger from B2 for Claude and Codex. The opt-in is `memory` in the config file or `OPENPROJECTS_MEMORY=1` (`src/config.ts`); today it switches nothing on, because hub memory is not built. Documented in `docs/reference.md`, "Setup steps".
 
 ### C3
 
@@ -142,7 +142,7 @@ Status: designed in the next-phase design, not built. Its shared step 0 (policy,
 
 Risky actions (an Azure change, deleting a Linear comment, a GitHub force merge) escalate from worker to orchestrator to manager to a person for approval.
 
-Status: partly built (step 0 of the next-phase design, not yet audited). These are guardrails, not a sandbox, and an unreadable call goes to the CLI's own permission prompt, never to allow. Actions are classified: the `policy` setup step writes `~/.agent-hub/policy.json`, whose default rules mark an admin merge, a force push to a default branch, a repository delete and a Linear delete as needs human, a PR merge and a push as needs supervisor, and credential reads as refused (`src/policy/evaluate.ts`). The approvals store, chain and page are not built.
+Status: partly built (step 0 of the next-phase design, not yet audited). These are guardrails, not a sandbox, and an unreadable call goes to the CLI's own permission prompt, never to allow. Actions are classified: the `policy` setup step writes `~/.openprojects/policy.json`, whose default rules mark an admin merge, a force push to a default branch, a repository delete and a Linear delete as needs human, a PR merge and a push as needs supervisor, and credential reads as refused (`src/policy/evaluate.ts`). The approvals store, chain and page are not built.
 
 ### E2
 

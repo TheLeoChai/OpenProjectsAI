@@ -83,7 +83,7 @@
             },
             "agent_type": {
               "type": "string",
-              "description": "Creation-time only. Name of an agent definition (a preset: persona, provider, model, effort, tools, ...) from <cwd>/.agent-hub/agents, ~/.agent-hub/agents or <cwd>/.claude/agents. Parameters passed explicitly on this call override the definition. agent_types lists them."
+              "description": "Creation-time only. Name of an agent definition (a preset: persona, provider, model, effort, tools, ...) from <cwd>/.agent-hub/agents, ~/.openprojects/agents or <cwd>/.claude/agents. Parameters passed explicitly on this call override the definition. agent_types lists them."
             },
             "output_schema": {
               "type": "object",
@@ -255,7 +255,7 @@
             },
             "agent_type": {
               "type": "string",
-              "description": "Creation-time only. Name of an agent definition (a preset: persona, provider, model, effort, tools, ...) from <cwd>/.agent-hub/agents, ~/.agent-hub/agents or <cwd>/.claude/agents. Parameters passed explicitly on this call override the definition. agent_types lists them."
+              "description": "Creation-time only. Name of an agent definition (a preset: persona, provider, model, effort, tools, ...) from <cwd>/.agent-hub/agents, ~/.openprojects/agents or <cwd>/.claude/agents. Parameters passed explicitly on this call override the definition. agent_types lists them."
             },
             "output_schema": {
               "type": "object",
@@ -575,7 +575,7 @@
       {
         "name": "agent_types",
         "title": "List agent definitions",
-        "description": "List the named agent definitions (presets) that agent_dispatch/agent_ask accept as `agent_type`: Markdown files with YAML frontmatter in <cwd>/.agent-hub/agents, ~/.agent-hub/agents and <cwd>/.claude/agents, searched in that order — the first file defining a name wins. Files that fail to parse are listed under `errors`.",
+        "description": "List the named agent definitions (presets) that agent_dispatch/agent_ask accept as `agent_type`: Markdown files with YAML frontmatter in <cwd>/.agent-hub/agents, ~/.openprojects/agents and <cwd>/.claude/agents, searched in that order — the first file defining a name wins. Files that fail to parse are listed under `errors`.",
         "inputSchema": {
           "type": "object",
           "properties": {

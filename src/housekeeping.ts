@@ -6,6 +6,7 @@ import { inspectWorktree, releaseWorktree, tryWorktreeLock } from "./worktree.js
 import { removeTreeNoFollow } from "./safe-remove.js";
 import { listProfileMirrors, takeUnusedMirror } from "./profile-mcp.js";
 import { SPILL_MAX_AGE_MS } from "./channels/claude-socket.js";
+import { hubDir } from "./names.js";
 
 /**
  * File cleanup (a mechanism to reliably delete old worktrees and files that are no longer used).
@@ -43,9 +44,9 @@ export interface CleanupOptions {
   /** Days a file is kept after its last use. Default 14. */
   retentionDays?: number;
   now?: number;
-  /** `~/.agent-hub` (AGENT_HUB_HOME): where spilled messages and resume configs live. Unset skips both; see hubHomeFor. */
+  /** `~/.openprojects` (OPENPROJECTS_HOME): where spilled messages and resume configs live. Unset skips both; see hubHomeFor. */
   hubHome?: string;
-  /** The spill folder, when AGENT_HUB_SPILL_DIR moves it. Default `<hubHome>/messages`. */
+  /** The spill folder, when OPENPROJECTS_SPILL_DIR moves it. Default `<hubHome>/messages`. */
   spillDir?: string;
   /** Where the hub's temp files go. Default os.tmpdir(). */
   tmpDir?: string;
@@ -327,19 +328,19 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-/** The hub home (`~/.agent-hub`, or AGENT_HUB_HOME): where spilled messages and resume configs are written. */
+/** The hub home (`~/.openprojects`, or OPENPROJECTS_HOME): where spilled messages and resume configs are written. */
 export function defaultHubHome(): string {
-  return process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
+  return process.env.AGENT_HUB_HOME || hubDir();
 }
 
 /**
- * The hub home a cleanup of `stateDir` may touch (review F9): AGENT_HUB_HOME when it is set, else `~/.agent-hub` only
+ * The hub home a cleanup of `stateDir` may touch (review F9): OPENPROJECTS_HOME when it is set, else `~/.openprojects` only
  * when `stateDir` is that home's own `runs` folder. A hub or daemon on a state dir of its own (a sandbox, a test) leaves
  * the real home alone.
  */
 export function hubHomeFor(stateDir: string): string | undefined {
   if (process.env.AGENT_HUB_HOME) return process.env.AGENT_HUB_HOME;
-  const home = path.join(os.homedir(), ".agent-hub");
+  const home = hubDir();
   return path.resolve(stateDir).toLowerCase() === path.resolve(home, "runs").toLowerCase() ? home : undefined;
 }
 

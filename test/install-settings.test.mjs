@@ -186,7 +186,7 @@ test("--undo puts every file of the newest run back byte for byte and deletes th
   for (const [rel, text] of Object.entries(before)) assert.equal(after[rel], text, rel);
   // Created by the run, so gone again: the second profile's settings.json and ~/.agent-hub/config.json.
   assert.ok(!fs.existsSync(path.join(profiles[1], "settings.json")));
-  assert.ok(!fs.existsSync(path.join(home, ".agent-hub", "config.json")));
+  assert.ok(!fs.existsSync(path.join(home, ".openprojects", "config.json")));
   // The manifest is used up, so a second undo has nothing left.
   assert.deepEqual(undoLastRun({ home, apply: true }).map((r) => r.status), ["nothing_to_undo"]);
 });
@@ -258,7 +258,7 @@ test("an empty or whitespace-only Cursor mcp.json is an empty config, and --undo
     assert.equal(fs.readFileSync(cursor, "utf8"), original, `${label}: a dry run writes nothing`);
 
     syncCliConfigs({ home, apply: true, claudeProfiles: profiles });
-    assert.equal(JSON.parse(fs.readFileSync(cursor, "utf8")).mcpServers["agent-hub"].env.AGENT_HUB_CLIENT_CLI, "cursor", label);
+    assert.equal(JSON.parse(fs.readFileSync(cursor, "utf8")).mcpServers["openprojects"].env.OPENPROJECTS_CLIENT_CLI, "cursor", label);
 
     undoLastRun({ home, apply: true });
     assert.deepEqual(fs.readFileSync(cursor), Buffer.from(original, "utf8"), `${label}: restored byte for byte`);
@@ -342,7 +342,7 @@ test("a CRLF file is written back with CRLF line endings", () => {
   syncCliConfigs({ home, apply: true, compact: true, claudeHooks: true, claudeProfiles: profiles });
   for (const f of [claudeJson, path.join(main, "settings.json")]) {
     const text = fs.readFileSync(f, "utf8");
-    assert.match(text, /agent-hub|AUTOCOMPACT/);
+    assert.match(text, /openprojects|AUTOCOMPACT/);
     assert.doesNotMatch(text, /[^\r]\n/, f);
   }
 });

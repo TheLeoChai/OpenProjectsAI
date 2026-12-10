@@ -4,6 +4,7 @@ import path from "node:path";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { normalizeRepoId } from "./repo.js";
 import { fileLayers } from "../layer-flags.js";
+import { hubDir } from "../names.js";
 
 /**
  * Remote callers (comms-contract.md 4.1): the cloud lanes that reach the hub MCP through the
@@ -44,7 +45,7 @@ export interface RemoteConfig {
 export const DEFAULT_RATE_LIMIT_PER_MIN = 60;
 
 export function hubHome(): string {
-  return path.join(os.homedir(), ".agent-hub");
+  return hubDir();
 }
 
 export function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -70,7 +71,7 @@ export function killSwitchActive(file: string): boolean {
 
 /**
  * Whether remote access is switched on, read without validating the callers: a malformed `remote_callers` entry must
- * not stop a daemon that has remote access off. An unreadable file means off; AGENT_HUB_REMOTE overrides the file.
+ * not stop a daemon that has remote access off. An unreadable file means off; OPENPROJECTS_REMOTE overrides the file.
  */
 export function remoteEnabled(configPath = defaultConfigPath(), env: NodeJS.ProcessEnv = process.env): boolean {
   if (env.AGENT_HUB_REMOTE === "0") return false;
@@ -179,7 +180,7 @@ export function validateCaller(raw: unknown): RemoteCaller {
 
 /**
  * The remote section of `config.json`, as the daemon reads it. The switch is off unless the file
- * says `remoteMcp.enabled: true` or `AGENT_HUB_REMOTE=1`; `AGENT_HUB_REMOTE=0` forces it off.
+ * says `remoteMcp.enabled: true` or `OPENPROJECTS_REMOTE=1`; `OPENPROJECTS_REMOTE=0` forces it off.
  * A malformed caller fails loudly: the daemon must not start with a half-understood allowlist.
  */
 export function loadRemoteConfig(configPath = defaultConfigPath(), env: NodeJS.ProcessEnv = process.env): RemoteConfig {

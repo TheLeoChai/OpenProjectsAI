@@ -13,8 +13,8 @@ Thanks for helping. This file covers how to build, test and send a change.
 You need Node.js 22 or later and git.
 
 ```bash
-git clone https://github.com/TheLeoChai/OpenProjectsAI.git
-cd OpenProjectsAI
+git clone https://github.com/TheLeoChai/openprojects.git
+cd openprojects
 npm ci
 npm run typecheck
 npm run build

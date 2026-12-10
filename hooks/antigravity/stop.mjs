@@ -14,7 +14,7 @@ const deadline = Date.now() + HOOK_BUDGET_MS;
 const daemonCall = (method, route, body) => call(method, route, body, { deadline });
 
 // The `"continue"` decision key is documented but not yet seen working on a signed-in agy. Until it
-// is (set AGENT_HUB_AGY_STOP_VERIFIED=1 after the live test in test/antigravity-channel.test.mjs),
+// is (set OPENPROJECTS_AGY_STOP_VERIFIED=1 after the live test in test/antigravity-channel.test.mjs),
 // the hook does NOT ack what it hands over: a message agy ignored then stays leased to this hook and
 // is delivered again when the lease runs out, instead of being marked acked and lost.
 const ackVerified = process.env.AGENT_HUB_AGY_STOP_VERIFIED === "1";

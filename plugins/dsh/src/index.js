@@ -22,7 +22,7 @@ export const Config = z.object({
   }).default({}),
   commands: z.object({ enabled: z.boolean().default(true) }).default({}),
   mcp: z.object({
-    serverName: z.string().default('agent-hub'),
+    serverName: z.string().default('openprojects'),
     readyWaitMs: z.number().default(10_000).description('Hold a new session up to this long until the hub tools are listed; 0 turns it off.'),
   }).default({}),
 })
@@ -41,7 +41,7 @@ export function apply(ctx, config = {}) {
     const tools = ctx.get('tools')
     if (c.mcp.readyWaitMs > 0 && tools) {
       const until = Date.now() + c.mcp.readyWaitMs
-      while (Date.now() < until && !tools.schemas(agent).some((t) => t.name?.startsWith(prefix))) await new Promise((r) => setTimeout(r, 250))
+      while (Date.now() < until && !tools.schemas(agent).some((t) => t.name?.startsWith(prefix) || t.name?.startsWith('mcp__agent-hub__'))) await new Promise((r) => setTimeout(r, 250))
     }
     if (sessions) void sessions.track(agent).catch(() => {})
   })

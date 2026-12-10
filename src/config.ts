@@ -1,12 +1,12 @@
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import { DEFAULT_MAX_NESTING_DEPTH, parseDepth } from "./nesting.js";
 import { DEFAULT_MESSAGE_FILE_MAX_BYTES } from "./message-file.js";
 import { DEFAULT_DAEMON_PORT } from "./session-daemon.js";
 import type { HubConfig, ProviderConfig } from "./types.js";
 import { processSetup } from "./setup-state.js";
+import { hubDir, normalizeEnv } from "./names.js";
 
 const require_ = createRequire(import.meta.url);
 
@@ -195,11 +195,13 @@ function builtinProviders(): Record<string, ProviderConfig> {
 }
 
 export const CONFIG_PATH =
-  process.env.AGENT_HUB_CONFIG ?? path.join(os.homedir(), ".agent-hub", "config.json");
+  process.env.AGENT_HUB_CONFIG ?? path.join(hubDir(), "config.json");
 
 export function loadConfig(): HubConfig {
+  // OPENPROJECTS_* beats AGENT_HUB_* everywhere below: the old names mirror the new ones (src/names.ts).
+  normalizeEnv();
   const stateDir =
-    process.env.AGENT_HUB_STATE_DIR ?? path.join(os.homedir(), ".agent-hub", "runs");
+    process.env.AGENT_HUB_STATE_DIR ?? path.join(hubDir(), "runs");
   // Set by a parent hub when it spawns this one inside a dispatched agent's session.
   const hubDepth = parseDepth(process.env.AGENT_HUB_DEPTH, 0);
 
@@ -270,7 +272,7 @@ export function loadConfig(): HubConfig {
     if (raw.memory !== undefined && process.env.AGENT_HUB_MEMORY === undefined) base.memory = raw.memory === true;
     if (raw.memoryCapture !== undefined && process.env.AGENT_HUB_MEMORY_CAPTURE === undefined) base.memoryCapture = raw.memoryCapture;
     if (raw.memoryCompactTokens !== undefined && process.env.AGENT_HUB_MEMORY_COMPACT_TOKENS === undefined) base.memoryCompactTokens = raw.memoryCompactTokens;
-    // Audit round 15, F2: a nested hub keeps the limit its parent passed in AGENT_HUB_MAX_NESTING_DEPTH; the worker it
+    // Audit round 15, F2: a nested hub keeps the limit its parent passed in OPENPROJECTS_MAX_NESTING_DEPTH; the worker it
     // serves can write this file.
     if (raw.maxNestingDepth !== undefined && process.env.AGENT_HUB_TIERS_PINNED !== "1") base.maxNestingDepth = raw.maxNestingDepth;
     if (raw.structuredRetries !== undefined && process.env.AGENT_HUB_STRUCTURED_RETRIES === undefined) {
@@ -321,7 +323,7 @@ export function loadConfig(): HubConfig {
   }
 
   // Resolve defaults after config file merge.
-  const hubRoot = path.join(os.homedir(), ".agent-hub");
+  const hubRoot = hubDir();
   if (!base.sessionsDbPath) base.sessionsDbPath = path.join(hubRoot, "sessions.db");
   if (!base.daemonTokenFile) base.daemonTokenFile = path.join(hubRoot, "daemon.token");
   if (base.archiveOnStop === undefined) base.archiveOnStop = Boolean(base.archiveDir);

@@ -37,7 +37,7 @@ const sessionCalls = (dir) => {
   );
 };
 
-const hubServers = (call) => (call.mcpServers ?? []).filter((s) => s.name === "agent-hub");
+const hubServers = (call) => (call.mcpServers ?? []).filter((s) => s.name === "openprojects");
 
 test("a dispatched agent only sees the hub's tools when orchestration was asked for", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-nesting-"));
@@ -159,7 +159,7 @@ test("the hub entry handed to a child is this hub, not a stale path", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-nesting-"));
   try {
     const server = hubMcpServer(hubConfig(dir), "agent-1");
-    assert.equal(server.name, "agent-hub");
+    assert.equal(server.name, "openprojects");
     assert.equal(path.basename(server.args.at(-1)), "index.js");
     assert.ok(fs.existsSync(server.args.at(-1)));
   } finally {

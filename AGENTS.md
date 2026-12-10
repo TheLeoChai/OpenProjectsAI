@@ -7,9 +7,9 @@ the debate method from `~/.claude/skills/debate/SKILL.md` instead.
 Two different things can live in this file, and it is worth keeping them apart:
 
 1. **How to work on *this repo*** — the section below marked *Working on this repository*.
-2. **How to use the agent-hub tools in *your own* project** — the section marked
-   *Using agent-hub*. Copy that section into your project's `AGENTS.md` if you have
-   agent-hub connected there. See "What to put in AGENTS.md" in `docs/reference.md` for
+2. **How to use the OpenProjects tools in *your own* project** — the section marked
+   *Using OpenProjects*. Copy that section into your project's `AGENTS.md` if you have
+   OpenProjects connected there. See "What to put in AGENTS.md" in `docs/reference.md` for
    the full list of what is and isn't worth putting here.
 
 ---
@@ -38,9 +38,9 @@ Two different things can live in this file, and it is worth keeping them apart:
 
 ---
 
-## Using agent-hub
+## Using OpenProjects
 
-Copy this section into your own project's `AGENTS.md` when agent-hub is connected there.
+Copy this section into your own project's `AGENTS.md` when OpenProjects is connected there.
 
 ### Talking to another model
 
@@ -67,7 +67,7 @@ agent_ask(agent: "gpt",
 
 ### Talking to another agent by name
 
-Once comms is set up (`npx openprojects enable comms`; `AGENT_HUB_COMMS=1` still overrides), any agent the hub knows can be messaged by name, across providers:
+Once comms is set up (`npx openprojects enable comms`; `OPENPROJECTS_COMMS=1` still overrides), any agent the hub knows can be messaged by name, across providers:
 
 ```
 agent_send(to: "reviewer", message: "...", notify_on: ["done"])   // wakes it if idle, queues if running
@@ -80,7 +80,7 @@ not answer a notice unless you have something to add. From inside a dispatched a
 
 ### Letting an agent run its own agents
 
-A dispatched agent gets no agent-hub tools unless you ask for them. When you want a
+A dispatched agent gets no OpenProjects tools unless you ask for them. When you want a
 sub-orchestrator rather than a worker:
 
 ```
@@ -109,5 +109,5 @@ Every finished turn is pushed into the session as a new message. `agent_wake(act
 
 - Don't write debate transcripts into `AGENTS.md` or `CLAUDE.md`. These are **inputs**,
   read at the start of every session; appending argument to them poisons future context.
-  Transcripts live in `agent_transcript` and `~/.agent-hub/runs/`.
+  Transcripts live in `agent_transcript` and `~/.openprojects/runs/`.
 - Don't leave agents running. `agent_stop(agent_id)` when done — each holds a live process.

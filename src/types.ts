@@ -129,7 +129,7 @@ export interface HubConfig {
   providers: Record<string, ProviderConfig>;
   defaultProvider: string;
   permissionMode: PermissionMode;
-  /** Shell command run when a turn ends. Receives AGENT_HUB_* env vars. */
+  /** Shell command run when a turn ends. Receives OPENPROJECTS_* env vars. */
   onTurnEnd?: string;
   /** URL POSTed with the turn summary when a turn ends. */
   webhookUrl?: string;
@@ -143,17 +143,17 @@ export interface HubConfig {
    * The communication contract (docs/design/comms-contract.md): report each provider's
    * capability descriptor under `capabilities` and let `capabilities` blocks in provider
    * entries take effect. Off by default, so the hub behaves as it always has. The delivery
-   * daemon reads the same AGENT_HUB_COMMS variable.
+   * daemon reads the same OPENPROJECTS_COMMS variable.
    */
   comms?: boolean;
   /**
-   * Hub memory (not built yet; release 2). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
+   * Hub memory (not built yet; release 2). OPENPROJECTS_MEMORY=1 or `memory: true` in the config file; the env var wins.
    * Nothing reads it today.
    */
   memory?: boolean;
-  /** Memory capture mode: agent, rule, event or turn. Only `rule` (the default) is built. AGENT_HUB_MEMORY_CAPTURE wins. */
+  /** Memory capture mode: agent, rule, event or turn. Only `rule` (the default) is built. OPENPROJECTS_MEMORY_CAPTURE wins. */
   memoryCapture?: string;
-  /** Replace a session with a fresh one seeded from the memory once its context passes this many tokens. 0 (default) is off. AGENT_HUB_MEMORY_COMPACT_TOKENS wins. */
+  /** Replace a session with a fresh one seeded from the memory once its context passes this many tokens. 0 (default) is off. OPENPROJECTS_MEMORY_COMPACT_TOKENS wins. */
   memoryCompactTokens?: number;
   /**
    * The policy file hub-started agents are checked against (the next-phase design, section 1). Unset: the policy
@@ -185,35 +185,35 @@ export interface HubConfig {
   /**
    * How long a live agent may sit idle (no turn, no adapter output) before the hub stops its adapter to free memory.
    * The agent stays resumable: a message or agent_resume brings it back with its history. Default 30 minutes; 0 turns
-   * the reaper off. AGENT_HUB_IDLE_REAP_MS or `idleReapMs` in the config file.
+   * the reaper off. OPENPROJECTS_IDLE_REAP_MS or `idleReapMs` in the config file.
    */
   idleReapMs?: number;
   /**
    * How often the daemon runs file cleanup (worktrees, mirrors, temp files, old turn logs). Default 6 hours; 0 runs it
-   * only at daemon start. AGENT_HUB_CLEANUP_INTERVAL_MS or `cleanupIntervalMs`.
+   * only at daemon start. OPENPROJECTS_CLEANUP_INTERVAL_MS or `cleanupIntervalMs`.
    */
   cleanupIntervalMs?: number;
   /**
    * Days a file the hub made is kept after it was last used before cleanup may remove it: turn logs of stopped agents,
-   * unused profile mirrors, resume configs, spilled messages. Default 14. AGENT_HUB_FILE_RETENTION_DAYS or
+   * unused profile mirrors, resume configs, spilled messages. Default 14. OPENPROJECTS_FILE_RETENTION_DAYS or
    * `fileRetentionDays`.
    */
   fileRetentionDays?: number;
   /**
    * When a turn ends normally while the agent left background work running, send it one follow-up turn asking it to
    * wait for that work in the foreground and report, instead of reporting the turn end with a
-   * `background_jobs_running` warning. Off by default. AGENT_HUB_BACKGROUND_FOLLOW_UP=1 or the config file.
+   * `background_jobs_running` warning. Off by default. OPENPROJECTS_BACKGROUND_FOLLOW_UP=1 or the config file.
    */
   backgroundJobsFollowUp?: boolean;
   /**
    * When a turn is stopped by a usage or rate limit, start one continuation turn on the same session after the limit
    * resets (its reset time plus a minute; `fallbackMs`, default 15 min, when the provider gives none), up to
-   * `maxAttempts` (default 3) limited turns in a row. Off by default. AGENT_HUB_RATE_LIMIT_RETRY=1 or the config file.
+   * `maxAttempts` (default 3) limited turns in a row. Off by default. OPENPROJECTS_RATE_LIMIT_RETRY=1 or the config file.
    */
   rateLimitRetry?: boolean | { fallbackMs?: number; maxAttempts?: number; graceMs?: number };
   /** Largest file message_file / prompt_file will send. Default 256 KiB. */
   messageFileMaxBytes?: number;
-  /** Archive root (default ~/.agent-hub/archive) for offloaded runs and worktrees. */
+  /** Archive root (default ~/.openprojects/archive) for offloaded runs and worktrees. */
   archiveDir?: string;
   /** Offload stopped runs/worktrees to archiveDir on agent_stop / hub shutdown. */
   archiveOnStop?: boolean;

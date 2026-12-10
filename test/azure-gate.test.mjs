@@ -330,7 +330,7 @@ test("park: a Claude-style permission request with no kind is still read as the 
 
 test("setup.js azure: writes the dev list into policy.json, adds the rule to an old file, refuses dev and prod overlap", (t) => {
   const home = tempDir(t, "setup");
-  const hub = path.join(home, ".agent-hub");
+  const hub = path.join(home, ".openprojects");
   fs.mkdirSync(hub);
   const old = { ...DEFAULT_POLICY, rules: DEFAULT_POLICY.rules.filter((r) => r.id !== "azure") };
   delete old.azure;

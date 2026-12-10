@@ -314,7 +314,7 @@ const AGENT_TYPE_SCHEMA = z
   .optional()
   .describe(
     "Creation-time only. Name of an agent definition (a preset: persona, provider, model, effort, " +
-      "tools, ...) from <cwd>/.agent-hub/agents, ~/.agent-hub/agents or <cwd>/.claude/agents. " +
+      "tools, ...) from <cwd>/.agent-hub/agents, ~/.openprojects/agents or <cwd>/.claude/agents. " +
       "Parameters passed explicitly on this call override the definition. agent_types lists them.",
   );
 
@@ -1863,7 +1863,7 @@ server.registerTool(
     description:
       "List the named agent definitions (presets) that agent_dispatch/agent_ask accept as " +
       "`agent_type`: Markdown files with YAML frontmatter in <cwd>/.agent-hub/agents, " +
-      "~/.agent-hub/agents and <cwd>/.claude/agents, searched in that order — the first file " +
+      "~/.openprojects/agents and <cwd>/.claude/agents, searched in that order — the first file " +
       "defining a name wins. Files that fail to parse are listed under `errors`.",
     inputSchema: {
       cwd: z.string().optional().describe("Project directory to search from. Defaults to the server cwd."),

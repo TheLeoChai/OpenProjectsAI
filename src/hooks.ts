@@ -8,6 +8,7 @@ import { memoryOptions } from "./memory/config.js";
 import { memoryDir } from "./memory/dir.js";
 import { recordTurn } from "./memory/record.js";
 import { processSetup } from "./setup-state.js";
+import { withBothNames } from "./names.js";
 
 /**
  * Fan out a completed turn to every out-of-band channel that is configured.
@@ -85,11 +86,13 @@ function runCommand(command: string, record: Record<string, unknown>, markerFile
     ...invocation.options,
     env: {
       ...process.env,
-      AGENT_HUB_AGENT_ID: String(record.agent_id ?? ""),
-      AGENT_HUB_STATE: String(record.state ?? ""),
-      AGENT_HUB_STOP_REASON: String(record.stop_reason ?? ""),
-      AGENT_HUB_TURN_INDEX: String(record.turn_index ?? ""),
-      AGENT_HUB_MARKER_FILE: markerFile,
+      ...withBothNames({
+        AGENT_HUB_AGENT_ID: String(record.agent_id ?? ""),
+        AGENT_HUB_STATE: String(record.state ?? ""),
+        AGENT_HUB_STOP_REASON: String(record.stop_reason ?? ""),
+        AGENT_HUB_TURN_INDEX: String(record.turn_index ?? ""),
+        AGENT_HUB_MARKER_FILE: markerFile,
+      }),
     },
   });
   child.on("error", (e) => console.error("[agent-hub] onTurnEnd command failed:", e.message));

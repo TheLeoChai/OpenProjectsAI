@@ -6,7 +6,7 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 
 ## First checks
 
-1. Is the hub connected? Ask your CLI to call `agent_status()`. If the CLI does not know the tool, restart the CLI. For Claude Code, `claude mcp list` shows whether `agent-hub` is registered.
+1. Is the hub connected? Ask your CLI to call `agent_status()`. If the CLI does not know the tool, restart the CLI. For Claude Code, `claude mcp list` shows whether `openprojects` is registered.
 
 2. Did the install take? From the hub's checkout, run the installer's dry run again:
 
@@ -42,8 +42,8 @@ Prerequisites: a built checkout of the hub (`npm install`, `npm run build`) and 
 `unknown agent "helper". Live agents: ...`
 : No live agent has that id or name. `agent_status()` lists them. An agent from before a restart shows as `resumable`. `agent_resume` brings it back once the extras layer is enabled (`npx openprojects enable extras`, then restart your CLI); in simple mode, dispatch a new agent instead.
 
-`Codex worker not started: its profile copy without the agent-hub (in ...) could not be built: ...` (also `agy-b worker not started: ...`)
-: Your CLI profile names an agent-hub, so the hub starts the worker on a copy of the profile without it, and that copy could not be made. The rest of the line says why. `another hub on this state dir is building the same profile copy`: dispatch again in a moment (two CLIs started workers at once; set `AGENT_HUB_MIRROR_LOCK_MS` higher to wait longer than 15 s). `permission denied on <path>`: fix that folder's permissions, or point `AGENT_HUB_STATE_DIR` at a folder you own. `held open by another process`: close the program that holds it, or wait and dispatch again. The hub refuses rather than start the worker on your plain profile, which would start a second agent-hub under it.
+`Codex worker not started: its profile copy without the OpenProjects (in ...) could not be built: ...` (also `agy-b worker not started: ...`)
+: Your CLI profile names an OpenProjects, so the hub starts the worker on a copy of the profile without it, and that copy could not be made. The rest of the line says why. `another hub on this state dir is building the same profile copy`: dispatch again in a moment (two CLIs started workers at once; set `OPENPROJECTS_MIRROR_LOCK_MS` higher to wait longer than 15 s). `permission denied on <path>`: fix that folder's permissions, or point `OPENPROJECTS_STATE_DIR` at a folder you own. `held open by another process`: close the program that holds it, or wait and dispatch again. The hub refuses rather than start the worker on your plain profile, which would start a second OpenProjects under it.
 
 `<provider> (<account>) has no session <id> in <folder> ... the message was not delivered`
 : A stopped Claude agent was messaged, and its conversation is not in the profile it is resumed in. Dispatch a new agent. If the agent ran on another account, check that its provider's `CLAUDE_CONFIG_DIR` (or the one your CLI started the hub with) still points at that account.
@@ -61,7 +61,7 @@ An agent seems stuck
 : `agent_status()` shows its state. `awaiting_permission` means it waits for you: answer with `agent_permission`, a tool of the extras layer (`npx openprojects enable extras`; only an agent dispatched with `permission_mode: "ask"` can be in this state, and that dispatch needs the same layer). `agent_stop` ends it.
 
 `session registry daemon is disabled or unavailable`
-: The `session_*`, `child_reply` and `parent_message` tools need the daemon. Remove `AGENT_HUB_DAEMON_PORT=0` from the hub's environment, or check that nothing else holds port 8786.
+: The `session_*`, `child_reply` and `parent_message` tools need the daemon. Remove `OPENPROJECTS_DAEMON_PORT=0` from the hub's environment, or check that nothing else holds port 8786.
 
 ## Messaging errors (comms set up)
 
@@ -71,8 +71,8 @@ An agent seems stuck
 `comms is set up here but the running daemon started without it; stop the daemon so the next hub starts it with comms`
 : The same cause, written to the hub's log at start. Same fix.
 
-`no session daemon: agent messaging needs it (is AGENT_HUB_DAEMON_PORT 0?)`
-: The hub has no daemon. Remove `AGENT_HUB_DAEMON_PORT=0`.
+`no session daemon: agent messaging needs it (is OPENPROJECTS_DAEMON_PORT 0?)`
+: The hub has no daemon. Remove `OPENPROJECTS_DAEMON_PORT=0`.
 
 `no registered agent is called "x". Nearest names: ... Nothing was sent.`
 : The name is wrong. Use one of the names listed. Nothing was queued.
@@ -81,7 +81,7 @@ An agent seems stuck
 : Two live agents match. Use the longer address.
 
 `this chain of messages reached its limit of 8 hops and was stopped`
-: Agents kept answering each other. The session that started the chain was told. A person should decide what happens next. The numbers come from `AGENT_HUB_MAX_CHAIN_HOPS` and `AGENT_HUB_MAX_CHAIN_MESSAGES`.
+: Agents kept answering each other. The session that started the chain was told. A person should decide what happens next. The numbers come from `OPENPROJECTS_MAX_CHAIN_HOPS` and `OPENPROJECTS_MAX_CHAIN_MESSAGES`.
 
 `agent-hub: setup: ...` (a warning at start)
 : In the hub's log, `agent_status` (`setup.warnings`) or the doctor. The config file and the environment disagree (an `AGENT_HUB_*` variable overrides the file), or the file configures a labs feature (remote callers, the DB proxy, Routines, agy cloud) while labs is off. Fix the one it names: unset the variable, or run `npx openprojects enable labs`, then restart your CLI. A hand-edited file is honoured; nothing is ignored silently. See [Layers](../reference.md#layers).
@@ -104,8 +104,8 @@ An agent seems stuck
 `... but the hub's session daemon stopped before that turn ended, so its answer was not relayed and never will be`
 : The daemon died or was stopped while a resumed agent was working. Read the agent's transcript (`agent_transcript`) to see whether it finished, then send again if it did not.
 
-`... not started: its MCP configuration could not be read to leave the agent-hub out (...)` or `... its config could not be read to leave the agent-hub out (...)`
-: A resume of an agent the hub started must leave the profile's agent-hub out, so it reads agy's `mcp_config.json` files and `settings.json`, or Codex's `config.toml`. The reason names the file. Fix or remove it; the resume is retried for a minute, then failed with one notice.
+`... not started: its MCP configuration could not be read to leave the OpenProjects out (...)` or `... its config could not be read to leave the OpenProjects out (...)`
+: A resume of an agent the hub started must leave the profile's OpenProjects out, so it reads agy's `mcp_config.json` files and `settings.json`, or Codex's `config.toml`. The reason names the file. Fix or remove it; the resume is retried for a minute, then failed with one notice.
 
 A message to an idle `codex` TUI waits
 : A plain `codex` TUI cannot be woken. The message is handed over at its next turn end. Start the TUI with `codex --remote ws://...` to make it wakeable. See [Codex and Antigravity channels and hooks](../reference.md#codex-and-antigravity-channels-and-hooks).
@@ -116,7 +116,7 @@ The same message arrives twice
 ## Cloud errors (cloud set up)
 
 `cloud is not set up. Set it up with `npx openprojects enable cloud` ...`
-: Run that command. `AGENT_HUB_REMOTE=0` in the terminal also turns it off.
+: Run that command. `OPENPROJECTS_REMOTE=0` in the terminal also turns it off.
 
 `remote access is switched off (remote.off exists): nothing is summoned while it does`
 : The kill switch file exists. The doctor's `kill switch` line names it.
@@ -128,8 +128,8 @@ The same message arrives twice
 : Run the command the message prints, choose "Yes, I trust this folder", then `/exit`.
 
 No reply notice from a cloud lane
-: Check that the summon ran with `AGENT_HUB_DAEMON_URL` and `AGENT_HUB_DAEMON_TOKEN` set (its JSON has a `session_id`), that `cloud_poll` in the health answer names the provider, and that you called `agent_notify` on the lane. If the vendor API changed, the lane's `channel_endpoint.reply_path_note` says `reply path unavailable: ...`. The doctor's `agy reply path` and `codex reply path` lines say whether the poller would read those lanes.
+: Check that the summon ran with `OPENPROJECTS_DAEMON_URL` and `OPENPROJECTS_DAEMON_TOKEN` set (its JSON has a `session_id`), that `cloud_poll` in the health answer names the provider, and that you called `agent_notify` on the lane. If the vendor API changed, the lane's `channel_endpoint.reply_path_note` says `reply path unavailable: ...`. The doctor's `agy reply path` and `codex reply path` lines say whether the poller would read those lanes.
 
 ## Still stuck
 
-Run a hook with `AGENT_HUB_HOOK_LOG=<file>` to see what it did. The reference has a longer [Troubleshooting](../reference.md#troubleshooting) section and the [known limits](../reference.md#limits-and-known-gaps).
+Run a hook with `OPENPROJECTS_HOOK_LOG=<file>` to see what it did. The reference has a longer [Troubleshooting](../reference.md#troubleshooting) section and the [known limits](../reference.md#limits-and-known-gaps).

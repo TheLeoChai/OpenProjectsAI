@@ -207,11 +207,11 @@ test("labs-only commands refuse without labs: setup.js dsh and setup.js azure", 
   }
   assert.equal(setupRun(dir, file, "enable", "labs").status, 0);
   // `azure --home <dir>` reads and writes <dir>/.agent-hub, so that is the config whose labs flag counts.
-  fs.mkdirSync(path.join(dir, ".agent-hub"));
-  fs.writeFileSync(path.join(dir, ".agent-hub", "config.json"), JSON.stringify({ labs: true }));
+  fs.mkdirSync(path.join(dir, ".openprojects"));
+  fs.writeFileSync(path.join(dir, ".openprojects", "config.json"), JSON.stringify({ labs: true }));
   const azure = setupRun(dir, file, "azure", "--identity", "user", "--home", dir);
   assert.equal(azure.status, 0, azure.stderr + azure.stdout);
-  assert.ok(fs.existsSync(path.join(dir, ".agent-hub", "policy.json")), "with labs on the Azure setup writes its values");
+  assert.ok(fs.existsSync(path.join(dir, ".openprojects", "policy.json")), "with labs on the Azure setup writes its values");
 });
 
 test("the Azure gate server does not start without labs", (t) => {
@@ -334,8 +334,8 @@ test("a nested hub takes its layers from its parent, labs included, and ignores 
   const top = await startHub(t, { setup: {} });
   const lead = await top.call("agent_dispatch", { prompt: "hi", name: "lead", orchestration: true, permission_mode: "auto" });
   assert.ok(lead.agent_id, JSON.stringify(lead));
-  const call = top.providerCalls().find((c) => c.method === "session/new" && (c.mcpServers ?? []).some((s) => s.name === "agent-hub"));
-  const nested = call.mcpServers.find((s) => s.name === "agent-hub");
+  const call = top.providerCalls().find((c) => c.method === "session/new" && (c.mcpServers ?? []).some((s) => s.name === "openprojects"));
+  const nested = call.mcpServers.find((s) => s.name === "openprojects");
   const env = Object.fromEntries(nested.env.map((e) => [e.name, e.value]));
   assert.deepEqual([env.AGENT_HUB_TIERS_PINNED, env.AGENT_HUB_COMMS, env.AGENT_HUB_REMOTE, env.AGENT_HUB_ADVANCED, env.AGENT_HUB_POLICY, env.AGENT_HUB_LABS], ["1", "0", "0", "0", "0", "0"], "the parent pins its own layers");
 
@@ -346,7 +346,7 @@ test("a nested hub takes its layers from its parent, labs included, and ignores 
   for (const k of LAYER_ENV) delete base[k];
   assert.deepEqual(await toolsOf(nested, base), sorted(SIMPLE_TOOLS), "the nested hub keeps the parent's tools");
   // Control: without the pin the same nested hub reads the widened file.
-  const unpinned = { ...nested, env: nested.env.filter((e) => !LAYER_ENV.includes(e.name)) };
+  const unpinned = { ...nested, env: nested.env.filter((e) => !LAYER_ENV.includes(e.name.replace(/^OPENPROJECTS_/, "AGENT_HUB_"))) };
   assert.deepEqual(await toolsOf(unpinned, base), sorted(SIMPLE_TOOLS, COMMS_TOOLS, CLOUD_TOOLS, EXTRAS_TOOLS, LABS_TOOLS));
   await top.call("agent_stop", { agent_id: "lead" });
 
@@ -354,8 +354,8 @@ test("a nested hub takes its layers from its parent, labs included, and ignores 
   const rich = await startHub(t, { setup: { comms: true, advancedTools: true, labs: true } });
   const lead3 = await rich.call("agent_dispatch", { prompt: "hi", name: "lead3", orchestration: true, permission_mode: "auto" });
   assert.ok(lead3.agent_id, JSON.stringify(lead3));
-  const richCall = rich.providerCalls().find((c) => c.method === "session/new" && (c.mcpServers ?? []).some((s) => s.name === "agent-hub"));
-  const richNested = richCall.mcpServers.find((s) => s.name === "agent-hub");
+  const richCall = rich.providerCalls().find((c) => c.method === "session/new" && (c.mcpServers ?? []).some((s) => s.name === "openprojects"));
+  const richNested = richCall.mcpServers.find((s) => s.name === "openprojects");
   const richEnv = Object.fromEntries(richNested.env.map((e) => [e.name, e.value]));
   assert.deepEqual([richEnv.AGENT_HUB_COMMS, richEnv.AGENT_HUB_REMOTE, richEnv.AGENT_HUB_ADVANCED, richEnv.AGENT_HUB_LABS], ["1", "0", "1", "1"]);
   fs.writeFileSync(path.join(rich.dir, "config.json"), "{}");

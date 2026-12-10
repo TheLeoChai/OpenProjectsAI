@@ -18,6 +18,7 @@
  */
 import path from "node:path";
 import { defaultConfigPath } from "./remote/callers.js";
+import { hubDirIn } from "./names.js";
 import { defaultDshHome, setupDsh, type DshSetupOptions } from "./setup-dsh.js";
 import { setupPolicyHooks } from "./setup-policy.js";
 import { applyAzureSetup, type AzureSetupOptions } from "./azure/setup.js";
@@ -115,15 +116,15 @@ if (args.length === 0 || args[0] === "status") {
     else usage();
     i++;
   }
-  const file = home ? path.join(path.resolve(home), ".agent-hub", "policy.json") : defaultPolicyPath();
-  needLabs(home ? path.join(path.resolve(home), ".agent-hub", "config.json") : defaultConfigPath());
+  const file = home ? path.join(hubDirIn(path.resolve(home)), "policy.json") : defaultPolicyPath();
+  needLabs(home ? path.join(hubDirIn(path.resolve(home)), "config.json") : defaultConfigPath());
   try {
     for (const line of applyAzureSetup(file, opts)) console.log(`- ${line}`);
   } catch (e) {
     console.error(`The Azure settings were not written: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(1);
   }
-  if (!setupState(home ? path.join(path.resolve(home), ".agent-hub", "config.json") : defaultConfigPath()).guardrails.on) {
+  if (!setupState(home ? path.join(hubDirIn(path.resolve(home)), "config.json") : defaultConfigPath()).guardrails.on) {
     console.log(`- The rule acts once the guardrails layer is enabled: ${setupCommand("guardrails")}`);
   }
   console.log("- Add the gate to your CLI as a server named azure, e.g. `claude mcp add azure -- node <this checkout>/dist/azure/gate-server.js`; workers the hub starts get it from your profile.");
@@ -152,9 +153,9 @@ if (args.length === 0 || args[0] === "status") {
     }
     const one = (k: string) => flags[k]?.[flags[k].length - 1] ?? null;
     // --home moves everything the layer writes: the CLI profiles, the hub config, the policy file and the token the hooks
-    // read, so a sandbox home never touches the real ~/.agent-hub.
+    // read, so a sandbox home never touches the real ~/.openprojects.
     const home = one("--home");
-    const hubDir = home ? path.join(path.resolve(home), ".agent-hub") : null;
+    const hubDir = home ? hubDirIn(path.resolve(home)) : null;
     if (hubDir) file = path.join(hubDir, "config.json");
     // Hooks first: a profile that cannot be changed leaves the layer not enabled, rather than enabled with no hook.
     const r = await setupPolicyHooks(!off, {

@@ -2,7 +2,7 @@
 
 **An open, cross-vendor alternative to Claude Projects for coding agents.**
 
-[![CI](https://github.com/TheLeoChai/OpenProjectsAI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/TheLeoChai/OpenProjectsAI/actions/workflows/ci.yml)
+[![CI](https://github.com/TheLeoChai/openprojects/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/TheLeoChai/openprojects/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/openprojects)](https://www.npmjs.com/package/openprojects)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![status: Anthropic, please hire me](https://img.shields.io/badge/status-Anthropic%2C%20please%20hire%20me-blueviolet)](#)
@@ -11,12 +11,12 @@ Not affiliated with or endorsed by Anthropic, OpenAI or Google. The last badge i
 
 ## The 30-second pitch
 
-You already live in one coding CLI. OpenProjects lets that CLI **ask or delegate to Claude, Codex, agy (Antigravity) or any ACP agent**, each on its own login, and lets every agent start from the same **project context**: one `AGENTS.md` and a `knowledge/` folder, no per-vendor copies. One MCP entry, no hosted service, no credentials stored: transcripts and state stay under `~/.agent-hub` on your machine.
+You already live in one coding CLI. OpenProjects lets that CLI **ask or delegate to Claude, Codex, agy (Antigravity) or any ACP agent**, each on its own login, and lets every agent start from the same **project context**: one `AGENTS.md` and a `knowledge/` folder, no per-vendor copies. One MCP entry, no hosted service, no credentials stored: transcripts and state stay under `~/.openprojects` on your machine.
 
 ```text
 You (in Claude Code):  Ask Codex to review my diff.
-Claude Code:           calls agent_ask on the agent-hub MCP server
-agent-hub:             starts Codex on its own login, in your project, with AGENTS.md and knowledge/
+Claude Code:           calls agent_ask on the OpenProjects MCP server
+OpenProjects:          starts Codex on its own login, in your project, with AGENTS.md and knowledge/
 Codex:                 "Two concerns: the loop in parse() is off by one, and ..."
 ```
 
@@ -29,9 +29,8 @@ Codex:                 "Two concerns: the loop in parse() is off by one, and ...
 | Name | What it is |
 |---|---|
 | OpenProjects | The project |
-| `openprojects` | The npm package and its command (`npx openprojects`) |
-| `agent-hub` | The MCP server id you register in your CLI, the Claude Code plugin, and the `~/.agent-hub` state folder. The docs call it "the hub" |
-| [`TheLeoChai/OpenProjectsAI`](https://github.com/TheLeoChai/OpenProjectsAI) | The repository |
+| `openprojects` | The npm package and its command (`npx openprojects`), the MCP server id you register in your CLI, the Claude Code plugin, and the `~/.openprojects` state folder. The docs call it "the hub" |
+| [`TheLeoChai/openprojects`](https://github.com/TheLeoChai/openprojects) | The repository |
 
 ## Status
 
@@ -58,24 +57,26 @@ Requirements:
 Claude Code:
 
 ```bash
-claude mcp add agent-hub --scope user -- npx -y openprojects
+claude mcp add openprojects --scope user -- npx -y openprojects
 ```
 
 Codex:
 
 ```bash
-codex mcp add agent-hub -- npx -y openprojects
+codex mcp add openprojects -- npx -y openprojects
 ```
 
 agy (Antigravity): add the same command to its MCP config, see the [reference](docs/reference.md#connecting-it-to-antigravity).
 
 ```json
-{ "mcpServers": { "agent-hub": { "command": "npx", "args": ["-y", "openprojects"] } } }
+{ "mcpServers": { "openprojects": { "command": "npx", "args": ["-y", "openprojects"] } } }
 ```
 
 Restart the CLI, then say: **"Ask Codex to review my diff."** The hub starts Codex on its own login, returns the answer and keeps no credentials. If a CLI is missing or signed out, `agent_status` says which command to run.
 
-Claude Code users can also install the [plugin](plugins/claude-code/README.md) (`/plugin marketplace add TheLeoChai/OpenProjectsAI`, then `/plugin install agent-hub@openprojects`) for `/agent-hub:ask-agent`, `/agent-hub:delegate` and a debate skill.
+Claude Code users can also install the [plugin](plugins/claude-code/README.md) (`/plugin marketplace add TheLeoChai/openprojects`, then `/plugin install openprojects@openprojects`) for `/openprojects:ask-agent`, `/openprojects:delegate` and a debate skill.
+
+Renamed from `agent-hub`: the old MCP server id, `~/.agent-hub` folder and `AGENT_HUB_*` variables still work (the folder is moved to `~/.openprojects` on first start).
 
 ## Project context
 

@@ -1,9 +1,9 @@
-import os from "node:os";
 import path from "node:path";
 import { projectId } from "../project-id.js";
+import { hubDir } from "../names.js";
 
 /** The hub's state dir when the caller names none: the same default as src/config.ts. */
-const defaultStateDir = () => process.env.AGENT_HUB_STATE_DIR ?? path.join(os.homedir(), ".agent-hub", "runs");
+const defaultStateDir = () => process.env.AGENT_HUB_STATE_DIR ?? path.join(hubDir(), "runs");
 
 /**
  * Where the memory of the project holding `cwd` lives. In a git repo: `<git common dir>/agent-hub/memory`, which every

@@ -4,7 +4,7 @@
 
 Please do not report security problems in public issues, pull requests or discussions.
 
-Report them privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability** ([direct link](https://github.com/TheLeoChai/OpenProjectsAI/security/advisories/new)). This opens a private advisory that only the maintainer can see.
+Report them privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability** ([direct link](https://github.com/TheLeoChai/openprojects/security/advisories/new)). This opens a private advisory that only the maintainer can see.
 
 If that button is missing, private reporting is not switched on yet. Do not post details publicly; open an issue titled "Security contact request" with no details, and the maintainer will give you a private channel.
 

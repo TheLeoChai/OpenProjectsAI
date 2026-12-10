@@ -22,6 +22,7 @@ import {
 import { SessionClient } from "./session-client.js";
 import type { DaemonExtension, DaemonExtensionFactory } from "./remote/http.js";
 import { ClaimStore } from "./claims.js";
+import { withBothNames } from "./names.js";
 import { EventBus } from "./events.js";
 import { DAEMON_SENDER, DeliveryEngine, isUntrusted, renderEnvelope, type DeliveryOps, type RetryPolicy } from "./delivery/ladder.js";
 import type { LivenessDeps } from "./delivery/liveness.js";
@@ -127,7 +128,7 @@ export interface SessionDaemonOptions {
   /**
    * The communication contract (delivery ladder, idempotency, ordering, liveness, the event bus
    * served from this port). Off by default: with it off the daemon behaves exactly as before.
-   * The daemon process turns it on with AGENT_HUB_COMMS=1.
+   * The daemon process turns it on with OPENPROJECTS_COMMS=1.
    */
   comms?: boolean;
   /** Where the resume claims and the bus's wake targets live. Defaults to the directory of `dbPath`. */
@@ -185,7 +186,7 @@ export interface SessionDaemonOptions {
   retention?: { maxAgeMs: number; maxRows: number; pendingMaxAgeMs: number };
   /**
    * Remote access (cloud lanes, the GitHub relay): a module mounted in front of the daemon's own routes.
-   * Off by default; the daemon process builds it only when `AGENT_HUB_REMOTE=1` or `remoteMcp.enabled`
+   * Off by default; the daemon process builds it only when `OPENPROJECTS_REMOTE=1` or `remoteMcp.enabled`
    * says so (see daemon-entry.ts and src/remote/gateway.ts). Without one the daemon is unchanged.
    */
   extension?: DaemonExtensionFactory;
@@ -1609,10 +1610,12 @@ export async function ensureDaemon(opts: EnsureDaemonOptions): Promise<SessionCl
     windowsHide: true,
     env: {
       ...process.env,
-      AGENT_HUB_DAEMON_PORT: String(opts.port),
-      AGENT_HUB_DAEMON_HOST: host,
-      AGENT_HUB_SESSIONS_DB: opts.dbPath,
-      AGENT_HUB_DAEMON_TOKEN_FILE: opts.tokenFile,
+      ...withBothNames({
+        AGENT_HUB_DAEMON_PORT: String(opts.port),
+        AGENT_HUB_DAEMON_HOST: host,
+        AGENT_HUB_SESSIONS_DB: opts.dbPath,
+        AGENT_HUB_DAEMON_TOKEN_FILE: opts.tokenFile,
+      }),
     },
   });
   child.unref();

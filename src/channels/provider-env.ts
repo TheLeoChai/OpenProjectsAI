@@ -3,7 +3,7 @@ import { defaultConfigPath } from "../remote/callers.js";
 
 /**
  * The daemon's environment for a vendor process it starts to resume or reach a session (`claude --bg`, `codex exec
- * resume`, `agy --conversation`), without the hub's own `AGENT_HUB_*` settings (audit round 20, R20-3). Those name this
+ * resume`, `agy --conversation`), without the hub's own `OPENPROJECTS_*` settings (audit round 20, R20-3). Those name this
  * daemon's port, token file, database, config and state dir. `claude --bg` starts Claude's background daemon when none
  * runs for the profile, and that daemon hosts every later `--bg` session of the profile, the person's own included, so
  * its profile agent-hub (and hooks) would start against this daemon's state, or a test hub's that is long gone. What a
@@ -11,7 +11,7 @@ import { defaultConfigPath } from "../remote/callers.js";
  */
 export function vendorEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
-  for (const k of Object.keys(env)) if (/^AGENT_HUB_/i.test(k)) delete env[k];
+  for (const k of Object.keys(env)) if (/^(?:AGENT_HUB|OPENPROJECTS)_/i.test(k)) delete env[k];
   return env;
 }
 

@@ -45,7 +45,7 @@ export interface CodexLaunch {
 /**
  * How to run `codex` without a shell. On Windows `codex` is an npm `.cmd` shim, and a message
  * with newlines cannot go through cmd.exe, so the shim is resolved to the `node codex.js` it runs.
- * `AGENT_HUB_CODEX_BIN` overrides the lookup.
+ * `OPENPROJECTS_CODEX_BIN` overrides the lookup.
  */
 export function resolveCodexLaunch(env: NodeJS.ProcessEnv = process.env): CodexLaunch {
   if (env.AGENT_HUB_CODEX_BIN) return { command: env.AGENT_HUB_CODEX_BIN, args: [] };
@@ -66,7 +66,7 @@ export interface CodexChannelOptions {
   /** Passed to every `codex` call as CODEX_HOME; unset means the caller's own. Tests use a sandbox. */
   codexHome?: string;
   launch?: CodexLaunch;
-  /** The app-server websocket that holds a session's thread. Default: the endpoint the hook registered, or AGENT_HUB_CODEX_APP_SERVER when the session registered no pid. */
+  /** The app-server websocket that holds a session's thread. Default: the endpoint the hook registered, or OPENPROJECTS_CODEX_APP_SERVER when the session registered no pid. */
   appServerUrl?: (session: SessionRecord) => string | undefined;
   /** Environment variable holding the bearer token for the app-server websocket, if it wants one. */
   appServerTokenEnv?: string;
@@ -91,7 +91,7 @@ function providerCodexHome(session: SessionRecord | undefined): string | undefin
 
 function codexEnv(opts: CodexChannelOptions, session?: SessionRecord): NodeJS.ProcessEnv {
   const home = opts.codexHome ?? providerCodexHome(session);
-  // Without the daemon's AGENT_HUB_* (audit round 20, R20-3): the thread's MCP servers and hooks see the person's env.
+  // Without the daemon's OPENPROJECTS_* (audit round 20, R20-3): the thread's MCP servers and hooks see the person's env.
   const env = vendorEnv(process.env);
   return home ? { ...env, CODEX_HOME: home } : env;
 }

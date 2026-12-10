@@ -1,6 +1,6 @@
 ---
 name: debate
-description: Think a decision through with an external AI model (OpenAI/GPT via Codex, or another configured provider) using frequent short exchanges instead of a one-shot review. Use when choosing between designs, pressure-testing a plan, or when the user asks to "debate", "argue this out", "get a second opinion", "check this with GPT", or "what would OpenAI say". Requires the agent-hub MCP server.
+description: Think a decision through with an external AI model (OpenAI/GPT via Codex, or another configured provider) using frequent short exchanges instead of a one-shot review. Use when choosing between designs, pressure-testing a plan, or when the user asks to "debate", "argue this out", "get a second opinion", "check this with GPT", or "what would OpenAI say". Requires the OpenProjects MCP server.
 ---
 
 # Thinking a decision through with another model

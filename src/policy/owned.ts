@@ -5,10 +5,10 @@ import { lookupAncestors, type AncestorLookup, type ProcRow } from "./ancestry.j
 /**
  * Whether a hook runs in a session the hub started (review of PR #10, S4; review of PR #15, T1 to T3 and V1).
  *
- * `AGENT_HUB_OWNED_SESSION=1` is inherited by everything an agent's shell starts, so the claim has to be proved. The
+ * `OPENPROJECTS_OWNED_SESSION=1` is inherited by everything an agent's shell starts, so the claim has to be proved. The
  * proof is kept in the daemon's memory, never in a file an agent's script could write:
  *
- * - The hub gives each adapter it starts a random token (`AGENT_HUB_OWNED_TOKEN`) and registers it with the daemon over
+ * - The hub gives each adapter it starts a random token (`OPENPROJECTS_OWNED_TOKEN`) and registers it with the daemon over
  *   the token-authenticated API (`POST /v1/hooks/owned`). The daemon takes the hub's pid from the registering
  *   connection (`peerPid`, the kernel's answer, not the body), reads the adapter's parent itself, and keeps the pids and
  *   start times it saw. A body names only the token, the adapter's pid and the vendor.

@@ -4,7 +4,7 @@
   "owner": { "name": "OpenProjects contributors" },
   "plugins": [
     {
-      "name": "agent-hub",
+      "name": "openprojects",
       "source": "./plugins/claude-code",
       "description": "Ask or delegate to Codex, agy, Claude or any ACP agent from Claude Code, with a debate skill and two slash commands"
     }

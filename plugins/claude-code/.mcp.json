@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "agent-hub": {
+    "openprojects": {
       "command": "npx",
       "args": ["-y", "openprojects"]
     }

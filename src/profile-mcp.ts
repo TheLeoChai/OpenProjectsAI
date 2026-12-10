@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderConfig } from "./types.js";
+import { hubDir } from "./names.js";
 
 /**
  * Design rule 2 (7 Dec 2026): no gatekeeping of tools for workers. A hub-started worker gets the MCP servers of the
@@ -21,9 +22,9 @@ import type { ProviderConfig } from "./types.js";
  *   leaves it out. Everything else in the mirror links to the real folder, so conversations stay where agy keeps them.
  */
 
-/** `<stateDir>/profiles` for a caller that names no hub: AGENT_HUB_STATE_DIR, else ~/.agent-hub/runs (src/config.ts). */
+/** `<stateDir>/profiles` for a caller that names no hub: OPENPROJECTS_STATE_DIR, else ~/.openprojects/runs (src/config.ts). */
 export function defaultProfileDir(): string {
-  return path.join(process.env.AGENT_HUB_STATE_DIR ?? path.join(os.homedir(), ".agent-hub", "runs"), "profiles");
+  return path.join(process.env.AGENT_HUB_STATE_DIR ?? path.join(hubDir(), "runs"), "profiles");
 }
 
 /** The package is `openprojects`; an older config may still name it `mcp-agent-hub`, and must not start a second hub. */
@@ -44,9 +45,9 @@ interface ServerSpec {
 /**
  * True for an MCP server entry that starts an agent-hub. A server is a hub by what it launches, never by the data it is
  * handed (a folder given to a filesystem or git server, `--exclude agent-hub`, a file of a checkout given to a linter):
- * - its name: `agent-hub`, `openprojects`, `agent_hub-x`, or any name that reads `agenthub` without its separators
- *   (`my-agent-hub`, `Agent Hub`);
- * - an `AGENT_HUB_*` variable in its env (the installer writes one into the hub's entry, and no other server reads them);
+ * - its name: `openprojects` or the older `agent-hub`, `agent_hub-x`, or any name that reads `agenthub` without its
+ *   separators (`my-agent-hub`, `Agent Hub`): an existing `agent-hub` entry is the same hub, never a second one;
+ * - an `OPENPROJECTS_*` or `AGENT_HUB_*` variable in its env (the installer writes one into the hub's entry, and no other server reads them);
  * - `NODE_OPTIONS` in its env preloading a hub script (`--import`, `--require`, `--loader`);
  * - the command itself: the package's bin shim (`openprojects` only), a script of a checkout of the package, or a
  *   wrapper script (.cmd, .bat, .ps1, .sh) whose lines, sharing one cwd, launch the hub;
@@ -66,7 +67,7 @@ interface ServerSpec {
 export function isAgentHubServer(name: string, spec: unknown): boolean {
   if (HUB_NAME.test(name) || hubWords(name)) return true;
   const s = (spec ?? {}) as ServerSpec;
-  if (envNames(s.env).some((k) => /^AGENT_HUB_/i.test(k))) return true;
+  if (envNames(s.env).some((k) => /^(?:OPENPROJECTS|AGENT_HUB)_/i.test(k))) return true;
   const cwd = typeof s.cwd === "string" && s.cwd ? s.cwd : undefined;
   // NODE_OPTIONS loads its --import/--require into every node the server starts, and NODE_REPL_EXTERNAL_MODULE is what
   // a bare `node` runs instead of its REPL: the env values read. Every spelling, as Windows has one variable for them.
@@ -1614,7 +1615,7 @@ function renameRetry(from: string, to: string): void {
 const LOCK_NO_OWNER_GRACE_MS = 5_000;
 /** No build takes this long: a lock older than this is stale even when its pid is alive (Windows reuses pids). */
 const LOCK_MAX_AGE_MS = 20_000;
-/** How long a launch from the hub waits for another hub's build (async, AGENT_HUB_MIRROR_LOCK_MS). */
+/** How long a launch from the hub waits for another hub's build (async, OPENPROJECTS_MIRROR_LOCK_MS). */
 function lockWaitMs(): number {
   return Number(process.env.AGENT_HUB_MIRROR_LOCK_MS ?? 15_000);
 }
@@ -2483,7 +2484,7 @@ export function dshHubEntryIds(profileDir: string): string[] {
       const command = /^\s+command:\s*['"]?([^\r\n'"#]+)/m.exec(block)?.[1]?.trim() ?? "";
       const argText = block.slice(Math.max(0, block.search(/^\s+args:/m)));
       const args = argText.split(/\r?\n/).map((l) => l.replace(/^\s*(args:|-)?\s*/, "").replace(/^\[|\]$/g, "")).flatMap((l) => l.split(/,\s*/)).map((l) => l.replace(/^['"]|['"]$/g, "")).filter(Boolean);
-      const env = /AGENT_HUB_/i.test(block) ? { AGENT_HUB_X: "1" } : undefined;
+      const env = /(?:OPENPROJECTS|AGENT_HUB)_/i.test(block) ? { AGENT_HUB_X: "1" } : undefined;
       if (isAgentHubServer(serverName, { command, args, ...(env ? { env } : {}) })) out.push(id);
     }
   }
@@ -2494,7 +2495,7 @@ export function dshHubEntryIds(profileDir: string): string[] {
  * How long a dsh worker is given to connect its MCP servers before its first prompt. dsh connects them after
  * `session/new` returns, and the tools of a slow server (the hub) were missing from the model's tool list for the first
  * 5 to 7 s of a session (measured with dsh 0.2.2-rc.5), with no error. Only a session that was given MCP servers waits.
- * AGENT_HUB_DSH_MCP_SETTLE_MS changes it; 0 turns it off.
+ * OPENPROJECTS_DSH_MCP_SETTLE_MS changes it; 0 turns it off.
  */
 export function dshMcpSettleMs(env: NodeJS.ProcessEnv = process.env): number {
   const n = Number(env.AGENT_HUB_DSH_MCP_SETTLE_MS);
@@ -2573,7 +2574,7 @@ export function workerLaunchConfig(
 
 /**
  * workerLaunchConfig for the hub's own launches: while another hub builds the same profile copy, it waits without
- * blocking the hub's event loop (a single try at the lock, then a timer), for up to AGENT_HUB_MIRROR_LOCK_MS (15 s), and
+ * blocking the hub's event loop (a single try at the lock, then a timer), for up to OPENPROJECTS_MIRROR_LOCK_MS (15 s), and
  * then refuses the launch (audit round 17 review, finding 2).
  */
 export async function workerLaunchConfigAsync(

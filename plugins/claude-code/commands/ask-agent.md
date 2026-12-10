@@ -3,7 +3,7 @@ description: Ask another vendor's agent one question and show its answer
 argument-hint: <provider> <question>
 ---
 
-Use the agent-hub MCP tools to ask another agent a question.
+Use the OpenProjects MCP tools to ask another agent a question.
 
 Arguments: $ARGUMENTS
 

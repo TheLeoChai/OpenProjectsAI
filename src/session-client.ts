@@ -10,7 +10,7 @@ import type {
   UpdateSessionPatch,
 } from "./session-db.js";
 
-/** What POST /v1/messages answers. The fields after `detail` are only present when the daemon runs with AGENT_HUB_COMMS=1. */
+/** What POST /v1/messages answers. The fields after `detail` are only present when the daemon runs with OPENPROJECTS_COMMS=1. */
 export interface SendResult {
   message: SessionMessage;
   delivered: boolean;
@@ -238,7 +238,7 @@ export class SessionClient {
     throw new SendOutcomeUnknown(body.msg_id, last);
   }
 
-  /** Communication contract (daemon with AGENT_HUB_COMMS=1): the state of a session and why its messages wait. */
+  /** Communication contract (daemon with OPENPROJECTS_COMMS=1): the state of a session and why its messages wait. */
   sessionStatus(addressOrId: string): Promise<SessionStatusReport> {
     return this.request("GET", `/v1/sessions/${encodeURIComponent(addressOrId)}/status`);
   }

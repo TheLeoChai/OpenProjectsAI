@@ -15,7 +15,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
    npx openprojects enable comms
    ```
 
-   It writes `"comms": true` into `~/.agent-hub/config.json` and keeps everything else in that file. The hub and the daemon both read it. `npx openprojects status` shows what is enabled, and `npx openprojects disable comms` takes it back out. (`AGENT_HUB_COMMS=1` in the environment of the agent-hub MCP entry still works too, as an override of the file.)
+   It writes `"comms": true` into `~/.openprojects/config.json` and keeps everything else in that file. The hub and the daemon both read it. `npx openprojects status` shows what is enabled, and `npx openprojects disable comms` takes it back out. (`OPENPROJECTS_COMMS=1` in the environment of the OpenProjects MCP entry still works too, as an override of the file.)
 
 2. Make sure the daemon runs with comms. A daemon that is already running keeps the setting it started with. Check it:
 
@@ -41,7 +41,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 4. Start the agent that will answer. Ask your CLI:
 
    ```
-   Use agent-hub. agent_dispatch with name "reviewer", provider "claude", tools "read-only",
+   Use OpenProjects. agent_dispatch with name "reviewer", provider "claude", tools "read-only",
    prompt "Say ready. Later another agent will ask you a question. Answer it in one sentence."
    Then agent_wait on "reviewer".
    ```
@@ -49,7 +49,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 5. Start the agent that will ask. It sends with `peer_send`, which every agent the hub starts has once comms is set up:
 
    ```
-   Use agent-hub. agent_dispatch with name "writer", provider "codex", tools "read-only",
+   Use OpenProjects. agent_dispatch with name "writer", provider "codex", tools "read-only",
    prompt "Use the peer_send tool to send to \"reviewer\" the message: Name one risk of
    global variables. Then end your turn. When the answer arrives, repeat it in one line."
    ```
@@ -81,7 +81,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 - `agent_notify` is not a known tool. Comms is not set up for this hub. Check step 1 (`npx openprojects status` shows it) and restart your CLI.
 - The writer has no `peer_send` tool. Same cause as above.
 - `no registered agent is called "reviwer". Nearest names: reviewer. Nothing was sent.` Use the name as listed.
-- `no session daemon: agent messaging needs it (is AGENT_HUB_DAEMON_PORT 0?)`. The daemon is turned off. Remove `AGENT_HUB_DAEMON_PORT=0` from the hub's environment.
+- `no session daemon: agent messaging needs it (is OPENPROJECTS_DAEMON_PORT 0?)`. The daemon is turned off. Remove `OPENPROJECTS_DAEMON_PORT=0` from the hub's environment.
 
 ## Going further
 

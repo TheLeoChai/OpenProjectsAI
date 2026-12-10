@@ -1,8 +1,8 @@
-# CLI settings agent-hub changes
+# CLI settings OpenProjects changes
 
-This page lists every config change installing agent-hub makes, for each CLI. The installing AI shows you this page, you agree once, and it applies the changes with `scripts/sync-cli-configs.mjs` (see [INSTALL-PROMPT.md](INSTALL-PROMPT.md)). Nothing here is applied without that agreement, and every file is backed up first.
+This page lists every config change installing OpenProjects makes, for each CLI. The installing AI shows you this page, you agree once, and it applies the changes with `scripts/sync-cli-configs.mjs` (see [INSTALL-PROMPT.md](INSTALL-PROMPT.md)). Nothing here is applied without that agreement, and every file is backed up first.
 
-`<repo>` below is the absolute path of your agent-hub checkout, and `<node>` is the absolute path of the Node.js binary (the script writes the one it runs under).
+`<repo>` below is the absolute path of your OpenProjects checkout, and `<node>` is the absolute path of the Node.js binary (the script writes the one it runs under).
 
 Each vendor source was read on 2026-12-03. A quote marked "summary" was taken from a summary of the page, not word for word, and anything that could not be checked is marked UNVERIFIED with the source that would settle it.
 
@@ -15,9 +15,9 @@ node scripts/sync-cli-configs.mjs --undo                                      # 
 node scripts/sync-cli-configs.mjs --undo --apply                              # puts back every file the last applying run wrote
 ```
 
-Without `--apply` nothing is written. The flags are independent: `--compact` is only the compaction trigger, `--claude-hooks` only the Claude hooks, `--hooks` only the Codex and Antigravity hooks. The MCP entries and `~/.agent-hub/config.json` are part of every run.
+Without `--apply` nothing is written. The flags are independent: `--compact` is only the compaction trigger, `--claude-hooks` only the Claude hooks, `--hooks` only the Codex and Antigravity hooks. The MCP entries and `~/.openprojects/config.json` are part of every run.
 
-Before it writes a file, the script copies it to `<file>.bak-<timestamp>`. An applying run also writes `~/.agent-hub/install-backups/<timestamp>.json`, listing each file it wrote and its backup. The manifest is updated after every write, so a run that stops on an error (a running app holding its config file, say) exits with that error and still leaves a manifest, marked `"status": "partial"`, of the files it had already changed. `--undo --apply` restores the newest such run: each file from its backup, and a file the run created is deleted. It backs up the current file before restoring, then marks the manifest used, so the next `--undo` reaches the run before it.
+Before it writes a file, the script copies it to `<file>.bak-<timestamp>`. An applying run also writes `~/.openprojects/install-backups/<timestamp>.json`, listing each file it wrote and its backup. The manifest is updated after every write, so a run that stops on an error (a running app holding its config file, say) exits with that error and still leaves a manifest, marked `"status": "partial"`, of the files it had already changed. `--undo --apply` restores the newest such run: each file from its backup, and a file the run created is deleted. It backs up the current file before restoring, then marks the manifest used, so the next `--undo` reaches the run before it.
 
 Each file is written to `<file>.<pid>.tmp` and renamed over the original. A write that fails removes its temp file, and the file is in the manifest before the write starts, so `--undo --apply` restores it and removes any `<file>.<pid>.tmp` a killed run left beside it.
 
@@ -25,7 +25,7 @@ A file keeps its shape: one with CRLF line endings is written back with CRLF, an
 
 ## The compaction trigger at 70%
 
-Installing agent-hub sets every CLI to compact automatically at 70% of the context window, so a long session summarizes itself well before it runs out of room.
+Installing OpenProjects sets every CLI to compact automatically at 70% of the context window, so a long session summarizes itself well before it runs out of room.
 
 ### Claude Code (every account)
 
@@ -87,14 +87,14 @@ Whether agy has an undocumented threshold is UNVERIFIED; settle it with the sett
 
 ## The hub's MCP server entry
 
-Each CLI gets one MCP server named `agent-hub` that starts `<repo>/dist/index.js`. `AGENT_HUB_CLIENT_CLI` tells the hub which CLI it is serving, so sessions from different CLIs are told apart in the session tree. An entry that already exists keeps its own `command` and `args`; only that variable is added.
+Each CLI gets one MCP server named `openprojects` that starts `<repo>/dist/index.js`. `OPENPROJECTS_CLIENT_CLI` tells the hub which CLI it is serving, so sessions from different CLIs are told apart in the session tree. An entry that already exists keeps its own `command` and `args`; only that variable is added.
 
 | CLI | File | Entry |
 |---|---|---|
-| Claude Code, main account | `~/.claude.json` | `mcpServers.agent-hub` = `{ "type": "stdio", "command": "node", "args": ["<repo>/dist/index.js"], "env": { "AGENT_HUB_CLIENT_CLI": "claude-code" } }` |
+| Claude Code, main account | `~/.claude.json` | `mcpServers.openprojects` = `{ "type": "stdio", "command": "node", "args": ["<repo>/dist/index.js"], "env": { "OPENPROJECTS_CLIENT_CLI": "claude-code" } }` |
 | Claude Code, other accounts | `<CLAUDE_CONFIG_DIR>/.claude.json` | the same |
-| Codex | `~/.codex/config.toml` (`$CODEX_HOME/config.toml` when `CODEX_HOME` is set) | `[mcp_servers.agent-hub]` with `startup_timeout_sec = 60`, `command = '<node>'`, `args = ['<repo>/dist/index.js']`, and `[mcp_servers.agent-hub.env]` with `AGENT_HUB_CLIENT_CLI = "codex"` |
-| Antigravity | `~/.gemini/config/mcp_config.json` | `mcpServers.agent-hub` = `{ "command": "node", "args": ["<repo>/dist/index.js"], "timeoutSeconds": 600, "env": { "AGENT_HUB_CLIENT_CLI": "antigravity" } }` |
+| Codex | `~/.codex/config.toml` (`$CODEX_HOME/config.toml` when `CODEX_HOME` is set) | `[mcp_servers.openprojects]` with `startup_timeout_sec = 60`, `command = '<node>'`, `args = ['<repo>/dist/index.js']`, and `[mcp_servers.openprojects.env]` with `OPENPROJECTS_CLIENT_CLI = "codex"` |
+| Antigravity | `~/.gemini/config/mcp_config.json` | `mcpServers.openprojects` = `{ "command": "node", "args": ["<repo>/dist/index.js"], "timeoutSeconds": 600, "env": { "OPENPROJECTS_CLIENT_CLI": "antigravity" } }` |
 | Cursor, OpenCode | `~/.cursor/mcp.json`, `~/.config/opencode/opencode.json` | the same entry, only when the file already exists |
 
 The Claude entry is written only when `.claude.json` exists, that is, once Claude Code has run in that profile. Codex is reported `not_installed` until its `config.toml` exists. The MCP entry, the `--hooks` files and the `--compact` limit all use the same Codex home: `$CODEX_HOME` when it is set (and no `--home` is given), else `~/.codex`.
@@ -107,7 +107,7 @@ Sources:
 
 ## The hub's hooks
 
-The hooks tell the hub's delivery daemon when a session starts, ends a turn or waits, and hand a waiting session its messages. They do nothing unless the daemon and the hub run with `AGENT_HUB_COMMS=1`, which is off by default, and they exit quietly when the daemon is down.
+The hooks tell the hub's delivery daemon when a session starts, ends a turn or waits, and hand a waiting session its messages. They do nothing unless the daemon and the hub run with `OPENPROJECTS_COMMS=1`, which is off by default, and they exit quietly when the daemon is down.
 
 ### Claude Code (every account), `--claude-hooks`
 
@@ -144,7 +144,7 @@ Source: https://antigravity.google/docs/hooks: "Global level: `~/.gemini/config/
 
 | File | Keys | Why |
 |---|---|---|
-| `~/.agent-hub/config.json` | `daemonPort` (`8786`) when missing. `archiveDir` and `archiveOnStop` are not written: archiving stopped runs stays off until you set an absolute `archiveDir` yourself | The hub's own settings; see [Configuration](../reference.md#configuration). A value you already set is kept. |
+| `~/.openprojects/config.json` | `daemonPort` (`8786`) when missing. `archiveDir` and `archiveOnStop` are not written: archiving stopped runs stays off until you set an absolute `archiveDir` yourself | The hub's own settings; see [Configuration](../reference.md#configuration). A value you already set is kept. |
 
 ## After applying
 

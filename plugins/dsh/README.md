@@ -3,7 +3,7 @@
 The agent hub as a plugin for DeepSeek Harness (dsh). It adds four things to a dsh profile:
 
 - **Policy.** Every tool call goes to the hub daemon (`POST /v1/hooks/decide`) before it runs. The daemon answers allow, ask or deny. The plugin fails closed: if the daemon is down, slow (more than `policy.timeoutMs`, default 3 s), answers with an error or with something it does not understand, the call is denied. It does not use the Claude hooks bridge.
-- **Hub tools.** The hub is added as a stdio MCP server named `agent-hub`, so its tools appear as `mcp__agent-hub__agent_dispatch` and so on.
+- **Hub tools.** The hub is added as a stdio MCP server named `openprojects`, so its tools appear as `mcp__openprojects__agent_dispatch` and so on.
 - **Messages and wake.** Each top-level dsh session registers with the daemon, so other agents can message it by name. The plugin dials out to the daemon's event bus and turns what arrives into a user message in the session. An idle session starts a turn; a running one takes it at its next step; a closed session keeps it until the session is resumed.
 - **Commands.** `/hub-status` shows the daemon and its sessions. `/hub-dispatch <provider> <prompt>` asks the model to start a hub agent with the hub's own tool.
 
@@ -17,30 +17,30 @@ dsh plugin --profile <p> add file:<absolute path to this folder>
 
 Use an absolute path (a relative `file:` path resolves against the wrong folder). Adding it merges `cordis.patch.yml` into the profile: the plugin itself and the hub MCP entry. Re-running `add` does not refresh the installed copy; remove the plugin and add it again after a change.
 
-The MCP entry starts the hub from the file named by `AGENT_HUB_ENTRY` (an absolute path to the hub's `dist/index.js`), or from the `openprojects` package when Node can resolve it. Set the variable in the environment dsh starts in. To change the command, replace the entry by id in the profile's own `cordis.patch.yml`.
+The MCP entry starts the hub from the file named by `OPENPROJECTS_ENTRY` (an absolute path to the hub's `dist/index.js`), or from the `openprojects` package when Node can resolve it. Set the variable in the environment dsh starts in. To change the command, replace the entry by id in the profile's own `cordis.patch.yml`.
 
 ## Things to know
 
 - **`toolCallTimeoutMs`.** `dsh-mcp-client` ends a tool call after 60 s unless told otherwise, and `agent_wait` blocks for minutes. The bundled entry sets `toolCallTimeoutMs: 600000`. Keep it at 600000 or more if you replace the entry.
-- **Tool appearance delay.** The hub's tools connect 5 to 7 s after a session starts, and a model that starts sooner never sees them. While a new session is being created the plugin waits, up to `mcp.readyWaitMs` (default 10000), until a tool named `mcp__agent-hub__*` is listed. Set it to 0 to turn the wait off, for example when you replace the MCP server with a differently named one (set `mcp.serverName` to match) or run without the hub MCP entry, otherwise every new session waits the full time.
+- **Tool appearance delay.** The hub's tools connect 5 to 7 s after a session starts, and a model that starts sooner never sees them. While a new session is being created the plugin waits, up to `mcp.readyWaitMs` (default 10000), until a tool named `mcp__openprojects__*` is listed. Set it to 0 to turn the wait off, for example when you replace the MCP server with a differently named one (set `mcp.serverName` to match) or run without the hub MCP entry, otherwise every new session waits the full time.
 - **Windows sandbox.** The default `workspace-write` sandbox fails with `windows-acl workspace grant failed ... SetNamedSecurityInfoW failed (Win32 5)` for workspaces under some folders. Tools then fail loudly, but dsh also runs command hooks through that sandbox, and those fail silently and open. This plugin does not depend on hooks, so its policy still applies, but your tools will not run. Use a workspace the user can change permissions on (a folder under the temp directory works), repair the folder's ACL, or start dsh with `DSH_PERMISSION_MODE=danger-full-access`. dsh ships a `diagnose-windows-sandbox-acl` skill.
 - **Headless and ACP asks.** An `ask` verdict goes to dsh's approval path. Over ACP it becomes `session/request_permission` to the client. In headless mode there is nobody to answer, and dsh denies it. Under `DSH_PERMISSION_MODE=danger-full-access` dsh rejects an `ask` itself and sends nothing to the client (read live, dsh 0.2.2-rc.5), so a call the hub policy would park is refused; use `workspace-write` where its ACL grant works to get the request.
 - **Not covered.** A closed session's queued messages live in the dsh process only; the daemon still holds the message record. Subagent sessions are not registered. The `ask` path was not tried in `dsh web`.
 
 ## Configuration
 
-Set in the profile's `cordis.patch.yml` under id `agent-hub`. All fields are optional.
+Set in the profile's `cordis.patch.yml` under id `openprojects`. All fields are optional.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `daemonUrl` | from `AGENT_HUB_DAEMON_URL`, else `http://127.0.0.1:<daemonPort from the hub config, 8786>` | Daemon base URL |
-| `tokenFile` | `AGENT_HUB_DAEMON_TOKEN_FILE`, else `<hub home>/daemon.token` | Daemon token (`AGENT_HUB_DAEMON_TOKEN` wins) |
+| `daemonUrl` | from `OPENPROJECTS_DAEMON_URL`, else `http://127.0.0.1:<daemonPort from the hub config, 8786>` | Daemon base URL |
+| `tokenFile` | `OPENPROJECTS_DAEMON_TOKEN_FILE`, else `<hub home>/daemon.token` | Daemon token (`OPENPROJECTS_DAEMON_TOKEN` wins) |
 | `policy.enabled` / `timeoutMs` / `cli` | true / 3000 / `dsh` | Policy handler, its time box, the `cli` value sent |
 | `notices.enabled` / `name` | true / empty | Registration and delivery; the name other agents use |
 | `commands.enabled` | true | The two slash commands |
-| `mcp.serverName` / `readyWaitMs` | `agent-hub` / 10000 | Name of the hub MCP server, readiness wait |
+| `mcp.serverName` / `readyWaitMs` | `openprojects` / 10000 | Name of the hub MCP server, readiness wait |
 
-The hub home is `AGENT_HUB_HOME`, else `~/.agent-hub`.
+The hub home is `OPENPROJECTS_HOME`, else `~/.openprojects`.
 
 ## What the hub side must provide
 
