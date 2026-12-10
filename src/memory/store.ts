@@ -19,6 +19,8 @@ const FILES: Record<Tier, string> = { high: "high.md", mid: "mid.md" };
 export interface Update {
   add: AddEntry[];
   drop: string[];
+  /** Move the compaction mark forward to this turn (a lower value changes nothing). Used by compaction. */
+  compactedThrough?: number;
 }
 
 export type Result =
@@ -207,9 +209,10 @@ export async function applyUpdate(dir: string, u: Update, expect: number, hooks:
     while (tierBytes(tiers.mid) > CAPS.mid) evicted.push(tiers.mid.shift()!.id);
 
     const same = (a: Entry[], b: Entry[]) => a.length === b.length && a.every((e, i) => line(e) === line(b[i]));
-    if (same(tiers.high, doc.high) && same(tiers.mid, doc.mid)) return { ok: true, doc, changed: false, evicted: [] };
+    const through = Math.max(doc.compactedThrough, Number.isInteger(u.compactedThrough) ? u.compactedThrough! : 0);
+    if (same(tiers.high, doc.high) && same(tiers.mid, doc.mid) && through === doc.compactedThrough) return { ok: true, doc, changed: false, evicted: [] };
 
-    const next: MemoryDoc = { version: doc.version + 1, high: tiers.high, mid: tiers.mid, compactedThrough: doc.compactedThrough };
+    const next: MemoryDoc = { version: doc.version + 1, high: tiers.high, mid: tiers.mid, compactedThrough: through };
     if (doc.version > 0) {
       const hist = path.join(dir, "history");
       fs.mkdirSync(hist, { recursive: true });

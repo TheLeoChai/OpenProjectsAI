@@ -98,7 +98,10 @@ test("layer on with no notes: the prefix is the old one", async (t) => {
   const d = await hub.call("agent_dispatch", { name: "w", prompt: "PROMPT-ONE", cwd: root, wait: true });
   assert.equal(hub.prompts()[0].text, loadProjectContext(root).prefix + "PROMPT-ONE");
   assert.equal(d.memory, undefined);
-  assert.equal(fs.existsSync(path.join(hub.dir, "runs", "projects")), false, "reading made no directory");
+  // The turn log (U6) now writes beside the notes at turn end, so the check is that delivery wrote no notes.
+  const projects = path.join(hub.dir, "runs", "projects");
+  const notes = fs.existsSync(projects) ? fs.readdirSync(projects).flatMap((p) => fs.readdirSync(path.join(projects, p, "memory"))) : [];
+  assert.ok(!notes.some((n) => n.endsWith(".md")), "reading wrote no notes");
   await hub.call("agent_stop", { agent_id: "w" });
 });
 

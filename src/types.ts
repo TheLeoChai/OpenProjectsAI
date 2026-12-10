@@ -151,6 +151,10 @@ export interface HubConfig {
    * Nothing reads it today.
    */
   memory?: boolean;
+  /** Memory capture mode: agent, rule, event or turn. Only `rule` (the default) is built. AGENT_HUB_MEMORY_CAPTURE wins. */
+  memoryCapture?: string;
+  /** Replace a session with a fresh one seeded from the memory once its context passes this many tokens. 0 (default) is off. AGENT_HUB_MEMORY_COMPACT_TOKENS wins. */
+  memoryCompactTokens?: number;
   /**
    * The policy file hub-started agents are checked against (the next-phase design, section 1). Unset: the policy
    * guardrails layer decides (`node dist/setup.js enable guardrails`); null: no policy whatever the setup says. Tests set it.

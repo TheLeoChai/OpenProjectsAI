@@ -995,7 +995,8 @@ export class AgentRun {
       } as never)
       .then((res: any) => {
         turn.stopReason = res?.stopReason ?? "end_turn";
-        turn.usage = res?.usage;
+        // The prompt result's usage and the context figure usage_update gave are both kept; where they overlap the result wins.
+        turn.usage = res?.usage && turn.usage ? { ...turn.usage, ...res.usage } : (res?.usage ?? turn.usage);
         // The provider is working again: what went wrong earlier is history, not status.
         this.lastError = undefined;
         this.rateLimit = undefined;
