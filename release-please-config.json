@@ -5,7 +5,10 @@
       "release-type": "node",
       "package-name": "openprojects",
       "include-component-in-tag": false,
-      "bump-minor-pre-major": true
+      "bump-minor-pre-major": true,
+      "extra-files": [
+        { "type": "json", "path": "plugins/claude-code/.claude-plugin/plugin.json", "jsonpath": "$.version" }
+      ]
     }
   }
 }

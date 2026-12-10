@@ -1,7 +1,7 @@
 {
   "name": "openprojects",
   "version": "1.0.0",
-  "description": "MCP server that lets Claude Code dispatch, converse with, steer and monitor external AI coding agents (Codex, Claude, Antigravity, generic ACP) over the Agent Client Protocol.",
+  "description": "OpenProjects: a cross-vendor MCP hub for coding agents. Ask or delegate to Codex, Claude, agy (Antigravity) or any ACP agent from the CLI you already use, with portable project context (AGENTS.md plus knowledge/).",
   "type": "module",
   "bin": {
     "openprojects": "dist/index.js"
@@ -43,11 +43,20 @@
   },
   "keywords": [
     "mcp",
+    "mcp-server",
+    "model-context-protocol",
     "acp",
+    "agent-client-protocol",
     "agent",
+    "ai-agents",
+    "coding-agents",
+    "multi-agent",
+    "orchestration",
     "claude",
+    "claude-code",
     "codex",
-    "antigravity"
+    "antigravity",
+    "agents-md"
   ],
   "files": [
     "dist",
