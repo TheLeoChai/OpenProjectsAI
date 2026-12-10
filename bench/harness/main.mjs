@@ -1,24 +1,35 @@
 #!/usr/bin/env node
-// Command line entry.
-//   node bench/harness/main.mjs smoke  --harness claude|codex --out DIR [--event restart|compact] [--task stock] [--seed 1]
-//   node bench/harness/main.mjs run    --out DIR --approved [--pilot] [--suites A,C,D] [--arms N,M] [--harnesses claude,codex] [--concurrency 4]
+// Command line entry. Claude Code is the only active harness; the Codex adapter is disabled and untested.
+//   node bench/harness/main.mjs smoke   --out DIR [--arm N|M] [--event restart|compact] [--task stock] [--seed 1]
+//   node bench/harness/main.mjs stage0  --out DIR --approved [--keep-runs]
+//   node bench/harness/main.mjs run     --out DIR --approved [--pilot] [--suites A,C,D] [--arms N,M] [--concurrency 2]
 //   node bench/harness/main.mjs analyze --rows results.jsonl [--out verdict.md]
-// `run` refuses to start without --approved: a full or pilot batch costs real usage and needs the owner's go-ahead.
+// `stage0` and `run` refuse to start without --approved: a batch costs real usage and needs the owner's go-ahead.
+// Concurrency is capped at the frozen `caps.maxConcurrency` (2), whatever --concurrency says.
 import fs from "node:fs";
 import path from "node:path";
-import { invoke, cliVersion } from "./cli.mjs";
+import { invoke, cliVersion, DISABLED_HARNESSES } from "./cli.mjs";
 import { loadFrozen, configHash } from "./frozen.mjs";
-import { expandPlans, canaryPlans, runBatch } from "./batch.mjs";
+import { expandPlans, canaryPlans, runBatch, stage0Plans, runTable } from "./batch.mjs";
 import { loadTiers } from "./tiers-adapter.mjs";
 import { runId } from "./runner.mjs";
 import { analyzeFile } from "./analyze.mjs";
+import { readJsonl } from "./util.mjs";
 
 const args = process.argv.slice(2);
 const cmd = args.shift();
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i < 0 ? dflt : (args[i + 1]?.startsWith("--") || args[i + 1] === undefined ? true : args[i + 1]); };
 const list = (v, d) => (typeof v === "string" ? v.split(",") : d);
 
+function assertActive(cfg, harnesses) {
+  for (const h of harnesses) {
+    if (!cfg.harnesses[h]) throw new Error(`unknown harness: ${h}`);
+    if (DISABLED_HARNESSES.has(h) || cfg.harnesses[h].disabled) throw new Error(`the ${h} harness is disabled and untested in this release`);
+  }
+}
+
 async function deps(cfg, harnesses) {
+  assertActive(cfg, harnesses);
   const make = await loadTiers();
   const cliVersions = Object.fromEntries(harnesses.map((h) => [h, cliVersion(h)]));
   for (const h of harnesses) {
@@ -27,28 +38,41 @@ async function deps(cfg, harnesses) {
   return { cfg, invoke, tiersFactory: make, cliVersions, configHash: configHash(cfg), refuseStubTiers: true, keepRuns: !!opt("keep-runs", false) };
 }
 
+const report = (out, r) => {
+  const table = runTable(readJsonl(path.join(out, "results.jsonl")));
+  fs.writeFileSync(path.join(out, "summary.txt"), `${table}\n`);
+  console.log(table);
+  console.log(JSON.stringify(r));
+  if (r.aborted) process.exitCode = 3;
+};
+
 if (cmd === "smoke") {
   const cfg = loadFrozen();
-  const harness = opt("harness");
-  if (!cfg.harnesses[harness]) throw new Error("--harness claude|codex");
-  const plan = { suite: "A", task: opt("task", "stock"), seed: Number(opt("seed", 1)), repeat: 0, arm: "N", harness, event: opt("event", "restart") };
+  const harness = String(opt("harness", "claude"));
+  const arm = String(opt("arm", "N"));
+  if (!["N", "M"].includes(arm)) throw new Error("--arm N|M");
+  const plan = { suite: "A", task: opt("task", "stock"), seed: Number(opt("seed", 1)), repeat: 0, arm, harness, event: opt("event", "restart") };
   plan.id = runId(plan);
   const out = path.resolve(String(opt("out")));
-  const r = await runBatch({ plans: [plan], outDir: out, deps: await deps(cfg, [harness]) });
-  console.log(JSON.stringify(r));
+  report(out, await runBatch({ plans: [plan], outDir: out, deps: await deps(cfg, [harness]) }));
+} else if (cmd === "stage0") {
+  if (!opt("approved", false)) throw new Error("refusing to run: pass --approved once the owner has approved this batch");
+  const cfg = loadFrozen();
+  const out = path.resolve(String(opt("out")));
+  report(out, await runBatch({ plans: stage0Plans(cfg), outDir: out, deps: await deps(cfg, [cfg.stage0.harness]), concurrency: cfg.stage0.concurrency }));
 } else if (cmd === "run") {
   if (!opt("approved", false)) throw new Error("refusing to run: pass --approved once the owner has approved this batch");
   const cfg = loadFrozen();
-  const harnesses = list(opt("harnesses"), ["claude", "codex"]);
+  const harnesses = list(opt("harnesses"), cfg.activeHarnesses);
+  assertActive(cfg, harnesses);
   const plans = expandPlans(cfg, { suites: list(opt("suites"), ["A", "C", "D"]), arms: list(opt("arms"), cfg.arms), harnesses, pilot: !!opt("pilot", false) });
   const canary = { start: harnesses.flatMap((h) => canaryPlans(cfg, h, "canary-start")), end: harnesses.flatMap((h) => canaryPlans(cfg, h, "canary-end")) };
-  const r = await runBatch({ plans, outDir: path.resolve(String(opt("out"))), deps: await deps(cfg, harnesses), concurrency: Number(opt("concurrency", 1)), canary });
-  console.log(JSON.stringify(r));
-  if (r.aborted) process.exitCode = 3;
+  const out = path.resolve(String(opt("out")));
+  report(out, await runBatch({ plans, outDir: out, deps: await deps(cfg, harnesses), concurrency: Number(opt("concurrency", 1)), canary }));
 } else if (cmd === "analyze") {
   const text = analyzeFile(String(opt("rows")));
   if (opt("out")) fs.writeFileSync(String(opt("out")), text); else console.log(text);
 } else {
-  console.error("usage: main.mjs smoke|run|analyze (see the header of this file)");
+  console.error("usage: main.mjs smoke|stage0|run|analyze (see the header of this file)");
   process.exitCode = 2;
 }

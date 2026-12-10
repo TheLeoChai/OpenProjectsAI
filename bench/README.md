@@ -7,8 +7,8 @@ tests run with `npm test` (files `test/bench-*.test.mjs`).
 
 | Path | What it holds |
 |---|---|
-| `harness/cli.mjs` | Print-mode calls through `claude` and `codex`, parsed into one result shape. Subscription logins only; no API key. |
-| `harness/arms.mjs` | Arms N (native only), M (file memory plus index), T (tiers), T+M. |
+| `harness/cli.mjs` | Print-mode calls through `claude`, parsed into one result shape, in the clean profile below. The `codex` adapter is kept but **disabled and untested**: `invoke()` refuses it. Subscription logins only; no API key. |
+| `harness/arms.mjs` | Arms N (no memory: Claude Code auto-memory off), M (Claude Code native auto-memory, on), T (tiers), T+M. Nothing is injected for N or M; their prompts are identical. |
 | `harness/tiers-adapter.mjs` | The boundary arms T and T+M use. Uses `bench/tiers/adapter.mjs` when it exists, else a rule-based stub that real runs refuse. |
 | `harness/runner.mjs` | One run, one result row. Coding suites (A, C, D) and the recall suite (B). |
 | `harness/batch.mjs` | Plan expansion, resumable batch loop, canary drift check. |
@@ -18,13 +18,36 @@ tests run with `npm test` (files `test/bench-*.test.mjs`).
 | `suites/b` | Recall: a stratified subset of LongMemEval plus 20 synthetic project facts with exact answers. |
 | `suites/c`, `suites/d` | Cross-harness handoff and multi-session resume, built on the suite A tasks. |
 
+## Clean profile (every Claude call)
+
+No second login is needed. Each call runs in the owner's own Claude Code login with these flags and a per-run settings file:
+
+- `--setting-sources project --strict-mcp-config --disable-slash-commands` (the one `/compact` call keeps commands on) and
+  `--tools Bash,Edit,Write,Read,Glob,Grep`: no user settings, plugins, MCP servers or skills, and six tool definitions instead of about thirty.
+- `--settings <run dir>/profile-*.json` with `claudeMdExcludes: ["**/CLAUDE.md", "**/CLAUDE.local.md"]`, so no global or parent CLAUDE.md is read.
+  `--setting-sources project` alone does **not** hide the global CLAUDE.md.
+- Auto-memory: arm M sets `autoMemoryEnabled: true` and `autoMemoryDirectory` to a folder beside the run's workspace, so a run
+  never reads or writes the owner's memory and the folder is deleted with the run. Arm N sets `autoMemoryEnabled: false`.
+- `--safe-mode`, `--bare` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS` are not used: each also switches native auto-memory off.
+- The default system prompt is kept (replacing it would also remove Claude Code's memory instructions).
+
+Measured on a haiku "reply OK" call, total prompt tokens (input + cache read + cache write): untrimmed 46.2k; the earlier flags only
+30.6k; the profile above 8.3k with memory off, 9.3k with memory on.
+
+## Stage 0
+
+`node bench/harness/main.mjs stage0 --out DIR --approved`: arms N and M, suite A, 3 tasks x 2 seeds, 12 runs, Claude only, concurrency
+capped at 2 (`caps.maxConcurrency`), the 12 steps of a run back to back, pinned model `claude-sonnet-5-5`. Prints and saves
+`summary.txt` with the cache-hit rate of each run (`run`, before and after the forced event).
+
 ## Rules the harness enforces
 
 - Hidden tests exist only as generator output. They are written into the workspace for the duration of grading and removed.
 - A run whose reported model differs from the pinned one is discarded and the batch aborts; there is no fallback model.
 - Usage limits stop the batch and the run is retried on the next start. Rows are appended one at a time.
 - Rows carry no paths, emails, session ids or tokens (a scrubber runs on every row).
-- `run` refuses to start without `--approved`. `smoke` runs exactly one suite A run on arm N.
+- `run` and `stage0` refuse to start without `--approved`. `smoke` runs exactly one suite A run, on arm N or M (`--arm`).
+- The Codex harness cannot be selected: `main.mjs` and `invoke()` both refuse it, and `activeHarnesses` in the frozen config is `["claude"]`.
 
 ## Suite B data and licence
 
@@ -38,6 +61,7 @@ The synthetic facts are generated from seeds. Absolute LongMemEval scores are no
   values. Eight are planned for the full run.
 - Suite C and D use the same three tasks (the design asks for six).
 - Native compaction in print mode is attempted with `/compact` on Claude only. Codex has no print-mode compaction,
-  so a `compact` event restarts the session there and the row says so.
+  so a `compact` event restarts the session there and the row says so (Codex paths are disabled and untested).
+- Suites B, C and D and the Codex side of C are not part of this release's runs; only suite A on Claude is exercised live.
 - Items that need a judge (LongMemEval preference items and long answers) are flagged and left out of success.
 - The Compact-Bench violation probe and the hook-route ablation are later work.

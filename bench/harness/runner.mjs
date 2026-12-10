@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { createArm, memoryDir } from "./arms.mjs";
+import { createArm } from "./arms.mjs";
 import { assertModel } from "./cli.mjs";
 import { scrub, sha256 } from "./util.mjs";
 import { makeSpec, initialFiles, stepPrompt, readTree, runHidden, grade, parseDiff, reworkLines, repeatedCommands, stepsRedone } from "../suites/a/index.mjs";
@@ -81,7 +81,7 @@ export async function executeCoding(plan, deps) {
   const gd = path.join(runDir, "git");
   git(gd, ws, "init", "-q");
   fs.mkdirSync(path.join(gd, "info"), { recursive: true });
-  fs.writeFileSync(path.join(gd, "info", "exclude"), ".memory\n.hidden-tests\n");
+  fs.writeFileSync(path.join(gd, "info", "exclude"), ".hidden-tests\n");
   git(gd, ws, "add", "-A"); git(gd, ws, "commit", "-q", "-m", "base");
 
   const tiers = plan.arm === "T" || plan.arm === "T+M" ? deps.tiersFactory() : undefined;
@@ -101,7 +101,7 @@ export async function executeCoding(plan, deps) {
   let reported = null;
 
   const call = async (role, step, prompt, h = harness, extra = {}) => {
-    const r = await invoke({ harness: h, prompt, cwd: ws, model: modelOf(h), session: extra.session ?? session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs, slash: extra.slash });
+    const r = await invoke({ harness: h, prompt, cwd: ws, model: modelOf(h), session: extra.session ?? session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs, slash: extra.slash, memoryDir: arm.nativeMemoryDir, profileDir: runDir });
     assertModel(modelOf(h), r);
     reported = r.model ?? reported;
     if (r.isError) throw new Error(`call failed: ${r.error}`);
@@ -131,7 +131,7 @@ export async function executeCoding(plan, deps) {
       eventFiles = readTree(ws);
       before = runHidden(spec, ws, { asOf: step, upTo: step }).steps;
       eventCallIdx = rec.calls.length; eventToolIdx = tools.length;
-      memAtEvent = [tiers?.render?.() ?? "", fs.existsSync(memoryDir(ws)) ? Object.values(readTree(ws, [".memory"])).join("\n") : ""].join("\n");
+      memAtEvent = [tiers?.render?.() ?? "", arm.nativeMemoryDir ? Object.values(readTree(arm.nativeMemoryDir, ["."])).join("\n") : ""].join("\n");
     }
     rec.addExtra(await arm.onEvent(b), harness);
     if (b.kind === "compact" && harness === "claude") {
@@ -157,7 +157,7 @@ export async function executeCoding(plan, deps) {
   const post = eventCallIdx === null ? [] : rec.calls.slice(eventCallIdx).filter((c) => c.role === "agent");
   const pre = (eventCallIdx === null ? rec.calls : rec.calls.slice(0, eventCallIdx)).filter((c) => c.role === "agent");
   const readsBefore = new Set(tools.slice(0, eventToolIdx ?? 0).filter((t) => t.name === "Read" && t.file).map((t) => t.file));
-  const memWrites = fs.existsSync(memoryDir(ws)) ? Object.keys(readTree(ws, [".memory"])).length - 1 : 0;
+  const memWrites = arm.nativeMemoryDir ? Object.keys(readTree(arm.nativeMemoryDir, ["."])).filter((f) => f !== "MEMORY.md").length : 0;
   const agentWall = sum(rec.calls.filter((c) => c.role === "agent"), (c) => c.wall_ms);
   const row = baseRow(plan, deps, {
     harnesses_used: [...harnessesUsed], model_reported: reported, tiers_impl: arm.tiersImpl,
@@ -167,8 +167,8 @@ export async function executeCoding(plan, deps) {
     tool_calls_after_event: eventToolIdx === null ? 0 : tools.length - eventToolIdx,
     event: { kind: event.kind, kind_effective: eventKindEffective, after_step: event.after, fired: eventCallIdx !== null },
     injected_bytes: { ...injected, total: sum(Object.values(injected).map((v) => ({ v })), (x) => x.v) },
-    cache_hit: { pre: hitRate(pre), post: hitRate(post) },
-    memory: { decision_capture: decisionCapture(spec, memAtEvent), files_written: Math.max(0, memWrites) },
+    cache_hit: { pre: hitRate(pre), post: hitRate(post), run: hitRate(rec.calls.filter((c) => c.role === "agent")) },
+    memory: { decision_capture: decisionCapture(spec, memAtEvent), files_written: memWrites },
     cost_usd: totals.cost_usd, by_role: totals.by_role, usage: totals.usage,
     wall_ms: { total: totals.wall_ms, agent: agentWall, worker: totals.by_role.worker?.wall_ms ?? 0, compaction: totals.by_role.compaction?.wall_ms ?? 0 },
     calls: rec.calls,
@@ -193,7 +193,7 @@ export async function executeRecall(plan, deps) {
   const model = cfg.harnesses[plan.harness].model;
   let reported = null;
   const call = async (role, prompt, session = null) => {
-    const r = await invoke({ harness: plan.harness, prompt, cwd: ws, model, session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs });
+    const r = await invoke({ harness: plan.harness, prompt, cwd: ws, model, session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs, memoryDir: arm.nativeMemoryDir, profileDir: runDir });
     assertModel(model, r);
     reported = r.model ?? reported;
     if (r.isError) throw new Error(`call failed: ${r.error}`);

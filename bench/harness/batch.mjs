@@ -15,7 +15,7 @@ const withId = (p) => ({ ...p, id: runId(p) });
  * Expand the frozen config into run plans. `pilot` uses the pilot sizes. `bItems` are suite B questions as
  * { source: "lme"|"facts", item } (built by the caller, because suite B data may need a download).
  */
-export function expandPlans(cfg, { suites = ["A", "C", "D"], arms = cfg.arms, harnesses = ["claude", "codex"], pilot = false, bItems = [], control = true } = {}) {
+export function expandPlans(cfg, { suites = ["A", "C", "D"], arms = cfg.arms, harnesses = cfg.activeHarnesses ?? ["claude"], pilot = false, bItems = [], control = true } = {}) {
   const plans = [];
   const sz = (suite) => (pilot ? cfg.pilot[suite] : {});
   for (const harness of harnesses) {
@@ -46,7 +46,23 @@ export function expandPlans(cfg, { suites = ["A", "C", "D"], arms = cfg.arms, ha
   return plans;
 }
 
-export const canaryPlans = (cfg, harness, tag) => cfg.canary.seeds.map((seed) => withId({ suite: cfg.canary.suite, task: cfg.canary.task, seed, repeat: 0, arm: cfg.canary.arm, harness, event: "restart", tag }));
+/** Stage 0: arms N and M on suite A, Claude only, no control runs, no canary (3 tasks x 2 seeds x 2 arms = 12 runs). */
+export function stage0Plans(cfg) {
+  const s = cfg.stage0;
+  const sized = { ...cfg, pilot: { ...cfg.pilot, [s.suite]: { tasks: s.tasks, seeds: s.seeds, repeats: s.repeats } } };
+  return expandPlans(sized, { suites: [s.suite], arms: s.arms, harnesses: [s.harness], pilot: true, control: false });
+}
+
+/** One line per run: outcome, cost and the cache-hit rate of the run's agent calls (the 5-minute cache must stay warm). */
+export function runTable(rows) {
+  const pct = (x) => (typeof x === "number" ? `${Math.round(x * 100)}%` : "n/a");
+  const head = "arm  task     seed status success contradictions cost_usd cache_hit(run/pre/post) memory_files";
+  const body = rows.map((r) => [String(r.arm).padEnd(3), String(r.task).padEnd(8), r.seed, r.status, r.success ?? "-", r.contradictions ?? "-", r.cost_usd?.toFixed?.(3) ?? "-",
+    `${pct(r.cache_hit?.run)}/${pct(r.cache_hit?.pre)}/${pct(r.cache_hit?.post)}`, r.memory?.files_written ?? "-"].join("  "));
+  return [head, ...body].join("\n");
+}
+
+export const canaryPlans =(cfg, harness, tag) => cfg.canary.seeds.map((seed) => withId({ suite: cfg.canary.suite, task: cfg.canary.task, seed, repeat: 0, arm: cfg.canary.arm, harness, event: "restart", tag }));
 
 /** Canary success rate moved by more than the drift threshold between the start and the end of a batch. */
 export function canaryDrift(rows, threshold) {
@@ -79,7 +95,8 @@ export async function runBatch({ plans, outDir, deps, concurrency = 1, shuffleSe
       }
       remaining += queue.length;
     };
-    await Promise.all(Array.from({ length: Math.max(1, width) }, worker));
+    const cap = deps.cfg.caps.maxConcurrency ?? width; // the 5-minute cache stays warm only if few runs compete
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(width, cap)) }, worker));
   };
   // Canary runs go first and last, one at a time; the shuffled middle runs in a pool.
   await phase(canary?.start ?? [], 1);

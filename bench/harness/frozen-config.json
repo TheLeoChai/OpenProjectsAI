@@ -13,10 +13,49 @@
       "cli": "2.1.341 (Claude Code)"
     },
     "codex": {
+      "disabled": true,
+      "note": "disabled and untested in this release; the adapter is kept but invoke() refuses it",
       "model": "gpt-6.1-terra",
       "workerModel": "gpt-6.1-terra",
-      "cli": "codex-cli 0.165.0",
-      "note": "no cheaper pinned worker model yet; set before the pilot"
+      "cli": "codex-cli 0.165.0"
+    }
+  },
+  "activeHarnesses": [
+    "claude"
+  ],
+  "profile": {
+    "args": [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--model",
+      "claude-sonnet-5-5",
+      "--permission-mode",
+      "acceptEdits",
+      "--tools",
+      "Bash,Edit,Write,Read,Glob,Grep",
+      "--allowedTools",
+      "Bash,Edit,Write,Read,Glob,Grep",
+      "--setting-sources",
+      "project",
+      "--strict-mcp-config",
+      "--disable-slash-commands"
+    ],
+    "settingsNoMemory": {
+      "claudeMdExcludes": [
+        "**/CLAUDE.md",
+        "**/CLAUDE.local.md"
+      ],
+      "autoMemoryEnabled": false
+    },
+    "settingsMemory": {
+      "claudeMdExcludes": [
+        "**/CLAUDE.md",
+        "**/CLAUDE.local.md"
+      ],
+      "autoMemoryEnabled": true,
+      "autoMemoryDirectory": "<run memory folder>"
     }
   },
   "caps": {
@@ -26,7 +65,20 @@
     "midRunInjectBytes": 10240,
     "perCallBudgetUsd": 3,
     "callTimeoutMs": 1200000,
-    "driftCanaryPoints": 15
+    "driftCanaryPoints": 15,
+    "maxConcurrency": 2
+  },
+  "stage0": {
+    "suite": "A",
+    "harness": "claude",
+    "arms": [
+      "N",
+      "M"
+    ],
+    "tasks": 3,
+    "seeds": 2,
+    "repeats": 1,
+    "concurrency": 2
   },
   "seeds": {
     "content": [
@@ -99,7 +151,6 @@
     }
   },
   "hashes": {
-    "memoryInstruction": "4f4f45dfbb7185c593064b2eb26a3942abbb0ebb189df5a8725e1e4bbfe9d54c",
     "syntheticFactsPrompt": "dddd0c3e4d4b08a845e8f4af33b3ddc5783fbf2c8e9781a41e6e7f2331817b78",
     "syntheticSeeds": 5,
     "stepPrompts": {

@@ -3,7 +3,8 @@
 // and the file disagree, so a changed prompt or check cannot slip into a run unnoticed.
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { ARMS, M_INSTRUCTION, START_CAP } from "./arms.mjs";
+import { ARMS, START_CAP } from "./arms.mjs";
+import { buildArgs, profileSettings } from "./cli.mjs";
 import { sha256 } from "./util.mjs";
 import { makeSpec, stepPrompt, hiddenTests } from "../suites/a/index.mjs";
 import * as C from "../suites/c/index.mjs";
@@ -34,9 +35,13 @@ export function buildFrozen() {
     arms: ARMS,
     harnesses: {
       claude: { model: "claude-sonnet-5-5", workerModel: "claude-haiku-5-5", cli: "2.1.341 (Claude Code)" },
-      codex: { model: "gpt-6.1-terra", workerModel: "gpt-6.1-terra", cli: "codex-cli 0.165.0", note: "no cheaper pinned worker model yet; set before the pilot" },
+      codex: { disabled: true, note: "disabled and untested in this release; the adapter is kept but invoke() refuses it", model: "gpt-6.1-terra", workerModel: "gpt-6.1-terra", cli: "codex-cli 0.165.0" },
     },
-    caps: { tierHighBytes: 2048, tierMidBytes: 8192, startInjectBytes: START_CAP, midRunInjectBytes: 10240, perCallBudgetUsd: 3, callTimeoutMs: 1_200_000, driftCanaryPoints: 15 },
+    activeHarnesses: ["claude"],
+    // The clean profile every Claude call runs in (see profileSettings in cli.mjs).
+    profile: { args: buildArgs({ harness: "claude", model: "claude-sonnet-5-5" }), settingsNoMemory: profileSettings(null), settingsMemory: profileSettings("<run memory folder>") },
+    caps: { tierHighBytes: 2048, tierMidBytes: 8192, startInjectBytes: START_CAP, midRunInjectBytes: 10240, perCallBudgetUsd: 3, callTimeoutMs: 1_200_000, driftCanaryPoints: 15, maxConcurrency: 2 },
+    stage0: { suite: "A", harness: "claude", arms: ["N", "M"], tasks: 3, seeds: 2, repeats: 1, concurrency: 2 },
     seeds: { content: SEEDS, trigger: JITTER_SEEDS },
     repeats: { A: 2, B: 1, C: 1, D: 2, bAnswers: 3 },
     pilot: { A: { tasks: 3, seeds: 2, repeats: 1 }, B: { questions: 20 }, C: { tasks: 2, seeds: 1 }, D: { tasks: 2, seeds: 1 } },
@@ -46,7 +51,6 @@ export function buildFrozen() {
       codex: { input: 3, cacheRead: 0.3, cacheWrite: 3.75, output: 15, basis: "assumed" },
     },
     hashes: {
-      memoryInstruction: hashText(M_INSTRUCTION),
       syntheticFactsPrompt: hashText(SYNTHETIC_PROMPT_TEXT),
       syntheticSeeds: SYNTHETIC_SEED_COUNT,
       stepPrompts: prompts,

@@ -4,10 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { executeCoding, executeRecall, runId } from "../bench/harness/runner.mjs";
-import { runBatch, expandPlans, canaryDrift } from "../bench/harness/batch.mjs";
+import { runBatch, expandPlans, canaryDrift, stage0Plans, runTable } from "../bench/harness/batch.mjs";
 import { ModelMismatchError, UsageLimitError, assertModel } from "../bench/harness/cli.mjs";
 import { createStubTiers, loadTiers } from "../bench/harness/tiers-adapter.mjs";
-import { M_INSTRUCTION } from "../bench/harness/arms.mjs";
 import { makeSpec } from "../bench/suites/a/index.mjs";
 import * as C from "../bench/suites/c/index.mjs";
 import * as D from "../bench/suites/d/index.mjs";
@@ -52,12 +51,17 @@ test("arm T refuses the stub tiers module when the run is real", async () => {
   await assert.rejects(run(mk({ suite: "A", arm: "T" }), fakeAgent(), { refuseStubTiers: true }), /real tiers module/);
 });
 
-test("arm M injects the instruction and an index capped at the start budget; the store starts empty", async () => {
-  const inv = fakeAgent();
-  const row = await run(mk({ suite: "A", arm: "M" }), inv);
-  assert.ok(inv.calls[0].prompt.startsWith(M_INSTRUCTION));
-  assert.ok(row.injected_bytes.start > 0 && row.injected_bytes.start < CFG.caps.startInjectBytes);
-  assert.equal(row.memory.files_written, 0);
+test("arm M is native auto-memory: same prompts as N, a harness-owned memory folder handed to the CLI, nothing injected", async () => {
+  const seen = { N: [], M: [] };
+  const spy = (arm) => { const inv = fakeAgent(); const f = async (o) => { seen[arm].push(o); return inv(o); }; f.calls = inv.calls; return f; };
+  const rowM = await run(mk({ suite: "A", arm: "M" }), spy("M"));
+  await run(mk({ suite: "A", arm: "N" }), spy("N"));
+  assert.ok(seen.N.every((o) => o.memoryDir === null), "arm N has auto-memory off");
+  assert.ok(seen.M.every((o) => typeof o.memoryDir === "string" && o.memoryDir.endsWith("memory") && !o.memoryDir.startsWith(o.cwd)), "arm M memory folder sits beside the workspace");
+  assert.deepEqual(seen.M.map((o) => o.prompt), seen.N.map((o) => o.prompt), "the prompts of N and M are identical");
+  assert.equal(rowM.injected_bytes.total, 0);
+  assert.equal(rowM.memory.files_written, 0);
+  assert.ok(rowM.cache_hit.run > 0.5);
 });
 
 test("a swapped-in tiers module with the same interface plugs into T and T+M", async () => {
@@ -175,6 +179,24 @@ test("expandPlans: full and pilot sizes follow the frozen config; canary drift i
   const rows = (tag, ok) => [1, 2, 3, 4, 5].map((i) => ({ tag, status: "ok", success: i <= ok }));
   assert.equal(canaryDrift([...rows("canary-start", 5), ...rows("canary-end", 4)], 15).drifted, true);
   assert.equal(canaryDrift([...rows("canary-start", 5), ...rows("canary-end", 5)], 15).drifted, false);
+});
+
+test("stage 0 is 12 Claude runs of arms N and M, with no control runs; concurrency never exceeds the cap; the table shows cache hits", async () => {
+  const plans = stage0Plans(CFG);
+  assert.equal(plans.length, 12);
+  assert.deepEqual([...new Set(plans.map((p) => p.arm))].sort(), ["M", "N"]);
+  assert.ok(plans.every((p) => p.harness === "claude" && p.suite === "A" && !p.control));
+  assert.equal(new Set(plans.map((p) => `${p.task}/${p.seed}`)).size, 6);
+  assert.deepEqual(expandPlans(CFG, { suites: ["A"] }).map((p) => p.harness).filter((h, i, a) => a.indexOf(h) === i), ["claude"], "codex is not planned by default");
+  let live = 0, peak = 0;
+  const inv = fakeAgent();
+  const watch = async (o) => { live++; peak = Math.max(peak, live); await new Promise((r) => setTimeout(r, 2)); try { return await inv(o); } finally { live--; } };
+  const out = tmp();
+  await runBatch({ plans: plans.slice(0, 6), outDir: out, concurrency: 8, deps: baseDeps({ invoke: watch, tiersFactory: createStubTiers }) });
+  assert.ok(peak >= 1 && peak <= 2, `peak ${peak}`);
+  const table = runTable(readJsonl(path.join(out, "results.jsonl")));
+  assert.equal(table.split("\n").length, 7);
+  assert.match(table, /83%\/83%\/(83%|n\/a)/);
 });
 
 test("suite B: recall is gated by what the arm carries between sessions", async () => {

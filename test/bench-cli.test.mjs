@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { parseClaudeStream, parseCodexEvents, buildArgs, invoke, looksLikeLimit, UsageLimitError } from "../bench/harness/cli.mjs";
+import { parseClaudeStream, parseCodexEvents, buildArgs, invoke, looksLikeLimit, UsageLimitError, profileSettings, writeProfileSettings } from "../bench/harness/cli.mjs";
 import { buildFrozen, loadFrozen, hashText } from "../bench/harness/frozen.mjs";
 import { ensureLme, stratifiedSubset, scoreLme, stratum, lmeSessions, generateFacts, scoreFact } from "../bench/suites/b/index.mjs";
 import { scrub } from "../bench/harness/util.mjs";
@@ -41,6 +41,35 @@ test("codex events parse; uncached input is split from the cached share", () => 
   assert.equal(r.text, "ok");
   assert.deepEqual(r.tools, [{ name: "Bash", command: "ls" }]);
   assert.equal(r.costUsd, null);
+});
+
+test("claude clean profile: trimmed flags, settings drop the global CLAUDE.md, native memory is on only for the arm that asks", () => {
+  const c = buildArgs({ harness: "claude", model: "m", settingsFile: "s.json" });
+  for (const f of ["--strict-mcp-config", "--disable-slash-commands", "--tools", "--settings"]) assert.ok(c.includes(f), f);
+  assert.equal(c[c.indexOf("--setting-sources") + 1], "project");
+  assert.ok(!c.includes("--safe-mode") && !c.includes("--bare"), "safe-mode and bare would also switch native auto-memory off");
+  assert.ok(!buildArgs({ harness: "claude", model: "m", slash: true }).includes("--disable-slash-commands"), "the /compact call keeps commands on");
+  const off = profileSettings(null), on = profileSettings("run\\memory");
+  assert.deepEqual(off.claudeMdExcludes, ["**/CLAUDE.md", "**/CLAUDE.local.md"]);
+  assert.equal(off.autoMemoryEnabled, false);
+  assert.ok(!("autoMemoryDirectory" in off));
+  assert.deepEqual([on.autoMemoryEnabled, on.autoMemoryDirectory], [true, "run/memory"]);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "profile-"));
+  assert.deepEqual(JSON.parse(fs.readFileSync(writeProfileSettings(dir, "mem"), "utf8")), profileSettings("mem"));
+});
+
+test("invoke on the claude path writes the profile settings and passes them; codex is disabled and never spawns", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "profile-"));
+  let argv = null;
+  const spy = (bin, a) => { argv = a; return fakeSpawn(CLAUDE)(); };
+  await invoke({ harness: "claude", prompt: "hi", cwd: ".", model: "m", spawnFn: spy, memoryDir: path.join(dir, "memory"), profileDir: dir });
+  const file = argv[argv.indexOf("--settings") + 1].replace(/^"|"$/g, "");
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).autoMemoryEnabled, true);
+  await invoke({ harness: "claude", prompt: "hi", cwd: ".", model: "m", spawnFn: spy, profileDir: dir });
+  assert.equal(JSON.parse(fs.readFileSync(argv[argv.indexOf("--settings") + 1].replace(/^"|"$/g, ""), "utf8")).autoMemoryEnabled, false);
+  let spawned = false;
+  await assert.rejects(invoke({ harness: "codex", prompt: "hi", cwd: ".", model: "m", spawnFn: () => { spawned = true; } }), /disabled/);
+  assert.equal(spawned, false);
 });
 
 test("argument lists: no api key flags, resume by id, prompts go on stdin", () => {
@@ -84,7 +113,12 @@ test("the frozen config file matches the code that builds it, and prompt hashes 
   const f = loadFrozen();
   assert.ok(f.arms.length === 4 && f.harnesses.claude.model && f.harnesses.codex.model);
   assert.ok(Object.keys(f.hashes.stepPrompts).length === 3 * 3 * 5);
-  assert.ok(f.hashes.memoryInstruction && f.seeds.content.length === 5);
+  assert.ok(f.seeds.content.length === 5);
+  assert.deepEqual(f.activeHarnesses, ["claude"]);
+  assert.equal(f.harnesses.codex.disabled, true);
+  assert.equal(f.harnesses.claude.model, "claude-sonnet-5-5");
+  assert.equal(f.caps.maxConcurrency, 2);
+  assert.deepEqual(f.stage0, { suite: "A", harness: "claude", arms: ["N", "M"], tasks: 3, seeds: 2, repeats: 1, concurrency: 2 });
   assert.ok(!JSON.stringify(f).match(/[A-Za-z]:\\|@[a-z0-9-]+\.[a-z]/i));
 });
 

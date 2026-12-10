@@ -1,4 +1,4 @@
-// Print-mode adapters for the two CLIs. Each call returns the same normalised result, whatever the harness:
+// Print-mode adapters for the two CLIs. Claude Code is the only active one; the Codex adapter is disabled and untested. Each call returns the same normalised result, whatever the harness:
 // { text, session, model, models, usage:{input,output,cacheRead,cacheWrite}, costUsd, tools:[{name,command?,file?}],
 //   wallMs, isError, error }. Subscription logins are used as they are; no API key is read or required.
 import { spawn, spawnSync } from "node:child_process";
@@ -89,16 +89,47 @@ export function codexReportedModel(thread, home = process.env.CODEX_HOME ?? path
   return m ? m[1] : null;
 }
 
-export function buildArgs({ harness, model, session, budgetUsd, addDirs = [] }) {
+// Harnesses that must not be called in this release. Their code below is kept, untested and switched off.
+export const DISABLED_HARNESSES = new Set(["codex"]);
+
+const BENCH_TOOLS = "Bash,Edit,Write,Read,Glob,Grep";
+
+/**
+ * The clean profile for benchmark calls: no owner plugins, skills, MCP servers or global CLAUDE.md, in the owner's own
+ * Claude Code login (no second login needed). Native auto-memory is the one thing the arms vary, so it stays available
+ * (`--safe-mode` would drop it) and is pointed at a folder the harness owns, or switched off.
+ */
+export function profileSettings(memoryDir) {
+  return {
+    claudeMdExcludes: ["**/CLAUDE.md", "**/CLAUDE.local.md"],
+    autoMemoryEnabled: !!memoryDir,
+    ...(memoryDir ? { autoMemoryDirectory: memoryDir.replace(/\\/g, "/") } : {}),
+  };
+}
+
+/** Write the settings file for one run into `dir` and return its path. */
+export function writeProfileSettings(dir, memoryDir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, memoryDir ? "profile-memory.json" : "profile-nomemory.json");
+  fs.writeFileSync(file, JSON.stringify(profileSettings(memoryDir), null, 2));
+  return file;
+}
+
+const quoteForShell = (s) => (process.platform === "win32" && /\s/.test(s) ? `"${s}"` : s);
+
+export function buildArgs({ harness, model, session, budgetUsd, addDirs = [], settingsFile = null, slash = false }) {
   if (harness === "claude") {
     const a = ["-p", "--output-format", "stream-json", "--verbose", "--model", model, "--permission-mode", "acceptEdits",
-      "--allowedTools", "Bash,Edit,Write,Read,Glob,Grep", "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands"];
+      "--tools", BENCH_TOOLS, "--allowedTools", BENCH_TOOLS, "--setting-sources", "project", "--strict-mcp-config"];
+    if (!slash) a.push("--disable-slash-commands"); // the /compact step is a command, so it alone keeps commands on
+    if (settingsFile) a.push("--settings", quoteForShell(settingsFile));
     if (session) a.push("--resume", session);
     if (budgetUsd) a.push("--max-budget-usd", String(budgetUsd));
     for (const d of addDirs) a.push("--add-dir", d);
     return a;
   }
   if (harness === "codex") {
+    // DISABLED and untested in this release: invoke() refuses codex. Kept so the code path is not lost.
     // --ignore-user-config also drops the Windows sandbox setting, which leaves the workspace read-only; set it back.
     const common = ["--json", "--skip-git-repo-check", "-m", model, "--ignore-user-config", ...(process.platform === "win32" ? ["-c", "windows.sandbox=elevated"] : [])];
     return session
@@ -119,8 +150,10 @@ function spawnSyncSafe(bin, args) {
  * Run one print-mode call. The prompt goes in on stdin so it never meets shell quoting.
  * `spawnFn` is injectable for tests. Rejects with UsageLimitError when the CLI reports a limit.
  */
-export function invoke({ harness, prompt, cwd, model, session = null, budgetUsd, addDirs = [], timeoutMs = 20 * 60_000, spawnFn = spawn, env = process.env }) {
-  const args = buildArgs({ harness, model, session, budgetUsd, addDirs });
+export function invoke({ harness, prompt, cwd, model, session = null, budgetUsd, addDirs = [], timeoutMs = 20 * 60_000, spawnFn = spawn, env = process.env, memoryDir = null, profileDir = null, slash = false }) {
+  if (DISABLED_HARNESSES.has(harness)) return Promise.reject(new Error(`the ${harness} harness is disabled and untested in this release`));
+  const settingsFile = harness === "claude" && profileDir ? writeProfileSettings(profileDir, memoryDir) : null;
+  const args = buildArgs({ harness, model, session, budgetUsd, addDirs, settingsFile, slash });
   const started = Date.now();
   return new Promise((resolve, reject) => {
     const child = spawnFn(BIN[harness], args, { cwd, env, shell: process.platform === "win32", stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
