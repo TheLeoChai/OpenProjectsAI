@@ -79,7 +79,7 @@ if (cmd === "smoke") {
   const fresh = reusedRows(cfg, readJsonl(path.resolve(reuse)), readJsonl(results));
   for (const r of fresh) appendJsonl(results, r);
   console.log(`reused ${fresh.length} Stage 0 rows (${cfg.stage1.reuseArms.join(", ")}) from ${path.basename(path.resolve(reuse))}`);
-  report(out, await runBatch({ plans: stage1Plans(cfg), outDir: out, deps: await deps(cfg, [cfg.stage1.harness]), concurrency: cfg.stage1.concurrency }));
+  report(out, await runBatch({ plans: stage1Plans(cfg), outDir: out, deps: await deps(cfg, [cfg.stage1.harness]), concurrency: Number(opt("concurrency", cfg.stage1.concurrency)) }));
 } else if (cmd === "run") {
   if (!opt("approved", false)) throw new Error("refusing to run: pass --approved once the owner has approved this batch");
   const cfg = loadFrozen();

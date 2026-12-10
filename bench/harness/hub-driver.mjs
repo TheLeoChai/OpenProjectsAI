@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { UsageLimitError, looksLikeLimit } from "./cli.mjs";
+import { removeTree, stopDaemon } from "./fs-safe.mjs";
 
 export const PORT_FIRST = 9600;
 export const PORT_LAST = 9649;
@@ -115,7 +116,7 @@ export function toolFromCall(tc) {
  */
 export async function startHub({ runDir, ws, model, restartMode = "cold", clientName = "bench" }) {
   const hubDir = path.join(runDir, "hub");
-  fs.rmSync(hubDir, { recursive: true, force: true });
+  removeTree(hubDir);
   fs.mkdirSync(path.join(hubDir, "home"), { recursive: true });
   fs.writeFileSync(path.join(hubDir, "config.json"), JSON.stringify({ updateCheck: false }));
   const { projectId } = await import(pathToFileURL(fileURLToPath(new URL("../../dist/project-id.js", import.meta.url))).href);
@@ -201,7 +202,8 @@ export async function startHub({ runDir, ws, model, restartMode = "cold", client
       try { if (agent) await call("agent_stop", { agent_id: agent }); } catch { /* already gone */ }
       try { await client.close(); } catch { /* ignore */ }
       log.end();
-      ports.release();
+      // The detached session daemon outlives the hub and keeps the run folder locked on Windows: end it before the port goes back to the pool.
+      try { await stopDaemon({ port: ports.daemon, hubDir }); } finally { ports.release(); }
     },
   };
   return api;

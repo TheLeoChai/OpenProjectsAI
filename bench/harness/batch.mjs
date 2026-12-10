@@ -70,7 +70,9 @@ export function reusedRows(cfg, rows, have = []) {
 export function runTable(rows) {
   const pct = (x) => (typeof x === "number" ? `${Math.round(x * 100)}%` : "n/a");
   const head = "arm  task     seed status success contradictions cost_usd cache_hit(run/pre/post) memory_files";
-  const body = rows.map((r) => [String(r.arm).padEnd(3), String(r.task).padEnd(8), r.seed, r.status, r.success ?? "-", r.contradictions ?? "-", r.cost_usd?.toFixed?.(3) ?? "-",
+  // A run that errored and was run again has two rows; the table shows the latest one (the file keeps both).
+  const latest = [...new Map(rows.map((r) => [r.run_id, r])).values()];
+  const body = latest.map((r) => [String(r.arm).padEnd(3), String(r.task).padEnd(8), r.seed, r.status, r.success ?? "-", r.contradictions ?? "-", r.cost_usd?.toFixed?.(3) ?? "-",
     `${pct(r.cache_hit?.run)}/${pct(r.cache_hit?.pre)}/${pct(r.cache_hit?.post)}`, r.memory?.files_written ?? "-"].join("  "));
   return [head, ...body].join("\n");
 }

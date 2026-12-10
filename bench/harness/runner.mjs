@@ -7,6 +7,7 @@ import path from "node:path";
 import { createArm } from "./arms.mjs";
 import { assertModel } from "./cli.mjs";
 import { scrub, sha256 } from "./util.mjs";
+import { removeTree } from "./fs-safe.mjs";
 import { makeSpec, initialFiles, stepPrompt, readTree, runHidden, grade, parseDiff, reworkLines, repeatedCommands, stepsRedone } from "../suites/a/index.mjs";
 import * as C from "../suites/c/index.mjs";
 import * as D from "../suites/d/index.mjs";
@@ -78,7 +79,7 @@ export async function executeCoding(plan, deps) {
   if (deps.refuseStubTiers && (plan.arm === "T" || plan.arm === "T+M") && deps.tiersFactory().impl === "stub") throw new Error("arm needs the real tiers module, not the stub");
   const spec = makeSpec(plan.task, plan.seed, specOptsFor(plan));
   const runDir = path.join(runsDir, plan.id);
-  fs.rmSync(runDir, { recursive: true, force: true });
+  removeTree(runDir);
   const ws = path.join(runDir, "ws");
   for (const [p, t] of Object.entries(initialFiles(spec))) { fs.mkdirSync(path.dirname(path.join(ws, p)), { recursive: true }); fs.writeFileSync(path.join(ws, p), t); }
   const gd = path.join(runDir, "git");
@@ -201,8 +202,13 @@ export async function executeCoding(plan, deps) {
     wall_ms: { total: totals.wall_ms, agent: agentWall, worker: totals.by_role.worker?.wall_ms ?? 0, compaction: totals.by_role.compaction?.wall_ms ?? 0 },
     calls: rec.calls,
   });
-  if (!deps.keepRuns) fs.rmSync(runDir, { recursive: true, force: true });
+  if (!deps.keepRuns) cleanupRun(runDir);
   return scrub(row);
+}
+
+/** The graded row is already complete here; a folder that stays locked must not throw it away. */
+function cleanupRun(runDir) {
+  try { removeTree(runDir); } catch (e) { process.stderr.write(`warning: could not remove ${runDir}: ${e.code ?? e.message}\n`); }
 }
 
 // ---------------------------------------------------------------------------------------------- suite B
@@ -211,7 +217,7 @@ export async function executeCoding(plan, deps) {
 export async function executeRecall(plan, deps) {
   const { cfg, invoke, runsDir } = deps;
   const runDir = path.join(runsDir, plan.id);
-  fs.rmSync(runDir, { recursive: true, force: true });
+  removeTree(runDir);
   const ws = path.join(runDir, "ws");
   fs.mkdirSync(ws, { recursive: true });
   const tiers = plan.arm === "T" || plan.arm === "T+M" ? deps.tiersFactory() : undefined;
@@ -257,7 +263,7 @@ export async function executeRecall(plan, deps) {
     wall_ms: { total: totals.wall_ms, agent: totals.by_role.answer?.wall_ms ?? 0, worker: totals.by_role.worker?.wall_ms ?? 0 },
     calls: rec.calls,
   });
-  fs.rmSync(runDir, { recursive: true, force: true });
+  cleanupRun(runDir);
   return scrub(row);
 }
 
