@@ -28,7 +28,10 @@
     "arms": [
       "M",
       "T",
-      "T+M",
+      "T+M"
+    ],
+    "captureNote": "When you are given or make an important decision, constraint or preference, state it on its own line starting with 'Decision:'.",
+    "captureNoteArms": [
       "T-rule"
     ]
   },
@@ -120,8 +123,8 @@
       "perRun": 2
     },
     "event": "restart",
-    "restartMode": "resume",
-    "memoryNote": "Save important decisions, constraints and preferences to your memory as you go.",
+    "restartMode": "cold",
+    "captureNote": "When you are given or make an important decision, constraint or preference, state it on its own line starting with 'Decision:'.",
     "claudeOptions": {
       "settingSources": [
         "project"
@@ -159,8 +162,9 @@
       "hub permission_mode auto approves every tool call; the direct calls use --permission-mode acceptEdits with the same --allowedTools list",
       "the hub's adapter names the pinned claude-sonnet-5-5 by its alias `sonnet` (Sonnet 5.5; its `default` is Opus); the model checked against the pin is read from the session's own transcript, every assistant message of the session",
       "no --max-budget-usd cap, and no reported cost: cost is priced from the token counts at list price (cost_basis priced)",
-      "the forced restart stops the agent and calls agent_resume: the provider session history is kept and the memory block is added to the next prompt, whereas the restart of arms N and M starts a cold session (restartMode cold would match it)",
-      "the event is a restart for both seeds; Stage 0 N and M runs of seed 2 used a compact event",
+      "the forced restart is cold, like N and M: the agent is stopped and a new agent (new session, no history) is created; the memory arrives through the hub's create delivery. `--t-restart resume` (agent_resume, history kept) exists only as an option",
+      "the event is a cold restart for both seeds; Stage 0 N and M runs of seed 2 used a native /compact. A hub compaction (AGENT_HUB_MEMORY_COMPACT_TOKENS at the context size of the event step) was not used: the cap is fixed per hub, and the context size after a step varies more between identical runs (15150 vs 17023 tokens after step 6 of stock seed 1) than it grows per step (about 1000), so it cannot be made to fire at the same step reliably",
+      "arm T-rule gets the capture line (armPrompts.captureNote, 'Decision:' on its own line) at the end of each step prompt where arm M gets its memory line; arm N gets neither",
       "tool names, commands and files come from the hub's tool-call titles and kinds (best effort)"
     ]
   },

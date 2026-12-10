@@ -113,7 +113,7 @@ export function toolFromCall(tc) {
  * stopped, and brought back with agent_resume, or as a new agent with `restartMode: "cold"`).
  * `projectId` and `memoryDir` come from the built hub, so the memory path is the one the hub itself uses.
  */
-export async function startHub({ runDir, ws, model, restartMode = "resume", clientName = "bench" }) {
+export async function startHub({ runDir, ws, model, restartMode = "cold", clientName = "bench" }) {
   const hubDir = path.join(runDir, "hub");
   fs.rmSync(hubDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(hubDir, "home"), { recursive: true });

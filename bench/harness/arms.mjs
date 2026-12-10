@@ -5,6 +5,7 @@
 //   T, T+M  the tiers module (T+M adds native auto-memory).
 // Every arm that has a memory (M, T, T+M) gets the same neutral line at the end of each step prompt, so memory arms are
 // compared on equal footing; N never gets it. Without the line, native auto-memory wrote nothing in Stage 0.
+// T-rule gets the capture line instead (CAPTURE_NOTE), in the same place: its capture reads `Decision:` reply lines.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -14,7 +15,10 @@ export const ARMS = ["N", "M", "T", "T+M"];
 /** Arms that run through a real hub. Kept out of ARMS so the full-matrix plans stay as they were. */
 export const HUB_ARMS = ["T-rule"];
 export const MEMORY_NOTE = "Save important decisions, constraints and preferences to your memory as you go.";
-export const MEMORY_NOTE_ARMS = ["M", "T", "T+M", "T-rule"];
+export const MEMORY_NOTE_ARMS = ["M", "T", "T+M"];
+/** T-rule's matching line, at the same place as the memory line: rule capture reads only reply lines that start with `Decision:` or `Rule:`. */
+export const CAPTURE_NOTE = "When you are given or make an important decision, constraint or preference, state it on its own line starting with 'Decision:'.";
+export const CAPTURE_NOTE_ARMS = ["T-rule"];
 export const START_CAP = 16 * 1024;
 
 /** Where one run keeps its native auto-memory: next to the workspace, never inside it. */
@@ -44,7 +48,7 @@ export function createArm(id, { runDir, tiers }) {
     id,
     tiersImpl: useT ? (tiers.impl ?? "unknown") : id === "T-rule" ? "hub-rule" : null,
     /** Line appended to every step prompt of this arm; empty for N. */
-    note: MEMORY_NOTE_ARMS.includes(id) ? MEMORY_NOTE : "",
+    note: MEMORY_NOTE_ARMS.includes(id) ? MEMORY_NOTE : CAPTURE_NOTE_ARMS.includes(id) ? CAPTURE_NOTE : "",
     /** Folder handed to Claude Code as its auto-memory folder; null means auto-memory is off for this arm. */
     nativeMemoryDir: mem ? mem.dir : null,
     prepare() {

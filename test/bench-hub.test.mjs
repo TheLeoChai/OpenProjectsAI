@@ -49,8 +49,10 @@ test("arm T-rule: steps go through the hub, the event is a hub restart, injected
   assert.equal(row.memory.hub.capture, "rule");
   assert.equal(row.memory.hub.delivery, "resume");
   assert.ok(row.memory.decision_capture.rate > 0);
-  const note = CFG.armPrompts.memoryNote;
-  assert.ok(log.prompts.every((p) => p.endsWith(`\n\n${note}`)), "the same memory line as arm M, on every step");
+  const note = CFG.armPrompts.captureNote;
+  assert.equal(note, "When you are given or make an important decision, constraint or preference, state it on its own line starting with 'Decision:'.");
+  assert.deepEqual(CFG.armPrompts.captureNoteArms, ["T-rule"]);
+  assert.ok(log.prompts.every((p) => p.endsWith(`\n\n${note}`) && !p.includes(CFG.armPrompts.memoryNote)), "the capture line where arm M has its memory line, on every step");
   assert.ok(row.cache_hit.run > 0.5 && row.cost_usd > 0, "same row fields as N and M");
 });
 
@@ -104,7 +106,8 @@ test("the hub's clean profile matches the flags of the direct calls", () => {
   assert.deepEqual(HUB_CLAUDE_OPTIONS.settings, CFG.profile.settingsNoMemory);
   assert.ok("disable-slash-commands" in HUB_CLAUDE_OPTIONS.extraArgs);
   assert.deepEqual(CFG.tRule.claudeOptions, HUB_CLAUDE_OPTIONS, "recorded in the frozen config");
-  assert.ok(CFG.tRule.differences.length > 0 && CFG.tRule.memoryNote === CFG.armPrompts.memoryNote);
+  assert.ok(CFG.tRule.differences.length > 0 && CFG.tRule.captureNote === CFG.armPrompts.captureNote);
+  assert.equal(CFG.tRule.restartMode, "cold");
 });
 
 test("stage 1 is 6 T-rule runs on the Stage 0 tasks and seeds, all with a restart; N and M rows are reused", () => {

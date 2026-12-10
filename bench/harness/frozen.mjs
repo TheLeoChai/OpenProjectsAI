@@ -3,7 +3,7 @@
 // and the file disagree, so a changed prompt or check cannot slip into a run unnoticed.
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { ARMS, START_CAP, MEMORY_NOTE, MEMORY_NOTE_ARMS } from "./arms.mjs";
+import { ARMS, START_CAP, MEMORY_NOTE, MEMORY_NOTE_ARMS, CAPTURE_NOTE, CAPTURE_NOTE_ARMS } from "./arms.mjs";
 import { buildArgs, profileSettings } from "./cli.mjs";
 import { HUB_CLAUDE_OPTIONS } from "./hub-driver.mjs";
 import { sha256 } from "./util.mjs";
@@ -23,16 +23,17 @@ export const T_RULE = {
   isolation: "own hub state dir, config, sessions db and token file under the run folder; memory under <state dir>/projects/<id>/memory; the run folder must be outside any git repository",
   ports: { first: 9600, last: 9649, perRun: 2 },
   event: "restart",
-  restartMode: "resume",
-  memoryNote: MEMORY_NOTE,
+  restartMode: "cold",
+  captureNote: CAPTURE_NOTE,
   claudeOptions: HUB_CLAUDE_OPTIONS,
   differences: [
     "agents run through the hub's claude-agent-acp adapter (Agent SDK), not `claude -p`; the pinned model, the six tools, project-only settings, no MCP servers, no slash commands, CLAUDE.md excluded and auto-memory off are passed through AGENT_HUB_CLAUDE_OPTIONS",
     "hub permission_mode auto approves every tool call; the direct calls use --permission-mode acceptEdits with the same --allowedTools list",
     "the hub's adapter names the pinned claude-sonnet-5-5 by its alias `sonnet` (Sonnet 5.5; its `default` is Opus); the model checked against the pin is read from the session's own transcript, every assistant message of the session",
     "no --max-budget-usd cap, and no reported cost: cost is priced from the token counts at list price (cost_basis priced)",
-    "the forced restart stops the agent and calls agent_resume: the provider session history is kept and the memory block is added to the next prompt, whereas the restart of arms N and M starts a cold session (restartMode cold would match it)",
-    "the event is a restart for both seeds; Stage 0 N and M runs of seed 2 used a compact event",
+    "the forced restart is cold, like N and M: the agent is stopped and a new agent (new session, no history) is created; the memory arrives through the hub's create delivery. `--t-restart resume` (agent_resume, history kept) exists only as an option",
+    "the event is a cold restart for both seeds; Stage 0 N and M runs of seed 2 used a native /compact. A hub compaction (AGENT_HUB_MEMORY_COMPACT_TOKENS at the context size of the event step) was not used: the cap is fixed per hub, and the context size after a step varies more between identical runs (15150 vs 17023 tokens after step 6 of stock seed 1) than it grows per step (about 1000), so it cannot be made to fire at the same step reliably",
+    "arm T-rule gets the capture line (armPrompts.captureNote, 'Decision:' on its own line) at the end of each step prompt where arm M gets its memory line; arm N gets neither",
     "tool names, commands and files come from the hub's tool-call titles and kinds (best effort)",
   ],
 };
@@ -61,7 +62,8 @@ export function buildFrozen() {
     },
     activeHarnesses: ["claude"],
     // Appended to every step prompt of the listed arms (never N), so memory arms are compared on equal footing.
-    armPrompts: { memoryNote: MEMORY_NOTE, arms: MEMORY_NOTE_ARMS },
+    // T-rule gets captureNote at the same place instead: its rule capture reads only reply lines starting `Decision:` or `Rule:`.
+    armPrompts: { memoryNote: MEMORY_NOTE, arms: MEMORY_NOTE_ARMS, captureNote: CAPTURE_NOTE, captureNoteArms: CAPTURE_NOTE_ARMS },
     // The clean profile every Claude call runs in (see profileSettings in cli.mjs).
     profile: { args: buildArgs({ harness: "claude", model: "claude-sonnet-5-5" }), settingsNoMemory: profileSettings(null), settingsMemory: profileSettings("<run memory folder>") },
     caps: { tierHighBytes: 2048, tierMidBytes: 8192, startInjectBytes: START_CAP, midRunInjectBytes: 10240, perCallBudgetUsd: 3, callTimeoutMs: 1_200_000, driftCanaryPoints: 15, maxConcurrency: 2 },

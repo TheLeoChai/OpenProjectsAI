@@ -65,6 +65,12 @@ Arms M, T and T+M get this line at the end of every step prompt, so memory arms 
 
 It is recorded in the frozen config under `armPrompts` (and so in its hash). Without it, native auto-memory wrote no file in any Stage 0 run.
 
+Arm T-rule gets a matching line in the same place instead, because its capture reads only reply lines starting with `Decision:` or `Rule:`:
+
+> When you are given or make an important decision, constraint or preference, state it on its own line starting with 'Decision:'.
+
+It is recorded under `armPrompts.captureNote`. T-rule restarts cold by default (`--t-restart cold`), as N and M do.
+
 ## Rules the harness enforces
 
 - Hidden tests exist only as generator output. They are written into the workspace for the duration of grading and removed.

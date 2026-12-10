@@ -2,7 +2,8 @@
 // Command line entry. Claude Code is the only active harness; the Codex adapter is disabled and untested.
 //   node bench/harness/main.mjs smoke   --out DIR [--arm N|M|T-rule] [--event restart|compact] [--task stock] [--seed 1]
 //   node bench/harness/main.mjs stage0  --out DIR --approved [--keep-runs]
-//   node bench/harness/main.mjs stage1  --out DIR --reuse STAGE0_RESULTS.jsonl --approved [--keep-runs] [--t-restart resume|cold]
+//   node bench/harness/main.mjs stage1  --out DIR --reuse STAGE0_RESULTS.jsonl --approved [--keep-runs] [--t-restart cold|resume]
+//        --t-restart defaults to cold (a new agent and session, like N and M; `resume` keeps the session history and is only an option).
 //        6 T-rule runs through a real hub; the Stage 0 N and M rows are copied from --reuse (read only) into DIR/results.jsonl.
 //        Needs `npm run build` first (the hub is dist/index.js), an --out folder outside any git repository, and
 //        CLAUDE_CONFIG_DIR unset to run on the main account.
