@@ -585,6 +585,7 @@ export class SessionDaemon {
       rule: d.rule,
       reason: hookReason(d, cli, hubOwned, unregistered),
       fail_closed: d.fail_closed,
+      ...(d.unsure ? { unsure: true } : {}),
       ...(unregistered ? { owned: "unregistered" } : {}),
     });
   }

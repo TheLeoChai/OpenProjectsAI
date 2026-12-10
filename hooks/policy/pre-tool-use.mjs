@@ -55,9 +55,12 @@ export function parseInput(cli, input) {
   return { session_id: i.session_id ?? null, tool_name: i.tool_name ?? null, tool_input: i.tool_input ?? {}, cwd: i.cwd ?? null };
 }
 
+/** What every refusal and question says it is: a safety net for agents, not a sandbox. */
+export const LABEL = "agent-hub guardrails (not a sandbox)";
+
 /** What the hook prints for a verdict, or null for nothing. */
 export function render(cli, verdict, reason) {
-  const text = reason ? `agent-hub policy: ${reason}` : "agent-hub policy";
+  const text = reason ? `${LABEL}: ${reason}` : LABEL;
   if (cli === "agy") {
     if (verdict === "deny") return JSON.stringify({ decision: "deny", reason: text });
     if (verdict === "ask") return JSON.stringify({ decision: "force_ask", reason: text });
@@ -106,7 +109,9 @@ export async function offlineVerdict(cli, call_, file = policyFile(), why = "dow
     d = mod.evaluate(mod.validatePolicy(policy), { cli, tool: call_.tool_name ?? "", input: call_.tool_input, ...(call_.cwd ? { cwd: call_.cwd } : {}) });
   } catch (e) {
     trace("pre-tool-use", `offline evaluator unavailable: ${e instanceof Error ? e.message : String(e)}`);
-    return failClosed ? { verdict: "deny", reason: `${say}, its policy evaluator cannot be loaded, and policy.json has fail-closed rules` } : null;
+    if (failClosed) return { verdict: "deny", reason: `${say}, its policy evaluator cannot be loaded, and policy.json has fail-closed rules` };
+    // Unsure after a timeout: the CLI's own prompt (render turns an ask into a refusal for Codex, which cannot ask).
+    return why === "slow" ? { verdict: "ask", reason: `${say}, and its evaluator cannot be loaded, so it cannot judge this call` } : null;
   }
   if (d.decision === "allow") return null;
   if (d.fail_closed) return { verdict: "deny", reason: `${say} and rule ${d.rule} fails closed (${d.reason})` };
@@ -167,7 +172,11 @@ export async function decide(cli, input, target = daemonTarget()) {
     await new Promise((r) => setTimeout(r, REGISTER_RETRY_MS));
     res = await postDecide(target, body, claimWaitMs());
   }
-  if (res.status === 200 && res.json && typeof res.json.decision === "string") return { verdict: res.json.decision, reason: res.json.reason };
+  if (res.status === 200 && res.json && typeof res.json.decision === "string") {
+    // A verdict this hook does not know is unsure, not allowed: the CLI's own prompt (a refusal for Codex, via render).
+    const known = ["allow", "deny", "ask"].includes(res.json.decision);
+    return known ? { verdict: res.json.decision, reason: res.json.reason } : { verdict: "ask", reason: `the hub answered "${String(res.json.decision).slice(0, 40)}", which this hook does not know` };
+  }
   // Anything else, a 404 included (a daemon that does not serve the policy), is a daemon that cannot decide.
   return offlineVerdict(cli, c, undefined, res.failed ?? (res.status === 404 ? "404" : "down"));
 }

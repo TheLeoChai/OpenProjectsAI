@@ -11,6 +11,11 @@ import { readContext } from "../azure/store.js";
  * call as `allow`, `needs_supervisor`, `needs_human` or `refuse`. One evaluator, shared by the ACP permission path of
  * hub-started agents (src/agent-run.ts) and the hook endpoint `POST /v1/hooks/decide` (src/session-daemon.ts).
  *
+ * These are guardrails for agents that approve their own calls, not a sandbox: they read the shell text an agent writes,
+ * and an agent set on getting round them can (`g\it push`, a script it writes first). Real isolation is the OS's job.
+ * When the evaluator cannot read a call (unterminated quote, scripts nested too deep, a shell call with no command) it does
+ * not allow it: the answer is `needs_human`, which a hook turns into the CLI's own permission prompt.
+ *
  * The first rule that matches decides. A call no rule matches takes the file's `default`, which is `allow`: the policy
  * names what is risky, and everything else keeps the behaviour it has without the policy.
  */
@@ -73,6 +78,8 @@ export interface NormalizedAction {
   mcp?: { server: string; tool: string };
   /** An MCP call's arguments, for rules that read them (`classifier`). */
   input?: unknown;
+  /** Set when the evaluator cannot tell what the call does (unreadable shell, a shell call with no command): why. No rule matching it then means "ask", not "allow". */
+  unsure?: string;
 }
 
 export interface PolicyDecision {
@@ -81,6 +88,8 @@ export interface PolicyDecision {
   rule: string | null;
   reason: string;
   fail_closed: boolean;
+  /** The call could not be read well enough to judge, so the decision is `needs_human` (the CLI's own prompt), not the file's default. */
+  unsure?: boolean;
   /** For an Azure gate call that needs approval: its `az` arguments, so an approval can be handed to the gate (src/azure/store.ts). */
   azure_args?: string[];
 }
@@ -532,7 +541,8 @@ export function normalizeAction(a: ToolAction): NormalizedAction {
   const all = [...new Set([...raw, ...raw.map(cleanPath)])];
   // A glob names the files it matches, so every path rule sees those too (the shared path check).
   const globbed = all.filter((x) => GLOB.test(x)).flatMap((x) => expandGlob(x, cwd));
-  return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...all, ...globbed])],...(mcp ? { mcp, input: a.input } : {}) };
+  const unsure = kind === "shell" ? (line === undefined || !line.trim() ? "it carries no command the guardrails can read" : shell.unsure) : undefined;
+  return { kind, tool, commands: [...new Set(commands)], paths: [...new Set([...all, ...globbed])], ...(mcp ? { mcp, input: a.input } : {}), ...(unsure ? { unsure } : {}) };
 }
 
 // ------------------------------------------------------------------ evaluating
@@ -611,6 +621,11 @@ export function evaluate(policy: PolicyFile, action: ToolAction | NormalizedActi
     if (ruleMatches(rule, a)) {
       return { decision: rule.decision, rule: rule.id, reason: rule.reason ?? `policy rule ${rule.id}`, fail_closed: rule.fail_closed === true };
     }
+  }
+  // Unsure is not "no rule matched": the guardrails could not read the call, so it goes to the CLI's own prompt (needs_human;
+  // a hook turns that into `ask`, and into a refusal where the CLI has no prompt, as for Codex).
+  if (a.unsure && policy.default === "allow") {
+    return { decision: "needs_human", rule: null, reason: `the guardrails could not read this call (${a.unsure}), so it goes to the CLI's own permission prompt`, fail_closed: false, unsure: true };
   }
   return { decision: policy.default, rule: null, reason: "no policy rule matched", fail_closed: false };
 }

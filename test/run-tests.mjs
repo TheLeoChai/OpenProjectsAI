@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { killTree, treeSpawnOptions } from "../dist/process-tree.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -33,9 +33,12 @@ const files = process.argv.slice(2).length
 
 const child = spawn(
   process.execPath,
+  // --import settle-exit: a file ends in process.exit() right after its last test, which on Windows (Node 24) can abort a file
+  // whose tests all passed when it used `fetch` shortly before; the helper delays the exit. It showed under load
+  // (session-daemon.test.mjs). Details in test/helpers/settle-exit.mjs.
   // --test-force-exit: a file whose tests all passed but left a handle open (a socket, an interval, a child process) must not
   // keep the whole run waiting for the overall deadline. A hung *test* is still caught by --test-timeout.
-  ["--test", "--test-force-exit", `--test-concurrency=${concurrency}`, `--test-timeout=${perTestMs}`, ...files],
+  ["--import", pathToFileURL(path.join(here, "helpers", "settle-exit.mjs")).href, "--test", "--test-force-exit", `--test-concurrency=${concurrency}`, `--test-timeout=${perTestMs}`, ...files],
   // Its own process group, so the deadline can take the per-file test processes with it.
   { stdio: "inherit", ...treeSpawnOptions },
 );
