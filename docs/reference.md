@@ -1520,13 +1520,14 @@ A resumed turn whose answer the daemon is waiting for is recorded in the session
 
 ### Cloud sessions (summon)
 
-**Status: in progress, off by default.** Remote access is on only when `remoteMcp.enabled` is set in the config file or the daemon runs with `AGENT_HUB_REMOTE=1`. With it off, a summon exits at once (code 3) and says how to turn it on.
+**Status: in progress, off by default.** Remote access is on only when `remoteMcp.enabled` is set in the config file or the daemon runs with `AGENT_HUB_REMOTE=1`. With it off, the `cloud_summon` tool is not registered. It replaced the `summon` command of `node dist/cloud/cli.js`.
 
 ```
-node dist/cloud/cli.js summon --provider claude|codex|antigravity --task <text> [--account main|second] [--cwd <checkout>]
-                              [--env <environment id>] [--branch <b>] [--callback mcp|relay|none] [--project <name>] [--parent <session id>] [--dry-run]
+cloud_summon(task, provider: claude|antigravity, cwd, account: main|second, environment, branch, callback: mcp|relay|none, project, dry_run)
 node dist/cloud/cli.js doctor [--read-only]
 ```
+
+The tool's parent is this hub session, the kill switch (`remote.off`) stops it, and `dry_run` builds the envelope and starts nothing.
 
 `doctor --read-only` starts no CLI and writes no file, so its agy sign-in line reads UNVERIFIED; the install prompt runs it that way. A summoned lane can call back into the hub through a narrow, token guarded MCP endpoint (`/mcp`), and GitHub pull request events reach the lane's parent on a signed webhook path. Each provider has a precondition, checked before anything starts:
 

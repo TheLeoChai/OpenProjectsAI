@@ -37,8 +37,11 @@ import {
   sendByName,
   watchAgent,
 } from "./comms.js";
-import { COMMS_TOOLS, EXTRAS_TOOLS, LABS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarnings } from "./setup-state.js";
+import { CLOUD_TOOLS, COMMS_TOOLS, EXTRAS_TOOLS, LABS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarnings } from "./setup-state.js";
 import { sweepAgyResumeHomes, sweepCodexMirrorAuth } from "./profile-mcp.js";
+import { cloudProviders, startCloudLane } from "./cloud/index.js";
+import { describeProjectContext, loadProjectContext } from "./project-context.js";
+import { SIGNIN_CHECKS, signinOf, type Signin } from "./signin.js";
 import { describeCleanup, hubHomeFor, runCleanup } from "./housekeeping.js";
 
 const config = loadConfig();
@@ -97,6 +100,7 @@ const server = new McpServer({ name: "mcp-agent-hub", version: HUB_VERSION }, { 
   const tierOf = new Map<string, boolean>([
     ...SIMPLE_TOOLS.map((n) => [n, true] as const),
     ...COMMS_TOOLS.map((n) => [n, commsOn] as const),
+    ...CLOUD_TOOLS.map((n) => [n, setup.cloud.on] as const),
     ...EXTRAS_TOOLS.map((n) => [n, advancedOn] as const),
     ...LABS_TOOLS.map((n) => [n, labsOn] as const),
   ]);
@@ -198,6 +202,7 @@ function summary(run: AgentRun) {
     orchestration: run.orchestration,
     ...(run.worktree ? { worktree: { path: run.worktree.path, branch: run.worktree.branch } } : {}),
     ...(run.tools ? { tools: run.tools, tools_enforcement: run.toolsEnforcement } : {}),
+    ...(run.projectContext ? { project_context: run.projectContext } : {}),
     turns: run.totalTurns,
     ...(registry.store.find(run.id, { includeStopped: true })?.keep_alive ? { keep_alive: true } : {}),
     ...(claim ? { pending_claim: claim } : {}),
@@ -513,6 +518,34 @@ function readContext(spec: z.infer<typeof CONTEXT_SCHEMA>, cwd: string | undefin
   return spec ? loadContext(spec, cwd ?? process.cwd(), (ref) => registry.find(ref)) : undefined;
 }
 
+const PROJECT_CONTEXT_SCHEMA = z
+  .boolean()
+  .optional()
+  .describe(
+    "Project context (docs/project-context.md): on by default, a new agent whose cwd is inside a project (a folder with " +
+      "AGENTS.md or .agent-hub/project.md) starts with those instructions and the knowledge folder's index. false skips it.",
+  );
+
+/** The project instructions and knowledge index for a new agent, noted on the run so agent_status can show what was applied. */
+function applyProjectContext(run: AgentRun, cwd: string | undefined, enabled: boolean | undefined): string {
+  if (enabled === false) return "";
+  try {
+    const p = loadProjectContext(cwd ?? process.cwd());
+    if (!p) return "";
+    run.projectContext = describeProjectContext(p);
+    return p.prefix;
+  } catch (e) {
+    run.projectContext = { error: e instanceof Error ? e.message : String(e) };
+    return "";
+  }
+}
+
+/** A plain fix line when the provider's CLI is missing or signed out; never blocks the start. */
+async function signinWarning(provider: string | undefined): Promise<{ signin_warning?: Signin }> {
+  const s = await signinOf(provider ?? config.defaultProvider).catch(() => null);
+  return s && !s.ok ? { signin_warning: s } : {};
+}
+
 const EFFORT_DESCRIPTION =
   'Reasoning/thinking level, where the provider exposes it as a separate setting (Claude: default|low|medium|high|xhigh|max; Antigravity: low|medium|high). Codex instead carries it inside the model id, e.g. "gpt-6-astra[high]" — passing effort there is ignored. agent_models lists what a provider offers.';
 
@@ -640,6 +673,7 @@ server.registerTool(
       agent_type: AGENT_TYPE_SCHEMA,
       output_schema: OUTPUT_SCHEMA,
       context: CONTEXT_SCHEMA,
+      project_context: PROJECT_CONTEXT_SCHEMA,
       wait: z.boolean().optional().describe("Block until the first turn completes."),
       timeout_s: z.number().min(1).max(3600).optional().describe("Timeout when wait=true. Default 300."),
     },
@@ -677,9 +711,10 @@ server.registerTool(
     }
 
     const seeded = seed ? renderContext(seed, run.acceptsEmbeddedContext) : undefined;
+    const projectPrefix = applyProjectContext(run, args.cwd, args.project_context);
     try {
       const turn = run.startTurn(
-        withPersona((seeded?.prefix ?? "") + body.text, args.persona ?? def?.persona),
+        withPersona(projectPrefix + (seeded?.prefix ?? "") + body.text, args.persona ?? def?.persona),
         structured,
         seeded?.resources,
       );
@@ -688,6 +723,7 @@ server.registerTool(
       return fail(e instanceof Error ? e.message : String(e));
     }
     const seedReport = {
+      ...(await signinWarning(args.provider ?? def?.provider)),
       ...(seed ? describeContext(seed, run.acceptsEmbeddedContext) : {}),
       ...(body.source ? { prompt_source: body.source } : {}),
     };
@@ -777,6 +813,7 @@ server.registerTool(
       agent_type: AGENT_TYPE_SCHEMA,
       output_schema: OUTPUT_SCHEMA,
       context: CONTEXT_SCHEMA,
+      project_context: PROJECT_CONTEXT_SCHEMA,
       timeout_s: z.number().min(1).max(3600).optional().describe("Default 300."),
       include_reasoning: z.boolean().optional(),
     },
@@ -832,9 +869,11 @@ server.registerTool(
     }
 
     const seeded = seed ? renderContext(seed, run.acceptsEmbeddedContext) : undefined;
+    const projectPrefix = created ? applyProjectContext(run, args.cwd, args.project_context) : "";
     const text = created
-      ? withPersona((seeded?.prefix ?? "") + body.text, args.persona ?? def?.persona)
+      ? withPersona(projectPrefix + (seeded?.prefix ?? "") + body.text, args.persona ?? def?.persona)
       : body.text;
+    const warn = created ? await signinWarning(args.provider ?? def?.provider) : {};
 
     // agent_ask is one exchange = one turn; routing a busy target through steer would
     // splice this message into whatever turn is already in flight. Make the caller choose
@@ -862,6 +901,8 @@ server.registerTool(
         agent: args.agent,
         agent_id: run.id,
         created,
+        ...warn,
+        ...(created && run.projectContext ? { project_context: run.projectContext } : {}),
         ...describeDefinition(def),
         ...(seed ? describeContext(seed, run.acceptsEmbeddedContext) : {}),
         ...(body.source ? { prompt_source: body.source } : {}),
@@ -1284,6 +1325,7 @@ server.registerTool(
         state_dir: config.stateDir,
         default_provider: config.defaultProvider,
         providers: Object.keys(config.providers),
+        signin: (await Promise.all(Object.keys(config.providers).filter((p) => SIGNIN_CHECKS[p]).map((p) => signinOf(p)))).filter(Boolean),
         setup: { ...describeSetup(setup), ...(setupIgnored.length ? { warnings: setupIgnored } : {}) },
         event_bus: bus ? bus.address : null,
         orchestration: describeOrchestrationPolicy(),
@@ -2002,6 +2044,56 @@ server.registerTool(
 
 // ---------------------------------------------------------------------------
 // Cross-CLI Session Relationship Registry & Parent/Child Messaging
+// ---------------------------------------------------------------------------
+// Cloud layer: summon a Claude cloud session (this replaced `node dist/cloud/cli.js summon`)
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "cloud_summon",
+  {
+    title: "Start a Claude cloud session",
+    description:
+      "Start a Claude cloud session (`claude --cloud`) on a checkout, as a lane of this hub. It runs on the account's own plan, so " +
+      "it costs money: call it only when asked. Replies come back through the hub (session_inbox) when the callback is mcp; " +
+      "callback none starts a bare session. dry_run returns the envelope and starts nothing. What a " +
+      "provider still needs: `node dist/cloud/cli.js doctor`. Refused while remote.off exists.",
+    inputSchema: {
+      provider: z.enum(["claude", "antigravity"]).default("claude").describe("antigravity needs the labs layer."),
+      task: z.string().min(1).describe("What the lane should do."),
+      cwd: z.string().optional().describe("A checkout of the repository. Default: the hub's cwd."),
+      account: z.string().optional().describe("main (default) or second."),
+      environment: z.string().optional().describe("Cloud environment id, if the account needs one."),
+      branch: z.string().optional(),
+      callback: z.enum(["mcp", "relay", "none"]).optional().describe("How the lane reports back."),
+      project: z.string().optional().describe("Repository identity for the remote allowlist; default: the checkout's origin."),
+      dry_run: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const cwd = args.cwd ?? process.cwd();
+    if (!fs.existsSync(cwd)) return fail(`cwd does not exist: ${cwd}`);
+    try {
+      const result = await startCloudLane(
+        { client: sessionClient ?? undefined, providers: cloudProviders() },
+        {
+          provider: args.provider,
+          account: args.account,
+          task: args.task,
+          cwd,
+          environmentId: args.environment,
+          branch: args.branch,
+          project: args.project,
+          parentSessionId: hubSessionId,
+          callback: args.callback,
+          dryRun: args.dry_run,
+        },
+      );
+      return result.ok ? json(result) : { ...json(result), isError: true };
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+);
+
 // ---------------------------------------------------------------------------
 server.registerTool(
   "session_tree",

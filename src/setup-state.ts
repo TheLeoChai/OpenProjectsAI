@@ -44,6 +44,9 @@ export const SIMPLE_TOOLS = [
 /** Registered once comms is enabled: messaging between sessions. agent_send also gains its `to` and `reply_to` parameters. */
 export const COMMS_TOOLS = ["agent_notify", "session_tree", "session_list", "session_inbox", "child_reply", "parent_message"] as const;
 
+/** Registered once cloud is enabled. */
+export const CLOUD_TOOLS = ["cloud_summon"] as const;
+
 /** Registered once extras is enabled. */
 export const EXTRAS_TOOLS = ["agent_types", "agent_resume", "agent_permission", "agent_release_claim", "hub_housekeeping"] as const;
 
@@ -70,7 +73,7 @@ const WHAT: Record<Layer, string> = {
   core: "dispatch, wait, status, stop, ask, send, transcript, models and hub_version, with worktree isolation and the reaper",
   comms: `messaging between agents and sessions (agent_send \`to\`, ${COMMS_TOOLS.join(", ")})`,
   guardrails: "the tool-call policy, which is not a sandbox (policy.json, the PreToolUse hook in Claude, Codex and agy, POST /v1/hooks/decide, and policy checks for hub-started agents)",
-  cloud: "Claude cloud lanes (summon, and replies without a tunnel); enables comms too",
+  cloud: `Claude cloud lanes (${CLOUD_TOOLS.join(", ")}, and replies without a tunnel); enables comms too`,
   extras: `the other hub tools (${EXTRAS_TOOLS.join(", ")})`,
   labs: `features with no support promise (agy cloud, Routines, the remote MCP endpoint, tunnel and webhook relay, the Azure gate, the DB proxy, the dsh provider and plugin, ${LABS_TOOLS.join(" and ")})`,
 };

@@ -364,7 +364,7 @@ test("Claude: the interactive-terminal refusal is reported with the way out when
   const r = await startCloudLane({ providers: cloudProviders(refused.run, noPty) }, { provider: "claude", task: "t", cwd: process.cwd() });
   assert.equal(r.ok, false);
   assert.match(r.error, /requires an interactive terminal/);
-  assert.match(r.error, /dry-run/);
+  assert.match(r.error, /dry_run/);
   assert.equal(cloudProviders(refused.run).claude.start_cloud.verified, "confirmed", "confirmed through the pseudo-terminal path");
 
   const idle = recorder();
