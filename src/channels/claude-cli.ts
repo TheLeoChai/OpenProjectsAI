@@ -5,6 +5,7 @@ import { spawnDirect } from "../cloud/exec.js";
 import { killTree, treeSpawnOptions } from "../process-tree.js";
 import { vendorEnv } from "./provider-env.js";
 import type { ListingReport } from "../wake.js";
+import { hubDirIn } from "../names.js";
 
 /**
  * The `claude` command line the Claude channel drives: `claude agents --json`, `--bg`, `--bg --resume`,
@@ -48,7 +49,7 @@ export function accountOfConfigDir(configDir: string | null | undefined, home = 
 
 /**
  * The profiles on this machine: the default one, and every other directory a Claude provider entry
- * of `~/.agent-hub/config.json` points CLAUDE_CONFIG_DIR at (`claude-2` is `~/.claude-second`), plus
+ * of `~/.openprojects/config.json` points CLAUDE_CONFIG_DIR at (`claude-2` is `~/.claude-second`), plus
  * `~/.claude-*` directories that exist.
  */
 export function discoverProfiles(home = os.homedir()): ClaudeProfile[] {
@@ -59,7 +60,7 @@ export function discoverProfiles(home = os.homedir()): ClaudeProfile[] {
   };
   add(null);
   try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(home, ".agent-hub", "config.json"), "utf8")) as {
+    const cfg = JSON.parse(fs.readFileSync(path.join(hubDirIn(home), "config.json"), "utf8")) as {
       providers?: Record<string, { env?: Record<string, string> }>;
     };
     for (const p of Object.values(cfg.providers ?? {})) {
@@ -81,7 +82,7 @@ export function discoverProfiles(home = os.homedir()): ClaudeProfile[] {
 
 /** The environment `claude` runs under for a profile: the daemon's own CLAUDE_CONFIG_DIR must not leak into another account. */
 export function profileEnv(configDir: string | null, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  // No AGENT_HUB_* of the daemon's (R20-3, provider-env.ts vendorEnv), AGENT_HUB_OWNED_SESSION included.
+  // No OPENPROJECTS_* of the daemon's (R20-3, provider-env.ts vendorEnv), OPENPROJECTS_OWNED_SESSION included.
   const env = vendorEnv(base);
   for (const k of [
     "CLAUDECODE",

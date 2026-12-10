@@ -1,8 +1,8 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { parseToolKinds, type ToolKind } from "./tool-kinds.js";
 import type { PermissionMode } from "./types.js";
+import { hubDir } from "./names.js";
 
 /**
  * Named agent definitions: reusable presets in Markdown files with YAML frontmatter, the
@@ -62,7 +62,7 @@ const CLAUDE_TOOL_KINDS: Record<string, ToolKind> = {
 /** Where definitions are looked for, nearest first. The first file defining a name wins. */
 export function definitionDirs(
   cwd: string,
-  userDir = path.join(os.homedir(), ".agent-hub", "agents"),
+  userDir = path.join(hubDir(), "agents"),
 ): { dir: string; format: "hub" | "claude" }[] {
   const dirs: { dir: string; format: "hub" | "claude" }[] = [
     { dir: path.resolve(cwd, ".agent-hub", "agents"), format: "hub" },

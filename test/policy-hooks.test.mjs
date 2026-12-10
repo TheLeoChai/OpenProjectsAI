@@ -672,7 +672,7 @@ test("setup.js policy: writes the policy and stamp, installs the hook in every C
   const home = profileHome(t);
   fs.writeFileSync(path.join(home, ".claude-2", "settings.json"), JSON.stringify({ model: "x" }));
   // F8: --home moves the hub config and policy too; the hub config the environment names is never touched.
-  const hub = path.join(home, ".agent-hub");
+  const hub = path.join(home, ".openprojects");
   const elsewhere = path.join(home, "real-hub", "config.json");
   const env = { AGENT_HUB_CONFIG: elsewhere };
   fs.mkdirSync(path.join(home, ".cursor"));
@@ -713,7 +713,7 @@ test("setup.js policy: writes the policy and stamp, installs the hook in every C
   // Every profile file is back byte for byte; only the hub's own files changed (config, the kept policy.json).
   const after = snapshot(home);
   for (const k of Object.keys({ ...before, ...after })) {
-    if (k.startsWith(".agent-hub")) continue;
+    if (k.startsWith(".openprojects")) continue;
     assert.equal(after[k], before[k], k);
   }
   assert.ok(fs.existsSync(path.join(hub, "policy.json")), "the policy file is kept");
@@ -722,7 +722,7 @@ test("setup.js policy: writes the policy and stamp, installs the hook in every C
 test("setup.js policy: an invalid existing policy stops the step before anything is written", (t) => {
   const home = tempDir(t, "setup-bad");
   fs.mkdirSync(path.join(home, ".claude"));
-  const hub = path.join(home, ".agent-hub");
+  const hub = path.join(home, ".openprojects");
   fs.mkdirSync(hub);
   fs.writeFileSync(path.join(hub, "policy.json"), JSON.stringify({ version: 1, rules: [{ id: "x", decision: "nope" }] }));
   assert.equal(setupRun(["enable", "extras"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
@@ -735,7 +735,7 @@ test("setup.js policy: an invalid existing policy stops the step before anything
 
 test("T6: setup warns when an existing policy.json lacks the fail-closed credential rules, and does not change it", (t) => {
   const home = profileHome(t);
-  const hub = path.join(home, ".agent-hub");
+  const hub = path.join(home, ".openprojects");
   fs.mkdirSync(hub, { recursive: true });
   const old = { ...DEFAULT_POLICY, rules: DEFAULT_POLICY.rules.filter((r) => r.id !== "hub-secrets").map(({ fail_closed, ...r }) => r) };
   const text = JSON.stringify(old, null, 2);
@@ -757,7 +757,7 @@ test("follow-up S5: one profile that is not valid JSON stops setup.js policy bef
   const home = profileHome(t);
   fs.mkdirSync(path.join(home, ".claude-2"), { recursive: true });
   fs.writeFileSync(path.join(home, ".claude-2", "settings.json"), "{ not json");
-  const hub = path.join(home, ".agent-hub");
+  const hub = path.join(home, ".openprojects");
   assert.equal(setupRun(["enable", "extras"], { AGENT_HUB_CONFIG: path.join(hub, "config.json") }).status, 0);
   const before = snapshot(home);
   const r = setupRun(["enable", "guardrails", "--home", home], { AGENT_HUB_CONFIG: path.join(home, "real-hub", "config.json") });

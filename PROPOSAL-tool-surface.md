@@ -33,7 +33,7 @@ Counts are Claude calls across all transcripts.
 | session_list | 0 | keep as the single session query | Becomes the one read tool for the registry. | Nothing. |
 | session_inbox | 0 | merge | Reading the inbox is covered by the resource `agent-hub://sessions/inbox`; the `ack` option can move to `session_list`/`child_reply`. | Clients that cannot read MCP resources (many cannot) lose polling. Keep the tool until we confirm which clients read resources. |
 | child_reply | 0 | merge into agent_send | Sending to a child session overlaps `agent_send` for hub-owned agents. It differs only for foreign CLI sessions. | Parent-to-child replies for non-hub sessions. |
-| parent_message | 0 | keep (hide when no parent) | The only child-to-parent channel. Register it only when `AGENT_HUB_PARENT_SESSION_ID` is set, so top-level sessions never see it. | Nothing for top-level sessions. |
+| parent_message | 0 | keep (hide when no parent) | The only child-to-parent channel. Register it only when `OPENPROJECTS_PARENT_SESSION_ID` is set, so top-level sessions never see it. | Nothing for top-level sessions. |
 
 ## Resulting surface
 

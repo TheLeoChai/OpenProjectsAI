@@ -5,8 +5,8 @@
 //   node scripts/remote-caller.mjs list
 //   node scripts/remote-caller.mjs revoke <id>
 //
-// `add` prints the token once, on stdout, and stores only its SHA-256 in ~/.agent-hub/config.json
-// (or AGENT_HUB_CONFIG). Put the token in the cloud environment's secrets as AGENT_HUB_REMOTE_TOKEN;
+// `add` prints the token once, on stdout, and stores only its SHA-256 in ~/.openprojects/config.json
+// (or OPENPROJECTS_CONFIG). Put the token in the cloud environment's secrets as OPENPROJECTS_REMOTE_TOKEN;
 // it cannot be shown again. Needs a build first: it uses dist/remote/callers.js.
 import fs from "node:fs";
 import path from "node:path";

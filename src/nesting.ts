@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HubConfig, PermissionMode } from "./types.js";
 import { pinnedSetupEnv } from "./setup-state.js";
+import { SERVER_NAME, withBothNames } from "./names.js";
 
 /**
  * Nested orchestration policy.
@@ -12,7 +13,7 @@ import { pinnedSetupEnv } from "./setup-state.js";
  * process tree. But a *sub-orchestrator* — one agent that runs its own builders and
  * reviewers — is a real use, so it is available on request: `agent_dispatch(...,
  * orchestration: true)` exposes this server to the child as an MCP server named
- * `agent-hub`, and the child sees the full tool set (agent_dispatch, agent_ask, ...).
+ * `openprojects`, and the child sees the full tool set (agent_dispatch, agent_ask, ...).
  *
  * The limits that make that safe:
  *   - **Opt-in per dispatch.** Never implicit.
@@ -36,10 +37,10 @@ export interface StdioMcpServer {
 }
 
 /** The name the child sees this server under, and the tool prefix it gets there. */
-export const ORCHESTRATION_SERVER_NAME = "agent-hub";
+export const ORCHESTRATION_SERVER_NAME = SERVER_NAME;
 
 /** Lightweight uplink server injected into every spawned subagent for parent messaging. */
-export const UPLINK_SERVER_NAME = "agent-hub-uplink";
+export const UPLINK_SERVER_NAME = `${SERVER_NAME}-uplink`;
 
 export const DEFAULT_MAX_NESTING_DEPTH = 1;
 
@@ -141,7 +142,7 @@ export function hubMcpServer(
     name: ORCHESTRATION_SERVER_NAME,
     command: process.execPath,
     args: [...process.execArgv, hubEntryPoint()],
-    env: Object.entries(env).map(([name, value]) => ({ name, value })),
+    env: Object.entries(withBothNames(env)).map(([name, value]) => ({ name, value })),
   };
 }
 
@@ -163,6 +164,6 @@ export function uplinkMcpServer(link: SessionLinkEnv): StdioMcpServer {
     name: UPLINK_SERVER_NAME,
     command: process.execPath,
     args: [...process.execArgv, hubEntryPoint()],
-    env: Object.entries(env).map(([name, value]) => ({ name, value })),
+    env: Object.entries(withBothNames(env)).map(([name, value]) => ({ name, value })),
   };
 }

@@ -64,7 +64,7 @@ export interface CloudProvider {
   cloud_deliver: CloudOp<CloudDeliverSpec, CloudDelivered>;
   callback: CallbackKind;
   /**
-   * Set when the hub has no way to read the lane's replies without a tunnel (AGENT_HUB_PUBLIC_URL): the words the summon
+   * Set when the hub has no way to read the lane's replies without a tunnel (OPENPROJECTS_PUBLIC_URL): the words the summon
    * result, the lane's `channel_endpoint.reply_path_note` and `doctor` show.
    */
   noReplyPathWithoutTunnel?: string;

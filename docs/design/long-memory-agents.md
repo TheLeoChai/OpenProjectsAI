@@ -56,7 +56,7 @@ hub itself), and consolidation (the nightly orchestrator and its guards).
 
 Templates live in database rows, because they can then be inspected and diffed before
 anything is automated further. The same goes for agent memory and the opinion
-document. The hub's SQLite database (`~/.agent-hub/sessions.db`, already in WAL mode under the
+document. The hub's SQLite database (`~/.openprojects/sessions.db`, already in WAL mode under the
 daemon) is the source of truth for all of them.
 
 What stays with the provider is the provider session itself: Claude Code's JSONL, Codex's
@@ -72,10 +72,10 @@ Three things make rows as readable as files were:
 | Mechanism | What it gives |
 |---|---|
 | History tables | Every table that the nightly pass can change (`templates`, `opinions`, `agent_memory`, `limits`, `projects`) has a `_history` twin: full previous content, the diff, who changed it (the user, dream run id, orchestrator agent id), the evidence ids, and a reason line. Nothing is updated in place without a history row. |
-| Export | `agent-hub export [--since <date>]` writes the current rows as markdown under `~/.agent-hub/export/` (one file per template, one per opinion tier, one per agent memory, one `CHANGES.md` per dream run) and the nightly pass runs it after applying changes. The user can open the folder, grep it, or keep it in a private git repository if he wants `git diff`; the export is derived, never read back. |
+| Export | `OpenProjects export [--since <date>]` writes the current rows as markdown under `~/.openprojects/export/` (one file per template, one per opinion tier, one per agent memory, one `CHANGES.md` per dream run) and the nightly pass runs it after applying changes. The user can open the folder, grep it, or keep it in a private git repository if he wants `git diff`; the export is derived, never read back. |
 | `agent_admin(action: "history" | "diff" | "show")` | The same from inside any session: show a template or opinion as it is now, as it was at a date, or the diff between two versions, with the evidence. |
 
-Rendered definition files under `~/.agent-hub/agents/*.md` are written from the rows at hub
+Rendered definition files under `~/.openprojects/agents/*.md` are written from the rows at hub
 startup and after each dream run, so `agent_types`, `agent_type:` and any `.claude/agents` reader
 keep working. They carry a header saying they are generated.
 
@@ -334,7 +334,7 @@ The scan. The daemon scans the CLIs' own session stores (`~/.claude/projects` an
 of the dream run and every hour, and registers any session it has not seen, with its agent row
 created from the transcript. A session the hooks missed is still reviewed that night.
 
-`agent-hub doctor` checks every CLI's MCP entry carries `AGENT_HUB_CLIENT_CLI`, every account'
+`OpenProjects doctor` checks every CLI's MCP entry carries `OPENPROJECTS_CLIENT_CLI`, every account'
 hooks, the daemon, the token file, the scheduled tasks, node 22 or newer, and the tunnel (below),
 prints one line per check with the fix command, runs in the background at hub startup, and
 reports in `agent_status` as `install_health`. The manager template says: refuse dispatch to a
@@ -470,7 +470,7 @@ provider identically, so it holds instructions and references only, never task c
 | Rate caps | At most three changes per template per run and the `changes_per_run` limit in total; a run that hits its token budget stops and reports what it did not examine. |
 | Decay | A method rule unconfirmed for the `rule_decay_days` limit is removed, with a change row; an opinion unconfirmed for `opinion_decay_days` is marked stale and listed, not removed. |
 | Overlap | Every active template pair is checked for overlap each run; pairs over the threshold become merge candidates by the rules in section 5. |
-| Audit log | `changes` plus the morning report under `~/.agent-hub/dreams/<date>.md`: sessions reviewed, changes applied with evidence, rollbacks, tuned limits, contradictions for the user, cost. Readable in two minutes; nothing in it needs a reply. |
+| Audit log | `changes` plus the morning report under `~/.openprojects/dreams/<date>.md`: sessions reviewed, changes applied with evidence, rollbacks, tuned limits, contradictions for the user, cost. Readable in two minutes; nothing in it needs a reply. |
 
 ### Self-tuning limits
 

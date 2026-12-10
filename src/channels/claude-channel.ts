@@ -7,6 +7,7 @@ import { claudeProfileMcpServers } from "../profile-mcp.js";
 import { hubSessionEnv, providerEnv } from "./provider-env.js";
 import { askModeRefusal, resumePosture, unrecordedPostureNotice } from "./resume-posture.js";
 import { redactSecrets } from "../redact.js";
+import { hubDirIn } from "../names.js";
 import { fitEnvelope, MAX_SOCKET_ENVELOPE_CHARS, sendToInbox } from "./claude-socket.js";
 import { appearsInTranscript, finalReply, sessionTranscriptIn, sizeOf, transcriptPathOf, transcriptShows } from "./claude-transcript.js";
 import {
@@ -40,7 +41,7 @@ export interface ClaudeChannelOptions {
   maxPromptChars?: number;
   /** The same for a message sent to the inbox socket (Claude Code drops a connection whose line is over 1,048,576 characters). */
   socketMaxChars?: number;
-  /** Where the full text of a message that did not fit is written. Default `~/.agent-hub/messages`. */
+  /** Where the full text of a message that did not fit is written. Default `~/.openprojects/messages`. */
   spillDir?: string;
   /**
    * How long to wait, after writing to the socket, for the message to show up in the session's transcript. The socket
@@ -221,9 +222,9 @@ export function createClaudeChannels(options: ClaudeChannelOptions = {}): Provid
   const pidWaitMs = options.pidWaitMs ?? 3000;
   const maxPrompt = options.maxPromptChars ?? 8000;
   const socketMax = options.socketMaxChars ?? MAX_SOCKET_ENVELOPE_CHARS;
-  const spillDir = options.spillDir ?? process.env.AGENT_HUB_SPILL_DIR ?? path.join(process.env.AGENT_HUB_HOME || path.join(home, ".agent-hub"), "messages");
+  const spillDir = options.spillDir ?? process.env.AGENT_HUB_SPILL_DIR ?? path.join(process.env.AGENT_HUB_HOME || hubDirIn(home), "messages");
   const confirmMs = options.confirmMs ?? 10_000;
-  // AGENT_HUB_CLAUDE_WIRE_MAX=2.2 widens the range to that major.minor without a release, once the live test has passed on it.
+  // OPENPROJECTS_CLAUDE_WIRE_MAX=2.2 widens the range to that major.minor without a release, once the live test has passed on it.
   const widened = /^(\d+)\.(\d+)$/.exec(process.env.AGENT_HUB_CLAUDE_WIRE_MAX ?? "");
   const wireRange = options.wireRange ?? (widened ? { ...WIRE_RANGE, maxMinor: [Number(widened[1]), Number(widened[2])] as [number, number] } : WIRE_RANGE);
   const recheckMs = options.recheckMs ?? 1500;

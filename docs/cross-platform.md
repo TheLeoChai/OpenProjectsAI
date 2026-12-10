@@ -153,8 +153,8 @@ SIGINT and SIGTERM were already handled. SIGHUP (terminal closed) and, on Window
 
 `npm test` is `node test/run-tests.mjs`. It lists `test/*.test.mjs` itself, because Node 20 and
 Windows shells don't expand the glob. It adds `--test-timeout` (default 120 s, from
-`AGENT_HUB_TEST_TIMEOUT_MS`) where the runtime supports it (Node ≥ 20.11), and stops the whole run
-after an overall deadline (default 15 min, from `AGENT_HUB_TEST_DEADLINE_MS`). A hung test fails
+`OPENPROJECTS_TEST_TIMEOUT_MS`) where the runtime supports it (Node ≥ 20.11), and stops the whole run
+after an overall deadline (default 15 min, from `OPENPROJECTS_TEST_DEADLINE_MS`). A hung test fails
 instead of blocking forever. CI then fails the job if any `fake-acp-agent` or `dist/index.js`
 process outlived the suite.
 

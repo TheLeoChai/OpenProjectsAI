@@ -517,7 +517,7 @@ test("setup.js dsh: installs the plugin and writes the MCP entry, a second run c
   const written = fs.readFileSync(patch, "utf8");
   assert.ok(written.startsWith(userText), "the user's own lines are kept as they were");
   assert.match(written, /^- id: agent-hub-mcp$/m);
-  assert.match(written, /serverName: agent-hub/);
+  assert.match(written, /serverName: openprojects/);
   assert.match(written, /toolCallTimeoutMs: 600000/);
   assert.match(written, /args: \['[^']*dist\/index\.js'\]/, "forward slashes, quoted");
   assert.equal(JSON.parse(fs.readFileSync(path.join(home, "profiles", "acp", "package.json"), "utf8")).dependencies["@scope/dsh-agent-hub"], `file:${plugin.replace(/\\/g, "/")}`);

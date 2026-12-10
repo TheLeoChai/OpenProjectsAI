@@ -6,13 +6,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { hubDir, normalizeEnv } from "../hub-names.mjs";
 
 /** Where the daemon is, from the environment the installer or a test sets; defaults match the live layout. */
 export function daemonConfig(env = process.env) {
+  env = { ...env };
+  normalizeEnv(env);
   const url = (env.AGENT_HUB_DAEMON_URL ?? `http://127.0.0.1:${env.AGENT_HUB_DAEMON_PORT ?? 8786}`).replace(/\/$/, "");
   let token = env.AGENT_HUB_DAEMON_TOKEN ?? "";
   if (!token) {
-    const file = env.AGENT_HUB_DAEMON_TOKEN_FILE ?? path.join(os.homedir(), ".agent-hub", "daemon.token");
+    const file = env.AGENT_HUB_DAEMON_TOKEN_FILE ?? path.join(hubDir(), "daemon.token");
     try {
       token = fs.readFileSync(file, "utf8").trim();
     } catch {
@@ -70,7 +73,7 @@ export function parseJson(text) {
   }
 }
 
-/** Hub-spawned agents carry AGENT_HUB_AGENT_ID; anything else a person is typing in. */
+/** Hub-spawned agents carry OPENPROJECTS_AGENT_ID; anything else a person is typing in. */
 export function isAttended(env = process.env) {
   return !env.AGENT_HUB_AGENT_ID;
 }
@@ -129,7 +132,7 @@ export function ancestorChain(startPid = process.ppid, { maxDepth = 8, run = exe
   return chain;
 }
 
-/** The Codex process that owns this hook, or undefined. `AGENT_HUB_CODEX_PID` overrides (a launcher that knows it). */
+/** The Codex process that owns this hook, or undefined. `OPENPROJECTS_CODEX_PID` overrides (a launcher that knows it). */
 export function ownerPid(env = process.env) {
   const given = Number(env.AGENT_HUB_CODEX_PID);
   if (Number.isInteger(given) && given > 0) return given;

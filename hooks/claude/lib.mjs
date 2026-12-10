@@ -7,8 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { hubDir } from "../hub-names.mjs";
 
-/** Opt-in trace for finding out why a hook did nothing: AGENT_HUB_HOOK_LOG=<file> appends one line per step. */
+/** Opt-in trace for finding out why a hook did nothing: OPENPROJECTS_HOOK_LOG=<file> appends one line per step. */
 export function trace(hook, message) {
   const file = process.env.AGENT_HUB_HOOK_LOG;
   if (!file) return;
@@ -32,9 +33,9 @@ function readText(file) {
   }
 }
 
-/** Where the daemon is and the token it wants: hook arguments (baked in by sync-cli-configs), then the environment, then ~/.agent-hub. */
+/** Where the daemon is and the token it wants: hook arguments (baked in by sync-cli-configs), then the environment, then ~/.openprojects. */
 export function daemonTarget() {
-  const home = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
+  const home = process.env.AGENT_HUB_HOME || hubDir();
   let port = 8786;
   try {
     port = JSON.parse(readText(path.join(home, "config.json")) || "{}").daemonPort ?? 8786;
@@ -111,7 +112,7 @@ export const daemonSessionId = (claudeSessionId) => `cc-${claudeSessionId}`;
 
 /**
  * Sessions run by the hub's own ACP adapter are registered and reported by the hub, not by hooks. The hub marks every
- * adapter it spawns with AGENT_HUB_OWNED_SESSION=1 (src/agent-run.ts). CLAUDE_CODE_ENTRYPOINT is no test: it is "sdk-ts" or "sdk-cli"
+ * adapter it spawns with OPENPROJECTS_OWNED_SESSION=1 (src/agent-run.ts). CLAUDE_CODE_ENTRYPOINT is no test: it is "sdk-ts" or "sdk-cli"
  * in a hand-started `claude -p` too, which must be registered.
  */
 export const hubOwned = () => process.env.AGENT_HUB_OWNED_SESSION === "1";
@@ -200,6 +201,6 @@ export function transcriptShows(file, msgId) {
 
 /** Where the channel spills the full text of a message too long for the socket (src/channels/claude-socket.ts: the same name). */
 export function spillPath(msgId) {
-  const dir = process.env.AGENT_HUB_SPILL_DIR || path.join(process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub"), "messages");
+  const dir = process.env.AGENT_HUB_SPILL_DIR || path.join(process.env.AGENT_HUB_HOME || hubDir(), "messages");
   return path.join(dir, `${createHash("sha256").update(msgId).digest("hex").slice(0, 32)}.txt`);
 }

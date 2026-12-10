@@ -74,7 +74,7 @@ export function resolveProvider(
 }
 
 /**
- * The communication contract's feature switch, `comms` / AGENT_HUB_COMMS=1: the same one the
+ * The communication contract's feature switch, `comms` / OPENPROJECTS_COMMS=1: the same one the
  * delivery daemon reads (PR #31). Off, the hub is as it was.
  */
 export function providerCapabilitiesEnabled(config: Pick<HubConfig, "comms">): boolean {

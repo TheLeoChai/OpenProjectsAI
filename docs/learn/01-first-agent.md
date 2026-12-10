@@ -12,20 +12,20 @@ This guide uses simple mode: the hub as installed, with nothing set up. It gives
 
 ## Steps
 
-1. Install the hub. Register it with your CLI, for Claude Code: `claude mcp add agent-hub --scope user -- npx -y openprojects`. Codex, agy and the from-source installer (which also sets hooks) are under [Install](../guide.md#install) in the guide.
+1. Install the hub. Register it with your CLI, for Claude Code: `claude mcp add openprojects --scope user -- npx -y openprojects`. Codex, agy and the from-source installer (which also sets hooks) are under [Install](../guide.md#install) in the guide.
 
 2. Restart your CLI. CLIs read their MCP servers only when a session starts.
 
 3. Check the hub is connected. Ask your CLI:
 
    ```
-   Call agent_status from agent-hub and show me the result.
+   Call agent_status from OpenProjects and show me the result.
    ```
 
 4. Dispatch a worker and wait for it. Ask your CLI:
 
    ```
-   Use agent-hub. Call agent_dispatch with name "helper", provider "codex", tools "read-only",
+   Use OpenProjects. Call agent_dispatch with name "helper", provider "codex", tools "read-only",
    and the prompt "List the files in this folder and say in two sentences what the project is."
    Then call agent_wait on "helper" and show me the reply.
    ```
@@ -46,7 +46,7 @@ This guide uses simple mode: the hub as installed, with nothing set up. It gives
 
 ## If it does not work
 
-- Your CLI does not know the agent-hub tools. Restart the CLI. For Claude Code, `claude mcp list` shows whether `agent-hub` is registered.
+- Your CLI does not know the OpenProjects tools. Restart the CLI. For Claude Code, `claude mcp list` shows whether `openprojects` is registered.
 - `failed to start provider "codex": ...`. Usually the provider is not signed in. Run `codex login` (or `claude /login` for Claude) and try again.
 - `agent_wait` returns `timed_out: true`. The worker is still running. Call `agent_wait` again.
 - `unknown agent "helper". Live agents: ...`. The name is wrong or the agent was already stopped. `agent_status()` lists live agents.

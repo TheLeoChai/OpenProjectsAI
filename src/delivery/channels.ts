@@ -15,7 +15,7 @@ import type { ProviderChannels } from "../wake.js";
  */
 export async function loadChannels(log: (m: string) => void = console.error): Promise<ProviderChannels[]> {
   // The specifier is a variable so the build does not require the file to exist yet.
-  // AGENT_HUB_CHANNELS_MODULE (an absolute path) loads another module instead: how the tests drive the
+  // OPENPROJECTS_CHANNELS_MODULE (an absolute path) loads another module instead: how the tests drive the
   // daemon-entry process with a fake provider.
   const override = process.env.AGENT_HUB_CHANNELS_MODULE;
   const specifier = override ? pathToFileURL(override).href : "../channels/index.js";

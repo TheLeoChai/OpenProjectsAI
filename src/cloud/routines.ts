@@ -5,7 +5,7 @@ import { CLAUDE_API_BASE, apiHeaders } from "./claude-sessions-api.js";
 
 /**
  * Design rule 11: the cloud manager may start Routines (Claude Code cloud scheduled tasks) through the hub, with no
- * daily cap unless one is set (`cloud.routines.daily_cap` in config.json, or AGENT_HUB_ROUTINE_DAILY_CAP).
+ * daily cap unless one is set (`cloud.routines.daily_cap` in config.json, or OPENPROJECTS_ROUTINE_DAILY_CAP).
  *
  * UNDOCUMENTED API: the triggers API that Claude Code's own scheduled-task tool calls (`/v1/code/triggers`), with the
  * account's OAuth token, as the cloud reply poller reads sessions. The request and response fields below are those seen

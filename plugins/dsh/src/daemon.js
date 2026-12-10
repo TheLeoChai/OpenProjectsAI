@@ -1,5 +1,5 @@
 // Where the hub daemon is and how to talk to it. Same lookup as the hub's own hooks (hooks/claude/lib.mjs):
-// explicit config, then AGENT_HUB_* variables, then the hub home folder.
+// explicit config, then OPENPROJECTS_* variables, then the hub home folder.
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,7 +10,13 @@ function readText(file) {
 
 /** @returns {{ url: string, token: string }} resolved on every call, so a daemon restart with a new port or token is picked up. */
 export function daemonTarget(config = {}, env = process.env) {
-  const home = env.AGENT_HUB_HOME || path.join(os.homedir(), '.agent-hub')
+  // OPENPROJECTS_* first, then the older AGENT_HUB_* name; ~/.openprojects, or ~/.agent-hub while it is the only one.
+  env = { ...env }
+  for (const k of Object.keys(env)) if (k.startsWith('OPENPROJECTS_') && env[k]) env['AGENT_HUB_' + k.slice(13)] = env[k]
+  const isDir = (p) => { try { return fs.statSync(p).isDirectory() } catch { return false } }
+  const fresh = path.join(os.homedir(), '.openprojects')
+  const old = path.join(os.homedir(), '.agent-hub')
+  const home = env.AGENT_HUB_HOME || (!isDir(fresh) && isDir(old) ? old : fresh)
   let port = 8786
   try { port = JSON.parse(readText(path.join(home, 'config.json')) || '{}').daemonPort ?? port } catch { /* default port */ }
   const url = config.daemonUrl || env.AGENT_HUB_DAEMON_URL || `http://127.0.0.1:${env.AGENT_HUB_DAEMON_PORT || port}`

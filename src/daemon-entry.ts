@@ -1,5 +1,6 @@
+import "./start-migrate.js";
+import { hubDir } from "./names.js";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { cloudChannels, withCloudPush } from "./cloud/index.js";
 import { CloudPoller, cloudPollEnabled, polledProviders } from "./cloud/poller.js";
@@ -15,13 +16,13 @@ import { describeCleanup, hubHomeFor, runCleanup } from "./housekeeping.js";
 import { DEFAULT_CLEANUP_INTERVAL_MS, DEFAULT_FILE_RETENTION_DAYS, loadConfig } from "./config.js";
 import { defaultPolicyPath } from "./policy/evaluate.js";
 
-const baseDir = path.join(os.homedir(), ".agent-hub");
+const baseDir = hubDir();
 const port = Number(process.env.AGENT_HUB_DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
 const host = process.env.AGENT_HUB_DAEMON_HOST ?? "127.0.0.1";
 const dbPath = process.env.AGENT_HUB_SESSIONS_DB ?? path.join(baseDir, "sessions.db");
 const tokenFile = process.env.AGENT_HUB_DAEMON_TOKEN_FILE ?? path.join(baseDir, "daemon.token");
 // The communication contract (delivery ladder, liveness, the bus on this port) is off until comms is set up: `comms: true`
-// in the config file (`node dist/setup.js enable comms`), with AGENT_HUB_COMMS as the override, the same rule as the hub.
+// in the config file (`node dist/setup.js enable comms`), with OPENPROJECTS_COMMS as the override, the same rule as the hub.
 const comms = setupState().comms.on;
 // Resume claims and the embedded bus's wake targets live here; the same state dir the hub uses.
 const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
@@ -30,7 +31,7 @@ const stateDir = process.env.AGENT_HUB_STATE_DIR ?? path.join(baseDir, "runs");
 for (const dir of sweepAgyResumeHomes(path.join(stateDir, "profiles"))) console.error(`[session-daemon] removed the unused agy resume home ${dir}`);
 const token = loadOrCreateDaemonToken(tokenFile);
 // Remote access (the MCP endpoint, the GitHub relay, cloud summon) is off unless the config file or
-// AGENT_HUB_REMOTE=1 turns it on. A malformed remote section stops the daemon rather than starting half-configured.
+// OPENPROJECTS_REMOTE=1 turns it on. A malformed remote section stops the daemon rather than starting half-configured.
 // Read without validating the callers: with remote access off, a malformed callers list must not stop the daemon.
 // With it on, createGateway validates them and a bad entry stops the daemon.
 const remote = remoteEnabled();

@@ -43,7 +43,7 @@ import { processSetup, setupState } from "../setup-state.js";
  * Exactly once: the session's `turn.ended_at` is saved in the lane's `channel_endpoint.last_turn_ended_at` after the
  * notices, and each notice carries `event_id` `cloud-poll:<lane>:<turn end>`, which the daemon treats as the same notice if it
  * is sent again (a save that failed after the notice went out). Lanes a webhook already ended (`cloud_finished`,
- * `cloud_failed`) and lanes stopped or ended any other way are not polled. AGENT_HUB_CLOUD_POLL=0 turns it off.
+ * `cloud_failed`) and lanes stopped or ended any other way are not polled. OPENPROJECTS_CLOUD_POLL=0 turns it off.
  *
  * Antigravity lanes (provider `antigravity`) are read the same way from agy's own, undocumented, remote-agent API
  * (agy-remote-api.ts) with agy's token from the Windows Credential Manager. The id agy logs is not the backend id, so

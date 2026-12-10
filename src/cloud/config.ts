@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { defaultConfigPath } from "../remote/callers.js";
 
 /**
- * Per provider settings for cloud lanes, from `~/.agent-hub/config.json` (an environment variable wins):
+ * Per provider settings for cloud lanes, from `~/.openprojects/config.json` (an environment variable wins):
  *
  *     { "cloud": {
  *         "claude":      { "environment_id": "ccpool_..." },

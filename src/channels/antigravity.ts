@@ -45,7 +45,7 @@ export interface AgyLaunch {
   args: string[];
 }
 
-/** `AGENT_HUB_AGY_BIN`, else `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows, else `agy` on PATH. */
+/** `OPENPROJECTS_AGY_BIN`, else `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows, else `agy` on PATH. */
 export function resolveAgyLaunch(env: NodeJS.ProcessEnv = process.env): AgyLaunch {
   if (env.AGENT_HUB_AGY_BIN) return { command: env.AGENT_HUB_AGY_BIN, args: [] };
   if (process.platform === "win32" && env.LOCALAPPDATA) {
@@ -90,7 +90,7 @@ export function agyCloud(send?: AgySendOptions): { cloud_push: Op<ChannelRequest
 }
 
 function agyEnv(opts: AntigravityChannelOptions): NodeJS.ProcessEnv {
-  // Without the daemon's AGENT_HUB_* (audit round 20, R20-3); what the hub means agy to have (the no-hub marker, a
+  // Without the daemon's OPENPROJECTS_* (audit round 20, R20-3); what the hub means agy to have (the no-hub marker, a
   // provider's home) is in opts.env.
   return { ...vendorEnv(process.env), ...(opts.env ?? {}) };
 }

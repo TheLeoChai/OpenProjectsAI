@@ -6,7 +6,7 @@ import { SessionClient } from "./session-client.js";
 import { SEND_NOTIFY, requireComms, sendByName } from "./comms.js";
 
 /**
- * Lightweight MCP server injected into every spawned subagent (`AGENT_HUB_MODE=uplink`).
+ * Lightweight MCP server injected into every spawned subagent (`OPENPROJECTS_MODE=uplink`).
  * Exposes ONLY safe upward-communication tools so any subagent — regardless of provider
  * or CLI — can message back to its parent session, check parent replies, and inspect its
  * own place in the cross-CLI session tree.

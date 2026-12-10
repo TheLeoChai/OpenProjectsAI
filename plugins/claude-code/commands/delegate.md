@@ -3,7 +3,7 @@ description: Hand a task to another vendor's agent in its own git worktree and r
 argument-hint: <provider> <task>
 ---
 
-Use the agent-hub MCP tools to delegate a task.
+Use the OpenProjects MCP tools to delegate a task.
 
 Arguments: $ARGUMENTS
 

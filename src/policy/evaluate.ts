@@ -7,7 +7,7 @@ import { azArgs, bangCommand, classifyAzure, DEFAULT_AZURE_SETTINGS, validateAzu
 import { readContext } from "../azure/store.js";
 
 /**
- * The policy (the next-phase design, section 1): ordered rules in `~/.agent-hub/policy.json` that classify a tool
+ * The policy (the next-phase design, section 1): ordered rules in `~/.openprojects/policy.json` that classify a tool
  * call as `allow`, `needs_supervisor`, `needs_human` or `refuse`. One evaluator, shared by the ACP permission path of
  * hub-started agents (src/agent-run.ts) and the hook endpoint `POST /v1/hooks/decide` (src/session-daemon.ts).
  *
@@ -94,7 +94,7 @@ export interface PolicyDecision {
   azure_args?: string[];
 }
 
-/** Where the policy lives: AGENT_HUB_POLICY_FILE, else `policy.json` next to the hub's config file (`~/.agent-hub`). */
+/** Where the policy lives: OPENPROJECTS_POLICY_FILE, else `policy.json` next to the hub's config file (`~/.openprojects`). */
 export function defaultPolicyPath(env: NodeJS.ProcessEnv = process.env): string {
   return env.AGENT_HUB_POLICY_FILE ?? path.join(path.dirname(defaultConfigPath(env)), "policy.json");
 }
@@ -150,7 +150,7 @@ export const DEFAULT_POLICY: PolicyFile = {
       tools: ["shell", "read", "edit"],
       // Anchored to the home folder: a project's own `.agent-hub` (the hub reads `<project>/.agent-hub/agents`) is not one.
       // An 8.3 short name (`AGENT~1`, `DAEMON~1.TOK`) in the home folder's first level or inside `.agent-hub` is refused: it can stand for any file.
-      path: String.raw`^${HOME}[\\/]+(?:[^\\/]*~\d[^\\/]*(?:[\\/]|$)|\.agent-hub(?:[\\/]+(?:owned(?:[\\/]|$)|(?:daemon|approvals)\.token$|[^\\/]*~\d)|[\\/]*(?:\*(?:\.\*)?)?$))`,
+      path: String.raw`^${HOME}[\\/]+(?:[^\\/]*~\d[^\\/]*(?:[\\/]|$)|\.(?:agent-hub|openprojects)(?:[\\/]+(?:owned(?:[\\/]|$)|(?:daemon|approvals)\.token$|[^\\/]*~\d)|[\\/]*(?:\*(?:\.\*)?)?$))`,
       fail_closed: true,
       reason: "touches the hub's own credentials (its daemon token or its ownership records); agents never do",
     },
@@ -366,7 +366,7 @@ const GLOB = /[*?]/;
 /** Limits on glob expansion (W1): a tool call must not stall the daemon. Beyond them a segment reads as `*`, so it over-matches. */
 export const GLOB_LIMITS = { stars: 8, segment: 256, entries: 5000 } as const;
 /** Home-level folders that hold credentials: named when a listing is cut short, so a rule still sees them (fail closed). */
-const HOME_SECRET_DIRS = [".agent-hub", ".azure", ".codex", ".claude", ".gemini", ".dsh"];
+const HOME_SECRET_DIRS = [".openprojects", ".agent-hub", ".azure", ".codex", ".claude", ".gemini", ".dsh"];
 
 /** `*` and `?` wildcards, case-insensitive, in one pass with one backtrack point: linear in the name, no regular expression. */
 export function wildMatch(pattern: string, name: string): boolean {
@@ -387,7 +387,7 @@ export function wildMatch(pattern: string, name: string): boolean {
 }
 
 /**
- * The concrete paths a glob path names (V2): `~/.agent-hub/daemon.tok*` is `~/.agent-hub/daemon.token`, as the shell
+ * The concrete paths a glob path names (V2): `~/.openprojects/daemon.tok*` is `~/.openprojects/daemon.token`, as the shell
  * would expand it. `*` and `?` match a leading dot too (PowerShell and cmd do). Nothing when the folder does not
  * exist, or the path is relative and there is no working folder.
  * Bounded (W1): a segment with more than GLOB_LIMITS.stars stars or longer than GLOB_LIMITS.segment characters reads as
@@ -396,7 +396,7 @@ export function wildMatch(pattern: string, name: string): boolean {
  * shortcut: no `[a-z]` classes or `**`; add them when a bypass shows up.
  */
 function expandGlob(p: string, cwd?: string): string[] {
-  // Results keep the command's own spelling of the home folder (`~/.agent-hub/daemon.token`), which is what the rules read.
+  // Results keep the command's own spelling of the home folder (`~/.openprojects/daemon.token`), which is what the rules read.
   const home = /^(?:~|\$\{?HOME\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%)(?=[\\/]|$)/i.exec(p)?.[0];
   let rest = p.slice(home?.length ?? 0).replace(/\\/g, "/");
   if (!home && !/^(?:[A-Za-z]:)?\//.test(rest)) {
@@ -448,7 +448,7 @@ const DSH_CREDENTIALS = /(?:^|[\\/])\.credentials\.yaml$/i;
 /** A path as Windows would open it: no trailing dots or spaces on a segment, no `::$DATA` or other stream name. */
 export const cleanPath = (p: string): string => p.replace(/(?<=[^\\/.\s])[. ]+(?=[\\/]|$)/g, "").replace(/(?<=[^\\/:]{2})(?::[^\\/:]*)+$/, "");
 
-/** The hub's own folders and token files wherever this process was told they are (AGENT_HUB_HOME, AGENT_HUB_CONFIG, AGENT_HUB_DAEMON_TOKEN_FILE), which the default rule's home-anchored path cannot know. */
+/** The hub's own folders and token files wherever this process was told they are (OPENPROJECTS_HOME, OPENPROJECTS_CONFIG, OPENPROJECTS_DAEMON_TOKEN_FILE), which the default rule's home-anchored path cannot know. */
 function isHubSecret(p: string, env: NodeJS.ProcessEnv = process.env, home = os.homedir()): boolean {
   const slash = (x: string) => path.resolve(x).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   const dirs = [path.dirname(defaultConfigPath(env)), ...(env.AGENT_HUB_HOME ? [env.AGENT_HUB_HOME] : []), ...(env.AGENT_HUB_DAEMON_TOKEN_FILE ? [path.dirname(env.AGENT_HUB_DAEMON_TOKEN_FILE)] : [])].map(slash);

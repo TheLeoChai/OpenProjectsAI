@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /**
  * Standardize openprojects MCP server configuration across all installed CLIs on this machine
- * (Claude Code, Codex CLI/Desktop, Antigravity CLI, and ~/.agent-hub/config.json) so every CLI
- * tags its client identity (`AGENT_HUB_CLIENT_CLI`) and connects to the shared SessionDaemon
+ * (Claude Code, Codex CLI/Desktop, Antigravity CLI, and ~/.openprojects/config.json) so every CLI
+ * tags its client identity (`OPENPROJECTS_CLIENT_CLI`) and connects to the shared SessionDaemon
  * for cross-CLI session trees and subagent-to-parent messaging.
  *
  * `--hooks` also installs the communication contract's Codex (notify, hooks.json) and Antigravity (hooks.json)
  * hooks; without it nothing about them changes.
  *
  * Claude Code: every profile found (~/.claude, ~/.claude-second...) gets the hub's MCP entry; with --claude-hooks it also gets the
- * agent-hub SessionStart, Stop and Notification hooks (hooks/claude/*), which do nothing unless the daemon runs with AGENT_HUB_COMMS=1.
+ * agent-hub SessionStart, Stop and Notification hooks (hooks/claude/*), which do nothing unless the daemon runs with OPENPROJECTS_COMMS=1.
  * --claude-hooks --uninstall removes only the hooks this script wrote (their command carries --agent-hub-hook); add
  * --restore-backup to put back the newest settings.json backup that predates them instead. Other flags: --claude-profile <dir> (repeatable), --daemon-url, --token-file, --home <dir> (a sandbox home).
  *
@@ -23,7 +23,7 @@
  *
  * Without --apply every run is a dry run, and each file it would change comes with its changed lines (`diff`).
  * Always creates a timestamped backup (<file>.bak-<ts>) before modifying any existing file, and an applying run records
- * what it wrote in ~/.agent-hub/install-backups/<ts>.json. `--undo` shows, and `--undo --apply` does, putting the newest
+ * what it wrote in ~/.openprojects/install-backups/<ts>.json. `--undo` shows, and `--undo --apply` does, putting the newest
  * such run back: each file from its backup, and a file the run created is deleted.
  */
 import fs from "node:fs";
@@ -31,6 +31,22 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import { hubDirIn } from "../hooks/hub-names.mjs";
+
+/** The hub's MCP server id is `openprojects`; an `agent-hub` entry from before the rename is the same hub and is renamed, never doubled. */
+const HUB_ID = "openprojects";
+const OLD_HUB_ID = "agent-hub";
+const hubEntry = (map) => map[HUB_ID] ?? map[OLD_HUB_ID] ?? {};
+const isRenamed = (map) => OLD_HUB_ID in map && !(HUB_ID in map);
+function setHubEntry(map, next) {
+  if (isRenamed(map)) delete map[OLD_HUB_ID];
+  map[HUB_ID] = next;
+}
+/** The entry's env with the CLI name under OPENPROJECTS_CLIENT_CLI (the old AGENT_HUB_CLIENT_CLI key is replaced). */
+function withClientCli(env, cli) {
+  const { AGENT_HUB_CLIENT_CLI: _old, ...rest } = env ?? {};
+  return { ...rest, OPENPROJECTS_CLIENT_CLI: cli };
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -133,7 +149,7 @@ export function lineDiff(before, after) {
 
 /** Where each applying run records the files it wrote and their backups, so --undo can put them back. */
 export function backupManifestDir(home) {
-  return path.join(home, ".agent-hub", "install-backups");
+  return path.join(hubDirIn(home), "install-backups");
 }
 
 /** The auto compaction trigger every CLI is set to at install: the design default, 70% of the context window. */
@@ -254,7 +270,7 @@ export function policyHooksTemplate(provider, { daemonUrl = null, tokenFile = nu
  * later install, removed by the uninstall that uses it. No `.bak-*` files are taken for the policy hook.
  */
 export function pristineDir(home) {
-  return path.join(home, ".agent-hub", "policy-pristine");
+  return path.join(hubDirIn(home), "policy-pristine");
 }
 
 const CREATED_PARENT = ".created-agent-hub-folder";
@@ -271,7 +287,7 @@ function savePristine(home, file) {
   const parent = path.dirname(pristineDir(home));
   const parentIsNew = !fs.existsSync(parent);
   fs.mkdirSync(pristineDir(home), { recursive: true });
-  // A home with no ~/.agent-hub gets it only for this store; the last restore takes it away again.
+  // A home with no ~/.openprojects gets it only for this store; the last restore takes it away again.
   if (parentIsNew) fs.writeFileSync(path.join(pristineDir(home), CREATED_PARENT), "");
   const existed = fs.existsSync(file);
   if (existed) fs.copyFileSync(file, p.copy);
@@ -358,11 +374,11 @@ export function withCodexNotify(text) {
   return { text: text.slice(0, at) + line + "\n" + (firstTable ? "\n" : "") + text.slice(at), status: "added" };
 }
 
-/** The Claude Code profiles on this machine: ~/.claude, every CLAUDE_CONFIG_DIR a provider in ~/.agent-hub/config.json uses, and ~/.claude-* directories. */
+/** The Claude Code profiles on this machine: ~/.claude, every CLAUDE_CONFIG_DIR a provider in ~/.openprojects/config.json uses, and ~/.claude-* directories. */
 /** The `env` of every provider in the hub config (`<home>/.agent-hub/config.json` unless named): where second accounts live. */
 function providerEnvs(home, hubConfig = null) {
   try {
-    const cfg = JSON.parse(fs.readFileSync(hubConfig ?? path.join(home, ".agent-hub", "config.json"), "utf8").replace(/^\uFEFF/, ""));
+    const cfg = JSON.parse(fs.readFileSync(hubConfig ?? path.join(hubDirIn(home), "config.json"), "utf8").replace(/^\uFEFF/, ""));
     return Object.values(cfg.providers ?? {}).map((p) => (p && typeof p.env === "object" && p.env) || {});
   } catch {
     return [];
@@ -670,9 +686,9 @@ export function syncCliConfigs({
     results.push(r);
   };
 
-  // 1. ~/.agent-hub/config.json
+  // 1. ~/.openprojects/config.json
   if (mcpEntries) {
-    const file = path.join(home, ".agent-hub", "config.json");
+    const file = path.join(hubDirIn(home), "config.json");
     const existing = fs.existsSync(file) ? readJson(file) : {};
     const next = {
       ...existing,
@@ -703,15 +719,15 @@ export function syncCliConfigs({
           if (fs.existsSync(file)) {
             const data = JSON.parse(readText(file));
             data.mcpServers = data.mcpServers ?? {};
-            const prev = data.mcpServers["agent-hub"] ?? {};
+            const prev = hubEntry(data.mcpServers);
             const next = {
               type: "stdio",
               command: prev.command ?? "node",
               args: prev.args ?? [hubEntryForward],
-              env: { ...(prev.env ?? {}), AGENT_HUB_CLIENT_CLI: "claude-code" },
+              env: withClientCli(prev.env, "claude-code"),
             };
-            const changed = JSON.stringify(prev) !== JSON.stringify(next);
-            data.mcpServers["agent-hub"] = next;
+            const changed = JSON.stringify(prev) !== JSON.stringify(next) || isRenamed(data.mcpServers);
+            setHubEntry(data.mcpServers, next);
             const backup = changed ? write(file, JSON.stringify(data, null, 2) + "\n") : null;
             push({ target: label, file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
           } else {
@@ -758,28 +774,36 @@ export function syncCliConfigs({
   if (mcpEntries) {
     const file = path.join(codexHomeFor(home), "config.toml");
     if (fs.existsSync(file)) {
-      const raw = fs.readFileSync(file, "utf8");
-      const hasEnvBlock = /\[mcp_servers\.agent-hub\.env\]/.test(raw);
-      const hasClientCli = /AGENT_HUB_CLIENT_CLI\s*=/.test(raw);
+      const original = fs.readFileSync(file, "utf8");
+      // An `agent-hub` entry from before the rename becomes `openprojects`, command and args kept; with both present, the old one is left alone.
+      const renamed = /\[mcp_servers\.agent-hub[\].]/.test(original) && !/\[mcp_servers\.openprojects[\].]/.test(original);
+      const raw = renamed
+        ? original
+            .replace(/\[mcp_servers\.agent-hub\.env\]/g, "[mcp_servers.openprojects.env]")
+            .replace(/\[mcp_servers\.agent-hub\]/g, "[mcp_servers.openprojects]")
+            .replace(/^AGENT_HUB_CLIENT_CLI(\s*=)/m, "OPENPROJECTS_CLIENT_CLI$1")
+        : original;
+      const hasEnvBlock = /\[mcp_servers\.openprojects\.env\]/.test(raw);
+      const hasClientCli = /(?:OPENPROJECTS|AGENT_HUB)_CLIENT_CLI\s*=/.test(raw);
       let next = raw;
-      let changed = false;
+      let changed = renamed;
       if (!hasClientCli) {
         if (hasEnvBlock) {
           next = raw.replace(
-            /(\[mcp_servers\.agent-hub\.env\]\r?\n)/,
-            `$1AGENT_HUB_CLIENT_CLI = "codex"\n`,
+            /(\[mcp_servers\.openprojects\.env\]\r?\n)/,
+            `$1OPENPROJECTS_CLIENT_CLI = "codex"\n`,
           );
           changed = true;
-        } else if (/\[mcp_servers\.agent-hub\]/.test(raw)) {
+        } else if (/\[mcp_servers\.openprojects\]/.test(raw)) {
           next = raw.replace(
-            /(\[mcp_servers\.agent-hub\][\s\S]*?)(\r?\n\[|\s*$)/,
-            (m, section, tail) => `${section.trimEnd()}\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_CLIENT_CLI = "codex"\n${tail}`,
+            /(\[mcp_servers\.openprojects\][\s\S]*?)(\r?\n\[|\s*$)/,
+            (m, section, tail) => `${section.trimEnd()}\n\n[mcp_servers.openprojects.env]\nOPENPROJECTS_CLIENT_CLI = "codex"\n${tail}`,
           );
           changed = true;
         } else {
           next =
             raw.trimEnd() +
-            `\n\n[mcp_servers.agent-hub]\nstartup_timeout_sec = 60\ncommand = '${process.execPath}'\nargs = ['${hubEntryNative}']\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_CLIENT_CLI = "codex"\n`;
+            `\n\n[mcp_servers.openprojects]\nstartup_timeout_sec = 60\ncommand = '${process.execPath}'\nargs = ['${hubEntryNative}']\n\n[mcp_servers.openprojects.env]\nOPENPROJECTS_CLIENT_CLI = "codex"\n`;
           changed = true;
         }
       }
@@ -801,15 +825,15 @@ export function syncCliConfigs({
         if (text) data = readJson(file);
       }
       data.mcpServers = data.mcpServers ?? {};
-      const prev = data.mcpServers["agent-hub"] ?? {};
+      const prev = hubEntry(data.mcpServers);
       const next = {
         command: prev.command ?? "node",
         args: prev.args ?? [hubEntryForward],
         timeoutSeconds: prev.timeoutSeconds ?? 600,
-        env: { ...(prev.env ?? {}), AGENT_HUB_CLIENT_CLI: "antigravity" },
+        env: withClientCli(prev.env, "antigravity"),
       };
-      const changed = JSON.stringify(prev) !== JSON.stringify(next);
-      data.mcpServers["agent-hub"] = next;
+      const changed = JSON.stringify(prev) !== JSON.stringify(next) || isRenamed(data.mcpServers);
+      setHubEntry(data.mcpServers, next);
       const backup = changed ? write(file, JSON.stringify(data, null, 2) + "\n") : null;
       push({ target: "antigravity", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
     } else {
@@ -1013,14 +1037,14 @@ export function syncCliConfigs({
       // An empty or whitespace-only file (Cursor leaves a 0-byte one) is an empty config, as for the other CLIs.
       const data = readJsonOrEmpty(file);
       data.mcpServers = data.mcpServers ?? {};
-      const prev = data.mcpServers["agent-hub"] ?? {};
+      const prev = hubEntry(data.mcpServers);
       const next = {
         command: prev.command ?? "node",
         args: prev.args ?? [hubEntryForward],
-        env: { ...(prev.env ?? {}), AGENT_HUB_CLIENT_CLI: "cursor" },
+        env: withClientCli(prev.env, "cursor"),
       };
-      const changed = JSON.stringify(prev) !== JSON.stringify(next);
-      data.mcpServers["agent-hub"] = next;
+      const changed = JSON.stringify(prev) !== JSON.stringify(next) || isRenamed(data.mcpServers);
+      setHubEntry(data.mcpServers, next);
       const backup = changed ? write(file, JSON.stringify(data, null, 2) + "\n") : null;
       push({ target: "cursor", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
     } else {
@@ -1034,15 +1058,15 @@ export function syncCliConfigs({
     if (fs.existsSync(file)) {
       const data = readJson(file);
       data.mcp = data.mcp ?? {};
-      const prev = data.mcp["agent-hub"] ?? {};
+      const prev = hubEntry(data.mcp);
       const next = {
         type: "local",
         command: prev.command ?? ["node", hubEntryForward],
         enabled: true,
-        environment: { ...(prev.environment ?? {}), AGENT_HUB_CLIENT_CLI: "opencode" },
+        environment: withClientCli(prev.environment, "opencode"),
       };
-      const changed = JSON.stringify(prev) !== JSON.stringify(next);
-      data.mcp["agent-hub"] = next;
+      const changed = JSON.stringify(prev) !== JSON.stringify(next) || isRenamed(data.mcp);
+      setHubEntry(data.mcp, next);
       const backup = changed ? write(file, JSON.stringify(data, null, 2) + "\n") : null;
       push({ target: "opencode", file, status: changed ? (apply ? "updated" : "would_update") : "unchanged", backup });
     } else {

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// Entry point: load the hub, or the uplink when AGENT_HUB_MODE=uplink.
+// Entry point: load the hub, or the uplink when OPENPROJECTS_MODE=uplink (AGENT_HUB_MODE still works).
 import fs from "node:fs";
+// First: makes the AGENT_HUB_* names mirror OPENPROJECTS_* before anything reads the environment, then moves ~/.agent-hub once.
+import "./start-migrate.js";
 
 const isUplink = process.env.AGENT_HUB_MODE === "uplink";
 // Set by the daemon on a headless agy resume of a hub-started agent (src/profile-mcp.ts NO_PROFILE_HUB_ENV) to a marker

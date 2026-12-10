@@ -10,7 +10,7 @@
 //          list skip the prompt). Codex has no ask in a PreToolUse hook (it ignores one and runs the call), so the daemon
 //          answers "deny" for Codex, and an "ask" that still reaches this hook is printed as a deny.
 // A hub-started Codex gets "allow" for the approval classes, because the hub parks those over ACP, but only when the
-// daemon proves the claim (the adapter's AGENT_HUB_OWNED_TOKEN and this hook's place in the process tree).
+// daemon proves the claim (the adapter's OPENPROJECTS_OWNED_TOKEN and this hook's place in the process tree).
 // When the daemon cannot decide, see offlineVerdict: a slow daemon is replaced by reading policy.json here; an
 // unreachable one, or a 404 (it does not serve the policy), leaves the CLI to decide except for fail_closed rules.
 // Unlike the registration hooks, this one runs in hub-owned sessions too.
@@ -19,6 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { arg, daemonTarget, readStdin, trace } from "../claude/lib.mjs";
+import { hubDir } from "../hub-names.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -76,7 +77,7 @@ export function render(cli, verdict, reason) {
 }
 
 function policyFile() {
-  const home = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
+  const home = process.env.AGENT_HUB_HOME || hubDir();
   return arg("--policy") || process.env.AGENT_HUB_POLICY_FILE || path.join(home, "policy.json");
 }
 

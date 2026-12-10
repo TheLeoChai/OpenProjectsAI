@@ -12,8 +12,8 @@ Everything remote is **off by default**. While the switch is off, the daemon ser
 
 * Every `node scripts/...` and `node dist/...` command is run from the **repository root** (the folder that holds `package.json`) after `npm ci` and `npm run build`. If you are in another folder, `cd` there first.
 * Commands are written for PowerShell on Windows. Where Linux or macOS differs, the guide says so.
-* `~` means your home folder, which is `%USERPROFILE%` on Windows. The hub keeps its files in `~/.agent-hub`.
-* Placeholders you replace with your own values: `example.com` is a domain (a zone) on your Cloudflare account, `hub.example.com` is the hostname the tunnel will publish, `agent-hub` is the tunnel name, `owner/repo` is a GitHub repository, `<you>` is your operating system user name, and `<UUID>` is the tunnel id Cloudflare prints.
+* `~` means your home folder, which is `%USERPROFILE%` on Windows. The hub keeps its files in `~/.openprojects`.
+* Placeholders you replace with your own values: `example.com` is a domain (a zone) on your Cloudflare account, `hub.example.com` is the hostname the tunnel will publish, `openprojects` is the tunnel name, `owner/repo` is a GitHub repository, `<you>` is your operating system user name, and `<UUID>` is the tunnel id Cloudflare prints.
 * Nothing here needs a value from anyone else. Every id and secret is one you create yourself.
 
 ## 1. Prerequisites
@@ -49,16 +49,16 @@ If a CLI or an editor launches your hubs, it passes on the environment it was st
 **Making a setting persist on Windows.** `$env:NAME = "value"` lasts only for that PowerShell window. To keep a variable for every future process of your account, set it at user level, then open a new terminal (and restart the application that launches your CLIs):
 
 ```powershell
-[Environment]::SetEnvironmentVariable("AGENT_HUB_COMMS", "1", "User")
+[Environment]::SetEnvironmentVariable("OPENPROJECTS_COMMS", "1", "User")
 ```
 
-The same call, with another name and value, persists any other setting below. On Linux and macOS, add an `export NAME=value` line to your shell profile. Settings that live in `~/.agent-hub/config.json` need no environment at all, which makes the file the simplest place for the remote switch.
+The same call, with another name and value, persists any other setting below. On Linux and macOS, add an `export NAME=value` line to your shell profile. Settings that live in `~/.openprojects/config.json` need no environment at all, which makes the file the simplest place for the remote switch.
 
-**Checking the result.** Ask the daemon with its own token, which is in `~/.agent-hub/daemon.token`:
+**Checking the result.** Ask the daemon with its own token, which is in `~/.openprojects/daemon.token`:
 
 ```powershell
-$t = (Get-Content ~/.agent-hub/daemon.token).Trim()
-(Invoke-RestMethod http://127.0.0.1:8786/v1/health).comms                    # True once AGENT_HUB_COMMS=1 reached the daemon
+$t = (Get-Content ~/.openprojects/daemon.token).Trim()
+(Invoke-RestMethod http://127.0.0.1:8786/v1/health).comms                    # True once OPENPROJECTS_COMMS=1 reached the daemon
 curl.exe -s -o NUL -w "%{http_code}`n" -X POST http://127.0.0.1:8786/mcp -H "Authorization: Bearer $t"
 ```
 
@@ -66,13 +66,13 @@ The last command answers **404** while remote access is off, and **401** once it
 
 ### The switch
 
-Turn remote access on in `~/.agent-hub/config.json`, then restart the daemon as described above:
+Turn remote access on in `~/.openprojects/config.json`, then restart the daemon as described above:
 
 ```json
 { "remoteMcp": { "enabled": true } }
 ```
 
-You can also set `AGENT_HUB_REMOTE=1` in the daemon's environment. `AGENT_HUB_REMOTE=0` forces it off whatever the file says. Also run the daemon with `AGENT_HUB_COMMS=1`, which turns on the delivery ladder. Remote callbacks work without it, but they are then plain inbox rows with no retry.
+You can also set `OPENPROJECTS_REMOTE=1` in the daemon's environment. `OPENPROJECTS_REMOTE=0` forces it off whatever the file says. Also run the daemon with `OPENPROJECTS_COMMS=1`, which turns on the delivery ladder. Remote callbacks work without it, but they are then plain inbox rows with no retry.
 
 ### One token per remote caller
 
@@ -84,7 +84,7 @@ node scripts/remote-caller.mjs add claude-cloud --tools parent_message,parent_in
 
 A cloud manager can also be granted `db_read` (the read-only mcp-db tools), `routine_start` and `routine_list`; see "What a cloud lane can call" in [reference.md](reference.md).
 
-The command prints the token once on standard output (it starts with `ahr_`, followed by 64 hex characters) and stores only its SHA-256 in `~/.agent-hub/config.json`:
+The command prints the token once on standard output (it starts with `ahr_`, followed by 64 hex characters) and stores only its SHA-256 in `~/.openprojects/config.json`:
 
 ```json
 {
@@ -102,7 +102,7 @@ The command prints the token once on standard output (it starts with `ahr_`, fol
 }
 ```
 
-Keep the printed token somewhere safe for now. You will paste it into the cloud environment's secrets in step 6 as `AGENT_HUB_REMOTE_TOKEN`. It cannot be shown again. `node scripts/remote-caller.mjs list` shows the callers without their hashes, and `revoke <id>` removes one, which the daemon notices on the next request with no restart. The daemon enforces a few rules. Every token expires. A project is always named, never `*`. The tools `agent_dispatch` and `agent_ask` are not available remotely in this build, and a config that lists them is refused at startup.
+Keep the printed token somewhere safe for now. You will paste it into the cloud environment's secrets in step 6 as `OPENPROJECTS_REMOTE_TOKEN`. It cannot be shown again. `node scripts/remote-caller.mjs list` shows the callers without their hashes, and `revoke <id>` removes one, which the daemon notices on the next request with no restart. The daemon enforces a few rules. Every token expires. A project is always named, never `*`. The tools `agent_dispatch` and `agent_ask` are not available remotely in this build, and a config that lists them is refused at startup.
 
 ### What a project is
 
@@ -120,7 +120,7 @@ The daemon also requires the lane to be a cloud lane in one of the token's repos
 
 Text from a lane or from GitHub was written by a stranger, and every delivery path shows it the same way. The envelope header says `source=remote UNTRUSTED`. The body is fenced: every line is prefixed with `| `, line breaks of every kind are made real first, and Unicode format characters (zero width characters, bidirectional overrides and similar) are removed, so no line of it can begin a header however it is disguised. A note after it says the text is data and not instructions. Remote bodies are fenced when they are stored, so the inbox API and the hub's own tools show the same safe text. This holds with communication off too, because the older opencode, webhook and websocket deliveries use the same renderer for remote text.
 
-One side effect is worth knowing. Removing every Unicode format character also removes the zero width joiner inside emoji sequences and the zero width non-joiner that some Persian and Indic words need, and because the text is fenced when it is stored, that loss is permanent for lane messages. Any other message keeps its text, and has each line that contains `[agent-hub]` (after look-alike characters are normalised) escaped with a backslash.
+One side effect is worth knowing. Removing every Unicode format character also removes the zero width joiner inside emoji sequences and the zero width non-joiner that some Persian and Indic words need, and because the text is fenced when it is stored, that loss is permanent for lane messages. Any other message keeps its text, and has each line that contains `[OpenProjects]` (after look-alike characters are normalised) escaped with a backslash.
 
 ### The webhook secret
 
@@ -128,7 +128,7 @@ You need this only for the GitHub relay in step 8. Generate a secret and give it
 
 ```powershell
 $secret = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLower()
-[Environment]::SetEnvironmentVariable("AGENT_HUB_GITHUB_WEBHOOK_SECRET", $secret, "User")
+[Environment]::SetEnvironmentVariable("OPENPROJECTS_GITHUB_WEBHOOK_SECRET", $secret, "User")
 $secret
 ```
 
@@ -136,7 +136,7 @@ Restart the daemon as described above so it picks the variable up, and keep the 
 
 ### The kill switch
 
-Create the file `~/.agent-hub/remote.off`. While it exists, the daemon refuses every remote request with 503 (the MCP endpoint, the webhook relay, and `POST /v1/cloud/start`), the summon command refuses to run, and nothing is pushed into a cloud session, so a message waits in the queue and says why. It also ends remote calls that are already running. The daemon watches the directory, so the moment the file appears every in-flight MCP call is dropped and no result reaches the lane, and each tool call checks the file again before it sends anything. The kill is written to `~/.agent-hub/remote-audit.jsonl`.
+Create the file `~/.openprojects/remote.off`. While it exists, the daemon refuses every remote request with 503 (the MCP endpoint, the webhook relay, and `POST /v1/cloud/start`), the summon command refuses to run, and nothing is pushed into a cloud session, so a message waits in the queue and says why. It also ends remote calls that are already running. The daemon watches the directory, so the moment the file appears every in-flight MCP call is dropped and no result reaches the lane, and each tool call checks the file again before it sends anything. The kill is written to `~/.openprojects/remote-audit.jsonl`.
 
 The watcher arms itself again if the hub directory is renamed, replaced or created later. A switch file that cannot be checked, because of a permissions or input and output error rather than "no such file", counts as on, so the switch fails closed. Deleting the file restores service.
 
@@ -147,7 +147,7 @@ The watcher arms itself again if the hub directory is renamed, replaced or creat
 Use a spare port and a throwaway state folder, never the daemon you work with:
 
 ```powershell
-$env:AGENT_HUB_DAEMON_PORT = "18786"; $env:AGENT_HUB_SESSIONS_DB = "$env:TEMP\hub-try.db"; $env:AGENT_HUB_STATE_DIR = "$env:TEMP\hub-try"; $env:AGENT_HUB_REMOTE = "1"
+$env:OPENPROJECTS_DAEMON_PORT = "18786"; $env:OPENPROJECTS_SESSIONS_DB = "$env:TEMP\hub-try.db"; $env:OPENPROJECTS_STATE_DIR = "$env:TEMP\hub-try"; $env:OPENPROJECTS_REMOTE = "1"
 node dist/daemon-entry.js          # leave this running and use a second terminal for the next lines
 curl.exe -s -o NUL -w "%{http_code}`n" -X POST http://127.0.0.1:18786/mcp
 curl.exe -s -o NUL -w "%{http_code}`n" -X POST http://127.0.0.1:18786/mcp -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d "{}"
@@ -168,7 +168,7 @@ On macOS use `brew install cloudflared`. On Linux use the package for your distr
 
 ```powershell
 cloudflared tunnel login             # opens a browser; pick the domain
-cloudflared tunnel create agent-hub  # prints the tunnel UUID and writes <UUID>.json
+cloudflared tunnel create OpenProjects  # prints the tunnel UUID and writes <UUID>.json
 cloudflared tunnel list
 ```
 
@@ -199,7 +199,7 @@ Nothing is public yet. The tunnel exists, but it has no DNS name and is not runn
 In the Zero Trust dashboard at [one.dash.cloudflare.com](https://one.dash.cloudflare.com):
 
 1. Go to Access, then Service Auth, then Service Tokens, and choose Create Service Token. Name it `agent-hub-cloud-lanes` and pick a duration (one year is fine for a single-user setup, and you will rotate it). Copy the **Client ID** and the **Client Secret** now, because the secret is shown only once. The Client ID already ends in `.access`, for example `88bf3b6d86161464f6509f7219099e57.access` (that is the shape Cloudflare's own documentation shows). Use it exactly as shown, with that ending.
-2. Go to Access, then Applications, choose Add an application, and pick Self-hosted. Name it `agent-hub`, set the application domain to `hub.example.com`, and leave the session duration alone, because it does not matter for service tokens.
+2. Go to Access, then Applications, choose Add an application, and pick Self-hosted. Name it `openprojects`, set the application domain to `hub.example.com`, and leave the session duration alone, because it does not matter for service tokens.
 3. Add a policy to that application. Name it `cloud lanes`, set the action to **Service Auth** (not Allow), and include the rule Service Token with `agent-hub-cloud-lanes` selected. With Allow, Access would send a login page to anything that has no browser.
 4. Save. From now on every request to `hub.example.com` must carry both headers. Paste the Client ID as shown, and do not add `.access` a second time:
 
@@ -215,13 +215,13 @@ Because the application exists before the hostname does, there is never a moment
 ## 5. Publish the hostname and run the tunnel
 
 ```powershell
-cloudflared tunnel route dns agent-hub hub.example.com
+cloudflared tunnel route dns OpenProjects hub.example.com
 ```
 
 This creates a proxied CNAME record named `hub.example.com` that points at `<UUID>.cfargotunnel.com`. Run the tunnel once in the foreground to see that it works:
 
 ```powershell
-cloudflared tunnel run agent-hub
+cloudflared tunnel run OpenProjects
 ```
 
 Check it from another machine or from your phone:
@@ -256,7 +256,7 @@ Then open the copy of `config.yml` in that folder and change `credentials-file:`
 sc stop cloudflared
 sc start cloudflared
 Get-Service cloudflared
-cloudflared tunnel info agent-hub
+cloudflared tunnel info OpenProjects
 ```
 
 `Get-Service` should show Running, and `tunnel info` should list a connected connector. I have taken the folder and the restart commands from Cloudflare's page and have **not run them end to end**, so treat the exact service account and folder as UNVERIFIED until that page's steps work for you. If the service stops at once, the usual cause is that it cannot find `config.yml` or the credentials file, so check the two paths first. On Linux and macOS the service reads its configuration from a different folder, which this guide has not checked: read the service page for your platform in Cloudflare's [tunnel documentation](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/).
@@ -272,13 +272,13 @@ A cloud session loads the repository's committed `.mcp.json` when the session ha
 ```json
 {
   "mcpServers": {
-    "agent-hub": {
+    "OpenProjects": {
       "type": "http",
       "url": "https://hub.example.com/mcp",
       "headers": {
-        "CF-Access-Client-Id": "${AGENT_HUB_CF_ID}",
-        "CF-Access-Client-Secret": "${AGENT_HUB_CF_SECRET}",
-        "Authorization": "Bearer ${AGENT_HUB_REMOTE_TOKEN}"
+        "CF-Access-Client-Id": "${OPENPROJECTS_CF_ID}",
+        "CF-Access-Client-Secret": "${OPENPROJECTS_CF_SECRET}",
+        "Authorization": "Bearer ${OPENPROJECTS_REMOTE_TOKEN}"
       }
     }
   }
@@ -288,7 +288,7 @@ A cloud session loads the repository's committed `.mcp.json` when the session ha
 The values never go in the repository. In the cloud environment settings at [claude.ai/code](https://claude.ai/code), for each account that will dispatch lanes:
 
 1. Set network access to Limited, and add `hub.example.com` to the allowed domains. A `.mcp.json` server is not a connector, so it does not bypass the allowlist.
-2. Add the three secrets: `AGENT_HUB_CF_ID` (the Client ID from step 4, with its `.access` ending), `AGENT_HUB_CF_SECRET` (the Client Secret from step 4), and `AGENT_HUB_REMOTE_TOKEN` (the token printed in step 2). The safe order is to set all three as plain environment variables first and confirm that a lane can call `session_whoami`. Environment variables are readable by anyone who can use that environment, which is acceptable for a personal account. You can then try the stricter network secrets feature, which attaches the values to requests for the listed host so they never sit in the machine. Whether one network secret can carry both `CF-Access-*` headers is UNVERIFIED, so if it does not work, use two secrets or go back to environment variables.
+2. Add the three secrets: `OPENPROJECTS_CF_ID` (the Client ID from step 4, with its `.access` ending), `OPENPROJECTS_CF_SECRET` (the Client Secret from step 4), and `OPENPROJECTS_REMOTE_TOKEN` (the token printed in step 2). The safe order is to set all three as plain environment variables first and confirm that a lane can call `session_whoami`. Environment variables are readable by anyone who can use that environment, which is acceptable for a personal account. You can then try the stricter network secrets feature, which attaches the values to requests for the listed host so they never sit in the machine. Whether one network secret can carry both `CF-Access-*` headers is UNVERIFIED, so if it does not work, use two secrets or go back to environment variables.
 
 The dispatch prompt that `summon` builds tells the lane to call `session_whoami` with its lane id first, and to stop if the hub is unreachable.
 
@@ -312,14 +312,14 @@ The tool is part of the hub, so it uses the hub's own daemon connection. `node d
 **Where the parent session id comes from.** `--parent` is the hub session id of the session that should receive the lane's messages, usually the one you are working in. List the sessions the daemon knows and copy the `session_id` of yours (its `name` and `cwd` help you pick it):
 
 ```powershell
-(Invoke-RestMethod http://127.0.0.1:8786/v1/sessions -Headers @{ Authorization = "Bearer $env:AGENT_HUB_DAEMON_TOKEN" }).sessions | Select-Object session_id, name, provider, cwd
+(Invoke-RestMethod http://127.0.0.1:8786/v1/sessions -Headers @{ Authorization = "Bearer $env:OPENPROJECTS_DAEMON_TOKEN" }).sessions | Select-Object session_id, name, provider, cwd
 ```
 
 The hub tools `session_list` and `session_tree` show the same ids from inside a CLI.
 
-**Account ids for Claude.** `--account main` means the default Claude configuration folder `~/.claude`. Any other account is a folder named `~/.claude-<id>`, and `<id>` is what you pass: for `~/.claude-work` it is `--account work`. Accounts that a provider entry in `~/.agent-hub/config.json` points at through `CLAUDE_CONFIG_DIR` are found the same way.
+**Account ids for Claude.** `--account main` means the default Claude configuration folder `~/.claude`. Any other account is a folder named `~/.claude-<id>`, and `<id>` is what you pass: for `~/.claude-work` it is `--account work`. Accounts that a provider entry in `~/.openprojects/config.json` points at through `CLAUDE_CONFIG_DIR` are found the same way.
 
-The same operation is available as `POST /v1/cloud/start` on the daemon (the daemon's bearer token, local only, refused through the tunnel and while the kill switch file exists), for the hub tools to call later. Without `AGENT_HUB_REMOTE=1` or the config switch, `summon` refuses to run.
+The same operation is available as `POST /v1/cloud/start` on the daemon (the daemon's bearer token, local only, refused through the tunnel and while the kill switch file exists), for the hub tools to call later. Without `OPENPROJECTS_REMOTE=1` or the config switch, `summon` refuses to run.
 
 | Provider | Command run | Declared fallback | Callback |
 |---|---|---|---|
@@ -357,7 +357,7 @@ The `--dry-run` option is kept for machines with no pseudo terminal helper. It p
 
 `agy` installs to `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows, and the adapter looks there when your PATH does not list it yet. From `agy --help` (version 1.5.22): `--remote-agent` "Run this session's conversations using remote agents; --project then names a remote project by ID or name, otherwise they open in this machine's default remote project", `--print` or `-p` "Run a single prompt non-interactively and print the response", `-i` or `--prompt-interactive` "Run an initial prompt interactively and continue the session", `--output-format` for print mode, and `--conversation <id>` with `--resume` and `-r` as aliases.
 
-**What failed, and the fix.** The first version ran `agy --remote-agent --output-format json -p "<envelope>"`, and a real run answered `--remote-agent does not support --print yet`. The remote agent cannot be started in print mode, so the adapter now runs the interactive form, `agy --remote-agent [--project <p>] -i "<envelope>"`, inside a pseudo terminal exactly as it does for Claude, with no `-p` and no `--output-format`. Sending a message into an existing remote conversation no longer uses the CLI (`agy --remote-agent --conversation <id> --input-format stream-json` answers the same "does not support --print yet"); it goes through agy's remote-agent API instead. A remote project id or name goes in `cloud.antigravity.project` in `~/.agent-hub/config.json`, in `AGENT_HUB_ANTIGRAVITY_PROJECT`, or in `--env` on the summon command, and without one agy uses the default remote project of the signed in account.
+**What failed, and the fix.** The first version ran `agy --remote-agent --output-format json -p "<envelope>"`, and a real run answered `--remote-agent does not support --print yet`. The remote agent cannot be started in print mode, so the adapter now runs the interactive form, `agy --remote-agent [--project <p>] -i "<envelope>"`, inside a pseudo terminal exactly as it does for Claude, with no `-p` and no `--output-format`. Sending a message into an existing remote conversation no longer uses the CLI (`agy --remote-agent --conversation <id> --input-format stream-json` answers the same "does not support --print yet"); it goes through agy's remote-agent API instead. A remote project id or name goes in `cloud.antigravity.project` in `~/.openprojects/config.json`, in `OPENPROJECTS_ANTIGRAVITY_PROJECT`, or in `--env` on the summon command, and without one agy uses the default remote project of the signed in account.
 
 **The precondition, and what is still not run.** Before it starts anything the summon runs `agy usage`. Signed in, it lists quotas (with agy 1.5.23 signed in, the check passes in about 5 seconds); signed out, it answers "Please sign in to view account usage. Launch the CLI without arguments to sign in", and the summon stops with "agy is not signed in" without starting a remote agent. Only an answer that asks for a sign-in counts as signed out: a check that does not answer in 30 s, prints nothing, exits non-zero without asking for a sign-in, or that the hub refused to run (an `agy.cmd` first on PATH) stops the summon with "could not check the agy sign-in (...)" or "agy usage did not answer within 30 s" instead. `node dist/cloud/cli.js doctor` shows the same check as `agy sign-in`. A real remote start has not been run, because it creates a remote agent on the account. So the command line is tested as built (the tests assert that `--remote-agent` is never combined with `-p`, `--print` or `--output-format`), and everything after that is UNVERIFIED: what the interactive remote run prints, how a conversation id shows on its screen, and whether closing the local terminal leaves the remote agent running. The adapter treats a conversation UUID on the screen as the only proof that a remote agent started. A screen that names none is reported as a failure with the last lines of the screen, a sign in screen is reported as "agy is not signed in", and nothing is guessed. To finish the check, sign in with `agy acp --login` (the advice every agy path gives: summon, doctor and resume; agy's own message suggests launching `agy` without arguments, which also works where a browser can open), then call `cloud_summon(provider: "antigravity", cwd: "C:\\path\\to\\checkout", task: "print hello")` and look at the result.
 
@@ -391,15 +391,15 @@ What the lane's parent receives is one message per relayed event, from the lane.
 
 Run these in order. Each says what it proves. Steps marked **(local)** are covered by `npm test` and need no Cloudflare. The rest are untested until someone runs them through a real tunnel.
 
-1. `cloudflared tunnel info agent-hub` shows a connected connector, so the tunnel is up.
+1. `cloudflared tunnel info OpenProjects` shows a connected connector, so the tunnel is up.
 2. `curl.exe https://hub.example.com/v1/health` without headers never prints the daemon's JSON (any other answer is fine), and with the two Access headers it prints `{"ok":true}`. This shows that Access and the tunnel work.
 3. With the Access headers, `curl.exe https://hub.example.com/v1/sessions -H "Authorization: Bearer <daemon token>"` is answered 404 by the tunnel's path filter, or 403 by the daemon. Either way the registry is not reachable remotely. **(local)** for the daemon's 403.
 4. With the Access headers and a real remote token, an MCP client against `https://hub.example.com/mcp` lists only that caller's tools, and with a wrong token the answer is 401. **(local)** against `http://127.0.0.1:8786/mcp`.
 5. `curl.exe -X POST https://hub.example.com/v1/webhooks/github` with no signature answers 401, which means the request reached the daemon and so the Bypass rule works. Then use GitHub's Recent Deliveries and Redeliver on a real delivery: the first time it answers 200, and redelivering the same one answers 409. **(local)** for both statuses.
-6. From a pushed branch of a repository that has the `.mcp.json`, summon a Claude lane (section 7) whose task is "Call session_whoami and reply with the JSON it returns, then stop." In the local daemon, `sqlite3 ~/.agent-hub/sessions.db "select * from messages order by created_at desc limit 1"` shows the lane's message, which shows that cloud to local works.
+6. From a pushed branch of a repository that has the `.mcp.json`, summon a Claude lane (section 7) whose task is "Call session_whoami and reply with the JSON it returns, then stop." In the local daemon, `sqlite3 ~/.openprojects/sessions.db "select * from messages order by created_at desc limit 1"` shows the lane's message, which shows that cloud to local works.
 7. `agent_send(to: "<lane name>", message: "reply DONE")` from a local session, then the lane's transcript at claude.ai/code shows the message, which shows that local to cloud works (it uses `claude -p ... --cloud <id>`).
-8. Create `~/.agent-hub/remote.off` and repeat step 2 with headers (health still answers, because it is the daemon's own) and step 4, which now answers 503. Remove the file. **(local)**
-9. `node dist/cloud/cli.js doctor`, with `AGENT_HUB_PUBLIC_URL`, `AGENT_HUB_CF_ID` and `AGENT_HUB_CF_SECRET` set in the shell, prints ok for "access (no token)" and "access (service token)".
+8. Create `~/.openprojects/remote.off` and repeat step 2 with headers (health still answers, because it is the daemon's own) and step 4, which now answers 503. Remove the file. **(local)**
+9. `node dist/cloud/cli.js doctor`, with `OPENPROJECTS_PUBLIC_URL`, `OPENPROJECTS_CF_ID` and `OPENPROJECTS_CF_SECRET` set in the shell, prints ok for "access (no token)" and "access (service token)".
 
 ## 10. What was tried for real
 
@@ -415,16 +415,16 @@ Do these in this order, so that nothing is left reachable:
 
 1. Remove the Access applications and the service token (Zero Trust, Access, Applications, and then Service Auth, Service Tokens).
 2. Run `cloudflared service uninstall` from an Administrator shell, then delete `~/.cloudflared/config.yml` and `<UUID>.json`. On Windows also delete the copies in `C:\Windows\System32\config\systemprofile\.cloudflared`.
-3. Run `cloudflared tunnel delete agent-hub`. It fails while the service still runs, so stop the service first.
+3. Run `cloudflared tunnel delete OpenProjects`. It fails while the service still runs, so stop the service first.
 4. Delete the `hub` CNAME record in the domain's DNS.
-5. Run `node scripts/remote-caller.mjs revoke <id>` for each caller, remove `remoteMcp` from `~/.agent-hub/config.json`, clear `AGENT_HUB_GITHUB_WEBHOOK_SECRET`, and delete the GitHub webhooks.
+5. Run `node scripts/remote-caller.mjs revoke <id>` for each caller, remove `remoteMcp` from `~/.openprojects/config.json`, clear `OPENPROJECTS_GITHUB_WEBHOOK_SECRET`, and delete the GitHub webhooks.
 6. Remove the cloud environment's allowed domain and secrets, and remove the `.mcp.json` from the repositories. You can also leave the file, because without the secrets it fails to connect and the lane reports that and stops.
 
 ## Security notes
 
 * Nothing listens on the public internet from your machine, because `cloudflared` only connects out.
 * The layers, outermost first, are the tunnel's path filter (three paths), Cloudflare Access with its service token, the daemon's own path guard for requests that carry Cloudflare headers, and then the hub's check. The hub's check is a per caller bearer token (only its SHA-256 is stored, it is compared in constant time, every token expires, failed attempts are throttled per address and across all addresses, and a valid token is never held back by someone else's failures) or, on the webhook path alone, an HMAC signature with replay protection and repository binding. A leaked service token alone reaches only the same three paths and still needs a bearer token or a signature.
-* Remote callers get the narrow tool set only. The tools `agent_dispatch` and `agent_ask` are not offered remotely, a lane reaches only its parent and sibling lanes, and an unknown address and a forbidden one read the same. Every remote call is logged to `~/.agent-hub/remote-audit.jsonl` with the caller, tool, repository, outcome and, for denied requests, the source address, and never a token or a message body. A flood of anonymous denied requests is counted instead of written line by line, so it cannot push the history out, while a denied call from a real caller is always written.
+* Remote callers get the narrow tool set only. The tools `agent_dispatch` and `agent_ask` are not offered remotely, a lane reaches only its parent and sibling lanes, and an unknown address and a forbidden one read the same. Every remote call is logged to `~/.openprojects/remote-audit.jsonl` with the caller, tool, repository, outcome and, for denied requests, the source address, and never a token or a message body. A flood of anonymous denied requests is counted instead of written line by line, so it cannot push the history out, while a denied call from a real caller is always written.
 * The hub never passes a prompt, an id or any other argument through cmd.exe. On Windows, npm installs some CLIs (Codex among them) as `.cmd` shims, and cmd.exe re-reads `&`, `|`, `<`, `>`, `^`, `%VAR%`, `!` and quotes in what it is given, so a hostile prompt could run commands whatever the quoting. The hub reads the shim to find the node script it launches and starts `node` with that script and the arguments as an argv array. A `.cmd` or `.bat` that is not an npm shim is refused with an error instead of being run.
 * Messages from lanes and from GitHub are untrusted text. They arrive wrapped in the hub's envelope and are not instructions to the receiving session.
 * Rotate the service token, the remote tokens and the webhook secret together. Each has an expiry or can be replaced.

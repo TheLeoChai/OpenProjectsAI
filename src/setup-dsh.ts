@@ -14,7 +14,7 @@ import { cmdInvocation, cmdLine } from "./win-cmd.js";
  *   file:<path>`. dsh copies the package into the profile, so a changed plugin needs `remove` then `add`; this step does that
  *   when the installed copy's version is not the checkout's. The plugin is installed before the override is written.
  * - The hub's MCP server: the plugin's own entry (id `agent-hub-mcp`, serverName `agent-hub`) launches the hub from
- *   AGENT_HUB_ENTRY. The step overrides that entry by id in the profile's own `cordis.patch.yml`, between two marker
+ *   OPENPROJECTS_ENTRY. The step overrides that entry by id in the profile's own `cordis.patch.yml`, between two marker
  *   comments the step owns, with the absolute path of this checkout's dist/index.js, so no environment variable is needed. `toolCallTimeoutMs` is at least 600000 because dsh's
  *   default of 60 s ends an `agent_wait` call. 
  * - Idempotent: a second run reports each part as already in place and changes nothing. `--dry-run` writes and runs nothing.
@@ -24,7 +24,7 @@ import { cmdInvocation, cmdLine } from "./win-cmd.js";
 export const MIN_TOOL_TIMEOUT_MS = 600_000;
 /** The id of the plugin's own MCP entry (plugins/dsh/cordis.patch.yml); the profile layer replaces it by id with the absolute launch. */
 export const MCP_ID = "agent-hub-mcp";
-export const MCP_SERVER_NAME = "agent-hub";
+export const MCP_SERVER_NAME = "openprojects";
 const BEGIN = "# >>> agent-hub (node dist/setup.js dsh; edit outside these markers) >>>";
 const END = "# <<< agent-hub <<<";
 
@@ -37,7 +37,7 @@ export interface DshSetupOptions {
   profiles?: string[];
   /** The plugin's folder. Default: plugins/dsh of this checkout. */
   pluginDir?: string;
-  /** How to run dsh. Default: AGENT_HUB_DSH_BIN, else `dsh` from PATH. */
+  /** How to run dsh. Default: OPENPROJECTS_DSH_BIN, else `dsh` from PATH. */
   dsh?: { command: string; args: string[] };
   /** The hub's entry point and the node that runs it, for the MCP entry. */
   hubEntry?: string;

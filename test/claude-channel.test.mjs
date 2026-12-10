@@ -294,9 +294,9 @@ test("a resumed hub agent gets its uplink to this daemon and the profile's MCP s
   assert.deepEqual(call.args.slice(-3, -1), ["--resume", "sess-worker-001"]);
   assert.match(call.args.at(-1), /resume with uplink/);
   const cfg = JSON.parse(fs.readFileSync(call.args[at + 1], "utf8"));
-  assert.deepEqual(Object.keys(cfg.mcpServers).sort(), ["agent-hub-uplink", "local1", "probe"], "the uplink and the profile's servers, never a second agent-hub");
+  assert.deepEqual(Object.keys(cfg.mcpServers).sort(), ["local1", "openprojects-uplink", "probe"], "the uplink and the profile's servers, never a second agent-hub");
   assert.deepEqual(cfg.mcpServers.probe, { type: "stdio", command: "node", args: ["probe.js"] });
-  const env = cfg.mcpServers["agent-hub-uplink"].env;
+  const env = cfg.mcpServers["openprojects-uplink"].env;
   assert.equal(env.AGENT_HUB_MODE, "uplink");
   assert.equal(env.AGENT_HUB_DAEMON_URL, daemon.address, "the daemon that resumed it");
   assert.equal(env.AGENT_HUB_SELF_SESSION_ID, "worker");
@@ -752,7 +752,7 @@ test("the hooks docs name the marker the hooks test (AGENT_HUB_OWNED_SESSION=1),
   const ref = fs.readFileSync(path.join(repoRoot, "docs", "reference.md"), "utf8");
   const skipped = ref.split(/\r?\n/).filter((l) => /^- Sessions .*(are )?skipped/.test(l));
   assert.equal(skipped.length, 1, "one line says which sessions the hooks skip");
-  assert.match(skipped[0], /`AGENT_HUB_OWNED_SESSION=1`/);
+  assert.match(skipped[0], /`OPENPROJECTS_OWNED_SESSION=1`/);
   assert.doesNotMatch(skipped[0], /\(`CLAUDE_CODE_ENTRYPOINT=sdk-ts`\) are skipped/);
 });
 
@@ -850,7 +850,7 @@ test("sync-cli-configs: hooks are installed only when asked, into every profile,
   assert.ok(!plain.some((r) => r.target.endsWith("-hooks")));
   assert.equal(JSON.parse(fs.readFileSync(path.join(main, "settings.json"), "utf8")).hooks.Stop.length, 1);
   // The second account gets the hub's MCP entry too (it used to be skipped).
-  assert.equal(JSON.parse(fs.readFileSync(path.join(second, ".claude.json"), "utf8")).mcpServers["agent-hub"].env.AGENT_HUB_CLIENT_CLI, "claude-code");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(second, ".claude.json"), "utf8")).mcpServers["openprojects"].env.OPENPROJECTS_CLIENT_CLI, "claude-code");
 
   // A dry run reports and writes nothing.
   const before = fs.readFileSync(path.join(main, "settings.json"), "utf8");

@@ -104,7 +104,7 @@ export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: 
 }
 
 /**
- * Extra Agent SDK options for every Claude session of this hub, from `AGENT_HUB_CLAUDE_OPTIONS` (a JSON object, for
+ * Extra Agent SDK options for every Claude session of this hub, from `OPENPROJECTS_CLAUDE_OPTIONS` (a JSON object, for
  * example `{"settingSources":["project"],"tools":["Read"]}`). Applied over the hub's own options, so it can narrow what a
  * session loads; the benchmark uses it to run hub agents in the same clean profile as its direct `claude -p` calls.
  * Unset, empty, not JSON, or not an object: nothing changes.
@@ -550,7 +550,7 @@ export class AgentRun {
       : { command: launch.command, args: launch.args, options: {} };
 
     // With a policy, the adapter gets a token that proves to the daemon that a hook runs in this hub-started session
-    // (src/policy/owned.ts): the inherited AGENT_HUB_OWNED_SESSION=1 alone also reaches a CLI the agent runs by hand.
+    // (src/policy/owned.ts): the inherited OPENPROJECTS_OWNED_SESSION=1 alone also reaches a CLI the agent runs by hand.
     const ownedToken = this.policyFile ? newOwnedToken() : null;
     const env = buildEnv(launch);
     // The dsh plugin tells the daemon this mode: with no policy set up, only a worker started in "auto" is let through.

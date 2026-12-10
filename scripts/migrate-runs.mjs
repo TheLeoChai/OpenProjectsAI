@@ -21,6 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { hubDirIn } from "../hooks/hub-names.mjs";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SCRATCH_RE = /^w\d+-/i;
@@ -154,12 +155,12 @@ function readGitdirRepo(wtPath) {
 }
 
 /** The archive folder used when none is given: `archive` beside the state dir, so it is always on this machine. */
-export function defaultArchiveDir(stateDir = path.join(os.homedir(), ".agent-hub", "runs")) {
+export function defaultArchiveDir(stateDir = path.join(hubDirIn(os.homedir()), "runs")) {
   return path.join(path.dirname(path.resolve(stateDir)), "archive");
 }
 
 export function migrateRuns(opts = {}) {
-  const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
+  const stateDir = opts.stateDir ?? path.join(hubDirIn(os.homedir()), "runs");
   const archiveDir = opts.archiveDir ?? defaultArchiveDir(stateDir);
   // A relative path would be resolved against whatever directory the hub runs in. On Linux and macOS that is
   // also what a Windows path such as `example\archive` is, and it would create a folder with that literal name.
@@ -406,7 +407,7 @@ function lockArchived(repo, dst) {
  * again and left where it was.
  */
 export async function restoreWorktree(opts) {
-  const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
+  const stateDir = opts.stateDir ?? path.join(hubDirIn(os.homedir()), "runs");
   const agentsFile = path.join(stateDir, "agents.json");
   const data = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
   const record = (data.agents ?? []).find((a) => a.agent_id === opts.agentId);

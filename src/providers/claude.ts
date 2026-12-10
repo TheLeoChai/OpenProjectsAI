@@ -8,7 +8,7 @@ import { defineProvider, ok, type AccountRef, type ProviderDescriptor } from "./
  *
  * An account is a Claude config directory, chosen with CLAUDE_CONFIG_DIR. The built-in
  * `claude` provider entry is the main account; any other provider entry that sets
- * CLAUDE_CONFIG_DIR (`claude-2` in ~/.agent-hub/config.json) is another account, and every
+ * CLAUDE_CONFIG_DIR (`claude-2` in ~/.openprojects/config.json) is another account, and every
  * operation below holds for it. Its hooks have to be installed separately (gap G12), which
  * is why the hook files are per `{configDir}`.
  */

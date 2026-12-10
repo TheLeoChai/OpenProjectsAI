@@ -10,7 +10,7 @@
  * them and rewrites them into updates the SDK accepts. `AgentRun` then re-prompts the idle agent
  * with the result when a task stops, which is the same wake an interactive session gets.
  *
- * The wake is off unless `AGENT_HUB_COMMS=1` (or `StartOptions.backgroundWake`), like the rest of the
+ * The wake is off unless `OPENPROJECTS_COMMS=1` (or `StartOptions.backgroundWake`), like the rest of the
  * communication contract. Tracking is always on: the hub advertises the capability to every adapter, so it can
  * tell an orchestrator when a turn ended with the agent's background work still running
  * (`background_jobs_running`, src/agent-run.ts). An adapter that does not know the capability ignores it.

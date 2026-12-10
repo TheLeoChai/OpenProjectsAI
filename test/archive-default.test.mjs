@@ -15,7 +15,7 @@ function sandbox(t) {
   return home;
 }
 
-const hubConfig = (home) => JSON.parse(fs.readFileSync(path.join(home, ".agent-hub", "config.json"), "utf8"));
+const hubConfig = (home) => JSON.parse(fs.readFileSync(path.join(home, ".openprojects", "config.json"), "utf8"));
 
 test("the installer writes no archive folder and leaves archive-on-stop off by default", (t) => {
   const home = sandbox(t);
@@ -39,18 +39,18 @@ test("the installer still writes an archive folder the caller names, and keeps a
   assert.equal(hubConfig(home).archiveOnStop, true);
 
   const other = sandbox(t);
-  fs.mkdirSync(path.join(other, ".agent-hub"), { recursive: true });
-  fs.writeFileSync(path.join(other, ".agent-hub", "config.json"), JSON.stringify({ archiveDir: "/data/archive", archiveOnStop: false }));
+  fs.mkdirSync(path.join(other, ".openprojects"), { recursive: true });
+  fs.writeFileSync(path.join(other, ".openprojects", "config.json"), JSON.stringify({ archiveDir: "/data/archive", archiveOnStop: false }));
   syncCliConfigs({ home: other, apply: true, claudeProfiles: [] });
   assert.equal(hubConfig(other).archiveDir, "/data/archive");
   assert.equal(hubConfig(other).archiveOnStop, false);
 });
 
 test("migrate-runs defaults to an archive folder beside the state dir", () => {
-  const stateDir = path.join(os.tmpdir(), "hub-home", ".agent-hub", "runs");
+  const stateDir = path.join(os.tmpdir(), "hub-home", ".openprojects", "runs");
   const dir = defaultArchiveDir(stateDir);
   assert.ok(path.isAbsolute(dir));
-  assert.equal(dir, path.join(os.tmpdir(), "hub-home", ".agent-hub", "archive"));
+  assert.equal(dir, path.join(os.tmpdir(), "hub-home", ".openprojects", "archive"));
   assert.doesNotMatch(dir, /example/);
 });
 

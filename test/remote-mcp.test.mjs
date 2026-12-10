@@ -384,11 +384,11 @@ test("remote-caller.mjs add/list/revoke: the token is printed once and only its 
 
 test("templates/mcp.json is the lane config: HTTP, three headers from environment variables, no literal secret", () => {
   const raw = fs.readFileSync(path.join(here, "..", "templates", "mcp.json"), "utf8");
-  const cfg = JSON.parse(raw).mcpServers["agent-hub"];
+  const cfg = JSON.parse(raw).mcpServers["openprojects"];
   assert.equal(cfg.type, "http");
   assert.match(cfg.url, /^https:\/\/.+\/mcp$/);
-  assert.equal(cfg.headers["CF-Access-Client-Id"], "${AGENT_HUB_CF_ID}");
-  assert.equal(cfg.headers["CF-Access-Client-Secret"], "${AGENT_HUB_CF_SECRET}");
-  assert.equal(cfg.headers.Authorization, "Bearer ${AGENT_HUB_REMOTE_TOKEN}");
+  assert.equal(cfg.headers["CF-Access-Client-Id"], "${OPENPROJECTS_CF_ID}");
+  assert.equal(cfg.headers["CF-Access-Client-Secret"], "${OPENPROJECTS_CF_SECRET}");
+  assert.equal(cfg.headers.Authorization, "Bearer ${OPENPROJECTS_REMOTE_TOKEN}");
   assert.equal(/ahr_[0-9a-f]{16}/.test(raw), false);
 });

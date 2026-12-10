@@ -17,7 +17,7 @@ export interface GatewayOptions {
   configPath?: string;
   killSwitchFile?: string;
   auditFile?: string | null;
-  /** Overrides the relay's secret (tests); production reads AGENT_HUB_GITHUB_WEBHOOK_SECRET or the config file. */
+  /** Overrides the relay's secret (tests); production reads OPENPROJECTS_GITHUB_WEBHOOK_SECRET or the config file. */
   githubSecret?: string | null;
   providers?: Record<string, CloudProvider>;
   env?: NodeJS.ProcessEnv;

@@ -12,7 +12,7 @@ export type SessionStatus =
   | "archived"
   | "crashed"
   // Added by the communication contract (comms-contract.md 1.2). Only written when the daemon
-  // runs with AGENT_HUB_COMMS=1; the old statuses keep their meaning.
+  // runs with OPENPROJECTS_COMMS=1; the old statuses keep their meaning.
   | "running"
   | "waiting_input"
   | "cloud"

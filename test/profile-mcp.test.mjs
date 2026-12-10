@@ -380,7 +380,7 @@ test("agy: a hub-started `agy acp` gets --gemini-dir only when its profile names
   const out = run();
   assert.equal(out.agy[0], "acp");
   assert.equal(out.agy[1], "--gemini-dir");
-  assert.ok(out.agy[2].startsWith(path.join(home, ".agent-hub", "runs", "profiles", "agy")), out.agy[2]);
+  assert.ok(out.agy[2].startsWith(path.join(home, ".openprojects", "runs", "profiles", "agy")), out.agy[2]);
   assert.deepEqual(out.pinned, ["acp", "--gemini-dir", "/mine"], "a --gemini-dir the person chose is kept");
   assert.deepEqual(out.cursor, ["acp"]);
 });

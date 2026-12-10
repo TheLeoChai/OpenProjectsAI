@@ -1,6 +1,6 @@
 # Layer that dsh merges into the profile when the plugin is added. Two entries: this plugin, and the hub as a stdio MCP
 # server. toolCallTimeoutMs is the per-call limit of dsh-mcp-client (default 60000): agent_wait blocks for minutes, so it
-# must be raised. The launcher imports the hub's entry file named by AGENT_HUB_ENTRY (an absolute path to its
+# must be raised. The launcher imports the hub's entry file named by OPENPROJECTS_ENTRY (AGENT_HUB_ENTRY still works) (an absolute path to its
 # dist/index.js), or the openprojects package when it can be resolved; a profile patch can replace this entry by id.
 - insert:
     - id: agent-hub
@@ -8,7 +8,7 @@
     - id: agent-hub-mcp
       name: '@deepseek-ai/dsh-mcp-client'
       config:
-        serverName: agent-hub
+        serverName: openprojects
         transport: stdio
         command: node
         args:
@@ -16,7 +16,7 @@
           - -e
           - |-
             import { pathToFileURL } from 'node:url'
-            const e = process.env.AGENT_HUB_ENTRY
+            const e = process.env.OPENPROJECTS_ENTRY || process.env.AGENT_HUB_ENTRY
             try { await import(e ? pathToFileURL(e).href : 'openprojects/dist/index.js') }
-            catch (x) { console.error('agent-hub: set AGENT_HUB_ENTRY to the hub dist/index.js (' + x.message + ')'); process.exit(1) }
+            catch (x) { console.error('openprojects: set OPENPROJECTS_ENTRY to the hub dist/index.js (' + x.message + ')'); process.exit(1) }
         toolCallTimeoutMs: 600000

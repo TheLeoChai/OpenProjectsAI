@@ -127,7 +127,7 @@ export function resolveShim(file: string): ShimResolution {
 }
 
 /**
- * `spawn` for the channels, which start a configured binary (AGENT_HUB_AGY_BIN and the like) inside a Promise executor.
+ * `spawn` for the channels, which start a configured binary (OPENPROJECTS_AGY_BIN and the like) inside a Promise executor.
  * Node throws EINVAL synchronously for a `.cmd`/`.bat` without a shell, so the child's "error" handler never runs and the
  * Promise rejects, which a delivery reads as "may or may not have arrived". Here a `.cmd` gets the same treatment as
  * `runCli` (resolveShim: the node script it launches, or the same refusal), and any other synchronous throw is returned as
