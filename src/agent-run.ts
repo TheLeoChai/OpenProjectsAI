@@ -1395,6 +1395,11 @@ export class AgentRun {
     return this.sendQueue.length > 0 || this.ownTurnInFlight !== undefined || (t !== null && this.queuedTurns.has(t) && !this.settled);
   }
 
+  /** True only with no turn in flight and no send queued: the one moment the session may be replaced without cutting work off. */
+  isIdleForReplace(): boolean {
+    return this.state === "idle" && !this.activeTurn && this.sendQueue.length === 0;
+  }
+
   /** Sends waiting their turn, oldest first. */
   get queuedSends(): { send_id: string; position: number; queued_at: string; expires_at: string; waited_for_turns: number[] }[] {
     return this.sendQueue.map((q, i) => ({ send_id: q.id, position: i + 1, queued_at: q.queuedAt, expires_at: new Date(q.deadline).toISOString(), waited_for_turns: [...q.waitedFor] }));

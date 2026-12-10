@@ -366,7 +366,7 @@ export class AgentRegistry {
    */
   private maybeCompact(run: AgentRun, turn: Turn, state: string): void {
     try {
-      if (state !== "idle" || turn.error || turn.backgroundJobs?.length || this.replacing.has(run.id) || this.agents.get(run.id) !== run) return;
+      if (state !== "idle" || turn.error || turn.backgroundJobs?.length || this.replacing.has(run.id) || this.agents.get(run.id) !== run || !run.isIdleForReplace()) return;
       if (!processSetup().memory.on) return;
       const { compactTokens } = memoryOptions(this.config);
       const tokens = contextTokens(turn.usage);
@@ -389,6 +389,9 @@ export class AgentRegistry {
     this.store.reload();
     const record = this.store.find(run.id, { includeStopped: true });
     if (!record) throw new Error(`no stored record for agent ${run.id}`);
+    // A send queued, or a turn started, while the fold ran: stopping now would kill it. The context is still over the
+    // cap, so the next idle turn end tries again.
+    if (!run.isIdleForReplace()) return;
     const before = run.sessionId;
     await run.stop();
     this.agents.delete(run.id);

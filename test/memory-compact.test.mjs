@@ -117,6 +117,38 @@ test("a kill right after a compaction, before the new session had a prompt: the 
   await again.call("agent_stop", { agent_id: "w" });
 });
 
+test("a send queued behind the turn that crosses the cap is answered by the old session; compaction waits for the next idle turn end", async (t) => {
+  const root = scratch(t);
+  const hub = await startHub(t, {
+    providers: { fake: { FAKE_ACP_USED_PER_TURN: "100", FAKE_ACP_HUB_SLEEP_MS: "1500" } },
+    setup: { advancedTools: true, memory: true, memoryCompactTokens: 250, backgroundJobsFollowUp: true },
+  });
+  const dir = memoryDir(root, path.join(hub.dir, "runs"));
+  await hub.call("agent_dispatch", { name: "w", prompt: "serve TOOLRUNNING:npm run dev", cwd: root });
+  // Turn 1 is the dispatch (100 tokens); turn 2 is the hub's follow-up (200); the queued send is turn 3 (300, over the cap).
+  for (let i = 0; i < 200; i++) {
+    const s = await hub.call("agent_status", { agent_id: "w" });
+    if (s.turns === 2 && s.state === "running") break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const sessionBefore = (await hub.call("agent_status", { agent_id: "w" })).session_id;
+  // Two queued sends: the first one's turn (3) crosses the cap while the second is still waiting.
+  const one = await hub.call("agent_send", { agent_id: "w", mode: "turn", message: "QUEUED-ONE" });
+  const two = await hub.call("agent_send", { agent_id: "w", mode: "turn", message: "QUEUED-TWO" });
+  assert.deepEqual([one.outcome, two.outcome], ["queued", "queued"], JSON.stringify([one, two]));
+  const w = await hub.call("agent_wait", { agent_id: "w", timeout_s: 30 });
+  assert.match(w.reply, /QUEUED-TWO/, JSON.stringify(w));
+  assert.equal(w.undelivered_sends, undefined, "no queued send was lost");
+  const sent = hub.prompts().map((p) => p.text);
+  assert.ok(sent.includes("QUEUED-ONE") && sent.includes("QUEUED-TWO"), JSON.stringify(sent));
+  assert.ok(!sent.slice(-2).some((x) => x.startsWith("## Project memory")), "both queued sends ran on the old session");
+  // QUEUED-ONE (turn index 2, 300 tokens) crossed the cap with QUEUED-TWO queued: no compaction then. QUEUED-TWO (index 3) ended idle: now.
+  const st = await hub.call("agent_status", { agent_id: "w" });
+  assert.notEqual(st.session_id, sessionBefore, "compaction fired at the idle turn end");
+  assert.equal(readDoc(dir).compactedThrough, 3, "folded through QUEUED-TWO, the turn that ended idle");
+  await hub.call("agent_stop", { agent_id: "w" });
+});
+
 test("layer off: a cap set in the config does nothing", async (t) => {
   const root = scratch(t);
   const hub = await startHub(t, { providers: USED, setup: { advancedTools: true, memoryCompactTokens: 50 } });
