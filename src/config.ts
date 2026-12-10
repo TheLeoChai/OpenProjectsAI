@@ -212,7 +212,6 @@ export function loadConfig(): HubConfig {
     eventsPort: Number(process.env.AGENT_HUB_EVENTS_PORT ?? 8787),
     eventsToken: process.env.AGENT_HUB_EVENTS_TOKEN,
     updateCheck: process.env.AGENT_HUB_UPDATE_CHECK !== "0",
-    autoUpdate: process.env.AGENT_HUB_AUTO_UPDATE === "1",
     comms: process.env.AGENT_HUB_COMMS === "1",
     memory: process.env.AGENT_HUB_MEMORY === "1",
     hubDepth,
@@ -260,7 +259,6 @@ export function loadConfig(): HubConfig {
     if (raw.eventsPort !== undefined) base.eventsPort = raw.eventsPort;
     if (raw.eventsToken !== undefined) base.eventsToken = raw.eventsToken;
     if (raw.updateCheck !== undefined) base.updateCheck = raw.updateCheck;
-    if (raw.autoUpdate !== undefined) base.autoUpdate = raw.autoUpdate;
     if (raw.comms !== undefined && process.env.AGENT_HUB_COMMS === undefined) {
       // Audit round 15, F2: on only when setup.js recorded it (src/setup-stamp.ts).
       base.comms = raw.comms === true ? trustedFileTiers(raw as Record<string, unknown>).comms : raw.comms;
@@ -333,7 +331,6 @@ export function loadConfig(): HubConfig {
     base.eventsPort = 0;
     base.daemonPort = 0;
     base.updateCheck = false;
-    base.autoUpdate = false;
   }
 
   fs.mkdirSync(base.stateDir, { recursive: true });

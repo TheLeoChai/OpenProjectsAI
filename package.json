@@ -1,7 +1,7 @@
 {
   "name": "mcp-agent-hub",
   "version": "0.2.0",
-  "description": "MCP server that lets Claude Code dispatch, converse with, steer and monitor external AI coding agents (Codex/ChatGPT, Claude, Antigravity, Cursor, Gemini) over the Agent Client Protocol.",
+  "description": "MCP server that lets Claude Code dispatch, converse with, steer and monitor external AI coding agents (Codex, Claude, Antigravity, generic ACP) over the Agent Client Protocol.",
   "type": "module",
   "bin": {
     "mcp-agent-hub": "dist/index.js"
@@ -11,25 +11,57 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-info.mjs",
+    "build": "tsc -p tsconfig.json",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node test/run-tests.mjs",
-    "check-leaks": "node scripts/check-leaks.mjs"
+    "check-leaks": "node scripts/check-leaks.mjs",
+    "prepack": "npm run build"
   },
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "^0.114.0",
-    "@agentclientprotocol/codex-acp": "^2.13.0",
-    "@agentclientprotocol/sdk": "^1.4.0",
-    "@modelcontextprotocol/sdk": "^1.26.0",
-    "@types/ws": "^8.18.1",
-    "ws": "^8.21.3",
-    "zod": "^3.25.76"
+    "@agentclientprotocol/claude-agent-acp": "0.114.0",
+    "@agentclientprotocol/codex-acp": "2.13.0",
+    "@agentclientprotocol/sdk": "1.8.0",
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "@types/ws": "8.18.1",
+    "ws": "8.21.3",
+    "zod": "3.25.76"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheLeoChai/OpenProjectsAI.git"
+  },
+  "homepage": "https://github.com/TheLeoChai/OpenProjectsAI#readme",
+  "bugs": {
+    "url": "https://github.com/TheLeoChai/OpenProjectsAI/issues"
+  },
+  "keywords": [
+    "mcp",
+    "acp",
+    "agent",
+    "claude",
+    "codex",
+    "antigravity"
+  ],
+  "files": [
+    "dist",
+    "hooks",
+    "scripts",
+    "skills",
+    "templates",
+    "plugins/dsh",
+    "!plugins/dsh/node_modules",
+    "!plugins/dsh/test",
+    "!dist/**/*.map"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

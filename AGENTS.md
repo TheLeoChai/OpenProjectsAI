@@ -16,17 +16,15 @@ Two different things can live in this file, and it is worth keeping them apart:
 
 ## Working on this repository
 
-- **Build:** `npm run build` (tsc, then `scripts/build-info.mjs` writes `dist/build-info.json`).
-  **Never** commit `dist/`. `src/index.ts` is only the self-updating bootstrap; the server is
-  `src/hub.ts`. The bootstrap may import nothing but `self-update.ts`, and the hub must never
-  import `self-update.ts` at runtime — see the comment in `src/index.ts`.
+- **Build:** `npm run build` (tsc). **Never** commit `dist/`. `src/index.ts` loads the hub or the uplink; the server is
+  `src/hub.ts`. The hub never updates itself; `hub_version` only reports whether npm has a newer release.
 - **Tests** drive the built server over stdio and hit real vendor adapters, so they cost
   tokens. Build first, then run each once (`node test/<name>.mjs`): `smoke`, `steer`,
-  `busy`, `wake`, `keepalive`, `models`, `update`, `debate`, `panel`, `nesting`. `panel`
+  `busy`, `wake`, `keepalive`, `models`, `debate`, `panel`, `nesting`. `panel`
   additionally needs Anthropic credentials.
   The token-free unit suites are `test/*.test.mjs` (bundled-adapters, claims, context,
   cursor-lookup, daemon-exit-log, definitions, delivery, fs-retry, housekeeping, hub-tools, install-settings, message-file, migrate-runs, model-window, nesting, orphan-recovery, profile-mcp,
-  registry, run, self-update, session-daemon, setup-tiers, shutdown, structured, tools, update-bounds,
+  registry, run, session-daemon, setup-tiers, shutdown, structured, tools,
   turn-end-and-rate-limit, uplink, wait, wake, wake-lifecycle, wake-retry, win-cmd, worktree). `npm test` runs them
   all through `test/run-tests.mjs`; pass file paths to run just some.
 - **Test harnesses must pass `env: process.env`** to `StdioClientTransport`. Its default

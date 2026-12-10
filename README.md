@@ -30,7 +30,7 @@ A full implementation means the code exists and an independent audit ran it agai
 
 ### Built, not yet audited
 
-- Setup steps instead of switches (design rule 3). With nothing set up the hub has eight simple tools. `node dist/setup.js comms`, `cloud` and `advanced` record a step in the hub's config file, with a `setupStamp` that says `setup.js` wrote it, and bring in the rest of the tools; `agent_status` and the doctor say what is not set up and how. The top hub ignores a step the file turns on without a matching stamp, so a config written by hand or by an older `setup.js` stops working after an upgrade until you run `node dist/setup.js accept` once (see [After upgrading](#after-upgrading-from-a-config-without-a-setup-stamp)). The environment variables still work as overrides. Covered by tests, not yet audited live (G1, A6).
+- Setup steps instead of switches (design rule 3). With nothing set up the hub has nine simple tools. `node dist/setup.js comms`, `cloud` and `advanced` record a step in the hub's config file, with a `setupStamp` that says `setup.js` wrote it, and bring in the rest of the tools; `agent_status` and the doctor say what is not set up and how. The top hub ignores a step the file turns on without a matching stamp, so a config written by hand or by an older `setup.js` stops working after an upgrade until you run `node dist/setup.js accept` once (see [After upgrading](#after-upgrading-from-a-config-without-a-setup-stamp)). The environment variables still work as overrides. Covered by tests, not yet audited live (G1, A6).
 - Hub-started workers get the profile's own MCP servers, without a second agent-hub, on Claude, Codex and agy (design rule 2). Checked live for Claude, Codex and agy; the worker path is covered by tests.
 - Idle agents are stopped and old files removed (so stale agents do not hold memory and old worktrees and files do not pile up). The hub stops an agent's process after 30 minutes with no turn (`idleReapMs`); the agent keeps its history, `agent_status` shows it as `reaped` with the reason, its owner gets one notice, and `agent_send` or `agent_resume` brings it back. Never stopped: a turn running, a parked permission, a caller in `agent_wait`, a pending `wait_for_reply`, `keep_alive`, background work still running (a task it reported, a shell left under its adapter, or background work started with comms off, whose end the hub cannot see), or a sub-orchestrator whose child hub still runs agents. Every ten minutes the hub also ends adapters it started whose agent it no longer holds. The session daemon runs a file cleanup at start and every 6 hours (`cleanupIntervalMs`): worktrees of stopped agents with no uncommitted or untracked changes and no commit missing from a remote on any ref the agent had (its branch, HEAD, HEAD's reflog, branches it checked out), removed with every symlink and junction unlinked first so nothing outside is touched, unused Codex and agy profile mirrors, old turn logs, temp and resume files; anything else is listed and kept. By hand: `node dist/cleanup.js --dry-run` or the advanced tool `hub_housekeeping`. Shared code for every provider; run live on Claude and Codex in a sandbox (an idle agent of each reaped, then a message resumed it with its history; a dirty worktree kept and a clean one removed). Not audited.
 - Background work left running at a turn end. When a worker ends its turn while a background job it started is still running, `agent_wait`, `agent_status` and the done notice carry `warning: "background_jobs_running"` with the jobs, so the orchestrator knows the reply is not the result. `backgroundJobsFollowUp` (off by default) makes the hub send one follow-up turn asking the agent to wait for the jobs in the foreground and report. Claude's and Codex's adapters report their background tasks to the hub; for every vendor, a tool call never reported finished is seen too. A follow-up counts toward the same cap as the background wake, so the two cannot loop. A message sent while the agent is in a turn nobody asked for (Claude's own turn after its job ends) is queued instead of refused as busy; queued messages go in order, one turn each, `agent_wait` returns the reply to the last one, and one that cannot be sent is listed under `undelivered_sends` and its sender is sent a failed notice. Checked live on Claude, Codex and agy; what each vendor can and cannot show is in the [reference](docs/reference.md#background-work-left-running-at-a-turn-end).
@@ -66,7 +66,7 @@ Each item says what is missing and where the code would go. Items marked "needs 
 
 ## Part 1. Simple mode: orchestrate other agents
 
-Simple mode is the hub as installed, with nothing set up: eight tools. The other parts of this README each start with the setup step they need. `agent_status()` lists the steps and the command for each.
+Simple mode is the hub as installed, with nothing set up: nine tools. The other parts of this README each start with the setup step they need. `agent_status()` lists the steps and the command for each.
 
 ### Install
 
@@ -228,7 +228,7 @@ A second account for the same vendor is one more provider entry, whose `env` nam
 
 ### More features
 
-Several of these come with the advanced step (`node dist/setup.js advanced`): `agent_types`, `agent_resume`, `agent_wake`, `agent_events`, `agent_permission`, `agent_release_claim`, `agent_auth`, `agent_update`, `hub_version` and `hub_housekeeping`. The session tools come with comms.
+Several of these come with the advanced step (`node dist/setup.js advanced`): `agent_types`, `agent_resume`, `agent_wake`, `agent_events`, `agent_permission`, `agent_release_claim`, `agent_auth` and `hub_housekeeping`. The session tools come with comms.
 
 - `context` seeds a new agent with a brief, files, or another agent's history. `agent_type` starts an agent from a Markdown preset in `.agent-hub/agents/` or `.claude/agents/`.
 - `orchestration: true` gives an agent the hub's own tools, so it can run workers of its own, one level deep.
@@ -242,11 +242,11 @@ Several of these come with the advanced step (`node dist/setup.js advanced`): `a
 
 ### Configuration and updates
 
-Settings live in `~/.agent-hub/config.json`, and most have an `AGENT_HUB_*` environment variable. When the hub runs from a git checkout of `main`, it updates itself at startup and keeps the existing build if anything fails. `agent_status` (its `build` field) and `hub_version` report which build is running. `agent_update` installs newer provider adapters. The full list is in the [reference](docs/reference.md#configuration).
+Settings live in `~/.agent-hub/config.json`, and most have an `AGENT_HUB_*` environment variable. The hub does not update itself: `hub_version` reports the running release and whether npm has a newer one. The full list is in the [reference](docs/reference.md#configuration).
 
 ### After upgrading from a config without a setup stamp
 
-Since PR #6 the top hub turns comms, cloud or the advanced tools on only when `setup.js` recorded the step, in a `setupStamp` beside it in `~/.agent-hub/config.json`. A config that turns a step on by hand, through the installer, or with a `setup.js` from before PR #6 has no stamp, so after self-update the hub starts with the eight simple tools only. It says so in its log, in `agent_status` under `setup.warning`, and in the doctor (`WARN setup`). To fix it, run from the hub's checkout:
+Since PR #6 the top hub turns comms, cloud or the advanced tools on only when `setup.js` recorded the step, in a `setupStamp` beside it in `~/.agent-hub/config.json`. A config that turns a step on by hand, through the installer, or with a `setup.js` from before PR #6 has no stamp, so the hub starts with the eight simple tools only. It says so in its log, in `agent_status` under `setup.warning`, and in the doctor (`WARN setup`). To fix it, run from the hub's checkout:
 
 ```
 node dist/setup.js accept

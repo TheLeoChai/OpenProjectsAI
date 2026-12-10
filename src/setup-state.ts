@@ -31,6 +31,7 @@ export const SIMPLE_TOOLS = [
   "agent_send",
   "agent_transcript",
   "agent_models",
+  "hub_version",
 ] as const;
 
 /**
@@ -46,8 +47,6 @@ export const ADVANCED_TOOLS = [
   "agent_permission",
   "agent_release_claim",
   "agent_auth",
-  "agent_update",
-  "hub_version",
   "agent_events",
   "agent_wake",
   "hub_housekeeping",

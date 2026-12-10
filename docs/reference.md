@@ -112,61 +112,21 @@ npm install
 npm run build
 ```
 
-### Running the newest build
+### Updating
 
-Run the hub from a git checkout of `main` and it keeps itself current. Each time a client starts it
-(every new Claude Code session spawns its own hub), the hub, before it starts serving:
-
-1. runs `git fetch origin main` and, if the checkout is behind, `git merge --ff-only origin/main`;
-2. if `dist/` was not built from the commit now checked out, runs `npm install` (only when
-   `package.json` or `package-lock.json` differ from what the current build was installed with),
-   compiles into a staging directory, starts the staged build as an MCP server and lists its tools;
-3. swaps the staged build into `dist/` with two renames, then loads it.
-
-So after a PR merges, the next session runs it with no manual steps.
-
-**Fail-safe.** If the fetch, merge, install, build or check fails, `dist/` is left exactly as it was
-and that build serves; the reason goes to stderr and into `hub_version`'s `startup_update`. A build
-or check that failed is not retried for the same commit on every start — the next commit, or a
-manual `npm run build`, clears it.
-
-**Local changes are never discarded.** The only command that touches the working tree is
-`git merge --ff-only`. It carries uncommitted edits along (an uncommitted adapter bump in
-`package.json`, say), and refuses outright, changing nothing, when the update would overwrite one —
-that is reported as `failed` at step `merge`, and stays that way until you commit, upstream or
-revert the edit. Nothing is stashed, reset or checked out. A checkout on another branch, on a
-detached HEAD, or with local commits that diverge from `origin/main` is left alone.
-
-**Bounded.** The hub waits at most `selfUpdateTimeoutMs` (default 20s) before it starts serving. If
-the update is still going — usually a slow `npm install` — it finishes in the background for the
-next session, and this session reports itself stale.
-
-**One hub builds at a time.** Hubs share the checkout, so the update runs under a lock file
-(`.self-update/lock`; a lock whose process has died, or that is over 30 minutes old, is taken over).
-A hub that finds the lock held waits within its time budget, then re-checks — usually finding the
-other hub has already built what it needed — or starts on the current build and reports `busy`.
-Hubs that are already running are unaffected by the swap: their code is loaded in memory.
-
-**Running sessions are not hot-reloaded.** A hub's agents are child processes of the hub, so
-replacing the process would kill them mid-turn. Instead `hub_version` (and the `build` field of
-`agent_status`) says whether the session is stale — a newer build is in `dist/`, or the build is
-behind `origin/main` — and a reconnect loads the new build (in Claude Code, `/mcp` → reconnect).
-Agents survive that through the saved registry: see [Resuming a run](#resuming-a-run).
+The hub never updates itself. It ships as an npm package, installed by `npx` (or pinned in your MCP entry), and a new
+release is a new version of that package. `hub_version` asks the npm registry for the latest release and says whether
+yours is behind:
 
 ```
-hub_version()              # version, commit, built_at, stale, stale_reasons, startup_update
-hub_version(fetch: true)   # compare against a fresh fetch of origin/main instead of the last one
+hub_version()   # version, package, latest, newer_available, action
 ```
 
-Use it to check that a feature is deployed before relying on it: `commit` is the build this
-process is running, not whatever is on disk.
-
-The check runs the staged build in a scratch folder (`%TEMP%\agent-hub-check-*` on Windows), which is removed once that process has exited. If Windows still refuses (EPERM), the folder is left for the OS temp cleaner; a cleanup failure never fails the update or stops the hub.
-
-Turn it off with `AGENT_HUB_SELF_UPDATE=0` or `"selfUpdate": false` in the config. It is also off
-when the hub is not a git checkout, under `npm run dev`, and in nested hubs. `npm run build`
-writes `dist/build-info.json`, which is how a hub knows what it was built from; a build without it
-reports its commit as unknown and is rebuilt on the next start.
+If the registry cannot be reached, or the package is not published, the answer is `checked: false` (unknown), never
+"up to date". `"updateCheck": false` (or `AGENT_HUB_UPDATE_CHECK=0`) turns the network call off. To move to a newer
+release, run `npx -y mcp-agent-hub@latest` once or pin the new version in your MCP entry, then reconnect the server
+(in Claude Code: `/mcp`, then reconnect); agents survive that through the saved registry, see
+[Resuming a run](#resuming-a-run). A git checkout is updated by hand: `git pull && npm install && npm run build`.
 
 ---
 
@@ -465,8 +425,7 @@ If it doesn't speak ACP, someone has usually written an adapter — point the co
   polled.
 - **Permission control** — approve, deny, or park a spawned agent's tool calls for your decision,
   or allow only some tool kinds (`tools: "read-only"` for a reviewer that cannot edit).
-- **Self-updating catalogue** — checks npm at startup and tells you when an adapter is hiding
-  newer models; `agent_update` installs them without a restart.
+- **Live catalogue** — models come from the adapter on every session, and the adapters ship pinned with each release.
 - **Provider-agnostic** — everything above is protocol-level, not vendor-level.
 
 ---
@@ -499,38 +458,10 @@ can't silently downgrade you to the default.
 
 ### Staying current
 
-**The catalogue is already live** — it is read from the adapter on every `session/new`, so there is
-no cache to clear and nothing to refresh. What goes stale is the *adapter package*: it embeds a
-vendor SDK, and an old SDK does not know a new model exists.
-
-So that is the only thing automated. At startup the server checks npm in the background and, if an
-adapter is behind, says so on stderr and in `agent_status`:
-
-```
-[agent-hub] newer provider adapters available: @agentclientprotocol/codex-acp —
-newer models may exist that this server cannot see. run agent_update(action: "apply").
-```
-
-```
-agent_update(action: "check")   # compare installed against the registry
-agent_update(action: "apply")   # install the newest adapters
-```
-
-**No restart is needed.** Only runtime dependencies change and the resolved entry path is stable, so
-the next agent spawned uses the new adapter. Call `agent_models` afterwards to see what appeared.
-
-The check runs *after* the transport is up, so a slow or offline registry can never delay startup,
-and a failed check reports "unknown" rather than claiming you are current.
-
-To have it install without asking, set `"autoUpdate": true` in the config. It is off by default:
-updating on boot means the version you run is whatever npm published most recently, which is
-convenient right up until an adapter regresses. The startup warning plus a one-call fix is the safer
-default. `"updateCheck": false` disables the network call entirely.
-
-`test/update.mjs` proves the whole loop by deliberately downgrading an adapter to a version that
-predates GPT-6, confirming the models vanish, letting the server repair itself, and checking they
-come back — then restoring what was there.
-
+The catalogue is read from the adapter on every `session/new`, so nothing is cached. What goes stale is the adapter
+package: it embeds a vendor SDK, and an old SDK does not know a new model exists. The adapters are pinned to exact
+versions in `package.json`, tested against the CLI versions in [vendor-matrix.md](vendor-matrix.md), and bumped by a
+reviewed Renovate pull request. They arrive with a new hub release.
 Watch the package names — both adapters moved from `@zed-industries/*` to `@agentclientprotocol/*`,
 and the old ones still publish. `@zed-industries/claude-code-acp` in particular has not moved since
 March and pins an Agent SDK several minor versions back, so it advertises a stale model list.
@@ -542,7 +473,7 @@ The server also sends short `instructions` to the client on connect. Which tool 
 - To talk to a model or get a second opinion, use `agent_ask`.
 - To hand off real work, use `agent_dispatch` (returns at once), then `agent_wait` for the reply.
 - To follow up, use `agent_send`. To list agents, use `agent_status`. When done, `agent_stop`.
-- Everything else (`agent_resume`, `agent_events`, `agent_wake`, `agent_permission`, `agent_release_claim`, `agent_models`, `agent_auth`, `agent_update`, `hub_version`, `agent_types`, `session_*`) is situational.
+- Everything else (`agent_resume`, `agent_events`, `agent_wake`, `agent_permission`, `agent_release_claim`, `agent_models`, `agent_auth`, `agent_types`, `session_*`) is situational.
 
 For a second Claude account, define an extra provider (for example `claude-2` with `CLAUDE_CONFIG_DIR` pointing at the second profile) in `~/.agent-hub/config.json`, see [Any other ACP agent](#any-other-acp-agent), and pass `provider: "claude-2"`.
 
@@ -564,14 +495,13 @@ For a second Claude account, define an extra provider (for example `claude-2` wi
 | `agent_events` | Event-bus address plus the exact wake-up invocations (Claude Code). |
 | `agent_wake` | Register an orchestrator outside the hub that accepts inbound messages, so finished turns are pushed to it (OpenCode). Not agent to agent. |
 | `agent_notify` | With `AGENT_HUB_COMMS=1`: subscribe this session to another agent's turn ends, input waits, completion or failure, delivered as messages. |
-| `agent_update` | Check for, or install, newer provider adapters — which is what makes new models visible. |
 | `session_tree` | The cross-CLI parent/child session hierarchy for this session or a given `session_id`. See [Cross-CLI sessions](#cross-cli-sessions-and-subagent-messaging). |
 | `session_list` | Query the cross-CLI session registry by `status`, `cli_type`, `root_only`, `parent_session_id` or `run_id`. |
 | `session_inbox` | Read messages routed to this session (progress, questions, blockers, results). `ack: true` marks them read. |
 | `child_reply` | Answer a subagent that sent `parent_message` (waking it), or send an instruction to a child session. |
 | `parent_message` | From inside a spawned subagent: send progress, a question, a blocker or a result to the parent session; `wait_for_reply` blocks for the answer. |
 | `peer_send` | From inside a spawned subagent, with `AGENT_HUB_COMMS=1`: message any registered agent by name. |
-| `hub_version` | The build this hub is running (version, commit, build time), whether it is stale, and what the startup self-update did — see [Running the newest build](#running-the-newest-build). |
+| `hub_version` | The release this hub is running and whether npm has a newer one. See [Updating](#updating). |
 
 ### `agent_ask`
 
@@ -1890,10 +1820,7 @@ is worth keeping — in a decision doc you write deliberately.
   "eventsPort": 8787,
   "eventsToken": null,
   "updateCheck": true,
-  "autoUpdate": false,
   "comms": false,
-  "selfUpdate": true,
-  "selfUpdateTimeoutMs": 20000,
   "maxEvents": 5000,
   "maxNestingDepth": 1,
   "structuredRetries": 1,
@@ -1930,7 +1857,7 @@ rest appear once their setup step is recorded in the config file, and a restart 
 |---|---|---|---|
 | comms | `node dist/setup.js comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
 | cloud | `node dist/setup.js cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Cloud sessions: `summon`, the reply poller and the remote MCP endpoint's five tools for cloud lanes. The hub itself has no cloud-only tools |
-| advanced | `node dist/setup.js advanced` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `agent_auth`, `agent_update`, `hub_version`, `agent_events`, `agent_wake`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
+| advanced | `node dist/setup.js advanced` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `agent_auth`, `agent_events`, `agent_wake`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
 | policy | `node dist/setup.js policy` (needs advanced first) | `"policy": { "enabled": true }` | No tool. Writes `policy.json` when absent, installs the PreToolUse policy hook in every Claude profile, Codex and agy, makes the daemon answer `POST /v1/hooks/decide`, and checks hub-started agents' tool calls against the policy. See [Tool-call policy](#tool-call-policy-setup-step-policy) |
 
 `node dist/setup.js` alone lists each step as set up or not, with the command for the rest; `node dist/setup.js off
@@ -2004,8 +1931,7 @@ without blocking, for another hub building the same profile copy; default 15000)
 `AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_COMMS` (`1` sets up comms, `0` takes it out, over the file),
 `AGENT_HUB_REMOTE` (`1` sets up cloud, `0` takes it out), `AGENT_HUB_ADVANCED` (`1` sets up the advanced tools, `0` takes
 them out), `AGENT_HUB_MEMORY` (`1` turns hub memory on; see [Setup steps](#setup-steps)),
-`AGENT_HUB_SELF_UPDATE` (`0` disables, `1` overrides
-`"selfUpdate": false`), `AGENT_HUB_SELF_UPDATE_TIMEOUT_MS`, `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
+`AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
 entirely), `AGENT_HUB_STRUCTURED_RETRIES` (correction turns for an `output_schema` reply that does
 not match; default `1`), `AGENT_HUB_STOP_TIMEOUT_MS` (`stopTimeoutMs`: how long stopping an agent
 waits for its adapter to close the session, then to exit, before killing its process tree;
@@ -2068,7 +1994,7 @@ Session daemon and archive settings (each also readable from `config.json` as `d
 
 `AGENT_HUB_DEPTH` is set by the hub itself when it spawns a copy inside a sub-orchestrator's
 session, and is not something to set by hand: a hub that sees it stays in the state directory its
-parent gave it and leaves the event bus, the update check and the self-update to the top-level hub.
+parent gave it and leaves the event bus and the update check to the top-level hub.
 
 ### Tool-call policy (setup step `policy`)
 
@@ -2406,9 +2332,7 @@ the hub's own tools to, worktree isolation against a scratch git repo, and tool-
 definitions — parsing, search order, and `agent_type` driven through the real server over stdio
 (`test/fixtures/hub-client.mjs`); `agent_wait` on several agents, structured output, context
 seeding and pinned sends — concurrent callers across hubs, refusals, unknown outcomes surviving a
-restart — are driven the same way. The self-update runs against scratch git repos: fast-forward
-and swap, local edits carried along or refused, failed fetch/merge/build/check leaving `dist/`
-alone, and three concurrent hubs building once under the lock.
+restart — are driven the same way.
 
 `npm test` runs through `test/run-tests.mjs`, which bounds the run so a hang fails instead of
 blocking: `--test-timeout` per test (120 s, `AGENT_HUB_TEST_TIMEOUT_MS`) and an overall deadline
@@ -2554,13 +2478,7 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   an instruction, checked afterwards and corrected once — not on a provider's native JSON mode,
   which ACP does not expose.
 - **Reasoning can leak into replies** on a turn where a denied tool call gets narrated.
-- **The model catalogue is only as fresh as the installed adapter.** The server tells you when one
-  is behind and `agent_update` fixes it, but nothing installs automatically unless you set
-  `autoUpdate`. `agent_update(action: "apply")` needs npm on PATH and write access to the checkout,
-  so it won't work from a read-only or globally-installed copy. The call waits at most
-  `AGENT_HUB_UPDATE_TIMEOUT_MS` (10 minutes) and then reports `outcome: "timeout"`; npm is left
-  running rather than killed, because an interrupted `npm install` leaves `node_modules`
-  half-written, so an install can outlive the hub.
+- **The model catalogue is only as fresh as the pinned adapter.** A new model may be invisible until the next release bumps the adapter; `docs/vendor-matrix.md` lists the tested versions.
 - **A hub that is killed outright stops its adapters only on the next start.** On a normal exit
   (client disconnect, Ctrl+C, SIGTERM/SIGHUP, SIGBREAK on Windows) every adapter's process tree is
   ended within about a second. After `SIGKILL` or Task Manager's End task nothing runs to stop
@@ -2572,7 +2490,7 @@ orchestrator can't opt in, dispatch with `wait: false` and use a wake-up instead
   reported too, not killed, because with the parent gone there is nothing left to prove them by.
   See [docs/cross-platform.md](cross-platform.md).
 - **Platform specifics** are tracked in [docs/cross-platform.md](cross-platform.md):
-  OpenCode port re-discovery is Linux-only, `onTurnEnd` hooks and `agent_update` installs are not
+  OpenCode port re-discovery is Linux-only, `onTurnEnd` hooks are not
   stopped with the hub, and Git for Windows needs `core.longpaths=true` for deep repos in a
   worktree.
 - **Long blocking calls depend on the client honouring progress notifications.** See the 60-second

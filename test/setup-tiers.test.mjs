@@ -33,7 +33,7 @@ const sorted = (...lists) => lists.flat().sort();
 test("tool surface: nothing set up is the simple tools only; comms adds the messaging tools; cloud brings comms with it", async () => {
   const nothing = await dumpTools(repoRoot);
   assert.deepEqual(names(nothing), sorted(SIMPLE_TOOLS));
-  assert.deepEqual(names(nothing).length, 8);
+  assert.deepEqual(names(nothing).length, 9);
   assert.match(nothing.hub.instructions, /Not set up yet: comms, cloud, advanced, policy./);
 
   const comms = await dumpTools(repoRoot, { comms: true });
@@ -49,7 +49,7 @@ test("tool surface: nothing set up is the simple tools only; comms adds the mess
 
   const all = await dumpTools(repoRoot, { comms: true, remoteMcp: { enabled: true }, advancedTools: true, policy: { enabled: true } });
   assert.deepEqual(names(all), sorted(SIMPLE_TOOLS, COMMS_TOOLS, ADVANCED_TOOLS));
-  assert.equal(names(all).length, 24, "everything main had, plus agent_notify and hub_housekeeping; the policy step adds no tool");
+  assert.equal(names(all).length, 23, "everything main had minus agent_update, plus agent_notify and hub_housekeeping; the policy step adds no tool");
   assert.doesNotMatch(all.hub.instructions, /Not set up yet/);
 
   // The env vars still work, as overrides of the file.

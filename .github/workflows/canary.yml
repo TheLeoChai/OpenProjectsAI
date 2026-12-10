@@ -1,0 +1,54 @@
+name: Vendor canary
+
+# Weekly: do the pinned adapters still start, and do the newest published adapters and vendor CLIs still work with
+# this hub? Token-free: it never signs in to a vendor or sends a prompt, so it proves install, start and the ACP
+# initialize handshake only. A failure opens (or comments on) one issue; the pins in package.json are not touched.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Pinned adapters start (the released state)
+        run: node --test --test-timeout=120000 test/bundled-adapters.test.mjs
+      - name: Newest vendor CLIs and adapters
+        run: |
+          npm install --no-save --no-audit --no-fund \
+            @agentclientprotocol/claude-agent-acp@latest @agentclientprotocol/codex-acp@latest @agentclientprotocol/sdk@latest \
+            @anthropic-ai/claude-code@latest @openai/codex@latest
+          {
+            echo "### Versions under test"
+            echo '```'
+            for p in @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp @agentclientprotocol/sdk @anthropic-ai/claude-code @openai/codex; do
+              echo "$p $(node -p "require('./node_modules/$p/package.json').version")"
+            done
+            echo "claude $(npx --no-install claude --version)"
+            echo "codex $(npx --no-install codex --version)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          node --test --test-timeout=120000 test/bundled-adapters.test.mjs
+      - name: Report a failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          title="Vendor canary failed"
+          n=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then gh issue comment "$n" --body "Failed again: $url"
+          else gh issue create --title "$title" --body "The weekly canary failed: $url. Compare the versions in the run summary with docs/vendor-matrix.md."; fi

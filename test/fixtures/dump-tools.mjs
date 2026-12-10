@@ -20,7 +20,6 @@ export async function dumpTools(root, setup = {}, extraEnv = {}, { stamp } = {})
         defaultProvider: "fake",
         eventsPort: 0,
         updateCheck: false,
-        selfUpdate: false,
         providers: { fake: { command: process.execPath, args: ["-e", ""] } },
         ...setup,
       }),
