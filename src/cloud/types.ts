@@ -18,7 +18,7 @@ export interface StartCloudSpec {
   /** A checkout of the repository the lane works in. */
   cwd: string;
   branch?: string;
-  /** Provider's environment id: Codex Cloud `ENV_ID`, Claude self-hosted `ccpool_...`. */
+  /** Provider's environment id: Claude self-hosted `ccpool_...`. */
   environmentId?: string;
 }
 

@@ -96,9 +96,7 @@ test("codex channels declare every op, and the cloud op names its fallback", () 
     assert.ok(c.ops[op].mechanism.length > 0);
     assert.equal(c.ops[op].verified, "confirmed");
   }
-  assert.equal(c.ops.cloud_push.supported, false);
-  assert.equal(c.ops.cloud_push.fallback, "none");
-  assert.match(c.ops.cloud_push.reason, /cloud/);
+  assert.equal(c.ops.cloud_push, undefined, "Codex Cloud is removed: no cloud_push rung");
   // `codex queue` has no --resume in 0.165.0: a stopped thread is resumed with exec resume, never with queue.
   assert.match(c.ops.resume.mechanism, /exec resume/);
 });

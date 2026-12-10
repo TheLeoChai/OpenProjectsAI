@@ -12,7 +12,6 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SessionDaemon } from "../dist/session-daemon.js";
 import { SessionClient } from "../dist/session-client.js";
 import { createGateway } from "../dist/remote/gateway.js";
-import { stampSetup } from "../dist/setup-stamp.js";
 import { hashToken, validateCaller } from "../dist/remote/callers.js";
 import { DbProxy, notReadOnlySql, resolveDbServer } from "../dist/remote/db-proxy.js";
 import { RoutineService, readRoutineSettings } from "../dist/cloud/routines.js";
@@ -27,7 +26,7 @@ async function startRemote(t, { tools, db = null, routines } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-cloudtools-"));
   const configPath = path.join(dir, "config.json");
   const row = validateCaller({ id: "manager", token_sha256: hashToken(TOKEN), tools, projects: [PROJ], rate_limit_per_min: 1000, expires_at: new Date(Date.now() + 86_400_000).toISOString() });
-  fs.writeFileSync(configPath, JSON.stringify(stampSetup({ remoteMcp: { enabled: true }, remote_callers: [row] })));
+  fs.writeFileSync(configPath, JSON.stringify(({ remoteMcp: { enabled: true }, labs: true, remote_callers: [row] })));
   const daemon = new SessionDaemon({
     port: 0,
     dbPath: path.join(dir, "sessions.db"),

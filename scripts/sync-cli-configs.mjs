@@ -15,7 +15,7 @@
  *
  * `--policy-hooks` installs the PreToolUse policy hook (the next-phase design, section 1) into every Claude profile's
  * settings.json, Codex's hooks.json and agy's ~/.gemini/config/hooks.json; with `--uninstall` it removes only that hook.
- * `node dist/setup.js policy` runs it (with --no-mcp, which leaves every MCP entry and the hub config alone).
+ * `node dist/setup.js enable guardrails` runs it (with --no-mcp, which leaves every MCP entry and the hub config alone).
  *
  * `--compact` sets the auto compaction trigger to 70% (COMPACT_PERCENT): CLAUDE_AUTOCOMPACT_PCT_OVERRIDE in each Claude
  * profile's settings.json env, and model_auto_compact_token_limit in Codex's config.toml, computed from the model's context
@@ -610,7 +610,7 @@ export function syncCliConfigs({
   policyFile = null,
   /** The hub config whose providers name second-account homes; default `<home>/.agent-hub/config.json`. */
   hubConfig = null,
-  /** The hub config and the MCP entries (steps 1 to 4). Off for setup.js policy, which only touches hooks. */
+  /** The hub config and the MCP entries (steps 1 to 4). Off for setup.js enable guardrails, which only touches hooks. */
   mcpEntries = true,
   /** With claudeHooks: remove the hub's hooks instead of installing them (only marked entries). */
   uninstall = false,

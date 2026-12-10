@@ -1704,7 +1704,6 @@ test("PR #8 round 5: a Claude provider of any name resumes in its own CLAUDE_CON
 test("review of fa48646, 6: a Claude cloud lane records the profile its summon ran in, and follow-ups use it, also when that folder is named .claude", async (t) => {
   const { startCloudLane } = await import("../dist/cloud/index.js");
   const { claudeCloud } = await import("../dist/cloud/claude-cloud.js");
-  const { codexCloud } = await import("../dist/cloud/codex-cloud.js");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-cloud-dir-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const work = path.join(dir, "work", ".claude");
@@ -1722,7 +1721,7 @@ test("review of fa48646, 6: a Claude cloud lane records the profile its summon r
     updateSession: async (id, patch) => (rows.set(id, { ...rows.get(id), ...patch }), {}),
     health: async () => ({}),
   };
-  const providers = { claude: claudeCloud(rec, cfg, rec, () => "unknown"), codex: codexCloud(rec) };
+  const providers = { claude: claudeCloud(rec, cfg, rec, () => "unknown") };
   const out = await startCloudLane({ client, providers, killed: () => false }, { provider: "claude", account: "main", task: "t", cwd: dir, project: "https://github.com/acme/x" });
   assert.equal(out.ok, true, out.error);
   const row = rows.get(out.session_id);

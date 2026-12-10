@@ -403,7 +403,7 @@ test("without the switch the uplink keeps its three tools and the daemon refuses
   });
   const client = new SessionClient(daemon.address, TOKEN);
   const { requireComms } = await import("../dist/comms.js");
-  await assert.rejects(requireComms(client), /needs comms set up: run `node dist\/setup\.js comms`/);
+  await assert.rejects(requireComms(client), /needs comms set up: run `node dist\/setup\.js enable comms`/);
   await assert.rejects(requireComms(null), /no session daemon/);
 
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "AGENT_HUB_COMMS"));
@@ -448,7 +448,8 @@ test("the hub's tools: instructions, agent_send to, agent_notify, and the old ag
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
-  const hub = await startHub(t, { providers: { alpha: {}, beta: {} } });
+  // agent_events is a labs tool.
+  const hub = await startHub(t, { providers: { alpha: {}, beta: {} }, setup: { advancedTools: true, labs: true } });
   const tools = (await hub.client.listTools()).tools;
   const names = tools.map((x) => x.name);
   assert.ok(names.includes("agent_notify"), "agent_notify exists with the switch on");
@@ -828,9 +829,9 @@ test("reply_to must name a message that exists and was sent to the replier", asy
   assert.equal(s.daemon.db.getReplies(q.msg_id).length, 1);
 });
 
-test("with nothing set up the hub advertises main's simple tools, and with the advanced step main's other tools, unchanged", async () => {
+test("with nothing enabled the hub advertises main's core tools, and with the extras layer main's other tools, unchanged", async () => {
   const { dumpTools } = await import("./fixtures/dump-tools.mjs");
-  const { SIMPLE_TOOLS, ADVANCED_TOOLS } = await import("../dist/setup-state.js");
+  const { SIMPLE_TOOLS, EXTRAS_TOOLS } = await import("../dist/setup-state.js");
   const main = JSON.parse(fs.readFileSync(path.join(repoRoot, "test", "fixtures", "tools-off-main.json"), "utf8"));
   const same = (now, names, what) => {
     assert.deepEqual(now.hub.tools.map((x) => x.name), [...names].sort(), `${what}: tool names`);
@@ -839,7 +840,7 @@ test("with nothing set up the hub advertises main's simple tools, and with the a
     }
     // Main's instructions, then one line that says what is not set up yet and how.
     assert.ok(now.hub.instructions.startsWith(main.hub.instructions), `${what}: main's instructions come first`);
-    assert.match(now.hub.instructions.slice(main.hub.instructions.length), /Not set up yet: .*setup\.js" <step>/);
+    assert.match(now.hub.instructions.slice(main.hub.instructions.length), /Not enabled yet: .*setup\.js" enable <layer>/);
     assert.deepEqual(now.uplink, main.uplink, `${what}: the uplink is unchanged: its tools, titles, descriptions and schemas`);
   };
   const simple = await dumpTools(repoRoot);
@@ -847,9 +848,9 @@ test("with nothing set up the hub advertises main's simple tools, and with the a
   const send = simple.hub.tools.find((x) => x.name === "agent_send");
   assert.deepEqual(send.inputSchema.required, ["agent_id"], "agent_id stays required");
   assert.equal(send.inputSchema.properties.to, undefined);
-  same(await dumpTools(repoRoot, { advancedTools: true }), [...SIMPLE_TOOLS, ...ADVANCED_TOOLS], "advanced set up");
+  same(await dumpTools(repoRoot, { advancedTools: true }), [...SIMPLE_TOOLS, ...EXTRAS_TOOLS], "advanced set up");
   // The env var still overrides the file, both ways.
-  same(await dumpTools(repoRoot, {}, { AGENT_HUB_ADVANCED: "1" }), [...SIMPLE_TOOLS, ...ADVANCED_TOOLS], "AGENT_HUB_ADVANCED=1");
+  same(await dumpTools(repoRoot, {}, { AGENT_HUB_ADVANCED: "1" }), [...SIMPLE_TOOLS, ...EXTRAS_TOOLS], "AGENT_HUB_ADVANCED=1");
   same(await dumpTools(repoRoot, { advancedTools: true }, { AGENT_HUB_ADVANCED: "0" }), SIMPLE_TOOLS, "AGENT_HUB_ADVANCED=0 over the file");
 });
 

@@ -367,7 +367,7 @@ async function daemonSetup(t, apiOver = {}, daemonOver = {}) {
   await d.start();
   let c = new SessionClient(d.address, TOKEN);
   let poller = null;
-  const pollerFor = () => new CloudPoller({ client: c, accountDirs: () => ({}), warn: () => undefined, agy: agyOpts, intervalMs: 1, idleIntervalMs: 1 });
+  const pollerFor = () => new CloudPoller({ client: c, accountDirs: () => ({}), warn: () => undefined, agy: agyOpts, labs: true, intervalMs: 1, idleIntervalMs: 1 });
   t.after(async () => {
     await poller?.stop();
     await d.stop().catch(() => undefined);

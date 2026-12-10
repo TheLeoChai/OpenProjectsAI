@@ -28,7 +28,7 @@ const delivery = () => `0b6c7a52-${String(++counter).padStart(4, "0")}-4e1c-9d0a
 async function startRelay(t, { dir, secret = SECRET, comms = true } = {}) {
   const stateDir = dir ?? fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-relay-"));
   const configPath = path.join(stateDir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true } }));
+  fs.writeFileSync(configPath, JSON.stringify({ remoteMcp: { enabled: true }, labs: true }));
   const daemon = new SessionDaemon({
     port: 0,
     dbPath: path.join(stateDir, "sessions.db"),

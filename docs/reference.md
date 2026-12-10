@@ -204,23 +204,13 @@ authenticates itself, exactly as it does when you use its CLI directly. That is 
 provider is a config entry rather than a code change, and why no credential ever passes through
 this process.
 
-Two routes into any provider:
+Log in with the vendor CLI once. Credentials live wherever that CLI puts them. The hub has no login tool: a provider that is signed out fails with a message saying so, and you sign in with its own CLI.
 
 ```bash
-# 1. Log in with the vendor CLI once. Credentials live wherever that CLI puts them.
 codex login          # → ~/.codex/auth.json
 agy                  # → Google OAuth / API key login
 agent login          # → ~/.cursor/sdk/auth.json
 ```
-
-```
-# 2. Or drive the same flow over ACP, from inside Claude Code:
-agent_auth(provider: "codex")                        # list what this provider offers
-agent_auth(provider: "codex", method_id: "chat-gpt") # run that method
-```
-
-`agent_auth` with no `method_id` returns the provider's own advertised `authMethods`, so you never
-have to guess a method id.
 
 ### OpenAI Codex (ChatGPT subscription or API key)
 
@@ -244,19 +234,11 @@ the two modes cannot coexist.
 
 Subscription auth needs a paid ChatGPT plan; Codex is not on the free tier.
 
-Advertised methods: `chat-gpt`, `api-key`.
-
 ### Anthropic Claude
 
 Wraps the Claude Agent SDK, so you can put a Claude agent in the room alongside GPT and argue the
 other side. Auth follows the SDK's own resolution — existing Claude Code credentials, or
-`ANTHROPIC_API_KEY`. The adapter advertises one method:
-
-```
-agent_auth(provider: "claude")
-→ [{ id: "claude-login", name: "Log in with Claude Code",
-     description: "Run `claude /login` in the terminal" }]
-```
+`ANTHROPIC_API_KEY`; sign in with `claude /login`.
 
 **Nesting:** the adapter refuses to start when it detects Claude Code's own session markers
 ("Claude Code cannot be launched inside another Claude Code session") — and since this server is
@@ -473,7 +455,7 @@ The server also sends short `instructions` to the client on connect. Which tool 
 - To talk to a model or get a second opinion, use `agent_ask`.
 - To hand off real work, use `agent_dispatch` (returns at once), then `agent_wait` for the reply.
 - To follow up, use `agent_send`. To list agents, use `agent_status`. When done, `agent_stop`.
-- Everything else (`agent_resume`, `agent_events`, `agent_wake`, `agent_permission`, `agent_release_claim`, `agent_models`, `agent_auth`, `agent_types`, `session_*`) is situational.
+- Everything else (`agent_resume`, `agent_permission`, `agent_release_claim`, `agent_models`, `hub_version`, `agent_types`, `session_*`) is situational.
 
 For a second Claude account, define an extra provider (for example `claude-2` with `CLAUDE_CONFIG_DIR` pointing at the second profile) in `~/.agent-hub/config.json`, see [Any other ACP agent](#any-other-acp-agent), and pass `provider: "claude-2"`.
 
@@ -491,7 +473,6 @@ For a second Claude account, define an extra provider (for example `claude-2` wi
 | `agent_release_claim` | Free a session whose last turn ended with an unknown outcome, once you have checked it. Sends nothing. |
 | `agent_types` | List the agent definitions `agent_type` can name, where each came from, and any files that failed to parse. |
 | `agent_models` | A provider's models, reasoning variants, auth methods and capabilities. |
-| `agent_auth` | Run a provider's authenticate flow. |
 | `agent_events` | Event-bus address plus the exact wake-up invocations (Claude Code). |
 | `agent_wake` | Register an orchestrator outside the hub that accepts inbound messages, so finished turns are pushed to it (OpenCode). Not agent to agent. |
 | `agent_notify` | With `AGENT_HUB_COMMS=1`: subscribe this session to another agent's turn ends, input waits, completion or failure, delivered as messages. |
@@ -867,7 +848,7 @@ restart the agent is `resumable` with its reset time, and nothing retries it unt
   is not asked about.
 - With the `policy` step set up, `auto` agents are put in that same asking mode and each call is checked against
   `policy.json` first: allowed calls are approved, refused ones cancelled, and calls that need approval are parked
-  as under `ask`. See [Tool-call policy](#tool-call-policy-setup-step-policy).
+  as under `ask`. See [Tool-call policy](#tool-call-policy-layer-guardrails).
 
 ### Nested orchestration
 
@@ -1552,7 +1533,6 @@ node dist/cloud/cli.js doctor [--read-only]
 | Provider | Precondition | When it is missing |
 |---|---|---|
 | Claude (either account) | The account trusts the folder by Claude's own rule: the folder itself, a folder above it (inside a git checkout only up to the checkout's root, so a trusted folder above a repository does not cover it), or the main checkout's root of the repository or worktree it is in. A sibling folder never counts. Keys are compared as Claude compares them: forward slashes, case exactly as written. | Fails in under a second with the exact commands to run once: `cd` to the folder, set `CLAUDE_CONFIG_DIR` for a second account, run `claude`, choose "Yes, I trust this folder", then `/exit`. |
-| Codex Cloud | An environment id, created at https://chatgpt.com/codex/settings/environments and set as `cloud.codex.environment_id` in the config file, as `AGENT_HUB_CODEX_CLOUD_ENV`, or with `--env`. | Fails at once, says where to set it, and starts nothing. |
 | Antigravity Remote Agents | `agy` is signed in. The summon runs `agy --remote-agent -i` under a pseudo terminal, because agy rejects `--print` with `--remote-agent`. | Fails with "agy is not signed in (...): a person must run `agy acp --login` ..., then summon again" before anything starts. The check is `agy usage`, which lists quotas when signed in and starts no session; it takes about 5 seconds. Only an answer that asks for a sign-in is "not signed in"; a check that does not answer, prints nothing, fails otherwise or cannot be run says "could not check the agy sign-in" (or "did not answer within 30 s") and also stops the summon. `doctor` runs the same check. Whether the account has Remote Agents cannot be read without starting one. |
 
 For Antigravity the remote conversation id is read from agy's own log, which the summon points at a temporary file with `--log-file`: the start counts only when the log shows both `Created conversation <id> (backend=BACKEND_TYPE_REMOTE_...)` and `Sending user message to conversation <id>`; the screen is the fallback, and a conversation id on the screen counts even when the log shows the conversation created but not yet given the prompt (agy stopped between the two lines). The temporary log folder is removed afterwards; if Windows still holds it, it is left behind rather than failing the summon. This is because a first interactive run of agy (seen live on 3 Dec 2026, agy 1.5.23) shows a "Choose your color scheme" picker over the screen while the remote conversation is created and given the prompt behind it, so no id ever appears on the screen. The local agy is closed once its terminal has been quiet for 30 s (about 35 s in that run). Still not verified: what the remote agent replies, and whether it keeps running after the local terminal closes. agy has no command that stops or deletes a remote conversation (`agy conversations clean` covers local ones only). Nothing comes back to the hub from an Antigravity lane until the GitHub relay (webhook secret and tunnel) is set up.
@@ -1565,9 +1545,8 @@ A lane can only call the hub back if the hub has a public URL (the tunnel, `AGEN
 |---|---|
 | Claude (either account) | **The cloud reply poller.** The daemon reads each lane with status `cloud` every 15 s (every 60 s once the lane has been quiet for more than an hour) from Claude's own session API, with the lane's account token (`<config dir>\.credentials.json`). A turn that ended since the last one it saw is delivered through `POST /v1/notify`, so the parent gets the usual notice with the reply as "Last message": a finished turn is `turn_end` (what `agent_notify` `done` watches), a turn that asks for input is `waiting_input`, a failed turn is `failed` (which ends the lane, `cloud_failed`). A finished turn does not end the lane: a Claude cloud session takes follow-ups (`agent_send` to the lane pushes them with `claude -p <msg> --cloud <id>`), and their replies arrive the same way. Each turn is delivered once: its end time is kept in the lane's `channel_endpoint.last_turn_ended_at`. Lanes that ended or were stopped are not read. On a 401 the token file is read again once (the CLI refreshes it) and the call retried; if that fails, or the API answers in a shape the hub does not know, the daemon logs one warning and the lane's `channel_endpoint.reply_path_note` says "reply path unavailable: ...". The poller also runs when a tunnel is configured; lanes the webhook path already ended are skipped. It runs only with remote access and `AGENT_HUB_COMMS=1` on; `AGENT_HUB_CLOUD_POLL=0` turns it off. **The API is undocumented** (it is what `claude --teleport` calls; the paths and field names are all in `src/cloud/claude-sessions-api.ts`) and may change without notice. |
 | Antigravity Remote Agents | **The cloud reply poller, on Windows.** The agy CLI cannot read a remote conversation (`agy --remote-agent --conversation <id>` streams nothing for it, ACP `session/load` answers "Session not found"), so the same daemon poller reads it from agy's own remote-agent API at `aicode.googleapis.com` with agy's token from the Windows Credential Manager (`gemini:antigravity`, read into memory, never written or logged) and a User-Agent built from `agy --version`. The id agy logs is not the backend id: on its first read the poller lists the account's remote conversations created since the lane and takes the one whose first prompt carries `[agent-hub] lane=<id>`, then keeps it in `channel_endpoint.remote_conversation_id`. When the conversation is idle (status IDLE and `fullyIdle`), each planner response with text completed since the last one delivered becomes a `turn_end` notice to the parent with the reply as "Last message" (a response with no text, one that only ran tools, counts only when it is the latest). One agy turn can hold several such responses, so it can give several notices; a `done` watcher wakes on the first. The latest is `failed` if a step of the current turn errored (or the conversation reports an error and the turn did not end in a good reply), `waiting_input` if a step of the current turn waits. Each is delivered once, with the same `last_turn_ended_at` and `event_id` bookkeeping as Claude lanes. A follow-up (`agent_send` to the lane) goes in through the same API, `POST remote:sendUserCascadeMessage` (`src/cloud/agy-remote-send.ts`): the agy CLI cannot take it, because `--input-format stream-json` is refused with `--remote-agent` ("--remote-agent does not support --print yet") and `-i <message>` puts the message on the command line (32,767 characters on Windows). The message is in the request body, so length is no limit. It counts as delivered only once the conversation shows a new user input whose first line is the envelope header with its `msg_id`; a message already there (an earlier attempt that landed) is not sent again. An accepted send that does not show within 45 s, a 500, 502 or 504 (the backend may have taken it) that does not show, or a send whose answer was lost, is ambiguous and never resent; the channel's `confirm` reads the conversation at the lane's next turn end and at the deadline, and settles it as delivered if it is there. A 400, 404 or 403 (after rebuilding the User-Agent from `agy --version` once) fails the message at once with one FAILED notice. A 401 after `agy usage`, a 429 or 503, a conversation not found yet, reads before the send that fail or take more than 35 s, or the kill switch being on, is retried inside the ladder's bound, then failed with one notice. A conversation with more than 10 pages of steps cannot be sent to (the same cap as the poller). The agent's reply comes back through the poller as a `turn_end`. A reply typed in the Antigravity app or web UI into the same conversation would be read the same way (UNVERIFIED). On a 401 it runs `agy usage` once (that refreshes agy's token) and retries; a token still refused, a 403 (Google may have changed the User-Agent gate), a non-Windows machine (no token source), more than 10 pages of steps or an unknown answer shape gives one warning and `channel_endpoint.reply_path_note` "reply path unavailable: ...". Same intervals, same switches (remote access, `AGENT_HUB_COMMS=1`, `AGENT_HUB_CLOUD_POLL=0` turns it off). The summon asks the daemon the lane is registered with whether its poller reads agy lanes (`cloud_poll` on `/v1/health`); `doctor` judges from its own environment (Windows, remote access, `AGENT_HUB_COMMS=1`, `AGENT_HUB_CLOUD_POLL` not 0), not from the running daemon. When the poller does not read agy lanes, the summon result, the lane's `reply_path_note` and `doctor` say "reply path: none without a tunnel; the cloud reply poller that reads agy remote conversations is off (...)"; open the conversation in the Antigravity app or web UI to read it. **The API is undocumented** (reverse-engineered from the agy 1.5.23 binary and its traffic; every path and field name is in `src/cloud/agy-remote-api.ts`) and may change or be blocked without notice. |
-| Codex Cloud | **The cloud reply poller, on every platform**, through the documented `codex` CLI (no token of the hub's own: the CLI's sign-in is used). Each pass runs `codex cloud list --json --limit 20` once for every Codex lane due ("Use `--json` for automation", [developer commands](https://learn.chatgpt.com/docs/developer-commands)), and `codex cloud status <task id>` for a task that is not among those 20 (it has no JSON form: the reader takes its `[READY] <title>` line and diff line). A Codex Cloud task runs once, so a `ready` or `applied` task is delivered as `completed` and an `error` task as `failed`, each once (`event_id` `cloud-poll:<lane>:codex:<task id>`), with "Codex Cloud task <status>: <title>", the diff summary and the task URL as "Last message". Either ends the lane (`cloud_finished`, `cloud_failed`), so it is not read again, after a daemon restart too. A `pending` task is read again every 15 s (60 s after an hour). A missing `codex` CLI, a list or status it cannot understand, or a signed-out CLI is reported once on the lane (`channel_endpoint.reply_path_note`, "reply path unavailable: ...") and read again every 60 s; the note goes when a read works. The GitHub relay still works beside it. The same switches as the other readers turn it off: `AGENT_HUB_CLOUD_POLL=0`, remote access off, or comms off. **Follow-ups:** `agent_send` to a Codex Cloud lane is declined at once with one notice to the sender ("Codex Cloud tasks do not accept follow-ups ... Summon a new Codex Cloud lane with this message instead"): the CLI can only start a task (`exec`), read it (`status`, `list`, `diff`) or apply its diff, and has no command that sends a message to an existing task. Untested against a live Codex Cloud task: no environment id was configured when this was written. |
 
-The poller starts the programs it needs (`agy --version` for the User-Agent, `agy usage` to refresh agy's token, `codex cloud`) on a worker thread. On Windows `child_process.spawn` creates the process on the calling thread, and starting `agy.exe` held the daemon's event loop for 1.6 to 3.9 s in a CPU profile of the poller (audit round 20, item 7); with the worker the same run logged no block over 1 s. Blocks the daemon logs at the same moment as other processes on the machine are the machine's own load, not the daemon's.
+The poller starts the programs it needs (`agy --version` for the User-Agent, `agy usage` to refresh agy's token) on a worker thread. On Windows `child_process.spawn` creates the process on the calling thread, and starting `agy.exe` held the daemon's event loop for 1.6 to 3.9 s in a CPU profile of the poller (audit round 20, item 7); with the worker the same run logged no block over 1 s. Blocks the daemon logs at the same moment as other processes on the machine are the machine's own load, not the daemon's.
 
 #### What a cloud lane can call (design rules 10 and 11)
 
@@ -1847,71 +1826,60 @@ rest.
 0 runs the cleanup at daemon start only) and `fileRetentionDays` (`AGENT_HUB_FILE_RETENTION_DAYS`) are described in
 [Idle agents and cleanup](#idle-agents-and-cleanup).
 
-### Setup steps
+### Layers
 
-Design rule 3: no gatekeeping by switches. The simple tools (`agent_dispatch`, `agent_wait`,
-`agent_status`, `agent_stop`, `agent_ask`, `agent_send`, `agent_transcript`, `agent_models`) are always there. The
-rest appear once their setup step is recorded in the config file, and a restart of your CLI reads the new tool list:
+The hub is built in layers. Core is always on and needs no setup, no daemon and no edit of your CLI's config: `agent_dispatch`,
+`agent_wait`, `agent_status`, `agent_stop`, `agent_ask`, `agent_send`, `agent_transcript`, `agent_models` and `hub_version`, the
+providers, worktree isolation and the idle reaper. Every other layer is off until you enable it, and a restart of your CLI
+reads the new tool list:
 
-| Step | Command | Recorded as | Adds |
+| Layer | Command | Recorded as | Adds |
 |---|---|---|---|
-| comms | `node dist/setup.js comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
-| cloud | `node dist/setup.js cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Cloud sessions: `summon`, the reply poller and the remote MCP endpoint's five tools for cloud lanes. The hub itself has no cloud-only tools |
-| advanced | `node dist/setup.js advanced` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `agent_auth`, `agent_events`, `agent_wake`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
-| policy | `node dist/setup.js policy` (needs advanced first) | `"policy": { "enabled": true }` | No tool. Writes `policy.json` when absent, installs the PreToolUse policy hook in every Claude profile, Codex and agy, makes the daemon answer `POST /v1/hooks/decide`, and checks hub-started agents' tool calls against the policy. See [Tool-call policy](#tool-call-policy-setup-step-policy) |
+| core | always on | nothing | The tools above. `node dist/setup.js enable core` only says so; `disable core` is refused |
+| comms | `node dist/setup.js enable comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
+| guardrails | `node dist/setup.js enable guardrails` (turns on extras too) | `"policy": { "enabled": true }` | No tool. Writes `policy.json` when absent, installs the PreToolUse policy hook in every Claude profile, Codex and agy, makes the daemon answer `POST /v1/hooks/decide`, and checks hub-started agents' tool calls against the policy. It is a policy, not a sandbox. See [Tool-call policy](#tool-call-policy-layer-guardrails) |
+| cloud | `node dist/setup.js enable cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Claude cloud lanes: `summon`, the reply poller and the cloud push of follow-up messages. The hub itself has no cloud-only tools |
+| extras | `node dist/setup.js enable extras` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `hub_housekeeping`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
+| labs | `node dist/setup.js enable labs` | `"labs": true` | Features with no support promise, see below |
 
-`node dist/setup.js` alone lists each step as set up or not, with the command for the rest; `node dist/setup.js off
-<step>` takes one back out (taking cloud out leaves comms). `agent_status` (no arguments) carries the same lines under
-`setup`, the hub's MCP instructions name the steps not set up, and `node dist/cloud/cli.js doctor` lists them too. The
-environment variables `AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE`, `AGENT_HUB_ADVANCED` and `AGENT_HUB_POLICY` still work, as overrides of the
-file: `1` turns a step on, and any other value, an empty one included, turns it off (`AGENT_HUB_REMOTE` keeps its own rule: `1` on, `0` off, anything else defers to the file). The installer sets no step up by itself: after its consent page, the install prompt asks
-which steps you want and runs `setup.js` for them.
+Labs holds: agy cloud lanes (the Antigravity summon and its reply poller), Routines, the remote MCP endpoint with the tunnel and
+the GitHub webhook relay (and the DB proxy and Routines tools it serves), the Azure gate (`node dist/azure/gate-server.js` and
+`node dist/setup.js azure`), the dsh provider and plugin (the built-in `dsh` provider entry and `node dist/setup.js dsh`), and
+the tools `agent_events` and `agent_wake`. With labs off none of them appears, the commands for them refuse and say how to
+enable labs, and the remote endpoint and the relay answer 404. The `azure` rule of an existing `policy.json` is still applied
+with labs off; labs only decides whether the gate and its setup are offered.
 
-**Who can turn a step on (audit round 15, F2).** A worker the hub starts runs as you and can write the config file.
-Two rules keep such an edit from widening the tools:
+`node dist/setup.js` alone lists each layer as enabled or not, with the command for the rest; `node dist/setup.js disable
+<layer>` takes one back out (disabling cloud leaves comms). `agent_status` (no arguments) carries the same lines under
+`setup`, the hub's MCP instructions name the layers not enabled, and `node dist/cloud/cli.js doctor` lists them too. The
+environment variables `AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE`, `AGENT_HUB_ADVANCED`, `AGENT_HUB_POLICY` and `AGENT_HUB_LABS` still work, as
+overrides of the file: `1` turns a layer on, and any other value, an empty one included, turns it off (`AGENT_HUB_REMOTE` keeps
+its own rule: `1` on, `0` off, anything else defers to the file). The installer enables no layer by itself: after its consent
+page, the install prompt asks which layers you want and runs `setup.js` for them.
 
-- **Nested hubs take their steps from the parent.** The orchestration server a worker gets (`orchestration: true`)
-  is started with the parent hub's steps pinned in its environment (`AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE`,
-  `AGENT_HUB_ADVANCED`, each `1` or `0`, and `AGENT_HUB_TIERS_PINNED=1`). It does not read them from the file. The
-  parent pins the steps it read when it started, so a later edit reaches no nested hub until the top hub restarts.
-  A nested hub also keeps the nesting depth limit its parent passed (`maxNestingDepth` in the file is ignored there).
-- **The top hub trusts only what `setup.js` recorded.** Each `setup.js` run writes a `setupStamp` beside the steps (the
-  three values and a hash of them). A step that the file turns on without a matching stamp stays off. The hub writes a
-  warning to its log, `agent_status` shows it under `setup.warning`, and the doctor lists it as `WARN setup`. Turning a
-  step off by hand still works. Running `setup.js` for one step turns any unstamped step back off rather than
-  stamping it.
+**A hand-edited config is honoured, and never ignored silently.** The config file is the single record of the layers. A layer
+you turn on by editing the file works exactly as if `enable` had written it. When something in the file will not take effect,
+the hub says so at start (its log, `agent_status` under `setup.warnings`, and the doctor as `WARN setup`): an environment variable that overrides the file, and labs-only settings
+(`remote_callers`, `remoteMcp.db`, `cloud.routines`, `cloud.antigravity`) in a file where labs is off. Earlier versions
+wrote a `setupStamp` and ignored a layer the file turned on without it. That mechanism and `setup.js accept` are gone: the
+stamp is ignored, and the next `enable` or `disable` removes it from the file. A config that earlier versions accepted keeps
+working: `comms`, `remoteMcp.enabled`, `advancedTools` and `policy.enabled` mean what they meant (extras is the old
+advanced step, guardrails the old policy step). Two things move behind labs for such a config: `agent_events` and
+`agent_wake` (they came with the advanced step), and the remote MCP endpoint, the relay and agy cloud lanes (they came with
+cloud). The warning above names the remote ones when the file configures them.
 
-**After upgrading.** A config written by hand, or by a `setup.js` older than this change, has no stamp, so the hub
-starts with the simple tools only and warns. Run `node dist/setup.js accept` once to accept the steps the file turns
-on now, or `setup.js <step>` for each step you want, then restart your CLI. `accept` takes the file as it is, so look
-at the steps it lists: a worker may have edited the file before the upgrade.
+**Nested hubs take their layers from the parent.** The orchestration server a worker gets (`orchestration: true`) is
+started with the parent hub's layers pinned in its environment (`AGENT_HUB_COMMS`, `AGENT_HUB_REMOTE`, `AGENT_HUB_ADVANCED`,
+`AGENT_HUB_POLICY` and `AGENT_HUB_LABS`, each `1` or `0`, and `AGENT_HUB_TIERS_PINNED=1`). It does not read them from the file, so a
+worker that edits the file widens nothing for a nested hub until the top hub restarts. A nested hub also keeps the nesting
+depth limit its parent passed.
 
-What this does not stop: anything running as your user. The stamp is a hash, not a secret. A worker with a shell can
-run `node dist/setup.js advanced` (or `accept`) itself, write a matching stamp, put `AGENT_HUB_ADVANCED=1` into the
-hub's entry in your CLI's MCP config, or edit the hub's code. The rules cover only the three setup steps. Every other
-key in the config file is still read from it, by the top hub and by nested hubs alike, and a worker can still change
-them: `onTurnEnd` (a command the hub runs at each turn end), `providers` (the commands that start agents),
-`permissionMode`, and `remote_callers` (who may use the remote endpoint once cloud is set up). So these rules stop a
-careless or prompt-injected edit of the setup steps. They do not stop a determined process with your rights. Where that matters, run the worker in a sandbox that cannot write outside
-its folder (in the audit, Codex's own sandbox blocked the write), or pin the top hub's steps with the env vars in its
-MCP entry.
+What this does not stop: anything running as your user can edit the config file, or the hub's entry in your CLI's MCP config.
+The config file's other keys (`onTurnEnd`, `providers`, `permissionMode`, `remote_callers`) are read from it by the top hub
+as well. Where that matters, run the worker in a sandbox that cannot write outside its folder, or pin the top hub's layers
+with the env vars in its MCP entry.
 
-Self-update stays on by default (design rule 1).
-
-**Hub memory and the 1M window (design rule 4).** Hub memory is not built yet. `"memory": true` in the config file or
-`AGENT_HUB_MEMORY=1` turns it on ahead of time. With it on, the hub refuses to start an agent whose model has a context
-window under 1M tokens, with the reason and the window it found. With it off, the hub warns once per provider and
-model (`context_window_warning` on that agent's result, and the hub's log). A window comes from each CLI's own data:
-
-- Claude: a model id with `[1m]` is 1M; a full model id is looked up in Anthropic's model table (all current models
-  are 1M; `claude-haiku-4-5` is 200K). This holds on any provider that serves Claude models, agy included.
-- Codex: `model_context_window` in `config.toml` when it is set for that model, else the model's `context_window` in
-  Codex's `models_cache.json` (the same rule the installer uses for the 70% trigger).
-- Anything else, and Claude Code aliases such as `opus` or `default`: UNKNOWN. An unknown window is warned about and
-  never refused.
-
-The model checked is the one named at dispatch or, when none is named, the one the adapter reports once the session
-is open; a refused agent is stopped at once.
+**Hub memory.** Hub memory is not built yet (release 2). `"memory": true` in the config file or `AGENT_HUB_MEMORY=1` is read ahead of time and nothing uses it today. The hub no longer checks the model's context window.
 
 **Compaction (design rule 5).** The default is each CLI's own compaction: Claude Code, Codex and agy compact on their
 own, and the installer sets the trigger to 70% for Claude and Codex. Hub memory is opt-in and, once it is built, takes
@@ -1928,7 +1896,7 @@ Environment overrides: `AGENT_HUB_CONFIG`, `AGENT_HUB_STATE_DIR`, `AGENT_HUB_MIR
 without blocking, for another hub building the same profile copy; default 15000), `AGENT_HUB_DEFAULT_PROVIDER`,
 `AGENT_HUB_PERMISSION_MODE`, `AGENT_HUB_ON_TURN_END`, `AGENT_HUB_WEBHOOK_URL`,
 `AGENT_HUB_MAX_EVENTS`, `AGENT_HUB_EVENTS_PORT`, `AGENT_HUB_EVENTS_TOKEN`, `AGENT_HUB_UPDATE_CHECK` (`0` disables),
-`AGENT_HUB_AUTO_UPDATE` (`1` enables), `AGENT_HUB_COMMS` (`1` sets up comms, `0` takes it out, over the file),
+`AGENT_HUB_COMMS` (`1` sets up comms, `0` takes it out, over the file),
 `AGENT_HUB_REMOTE` (`1` sets up cloud, `0` takes it out), `AGENT_HUB_ADVANCED` (`1` sets up the advanced tools, `0` takes
 them out), `AGENT_HUB_MEMORY` (`1` turns hub memory on; see [Setup steps](#setup-steps)),
 `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
@@ -1996,16 +1964,16 @@ Session daemon and archive settings (each also readable from `config.json` as `d
 session, and is not something to set by hand: a hub that sees it stays in the state directory its
 parent gave it and leaves the event bus and the update check to the top-level hub.
 
-### Tool-call policy (setup step `policy`)
+### Tool-call policy (layer `guardrails`)
 
 Step 0 of the next-phase design (section 1): the shared piece that directives' enforcer (R7), approvals (R8) and
 the Azure gate (R9) will build on. Inactive until set up (design rule 3): without the step nothing below runs, the route
 answers 404 and no hook is installed.
 
 ```bash
-node dist/setup.js policy               # writes policy.json if absent, installs the hook in every CLI profile, records the step
-node dist/setup.js policy --dry-run     # shows what would change, writes nothing
-node dist/setup.js off policy           # puts every profile file back as it was; policy.json is kept
+node dist/setup.js enable guardrails               # writes policy.json if absent, installs the hook in every CLI profile, records the step
+node dist/setup.js enable guardrails --dry-run     # shows what would change, writes nothing
+node dist/setup.js disable guardrails           # puts every profile file back as it was; policy.json is kept
 ```
 
 Options for a sandbox or a daemon elsewhere: `--home <dir>` (the home whose CLI profiles get the hook; it also moves the
@@ -2223,15 +2191,15 @@ the policy can only make a CLI stricter.
   answers"). A Codex that claims to be hub-started gets the same `deny`: without the daemon the claim cannot be proved.
   A wedged daemon costs each call 3 s, not more.
 - It cannot be reached, it answers an error, or it answers 404 because it does not serve the policy (a daemon started
-  before `setup.js policy`, an older build, or `AGENT_HUB_POLICY=0` in its environment). The hook prints nothing and the
+  before `setup.js enable guardrails`, an older build, or `AGENT_HUB_POLICY=0` in its environment). The hook prints nothing and the
   CLI decides as it would without the hub, except for a call that a rule marked `fail_closed` matches: that is denied,
   with "the hub cannot be reached and rule X fails closed" or "the hub does not serve the policy (restart its session
   daemon) and rule X fails closed". The hook evaluates those rules itself with the hub's
 evaluator (`dist/policy/evaluate.js`); if that cannot be loaded and the file has `fail_closed` rules, every call is
 denied. The default credential rules (`secrets`, `secrets-token`, `secrets-home-search`, `secrets-home-search-tool`,
 `hub-secrets`) are `fail_closed`, so they hold with the hub down too; the approval rules are not. A `policy.json` written
-before this change keeps its rules as they were, and `setup.js policy` warns about it: add `"fail_closed": true` to those
-rules (and copy `hub-secrets` from the defaults), or delete the file and run `node dist/setup.js policy` again.
+before this change keeps its rules as they were, and `setup.js enable guardrails` warns about it: add `"fail_closed": true` to those
+rules (and copy `hub-secrets` from the defaults), or delete the file and run `node dist/setup.js enable guardrails` again.
 
 **Hub-started agents.** With the step set up, an agent in `permission_mode: "auto"` is put in its adapter's asking mode,
 as `ask` does, so its tool calls reach the hub, and each permission request is checked before the mode applies: `allow`

@@ -147,13 +147,13 @@ export interface HubConfig {
    */
   comms?: boolean;
   /**
-   * Hub memory (not built yet). On, the hub refuses to start an agent whose model has a context window under 1M tokens
-   * (design rule 4). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
+   * Hub memory (not built yet; release 2). AGENT_HUB_MEMORY=1 or `memory: true` in the config file; the env var wins.
+   * Nothing reads it today.
    */
   memory?: boolean;
   /**
    * The policy file hub-started agents are checked against (the next-phase design, section 1). Unset: the policy
-   * step decides (`node dist/setup.js policy`); null: no policy whatever the setup says. Tests set it.
+   * guardrails layer decides (`node dist/setup.js enable guardrails`); null: no policy whatever the setup says. Tests set it.
    */
   policyFile?: string | null;
   /** Optional bearer token for the event bus. */

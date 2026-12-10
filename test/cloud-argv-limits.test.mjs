@@ -1,6 +1,8 @@
 // Follow-up to #47: summon prompts and the agy remote push never break on a task over the command-line limit, a cloud
 // push from the cloud module follows the start-error rule, and runCli returns a result instead of throwing when a process
 // fails to start. Fake runners and fake CLIs only: nothing here creates a cloud session.
+// agy cloud is a labs feature.
+process.env.AGENT_HUB_LABS = "1";
 import assert from "node:assert/strict";
 process.env.AGENT_HUB_REMOTE_OFF_FILE = new URL("./no-such-remote.off", import.meta.url).pathname;
 import fs from "node:fs";
@@ -8,7 +10,6 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { cloudChannels, cloudProviders, startCloudLane } from "../dist/cloud/index.js";
-import { codexCloudStatus } from "../dist/cloud/codex-cloud.js";
 import * as exec from "../dist/cloud/exec.js";
 
 const WIN = process.platform === "win32";
@@ -47,44 +48,6 @@ test("Claude: a summon task over the command-line limit is refused before anythi
   const ok = await startCloudLane({ providers: cloudProviders(small.run) }, { provider: "claude", task: "short", cwd: process.cwd(), account: "main" });
   assert.equal(small.calls.length >= 1, true, "a task that fits still runs");
   assert.equal(ok.ok, true, JSON.stringify(ok));
-});
-
-/** A fake `codex` first on PATH, installed the way npm installs one, that records its argv and stdin and prints a task URL. */
-function fakeCodexOnPath(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ff10-codex-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  // A fake `codex` that records its argv and stdin and prints a task URL, installed the way npm installs one.
-  const script = path.join(dir, "node_modules", "fake-codex", "cli.js");
-  fs.mkdirSync(path.dirname(script), { recursive: true });
-  fs.writeFileSync(
-    script,
-    [
-      "const fs = require('fs'); let s = '';",
-      "process.stdin.setEncoding('utf8'); process.stdin.on('data', (d) => (s += d)).on('end', () => {",
-      `  fs.writeFileSync(${JSON.stringify(path.join(dir, "seen.json"))}, JSON.stringify({ argv: process.argv.slice(2), stdin: s }));`,
-      "  console.log('https://chatgpt.com/codex/tasks/task_e_ff10');",
-      "});",
-    ].join("\n"),
-  );
-  if (WIN) {
-    fs.writeFileSync(path.join(dir, "codex.cmd"), ["@ECHO off", 'SET "_prog=node"', '"%_prog%" "%dp0%\\node_modules\\fake-codex\\cli.js" %*', ""].join("\r\n"));
-  } else {
-    fs.writeFileSync(path.join(dir, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
-  }
-  const oldPath = process.env.PATH;
-  process.env.PATH = dir + path.delimiter + oldPath;
-  t.after(() => (process.env.PATH = oldPath));
-  return dir;
-}
-
-test("Codex: a summon task over the command-line limit goes whole on stdin, through a fake codex CLI", async (t) => {
-  const dir = fakeCodexOnPath(t);
-  const r = await startCloudLane({ providers: cloudProviders() }, { provider: "codex", task: BIG, cwd: process.cwd(), environmentId: "env_ff10" });
-  assert.equal(r.ok, true, JSON.stringify(r));
-  assert.equal(r.cloud_session_id, "task_e_ff10");
-  const seen = JSON.parse(fs.readFileSync(path.join(dir, "seen.json"), "utf8"));
-  assert.deepEqual(seen.argv, ["cloud", "exec", "--env", "env_ff10", "-"]);
-  assert.ok(seen.stdin.includes(BIG), "the whole task, unicode and line breaks intact, is in the envelope on stdin");
 });
 
 test("Antigravity: a summon task over the command-line limit is refused before anything runs, the sign-in check included", async () => {
@@ -153,11 +116,6 @@ test("runCli returns an error result, never throws, when the process cannot be s
   assert.equal(nowhere.code, null);
   assert.ok(nowhere.spawnError, JSON.stringify(nowhere));
 
-  // A caller, against a fake codex on PATH so the spawn itself throws: the status check reports it instead of throwing.
-  fakeCodexOnPath(t);
-  const status = await codexCloudStatus("task\0x");
-  assert.equal(status.ok, false);
-  assert.match(status.detail, /could not be started/);
 });
 
 /** runCli, failing the test (not crashing it) if the promise rejects. */

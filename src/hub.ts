@@ -37,8 +37,7 @@ import {
   sendByName,
   watchAgent,
 } from "./comms.js";
-import { modelWindow, windowVerdict } from "./model-window.js";
-import { ADVANCED_TOOLS, COMMS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarning } from "./setup-state.js";
+import { COMMS_TOOLS, EXTRAS_TOOLS, LABS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarnings } from "./setup-state.js";
 import { sweepAgyResumeHomes, sweepCodexMirrorAuth } from "./profile-mcp.js";
 import { describeCleanup, hubHomeFor, runCleanup } from "./housekeeping.js";
 
@@ -58,14 +57,15 @@ const registry = new AgentRegistry(config);
 /** The communication contract's tools (agent_send `to`, agent_notify) exist only once comms is set up. */
 const commsOn = commsRequested(config.comms);
 /**
- * Design rule 3: the simple tools are always there; the rest appear once their setup step is recorded in the config
- * file (src/setup-state.ts). The env vars still override the file.
+ * The core tools are always there; the rest appear once their layer is enabled in the config file (src/setup-state.ts).
+ * The env vars still override the file.
  */
 const setup = processSetup();
-/** Audit round 15, F2: steps the config file turns on that setup.js did not record, so they stay off. */
-const setupIgnored = setupWarning();
-if (setupIgnored) process.stderr.write(`agent-hub: setup ${setupIgnored}\n`);
-const advancedOn = setup.advanced.on;
+/** Where the config file and the environment disagree, or the file asks for a layer that is off: said at start, never silently. */
+const setupIgnored = setupWarnings();
+for (const w of setupIgnored) process.stderr.write(`agent-hub: setup: ${w}\n`);
+const advancedOn = setup.extras.on;
+const labsOn = setup.labs.on;
 let hubInbox: HubInbox | null = null;
 
 const HUB_INSTRUCTIONS = [
@@ -84,7 +84,7 @@ const HUB_INSTRUCTIONS = [
   ...(commsOn ? [COMMS_INSTRUCTIONS] : []),
   ...(SETUP_STEPS.some((step) => !setup[step].on)
     ? [
-        `Not set up yet: ${SETUP_STEPS.filter((step) => !setup[step].on).join(", ")}. Their tools appear after a setup step (${setupCommand("comms").replace(/ comms$/, " <step>")}) and a restart of this CLI; agent_status says what each one gives.`,
+        `Not enabled yet: ${SETUP_STEPS.filter((step) => !setup[step].on).join(", ")}. Their tools appear after \`enable <layer>\` (${setupCommand("comms").replace(/ comms$/, " <layer>")}) and a restart of this CLI; agent_status says what each one gives.`,
       ]
     : []),
 ].join(String.fromCharCode(10));
@@ -92,17 +92,18 @@ const HUB_INSTRUCTIONS = [
 const server = new McpServer({ name: "mcp-agent-hub", version: HUB_VERSION }, { instructions: HUB_INSTRUCTIONS });
 
 {
-  // Every tool belongs to one tier, and a tier that is not set up is not registered. A tool in no tier is a bug: stop
+  // Every tool belongs to one layer, and a layer that is not enabled is not registered. A tool in no layer is a bug: stop
   // at startup rather than expose it to everyone or hide it from everyone by accident.
   const tierOf = new Map<string, boolean>([
     ...SIMPLE_TOOLS.map((n) => [n, true] as const),
     ...COMMS_TOOLS.map((n) => [n, commsOn] as const),
-    ...ADVANCED_TOOLS.map((n) => [n, advancedOn] as const),
+    ...EXTRAS_TOOLS.map((n) => [n, advancedOn] as const),
+    ...LABS_TOOLS.map((n) => [n, labsOn] as const),
   ]);
   const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
   (server as unknown as { registerTool: (...a: unknown[]) => unknown }).registerTool = (name: unknown, ...rest: unknown[]) => {
     const on = tierOf.get(String(name));
-    if (on === undefined) throw new Error(`tool ${String(name)} is in no setup tier (src/setup-state.ts)`);
+    if (on === undefined) throw new Error(`tool ${String(name)} is in no layer (src/setup-state.ts)`);
     return on ? register(name, ...rest) : undefined;
   };
 }
@@ -147,10 +148,6 @@ function healthFields(run: AgentRun, withStderr: boolean) {
   };
 }
 
-/** Context-window warnings, one per provider and model per hub process (design rule 4), shown on the agent that drew it. */
-const windowWarned = new Set<string>();
-const windowWarnings = new Map<string, string>();
-
 type SpawnOptions = Parameters<typeof registry.spawn>[0];
 
 /** A recorded agent the idle reaper stopped, described without resuming it. */
@@ -169,41 +166,18 @@ function describeReaped(r: AgentRecord) {
 }
 
 /**
- * registry.spawn with the checks that belong to the hub's setup: permission_mode "ask" needs agent_permission (the
- * advanced step), and a model under a 1M window is refused with hub memory on and warned about once otherwise. The
- * window is checked before the start when the model is named, and after it when the adapter picked its default.
+ * registry.spawn with the check that belongs to the hub's setup: permission_mode "ask" needs agent_permission (the
+ * extras layer).
  */
 async function spawnAgent(opts: SpawnOptions): Promise<AgentRun> {
   const mode = opts.permissionMode ?? config.permissionMode;
   if (mode === "ask" && !opts.ephemeral && !advancedOn) {
     throw new Error(
-      `permission_mode "ask" parks tool requests for agent_permission, which is a tool of the advanced setup step. ` +
-        `Set it up with: ${setupCommand("advanced")} (then restart this CLI), or dispatch with permission_mode "auto" or "deny".`,
+      `permission_mode "ask" parks tool requests for agent_permission, which is a tool of the extras layer. ` +
+        `Enable it with: ${setupCommand("extras")} (then restart this CLI), or dispatch with permission_mode "auto" or "deny".`,
     );
   }
-  const key = opts.provider ?? config.defaultProvider;
-  const cfg = config.providers[key];
-  if (cfg && opts.model) {
-    const verdict = windowVerdict(key, opts.model, modelWindow(key, cfg, opts.model), config.memory === true);
-    if (verdict && "refuse" in verdict) throw new Error(verdict.refuse);
-  }
-  const run = await registry.spawn(opts);
-  if (!cfg || opts.ephemeral) return run;
-  const model = run.model ?? opts.model;
-  const verdict = windowVerdict(key, model, modelWindow(key, cfg, model), config.memory === true);
-  if (verdict && "refuse" in verdict) {
-    await registry.remove(run.id).catch(() => undefined);
-    throw new Error(verdict.refuse);
-  }
-  if (verdict && "warn" in verdict) {
-    const once = `${key}:${model ?? ""}`;
-    if (!windowWarned.has(once)) {
-      windowWarned.add(once);
-      windowWarnings.set(run.id, verdict.warn);
-      console.error(`[agent-hub] ${verdict.warn}`);
-    }
-  }
-  return run;
+  return registry.spawn(opts);
 }
 
 function summary(run: AgentRun) {
@@ -212,7 +186,6 @@ function summary(run: AgentRun) {
   const pending = run.sessionId ? run.gate?.pending(run.sessionId) : null;
   const claim = pending && !(pending.status === "in_flight" && !run.settled) ? pending : null;
   return {
-    ...(windowWarnings.has(run.id) ? { context_window_warning: windowWarnings.get(run.id) } : {}),
     agent_id: run.id,
     name: run.name,
     ...(run.runId ? { run_id: run.runId } : {}),
@@ -1311,7 +1284,7 @@ server.registerTool(
         state_dir: config.stateDir,
         default_provider: config.defaultProvider,
         providers: Object.keys(config.providers),
-        setup: { ...describeSetup(setup), ...(setupIgnored ? { warning: setupIgnored } : {}) },
+        setup: { ...describeSetup(setup), ...(setupIgnored.length ? { warnings: setupIgnored } : {}) },
         event_bus: bus ? bus.address : null,
         orchestration: describeOrchestrationPolicy(),
         build: await describeBuild({ check: false }),
@@ -2022,41 +1995,6 @@ server.registerTool(
       await registry.remove(run.id);
       return json(payload);
     } catch (e) {
-      return fail(e instanceof Error ? e.message : String(e));
-    }
-  },
-);
-
-server.registerTool(
-  "agent_auth",
-  {
-    title: "Authenticate a provider",
-    description:
-      "Run a provider's ACP authenticate flow. Omit method_id to list what the provider offers " +
-      "(e.g. 'chat-gpt' for ChatGPT subscription OAuth, 'api-key' for an API key). Choosing an " +
-      "OAuth method opens a browser flow owned by the provider's adapter; credentials are stored " +
-      "by that vendor CLI, never by this server.",
-    inputSchema: {
-      provider: z.string().optional().describe("Provider key to authenticate. Defaults to the configured default."),
-      method_id: z.string().optional().describe("Auth method from the list this tool returns, e.g. 'chat-gpt' or 'api-key'. Omit to list methods."),
-      cwd: z.string().optional().describe("Working directory for the throwaway session. Defaults to the server cwd."),
-    },
-  },
-  async (args) => {
-    let run: AgentRun | null = null;
-    try {
-      run = await registry.spawn({ provider: args.provider, cwd: args.cwd, ephemeral: true });
-      if (!args.method_id) {
-        const payload = { provider: run.provider, auth_methods: run.authMethods };
-        await registry.remove(run.id);
-        return json(payload);
-      }
-      await run.authenticate(args.method_id);
-      const payload = { provider: run.provider, authenticated_with: args.method_id, ok: true };
-      await registry.remove(run.id);
-      return json(payload);
-    } catch (e) {
-      if (run) await registry.remove(run.id).catch(() => undefined);
       return fail(e instanceof Error ? e.message : String(e));
     }
   },
