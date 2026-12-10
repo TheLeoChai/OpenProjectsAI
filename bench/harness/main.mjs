@@ -21,6 +21,7 @@ import { runId } from "./runner.mjs";
 import { analyzeFile } from "./analyze.mjs";
 import { startHub, closeAllHubs } from "./hub-driver.mjs";
 import { appendJsonl, readJsonl } from "./util.mjs";
+import { EVIDENCE, evidenceConfig, batchPlans, calibrationPlans, distinctInstances, pairList, pairListHash, selfTestInstance, lookReport, decide, totalSpend } from "./evidence.mjs";
 
 // Ctrl+C or a kill must not leave a hub or its detached session daemon running on a port.
 for (const sig of ["SIGINT", "SIGTERM"]) {
@@ -94,6 +95,44 @@ if (cmd === "smoke") {
   const canary = { start: harnesses.flatMap((h) => canaryPlans(cfg, h, "canary-start")), end: harnesses.flatMap((h) => canaryPlans(cfg, h, "canary-end")) };
   const out = path.resolve(String(opt("out")));
   report(out, await runBatch({ plans, outDir: out, deps: await deps(cfg, harnesses), concurrency: Number(opt("concurrency", 1)), canary }));
+} else if (cmd === "evidence-check") {
+  // Distinct instances, the pair list hash and (with --selftest) the grader self-test of every instance in the pair list.
+  console.log(JSON.stringify({ ...distinctInstances(), pairListHash: pairListHash() }));
+  if (opt("selftest", false)) {
+    let failed = 0;
+    for (const p of pairList()) {
+      const r = selfTestInstance(p.task, p.seed, { each: p.index % 3 === 0 });
+      if (r.errors.length) failed++;
+      console.log(`${r.errors.length ? "FAIL" : "ok  "} ${p.task}/${p.seed} planted ${r.planted.join(",")}${r.errors.length ? ` :: ${r.errors.join(" | ")}` : ""}`);
+    }
+    console.log(`self-test: ${pairList().length - failed} of ${pairList().length} instances pass`);
+    if (failed) process.exitCode = 1;
+  }
+} else if (cmd === "evidence-calibrate" || cmd === "evidence-batch") {
+  if (!opt("approved", false)) throw new Error("refusing to run: pass --approved once the owner has approved this batch");
+  if (process.env.CLAUDE_CONFIG_DIR) throw new Error("CLAUDE_CONFIG_DIR is set: the evidence runs use the main account, so unset it first");
+  const base = loadFrozen();
+  const calibrating = cmd === "evidence-calibrate";
+  const cfg = evidenceConfig(base, { allowUnpriced: calibrating });
+  const out = path.resolve(String(opt("out")));
+  const results = path.join(out, "results.jsonl");
+  const k = Number(opt("batch", 0));
+  if (!calibrating && !(k >= 1 && k <= EVIDENCE.looks)) throw new Error(`--batch 1..${EVIDENCE.looks}`);
+  const plans = calibrating ? calibrationPlans() : batchPlans(k);
+  const d = await deps(cfg, ["claude"]);
+  d.keepRuns = true; // the run folders are kept: the T-rule hand check reads them
+  const budget = { capUsd: EVIDENCE.budgetUsd, spent: () => totalSpend(readJsonl(results)) };
+  report(out, await runBatch({ plans, outDir: out, deps: d, concurrency: EVIDENCE.concurrency, budget }));
+  console.log(`recorded spend ${totalSpend(readJsonl(results)).toFixed(3)} of ${EVIDENCE.budgetUsd} USD`);
+} else if (cmd === "evidence-analyze") {
+  const look = Number(opt("look", 1));
+  const rows = readJsonl(String(opt("rows")));
+  const r = lookReport(rows, look);
+  const spent = totalSpend(rows);
+  const mu = r.sec["T-rule"].costMean + r.sec.N.costMean + r.sec.M.costMean;
+  const d = decide({ look, n: r.n, h1: r.ev.h1, h2: r.ev.h2, spentUsd: spent, nextBatchUsd: 1.25 * mu * EVIDENCE.batchSize });
+  const text = `${r.text}\nRecorded spend ${spent.toFixed(2)} USD. Decision: ${d.stop ? "STOP" : "CONTINUE"}, ${d.reason}.\n`;
+  if (opt("out")) fs.writeFileSync(String(opt("out")), text); else console.log(text);
 } else if (cmd === "analyze") {
   const text = analyzeFile(String(opt("rows")));
   if (opt("out")) fs.writeFileSync(String(opt("out")), text); else console.log(text);

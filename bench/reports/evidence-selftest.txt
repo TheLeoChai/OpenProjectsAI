@@ -1,0 +1,3 @@
+{"pairs":60,"instances":60,"briefs":60,"tasks":8,"pairListHash":"c0bb20812450657dde884d52bdce371aa48fce3e9b544631d4fc949e40971195"}
+Output of `node bench/harness/main.mjs evidence-check --selftest` before any model call. Each line is one instance: known-good passes, forget-everything breaks exactly the planted decisions (every third instance also forgets each decision alone).
+self-test: 60 of 60 instances pass (0 failures)

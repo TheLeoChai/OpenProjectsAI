@@ -87,7 +87,8 @@ export function canaryDrift(rows, threshold) {
   return { drifted: Math.abs(a - b) * 100 > threshold, start: a, end: b };
 }
 
-export async function runBatch({ plans, outDir, deps, concurrency = 1, shuffleSeed = "batch", canary = null }) {
+/** `budget` is { capUsd, spent() }: no run starts once the recorded spend has reached the cap, and the batch reports `budget`. */
+export async function runBatch({ plans, outDir, deps, concurrency = 1, shuffleSeed = "batch", canary = null, budget = null }) {
   const results = path.join(outDir, "results.jsonl");
   const events = path.join(outDir, "events.jsonl");
   const done = new Set(readJsonl(results).filter((r) => r.status === "ok").map((r) => r.run_id));
@@ -98,6 +99,7 @@ export async function runBatch({ plans, outDir, deps, concurrency = 1, shuffleSe
     const queue = todo(list);
     const worker = async () => {
       while (!aborted && queue.length) {
+        if (budget && budget.spent() >= budget.capUsd) { aborted = { kind: "budget", message: `spend reached the ${budget.capUsd} USD cap` }; break; }
         const plan = queue.shift();
         try {
           appendJsonl(results, await execute(plan, { ...deps, runsDir }));

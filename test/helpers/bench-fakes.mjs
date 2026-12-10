@@ -17,7 +17,7 @@ export function fakeAgent({ opts = {}, model = (h) => PINNED[h], failAt = null, 
     const pkg = path.join(ws, "package.json");
     if (!fs.existsSync(pkg)) return null;
     const task = JSON.parse(fs.readFileSync(pkg, "utf8")).name.slice(6);
-    for (let seed = 1; seed <= 5; seed++) {
+    for (let seed = 1; seed <= 12; seed++) {
       const sp = makeSpec(task, seed, opts);
       if (fs.readFileSync(path.join(ws, "src/config.js"), "utf8") === initialFiles(sp)["src/config.js"]) return sp;
     }

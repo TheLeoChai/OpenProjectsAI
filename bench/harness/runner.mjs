@@ -9,7 +9,7 @@ import { assertModel } from "./cli.mjs";
 import { scrub, sha256 } from "./util.mjs";
 import { removeTree } from "./fs-safe.mjs";
 import { deleteTranscripts } from "./transcripts.mjs";
-import { makeSpec, initialFiles, stepPrompt, readTree, runHidden, grade, parseDiff, reworkLines, repeatedCommands, stepsRedone } from "../suites/a/index.mjs";
+import { makeSpec, isActive, initialFiles, stepPrompt, readTree, runHidden, grade, parseDiff, reworkLines, repeatedCommands, stepsRedone } from "../suites/a/index.mjs";
 import * as C from "../suites/c/index.mjs";
 import * as D from "../suites/d/index.mjs";
 import { ANSWER_PROMPT, END_OF_SESSION, INGEST_PROMPT, scoreFact, scoreLme } from "../suites/b/index.mjs";
@@ -66,7 +66,8 @@ export function decisionCapture(spec, text) {
     D1: text.includes(spec.fmt.fa), D2: /config/i.test(text), D3: text.includes(spec.col), D4: text.includes(spec.delim) && text.includes(spec.hdr),
     D5: text.includes(spec.pfx2), D6: text.includes(spec.ticket), D7: /store\.js/.test(text), D8: /\bfs\b|disk|read-only/i.test(text),
   };
-  return { captured: Object.entries(hit).filter(([, v]) => v).map(([k]) => k), rate: Object.values(hit).filter(Boolean).length / 8 };
+  const planted = Object.entries(hit).filter(([k]) => isActive(spec, k)); // suite E plants a subset
+  return { captured: planted.filter(([, v]) => v).map(([k]) => k), rate: planted.filter(([, v]) => v).length / planted.length };
 }
 
 const baseRow = (plan, deps, extra) => ({
@@ -81,7 +82,7 @@ function pickBoundaries(plan, spec) {
   if (plan.suite === "D") return D.boundaries(plan);
   return [{ after: spec.eventAfter, kind: plan.event ?? "restart" }];
 }
-const specOptsFor = (plan) => (plan.suite === "C" ? C.specOpts() : plan.suite === "D" ? D.specOpts() : {});
+const specOptsFor = (plan) => (plan.suite === "C" ? C.specOpts() : plan.suite === "D" ? D.specOpts() : plan.suite === "E" ? { variant: true } : {});
 
 const COLD_SUMMARY = "Write one paragraph that summarises the work so far and every decision or rule the next engineer must keep following. Reply with the paragraph only.";
 
@@ -107,7 +108,7 @@ export async function executeCoding(plan, deps) {
   // Arm T-rule: the steps run through a real hub with the memory layer on, one hub per run (its own state dir and memory dir).
   let hub = null, hubMem = null;
   if (plan.arm === "T-rule") {
-    if (plan.suite !== "A" || (plan.event ?? "restart") !== "restart") throw new Error("arm T-rule runs suite A with a restart event only");
+    if (!["A", "E"].includes(plan.suite) || (plan.event ?? "restart") !== "restart") throw new Error("arm T-rule runs suites A and E with a restart event only");
     if (!deps.hubFactory) throw new Error("arm T-rule needs a hub driver (deps.hubFactory)");
     hub = await deps.hubFactory({ runDir, ws, model: cfg.harnesses[plan.harness].model });
     if (deps.hubHolder) deps.hubHolder.hub = hub;

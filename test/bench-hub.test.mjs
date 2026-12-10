@@ -67,7 +67,7 @@ test("arm T-rule with a cold restart logs the delivery as a create", async () =>
 test("arm T-rule refuses other suites and events, and a missing hub driver", async () => {
   const deps = baseDeps({ runsDir: tmp(), hubFactory: fakeHub(fakeAgent()).factory });
   await assert.rejects(executeCoding(mk({ event: "compact" }), deps), /restart event only/);
-  await assert.rejects(executeCoding(mk({ suite: "C", direction: "claude-codex" }), deps), /suite A with a restart/);
+  await assert.rejects(executeCoding(mk({ suite: "C", direction: "claude-codex" }), deps), /suites A and E with a restart/);
   await assert.rejects(executeCoding(mk({}), baseDeps({ runsDir: tmp() })), /hub driver/);
 });
 

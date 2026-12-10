@@ -86,6 +86,14 @@ LongMemEval is MIT licensed (code and the cleaned dataset). The short-haystack f
 downloaded at run time (`ensureLme`) into a cache folder and checked for size; it is not stored in this repository.
 The synthetic facts are generated from seeds. Absolute LongMemEval scores are not reported alone, only arm deltas.
 
+## Suite E and the evidence run
+
+Suite E is the engine of suite A with per-instance content (`suites/a/variant.mjs`): eight other domains, wide pools for every seeded value, hidden-test rows of its own, a random subset of the memory-only decisions D5 to D8, and a step 10 that sometimes requires a helper module. `bench/reports/evidence-plan.md` is the pre-registration of the study that runs it (arms N, M and T-rule, a cold restart for every arm, batches of 20 pairs, Pocock looks); `bench/reports/evidence-results.md` is its result.
+
+- `node bench/harness/main.mjs evidence-check [--selftest]`: distinct-instance counts, the pair list hash, and the grader self-test of all 60 instances.
+- `evidence-calibrate --out DIR --approved`, `evidence-batch --batch 1|2|3 --out DIR --approved`: the runs (main account, concurrency 2, run folders kept, spend guard at the cap). `evidence-analyze --rows DIR/results.jsonl --look K`: one look's tables, hypotheses and stopping decision.
+- `node bench/harness/power.mjs`: simulated power of the batch rule.
+
 ## Known limits of this version
 
 - Suite A has three task templates (the pilot size), sharing one engine and differing in domain wording and seeded

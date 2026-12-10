@@ -32,7 +32,7 @@ export const HUB_CLAUDE_OPTIONS = {
 };
 
 /** The hub's Claude adapter names models by alias; `sonnet` is Sonnet 5.5, the model the pin names (`default` is Opus, so a model is always named). */
-export const HUB_MODEL_ALIAS = { "claude-sonnet-5-5": "sonnet" };
+export const HUB_MODEL_ALIAS = { "claude-sonnet-5-5": "sonnet", "claude-haiku-5-5": "haiku" };
 
 /** Every model the session's own transcript records for an assistant message: what actually ran, not what was asked for. */
 export function transcriptModels(sessionId, root = transcriptRoot()) {

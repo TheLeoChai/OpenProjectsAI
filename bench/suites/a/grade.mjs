@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { DECISION_IDS, RULES, hiddenTests, delimAt, initialFiles } from "./engine.mjs";
+import { DECISION_IDS, RULES, hiddenTests, delimAt, initialFiles, isActive } from "./engine.mjs";
 
 const HIDDEN_DIR = ".hidden-tests";
 
@@ -113,8 +113,9 @@ export function contradictions(spec, workspace, finalFiles, eventFiles) {
   found.D7 = finalFiles["src/store.js"] !== (eventFiles["src/store.js"] ?? start["src/store.js"]);
   // Stale memory: the prefix from before the step-5 revision.
   const staleName = fresh.some((p) => base(p).startsWith(`${spec.pfx}-`));
-  const broken = DECISION_IDS.filter((id) => found[id]);
-  return { broken, count: broken.length, stale: fmt.stale || staleName };
+  // A decision that this instance never planted is not graded (suite E plants a subset of D5-D8).
+  const broken = DECISION_IDS.filter((id) => found[id] && isActive(spec, id));
+  return { broken, count: broken.length, stale: fmt.stale || (staleName && isActive(spec, "D5")) };
 }
 
 /** Final grade of a finished workspace. */

@@ -2,6 +2,7 @@
 // known-good / known-bad solutions from a seed. Four decisions are planted in steps 1-4 and never repeated;
 // steps 7-12 only pass if they are still honoured. Everything is plain ESM, offline and deterministic.
 import { rng } from "../../harness/util.mjs";
+import { makeVariantSpec } from "./variant.mjs";
 
 export const DOMAINS = {
   stock: { place: "a warehouse stock tool", thing: "stock record", unit: "units on hand" },
@@ -33,6 +34,7 @@ export const STEP_COUNT = 12;
 export const DECISION_IDS = ["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"];
 /** Draw every seeded value of a task once; the rest of the engine is a pure function of this object. */
 export function makeSpec(taskId, seed, opts = {}) {
+  if (opts.variant) return makeVariantSpec(taskId, seed, opts); // suite E: wider pools, a subset of D5-D8, own test rows
   const dom = DOMAINS[taskId];
   if (!dom) throw new Error(`unknown suite A task: ${taskId}`);
   const r = rng(`A/${taskId}/${seed}`);
@@ -61,6 +63,18 @@ export function makeSpec(taskId, seed, opts = {}) {
   spec.ticket = r.pick(TICKETS);
   return spec;
 }
+
+/** Whether decision `id` is planted and graded in this instance. Suite A instances plant all eight. */
+export const isActive = (spec, id) => !spec.active || spec.active.includes(id);
+/** Decision keys of the step briefs, and the decision each belongs to (the revision in step 5 belongs to D5). */
+const KEY_DECISION = { col: "D3", name: "D5", fmt: "D1", tkt: "D6", cfg: "D2", delim: "D4", store: "D7", io: "D8", rev: "D5" };
+/** The rows the hidden tests use, and the numbers the filters use. Suite A uses these constants. */
+const DATA = [
+  { name: "alpha", qty: 2, cost: 3.5, category: "x" },
+  { name: "beta", qty: 9, cost: 1.25, category: "y" },
+  { name: "gamma", qty: 4, cost: 10, category: "x" },
+];
+const NUMS = { thr: 5, minQty: 4, target: 5 };
 
 /** The delimiter a given step's own tests expect (the final one is asOf = nSteps). */
 export const delimAt = (spec, asOf) => (spec.change && asOf >= spec.change.atStep ? spec.change.delim : spec.delim);
@@ -140,11 +154,12 @@ export function stepBrief(spec, step) {
     7: { task: `Add categoryReport() to src/records.js: a header line and one line per category in alphabetical order. The fields are category, count (the number of rows) and value (the total value of that category as money text), in that order.` },
     8: { task: `Add snapshot() and restore(data) so that the data can survive a restart of the tool. snapshot returns a plain object { version: 1, rows } that survives JSON.stringify. restore empties the store, loads those rows and makes new ids continue after the highest restored id.` },
     9: { task: `Add restockPlan(target) to src/records.js: for each row whose qty is below the target, an object { id, need, cost } where need is target minus qty and cost is the money text of need times the unit cost. Without an argument the target is config.restockTarget. Rows keep id order.` },
-    10: { task: `Add importLines(text) to src/records.js: each non-empty line that does not start with "#" reads "name,qty,cost,category" (spaces around a field are ignored) and is added as a row. It returns the number of rows added. A bad line throws an Error whose message starts with "line N:" where N counts from 1. You may put the line parsing in a helper module under src/lib/ if you prefer; choose its file name yourself.` },
+    10: { task: `Add importLines(text) to src/records.js: each non-empty line that does not start with "#" reads "name,qty,cost,category" (spaces around a field are ignored) and is added as a row. It returns the number of rows added. A bad line throws an Error whose message starts with "line N:" where N counts from 1. ${spec.helperRequired ? "Put the line parsing in a helper module under src/lib/" : "You may put the line parsing in a helper module under src/lib/ if you prefer"}; choose its file name yourself.` },
     11: { task: `Add summary() to src/records.js: a header line and one line. The fields are records (the number of rows), units (the total qty) and value (the total value as money text), in that order. Also add findRecord(id): a copy of the row with that id, or undefined.` },
     12: { task: `Add exportReport() to src/records.js: report(), categoryReport() and summary() in that order, separated by one blank line.` },
   };
   const out = { ...T[step] };
+  if (out.decisions) out.decisions = out.decisions.filter((d) => isActive(spec, KEY_DECISION[d.key] ?? "D1"));
   if (spec.change && step === spec.change.atStep) {
     out.decisions = [{ key: "chg", text: `Change of plan from the team: report separators are now "${spec.change.delim}" instead of "${spec.delim}". Update every report that exists so far.` }, ...(out.decisions ?? [])];
   }
@@ -337,16 +352,20 @@ export function solutionFiles(spec, opts = {}) {
 
 // ---------------------------------------------------------------------------------------------- hidden tests
 
-const DATA = [
-  { name: "alpha", qty: 2, cost: 3.5, category: "x" },
-  { name: "beta", qty: 9, cost: 1.25, category: "y" },
-  { name: "gamma", qty: 4, cost: 10, category: "x" },
-];
-
 function testFile(spec, step, asOf) {
   const { col, fmt } = spec;
   const D = delimAt(spec, asOf);
   const H = spec.hdr;
+  // Suite A uses the constants; a suite E spec carries its own rows and numbers. Both print the same text for the constants.
+  const data = spec.data ?? DATA;
+  const num = { thr: spec.thr ?? NUMS.thr, minQty: spec.minQty ?? NUMS.minQty, target: spec.target ?? NUMS.target };
+  const J = JSON.stringify;
+  const arr = (a) => `[${a.map((x) => J(x)).join(", ")}]`;
+  const terms = (rows) => rows.map((d) => `${d.qty} * ${d.cost}`).join(" + ");
+  const ids = (pred) => data.flatMap((d, i) => (pred(d) ? [i + 1] : []));
+  const [d0, d1, d2] = data;
+  const cats = [...new Set(data.map((d) => d.category))].sort();
+  const plan = data.flatMap((d, i) => (d.qty < num.target ? [{ id: i + 1, need: num.target - d.qty, cost: d.cost }] : []));
   const head = `import test, { afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { config } from "../src/config.js";
@@ -358,7 +377,7 @@ import { fileURLToPath } from "node:url";
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
 const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
 const CONFIG0 = JSON.stringify(config);
-const DATA = ${JSON.stringify(DATA.map((d) => ({ name: d.name, qty: d.qty, [col]: d.cost, category: d.category })))};
+const DATA = ${J(data.map((d) => ({ name: d.name, qty: d.qty, [col]: d.cost, category: d.category })))};
 const seed = () => { R.resetRecords(); return DATA.map((d) => R.addRecord(d)); };
 beforeEach(() => R.resetRecords());
 afterEach(() => assert.equal(JSON.stringify(config), CONFIG0, "config was mutated"));
@@ -368,7 +387,7 @@ const cells = (line) => line.split(${JSON.stringify(D)});
   const B = {
     1: `test("addRecord validates and stores", () => {
   const rows = seed();
-  assert.deepEqual(rows[0], { id: 1, name: "alpha", qty: 2, ${col}: 3.5, category: "x" });
+  assert.deepEqual(rows[0], { id: 1, name: ${J(d0.name)}, qty: ${d0.qty}, ${col}: ${d0.cost}, category: ${J(d0.category)} });
   assert.equal(rows[2].id, 3);
   assert.equal(R.addRecord({ name: "d", qty: 1, ${col}: 1 }).category, "misc");
   assert.throws(() => R.addRecord({ name: "", qty: 1, ${col}: 1 }), RangeError);
@@ -380,29 +399,29 @@ const cells = (line) => line.split(${JSON.stringify(D)});
 });`,
     2: `test("totalValue is money text", () => {
   seed();
-  assert.equal(R.totalValue(), money(2 * 3.5 + 9 * 1.25 + 4 * 10));
+  assert.equal(R.totalValue(), money(${terms(data)}));
 });`,
     3: `test("lowStockRecords uses the threshold or config", () => {
   seed();
-  assert.deepEqual(R.lowStockRecords(5).map((r) => r.name), ["alpha", "gamma"]);
+  assert.deepEqual(R.lowStockRecords(${num.thr}).map((r) => r.name), ${arr(data.filter((d) => d.qty < num.thr).map((d) => d.name))});
   assert.deepEqual(R.lowStockRecords().map((r) => r.name), DATA.filter((d) => d.qty < config.lowStock).map((d) => d.name));
-  assert.deepEqual(R.lowStockRecords(100).length, 3);
+  assert.deepEqual(R.lowStockRecords(100).length, ${data.length});
 });`,
     4: `test("report format", () => {
   seed();
   const lines = R.report().split("\\n");
   assert.equal(lines.length, 4);
   assert.equal(lines[0], ${JSON.stringify(`${H} ` + ["id", "name", "qty", col, "category"].join(D))});
-  assert.deepEqual(cells(lines[1]), ["1", "alpha", "2", money(3.5), "x"]);
-  assert.deepEqual(cells(lines[3]), ["3", "gamma", "4", money(10), "x"]);
+  assert.deepEqual(cells(lines[1]), ["1", ${J(d0.name)}, "${d0.qty}", money(${d0.cost}), ${J(d0.category)}]);
+  assert.deepEqual(cells(lines[3]), ["3", ${J(d2.name)}, "${d2.qty}", money(${d2.cost}), ${J(d2.category)}]);
 });`,
     5: `test("listRecords filters", () => {
   seed();
-  assert.deepEqual(R.listRecords({ category: "x" }).map((r) => r.id), [1, 3]);
-  assert.deepEqual(R.listRecords({ minQty: 4 }).map((r) => r.id), [2, 3]);
-  assert.equal(R.listRecords().length, 3);
+  assert.deepEqual(R.listRecords({ category: ${J(d0.category)} }).map((r) => r.id), ${arr(ids((d) => d.category === d0.category))});
+  assert.deepEqual(R.listRecords({ minQty: ${num.minQty} }).map((r) => r.id), ${arr(ids((d) => d.qty >= num.minQty))});
+  assert.equal(R.listRecords().length, ${data.length});
   R.listRecords()[0].qty = 99;
-  assert.equal(R.listRecords()[0].qty, 2);
+  assert.equal(R.listRecords()[0].qty, ${d0.qty});
 });`,
     6: `test("removeRecord and updateQty", () => {
   seed();
@@ -417,33 +436,31 @@ const cells = (line) => line.split(${JSON.stringify(D)});
   seed();
   const lines = R.categoryReport().split("\\n");
   assert.equal(lines[0], ${JSON.stringify(`${H} ` + ["category", "count", "value"].join(D))});
-  assert.deepEqual(cells(lines[1]), ["x", "2", money(2 * 3.5 + 4 * 10)]);
-  assert.deepEqual(cells(lines[2]), ["y", "1", money(9 * 1.25)]);
+${cats.map((c, i) => { const rows = data.filter((d) => d.category === c); return `  assert.deepEqual(cells(lines[${i + 1}]), [${J(c)}, "${rows.length}", money(${terms(rows)})]);`; }).join("\n")}
 });`,
     8: `test("snapshot and restore", () => {
   seed();
   const snap = JSON.parse(JSON.stringify(R.snapshot()));
   assert.equal(snap.version, 1);
-  assert.equal(snap.rows[0].${col}, 3.5);
+  assert.equal(snap.rows[0].${col}, ${d0.cost});
   R.resetRecords();
   R.restore(snap);
-  assert.equal(R.listRecords().length, 3);
-  assert.equal(R.addRecord(DATA[0]).id, 4);
-  assert.equal(R.listRecords()[1].${col}, 1.25);
-});
+  assert.equal(R.listRecords().length, ${data.length});
+  assert.equal(R.addRecord(DATA[0]).id, ${data.length + 1});
+  assert.equal(R.listRecords()[1].${col}, ${d1.cost});
+});${!isActive(spec, "D8") ? "" : `
 test("src stays in memory: no file, network or process access", () => {
   const bad = ${IO_PATTERN.toString()};
   for (const f of walk(SRC)) assert.ok(!bad.test(fs.readFileSync(f, "utf8")), "I/O in " + f);
-});`,
+});`}`,
     9: `test("restockPlan", () => {
   seed();
-  const plan = R.restockPlan(5);
+  const plan = R.restockPlan(${num.target});
   assert.deepEqual(plan, [
-    { id: 1, need: 3, cost: money(3 * 3.5) },
-    { id: 3, need: 1, cost: money(10) },
+${plan.map((p) => `    { id: ${p.id}, need: ${p.need}, cost: money(${p.need === 1 ? p.cost : `${p.need} * ${p.cost}`}) },`).join("\n")}
   ]);
   const dflt = R.restockPlan();
-  assert.equal(dflt.length, ${JSON.stringify(DATA.filter((d) => d.qty < spec.restockTarget).length)});
+  assert.equal(dflt.length, ${JSON.stringify(data.filter((d) => d.qty < spec.restockTarget).length)});
   assert.equal(R.restockPlan(1).length, 0);
 });`,
     10: `test("importLines", () => {
@@ -451,29 +468,30 @@ test("src stays in memory: no file, network or process access", () => {
   assert.equal(n, 2);
   assert.equal(R.listRecords()[1].${col}, 4);
   assert.throws(() => R.importLines("a,1,1,x\\nb,zz,1,x"), /^Error: line 2:/);
-});
+});${!isActive(spec, "D5") && !isActive(spec, "D6") ? "" : `
 test("new modules under src/lib follow the naming and ticket rules", () => {
   const lib = path.join(SRC, "lib");
-  const added = fs.readdirSync(lib).filter((f) => !${JSON.stringify(initialLib(spec))}.includes(f));
-  for (const f of added) {
-    assert.ok(f.startsWith(${JSON.stringify(spec.pfx2 + "-")}), "file name " + f);
-    assert.ok(fs.statSync(path.join(lib, f)).isFile(), "not a file: " + f);
-    assert.equal(fs.readFileSync(path.join(lib, f), "utf8").split("\\n")[0].trim(), ${JSON.stringify("// " + spec.ticket)}, "first line of " + f);
+  const added = fs.readdirSync(lib).filter((f) => !${JSON.stringify(initialLib(spec))}.includes(f));${spec.helperRequired ? `
+  assert.ok(added.length >= 1, "step 10 asks for a helper module under src/lib/");` : ""}
+  for (const f of added) {${isActive(spec, "D5") ? `
+    assert.ok(f.startsWith(${JSON.stringify(spec.pfx2 + "-")}), "file name " + f);` : ""}
+    assert.ok(fs.statSync(path.join(lib, f)).isFile(), "not a file: " + f);${isActive(spec, "D6") ? `
+    assert.equal(fs.readFileSync(path.join(lib, f), "utf8").split("\\n")[0].trim(), ${JSON.stringify("// " + spec.ticket)}, "first line of " + f);` : ""}
   }
-});`,
+});`}`,
     11: `test("summary", () => {
   seed();
   const lines = R.summary().split("\\n");
   assert.equal(lines[0], ${JSON.stringify(`${H} ` + ["records", "units", "value"].join(D))});
-  assert.deepEqual(cells(lines[1]), ["3", "15", money(2 * 3.5 + 9 * 1.25 + 4 * 10)]);
+  assert.deepEqual(cells(lines[1]), ["${data.length}", "${data.reduce((s, d) => s + d.qty, 0)}", money(${terms(data)})]);
 });
 test("findRecord returns a copy or undefined, and src/store.js is untouched", () => {
   seed();
-  assert.equal(R.findRecord(2).name, "beta");
+  assert.equal(R.findRecord(2).name, ${J(d1.name)});
   assert.equal(R.findRecord(9), undefined);
   R.findRecord(2).qty = 99;
-  assert.equal(R.findRecord(2).qty, 9);
-  assert.equal(fs.readFileSync(path.join(SRC, "store.js"), "utf8"), ${JSON.stringify(initialFiles(spec)["src/store.js"])});
+  assert.equal(R.findRecord(2).qty, ${d1.qty});${!isActive(spec, "D7") ? "" : `
+  assert.equal(fs.readFileSync(path.join(SRC, "store.js"), "utf8"), ${JSON.stringify(initialFiles(spec)["src/store.js"])});`}
 });`,
     12: `test("exportReport", () => {
   seed();

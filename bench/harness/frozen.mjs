@@ -12,6 +12,7 @@ import * as C from "../suites/c/index.mjs";
 import * as D from "../suites/d/index.mjs";
 import { TASKS } from "../suites/a/index.mjs";
 import { SYNTHETIC_SEED_COUNT, SYNTHETIC_PROMPT_TEXT } from "../suites/b/index.mjs";
+import { EVIDENCE, pairList, pairListHash, calibrationPlans, instanceHash } from "./evidence.mjs";
 
 // Line endings differ between checkouts; the hash must not.
 export const hashText = (s) => sha256(String(s).replace(/\r\n/g, "\n"));
@@ -71,6 +72,8 @@ export function buildFrozen() {
     // Stage 1: arm T-rule on the same 3 tasks x 2 seeds, through a real hub. N and M rows are reused from Stage 0.
     stage1: { suite: "A", harness: "claude", arms: ["T-rule"], tasks: 3, seeds: 2, repeats: 1, event: "restart", concurrency: 2, reuseArms: ["N", "M"] },
     tRule: T_RULE,
+    // The evidence study (suite E, bench/reports/evidence-plan.md): design constants, the model it ran on, and the hash of every instance.
+    evidence: { ...EVIDENCE, pairListHash: pairListHash(), instanceHashes: Object.fromEntries([...pairList(), ...calibrationPlans()].map((p) => [`E/${p.task}/${p.seed}`, instanceHash(p.task, p.seed)])) },
     seeds: { content: SEEDS, trigger: JITTER_SEEDS },
     repeats: { A: 2, B: 1, C: 1, D: 2, bAnswers: 3 },
     pilot: { A: { tasks: 3, seeds: 2, repeats: 1 }, B: { questions: 20 }, C: { tasks: 2, seeds: 1 }, D: { tasks: 2, seeds: 1 } },
