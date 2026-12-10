@@ -120,6 +120,10 @@
             },
             "include_reasoning": {
               "type": "boolean"
+            },
+            "project_context": {
+              "description": "Project context (docs/project-context.md): on by default, a new agent whose cwd is inside a project (a folder with AGENTS.md or .agent-hub/project.md) starts with those instructions and the knowledge folder's index. false skips it.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -289,6 +293,10 @@
               "minimum": 1,
               "maximum": 3600,
               "description": "Timeout when wait=true. Default 300."
+            },
+            "project_context": {
+              "description": "Project context (docs/project-context.md): on by default, a new agent whose cwd is inside a project (a folder with AGENTS.md or .agent-hub/project.md) starts with those instructions and the knowledge folder's index. false skips it.",
+              "type": "boolean"
             }
           },
           "additionalProperties": false,
