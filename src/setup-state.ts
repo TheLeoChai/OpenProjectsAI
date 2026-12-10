@@ -21,8 +21,10 @@ import { PINNED_ENV, fileLayers, readConfigFile } from "./layer-flags.js";
  * - extras: the hub's other tools (presets, resume, permissions, claims, the housekeeping report). Key `advancedTools: true`.
  * - labs: features with no support promise (agy cloud, Routines, the remote MCP endpoint with the tunnel and the webhook
  *   relay, the Azure gate, the DB proxy, the dsh provider and plugin, agent_wake and agent_events). Key `labs: true`.
+ * - memory: a per-project memory that a hub-started agent receives at create and resume (src/memory). Experimental, off
+ *   by default; with it off nothing runs and no file is written. Key `memory: true`.
  */
-export const LAYERS = ["core", "comms", "guardrails", "cloud", "extras", "labs"] as const;
+export const LAYERS = ["core", "comms", "guardrails", "cloud", "extras", "labs", "memory"] as const;
 export type Layer = (typeof LAYERS)[number];
 /** The layers `enable` and `disable` change: every one but core. */
 export const SETUP_STEPS = LAYERS.filter((l) => l !== "core") as Exclude<Layer, "core">[];
@@ -67,6 +69,7 @@ const ENV_OF: Record<SetupStep, string> = {
   cloud: "AGENT_HUB_REMOTE",
   extras: "AGENT_HUB_ADVANCED",
   labs: "AGENT_HUB_LABS",
+  memory: "AGENT_HUB_MEMORY",
 };
 
 const WHAT: Record<Layer, string> = {
@@ -76,6 +79,7 @@ const WHAT: Record<Layer, string> = {
   cloud: `Claude cloud lanes (${CLOUD_TOOLS.join(", ")}, and replies without a tunnel); enables comms too`,
   extras: `the other hub tools (${EXTRAS_TOOLS.join(", ")})`,
   labs: `features with no support promise (agy cloud, Routines, the remote MCP endpoint, tunnel and webhook relay, the Azure gate, the DB proxy, the dsh provider and plugin, ${LABS_TOOLS.join(" and ")})`,
+  memory: "a per-project memory (experimental): notes recorded for the project are given to a hub-started agent when it is created or resumed",
 };
 
 /**
@@ -174,6 +178,7 @@ export function writeSetup(step: SetupStep, on: boolean, configPath = defaultCon
   if (step === "comms") raw.comms = on;
   if (step === "extras") raw.advancedTools = on;
   if (step === "labs") raw.labs = on;
+  if (step === "memory") raw.memory = on;
   if (step === "cloud") {
     raw.remoteMcp = { ...section("remoteMcp"), enabled: on };
     if (on) raw.comms = true;

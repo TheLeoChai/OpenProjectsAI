@@ -4,7 +4,7 @@
  * starts, stops or installs anything else. Core is always on.
  *
  *   node dist/setup.js                       which layers are enabled, and how to enable the rest
- *   node dist/setup.js enable <layer>        layers: core, comms, guardrails, cloud, extras, labs
+ *   node dist/setup.js enable <layer>        layers: core, comms, guardrails, cloud, extras, labs, memory
  *   node dist/setup.js disable <layer>       take a layer back out (disable guardrails also removes the policy hook)
  *   node dist/setup.js enable guardrails     the tool-call policy, not a sandbox: policy.json and the PreToolUse policy hook
  *                                            in every CLI profile (options: --home <dir>, which also moves the hub config,
@@ -43,6 +43,7 @@ const NEXT: Record<SetupStep, string[]> = {
   labs: [
     "Restart the CLI you use the hub from, and stop a running session daemon once. Labs features have no support promise and may change or go.",
   ],
+  memory: ["Restart the CLI you use the hub from. Agents the hub creates or resumes after that receive the project's memory; it is experimental."],
 };
 
 const POLICY_VALUE_FLAGS = ["--home", "--claude-profile", "--daemon-url", "--token-file"];
@@ -180,7 +181,7 @@ if (args.length === 0 || args[0] === "status") {
   writeSetup(step, !off, file);
   console.log(off ? `${step} is disabled (${file}).` : `${step} is enabled (${file}).`);
   if (!off) for (const line of NEXT[step]) console.log(`- ${line}`);
-  const env = { comms: "AGENT_HUB_COMMS", cloud: "AGENT_HUB_REMOTE", extras: "AGENT_HUB_ADVANCED", guardrails: "AGENT_HUB_POLICY", labs: "AGENT_HUB_LABS" }[step];
+  const env = { comms: "AGENT_HUB_COMMS", cloud: "AGENT_HUB_REMOTE", extras: "AGENT_HUB_ADVANCED", guardrails: "AGENT_HUB_POLICY", labs: "AGENT_HUB_LABS", memory: "AGENT_HUB_MEMORY" }[step];
   if (process.env[env] !== undefined) console.log(`Note: ${env}=${process.env[env]} in this environment overrides the file.`);
   status(file);
 } else {

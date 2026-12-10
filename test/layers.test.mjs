@@ -23,7 +23,7 @@ import { removeDir, startHub } from "./fixtures/hub-client.mjs";
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const setupJs = path.join(repoRoot, "dist", "setup.js");
-const LAYER_ENV = ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_POLICY", "AGENT_HUB_LABS", "AGENT_HUB_TIERS_PINNED"];
+const LAYER_ENV = ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_POLICY", "AGENT_HUB_LABS", "AGENT_HUB_MEMORY", "AGENT_HUB_TIERS_PINNED"];
 
 function tmp(t, prefix) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -45,7 +45,7 @@ test("tool surface: core is the nine tools, each layer adds its own, deleted too
   assert.deepEqual(names(core), sorted(SIMPLE_TOOLS));
   assert.equal(names(core).length, 9);
   assert.ok(names(core).includes("hub_version"), "hub_version is core");
-  assert.match(core.hub.instructions, /Not enabled yet: comms, guardrails, cloud, extras, labs\./);
+  assert.match(core.hub.instructions, /Not enabled yet: comms, guardrails, cloud, extras, labs, memory\./);
 
   const comms = await dumpTools(repoRoot, { comms: true });
   assert.deepEqual(names(comms), sorted(SIMPLE_TOOLS, COMMS_TOOLS));
@@ -63,7 +63,7 @@ test("tool surface: core is the nine tools, each layer adds its own, deleted too
   const labs = await dumpTools(repoRoot, { labs: true });
   assert.deepEqual(names(labs), sorted(SIMPLE_TOOLS, LABS_TOOLS));
 
-  const all = await dumpTools(repoRoot, { comms: true, remoteMcp: { enabled: true }, advancedTools: true, policy: { enabled: true }, labs: true });
+  const all = await dumpTools(repoRoot, { comms: true, remoteMcp: { enabled: true }, advancedTools: true, policy: { enabled: true }, labs: true, memory: true });
   assert.deepEqual(names(all), sorted(SIMPLE_TOOLS, COMMS_TOOLS, CLOUD_TOOLS, EXTRAS_TOOLS, LABS_TOOLS));
   assert.doesNotMatch(all.hub.instructions, /Not enabled yet/);
 
