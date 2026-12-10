@@ -1,6 +1,6 @@
 {
   "name": "openprojects",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "MCP server that lets Claude Code dispatch, converse with, steer and monitor external AI coding agents (Codex, Claude, Antigravity, generic ACP) over the Agent Client Protocol.",
   "type": "module",
   "bin": {
