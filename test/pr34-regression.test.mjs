@@ -56,11 +56,11 @@ const mcp = async (url, tok) => {
   await c.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${tok}` } } }));
   return c;
 };
-const prBody = (over = {}, repo = "example-owner/mcp-agent-hub") =>
+const prBody = (over = {}, repo = "example-owner/openprojects") =>
   JSON.stringify({ action: "opened", repository: { full_name: repo }, pull_request: { number: 7, merged: false, title: "hi", body: "", html_url: `https://github.com/${repo}/pull/7`, updated_at: new Date().toISOString(), head: { ref: "agent-hub/aaaa1111-x", repo: { full_name: repo } }, ...over } });
 const hook = (base, body, id, extra = {}) =>
   fetch(`${base}/v1/webhooks/github`, { method: "POST", headers: { "content-type": "application/json", "x-hub-signature-256": sig(body), "x-github-event": "pull_request", "x-github-delivery": id, ...extra }, body });
-const GH_LANE = { channel_endpoint: { cloud: true, project: "github.com/example-owner/mcp-agent-hub" } };
+const GH_LANE = { channel_endpoint: { cloud: true, project: "github.com/example-owner/openprojects" } };
 
 // ---- finding 1 (high): the lane id the dispatch prompt hands out must work -----------------------------------------
 
@@ -114,7 +114,7 @@ test("2b. a project is a full repository identity: a same-named repository under
   assert.equal(normalizeRepoId("ssh://git@github.com/acme/proj-a.git"), "github.com/acme/proj-a");
   assert.notEqual(normalizeRepoId("github.com/evil/proj-a"), normalizeRepoId("github.com/acme/proj-a"));
   assert.notEqual(normalizeRepoId(path.join(os.tmpdir(), "x", "proja")), normalizeRepoId(path.join(os.tmpdir(), "y", "proja")), "same basename, different paths");
-  for (const bare of ["proja", "mcp-agent-hub", "*", "", "owner/repo"]) assert.throws(() => normalizeRepoId(bare), /not a repository identity|empty|owner and a repository/, bare);
+  for (const bare of ["proja", "openprojects", "*", "", "owner/repo"]) assert.throws(() => normalizeRepoId(bare), /not a repository identity|empty|owner and a repository/, bare);
 
   const tok = generateToken();
   const r = await boot(t, [caller("c", tok)]);

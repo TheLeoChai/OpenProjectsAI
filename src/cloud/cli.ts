@@ -11,7 +11,7 @@ function usage(code: number): never {
   console.error(
     "usage:\n" +
       "  cloud/cli.js doctor [--read-only]   (--read-only: starts no CLI and writes no file; the install runs it this way)\n" +
-      "summon a cloud session with the cloud_summon tool (enable the layer: node dist/setup.js enable cloud)",
+      "summon a cloud session with the cloud_summon tool (enable the layer: npx openprojects enable cloud, or node dist/setup.js enable cloud from a checkout)",
   );
   process.exit(code);
 }

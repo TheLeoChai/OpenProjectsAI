@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Name the package is published under on npm. */
-export const PACKAGE_NAME = "mcp-agent-hub";
+export const PACKAGE_NAME = "openprojects";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 

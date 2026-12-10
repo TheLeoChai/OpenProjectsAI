@@ -1,3 +1,5 @@
+> Design document, not a user guide. It records how a part of the hub was designed and may describe things that are not built or that changed. It is the design for release 2 (see [release 2](../roadmap/release-2.md)); none of it ships in 1.0. For using the hub, see the [guide](../guide.md).
+
 # Long-memory agents, templates and wake: design review
 
 Review of a plan, revised after the decisions on the first draft. Written against the hub at commit d9fab85 and

@@ -1,10 +1,10 @@
 {
-  "name": "mcp-agent-hub",
+  "name": "openprojects",
   "version": "0.2.0",
   "description": "MCP server that lets Claude Code dispatch, converse with, steer and monitor external AI coding agents (Codex, Claude, Antigravity, generic ACP) over the Agent Client Protocol.",
   "type": "module",
   "bin": {
-    "mcp-agent-hub": "dist/index.js"
+    "openprojects": "dist/index.js"
   },
   "main": "dist/index.js",
   "engines": {

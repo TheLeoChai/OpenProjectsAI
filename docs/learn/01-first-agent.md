@@ -2,7 +2,7 @@
 
 Goal: from your own CLI, start one worker agent, wait for its answer, and stop it. About 5 minutes.
 
-This guide uses simple mode: the hub as installed, with nothing set up. It gives eight tools: `agent_dispatch`, `agent_wait`, `agent_status`, `agent_stop`, `agent_ask`, `agent_send`, `agent_transcript` and `agent_models`. The other tools appear after a setup step (`node dist/setup.js enable comms`, `cloud` or `advanced`), which guides 2 and 3 walk through. `agent_status()` lists each step and the command that sets it up.
+This guide uses simple mode: the hub as installed, with nothing set up. It gives eight tools: `agent_dispatch`, `agent_wait`, `agent_status`, `agent_stop`, `agent_ask`, `agent_send`, `agent_transcript` and `agent_models`. The other tools appear after a setup step (`npx openprojects enable comms`, `cloud` or `advanced`), which guides 2 and 3 walk through. `agent_status()` lists each step and the command that sets it up.
 
 ## Prerequisites
 
@@ -12,7 +12,7 @@ This guide uses simple mode: the hub as installed, with nothing set up. It gives
 
 ## Steps
 
-1. Install the hub. Open your CLI and paste the prompt from [docs/install/INSTALL-PROMPT.md](../install/INSTALL-PROMPT.md). Agree to the changes when it asks. To do it by hand instead, see [Install](../../README.md#install) in the README.
+1. Install the hub. Open your CLI and paste the prompt from [install/INSTALL-PROMPT.md](../install/INSTALL-PROMPT.md). Agree to the changes when it asks. To do it by hand instead, see [Install](../guide.md#install) in the guide.
 
 2. Restart your CLI. CLIs read their MCP servers only when a session starts.
 

@@ -53,7 +53,7 @@ function agyHome(t, settings = { permissions: { deny: ["mcp(prod-db/*)", "comman
   fs.mkdirSync(path.join(ws, ".agents"), { recursive: true });
   const spec = (p) => ({ command: "node", args: [p] });
   fs.writeFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { probe: spec("probe.js"), "prod-db": spec("db.js"), "agent-hub": spec("C:/x/agent-hub/dist/index.js") } }));
-  fs.writeFileSync(path.join(ws, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { "team hub": spec("C:/y/mcp-agent-hub/dist/index.js"), wsprobe: spec("ws.js") } }));
+  fs.writeFileSync(path.join(ws, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { "team hub": spec("C:/y/openprojects/dist/index.js"), wsprobe: spec("ws.js") } }));
   if (settings) fs.writeFileSync(path.join(home, ".gemini", "antigravity-cli", "settings.json"), JSON.stringify(settings));
   return { dir, home, ws };
 }

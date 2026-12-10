@@ -1,3 +1,5 @@
+> Design document, not a user guide. It records how a part of the hub was designed and may describe things that are not built or that changed.  For using the hub, see the [guide](../guide.md).
+
 # Proving a reply came from the provider
 
 Design note. Status: **scoped NO_GO** for cryptographic provider-origin proof; an

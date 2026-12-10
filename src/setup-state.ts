@@ -96,7 +96,10 @@ export function setupState(configPath = defaultConfigPath(), env: NodeJS.Process
 
 /** The command that enables a layer, with the absolute path of this build's setup script. */
 export function setupCommand(layer: SetupStep): string {
-  return `node "${path.join(path.dirname(fileURLToPath(import.meta.url)), "setup.js")}" enable ${layer}`;
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  // Installed from npm (npx or a global install): this build sits in a node_modules folder.
+  if (here.split(path.sep).includes("node_modules")) return `npx openprojects enable ${layer}`;
+  return `node "${path.join(here, "setup.js")}" enable ${layer}`;
 }
 
 /**

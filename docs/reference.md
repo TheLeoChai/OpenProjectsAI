@@ -1,6 +1,6 @@
 # Reference
 
-Technical reference for mcp-agent-hub: install and update details, provider setup, every tool and parameter, configuration, scripts, tests, troubleshooting and known limits. For an overview and a quick start, read the [README](../README.md) first.
+Technical reference for openprojects: install and update details, provider setup, every tool and parameter, configuration, scripts, tests, troubleshooting and known limits. For an overview and a quick start, read the [README](../README.md) and the [guide](guide.md) first.
 
 Contents: [Why this exists](#why-this-exists), [How it works](#how-it-works), [Requirements](#requirements), [Install](#install), [Connecting it to a CLI](#connecting-it-to-claude-code), [Providers and authentication](#providers-and-authentication), [Features](#features), [Models and reasoning level](#models-and-reasoning-level), [Tool reference](#tool-reference), [Cross-CLI sessions](#cross-cli-sessions-and-subagent-messaging), [Debating a decision](#using-it-debating-a-decision), [Long jobs and wake-ups](#using-it-long-jobs-and-being-woken), [The debate method](#the-debate-method), [Configuration](#configuration), [Maintenance scripts](#maintenance-scripts), [Tests](#tests), [Troubleshooting](#troubleshooting), [Limits and known gaps](#limits-and-known-gaps).
 
@@ -59,7 +59,7 @@ agents can also message each other directly by name, across providers; see
 You
  │
  ▼
-Claude Code ──── MCP (stdio JSON-RPC) ────► mcp-agent-hub          (node process; holds all state)
+Claude Code ──── MCP (stdio JSON-RPC) ────► openprojects          (node process; holds all state)
                                                  │
                                                  │ ACP (stdio JSON-RPC)
                                                  ▼
@@ -75,7 +75,7 @@ Claude Code ──── MCP (stdio JSON-RPC) ────► mcp-agent-hub     
 | Who | Sees |
 |---|---|
 | **Claude Code** | Its own tool arguments and the JSON reply. Not the raw event stream unless it calls `agent_transcript` |
-| **mcp-agent-hub** | Everything, both directions — every chunk, tool call and token count. Owns the transcript |
+| **openprojects** | Everything, both directions — every chunk, tool call and token count. Owns the transcript |
 | **The spawned agent** | Only the message text it was sent, plus its own earlier turns in that session |
 | **The vendor API** | That same text, wrapped in the adapter's system preamble |
 
@@ -106,8 +106,8 @@ separately distributed native binaries that speak ACP directly.
 ## Install
 
 ```bash
-git clone https://github.com/TheLeoChai/OpenProjectsAI.git mcp-agent-hub
-cd mcp-agent-hub
+git clone https://github.com/TheLeoChai/OpenProjectsAI.git
+cd OpenProjectsAI
 npm install
 npm run build
 ```
@@ -124,7 +124,7 @@ hub_version()   # version, package, latest, newer_available, action
 
 If the registry cannot be reached, or the package is not published, the answer is `checked: false` (unknown), never
 "up to date". `"updateCheck": false` (or `AGENT_HUB_UPDATE_CHECK=0`) turns the network call off. To move to a newer
-release, run `npx -y mcp-agent-hub@latest` once or pin the new version in your MCP entry, then reconnect the server
+release, run `npx -y openprojects@latest` once or pin the new version in your MCP entry, then reconnect the server
 (in Claude Code: `/mcp`, then reconnect); agents survive that through the saved registry, see
 [Resuming a run](#resuming-a-run). A git checkout is updated by hand: `git pull && npm install && npm run build`.
 
@@ -133,7 +133,7 @@ release, run `npx -y mcp-agent-hub@latest` once or pin the new version in your M
 ## Connecting it to Claude Code
 
 ```bash
-claude mcp add agent-hub --scope user -- node /absolute/path/to/mcp-agent-hub/dist/index.js
+claude mcp add agent-hub --scope user -- node /absolute/path/to/openprojects/dist/index.js
 ```
 
 `--scope user` makes it available in every project. Use `--scope project` to limit it to one repo.
@@ -161,7 +161,7 @@ workspace file's entry; see "Which MCP servers a dispatched agent has" under [Ne
   "mcpServers": {
     "agent-hub": {
       "command": "node",
-      "args": ["/absolute/path/to/mcp-agent-hub/dist/index.js"],
+      "args": ["/absolute/path/to/openprojects/dist/index.js"],
       "timeoutSeconds": 600
     }
   }
@@ -178,7 +178,7 @@ workspace file's entry; see "Which MCP servers a dispatched agent has" under [Ne
   "mcp": {
     "agent-hub": {
       "type": "local",
-      "command": ["node", "/absolute/path/to/mcp-agent-hub/dist/index.js"],
+      "command": ["node", "/absolute/path/to/openprojects/dist/index.js"],
       "enabled": true
     }
   }
@@ -879,7 +879,7 @@ any server that is another agent-hub, plus its uplink (`agent-hub-uplink`, when 
 orchestrator, the `agent-hub` server above. A server counts as an agent-hub when any one of these holds
 (`isAgentHubServer` in `src/profile-mcp.ts`):
 
-- its name is `agent-hub` (also `mcp-agent-hub`, `agent_hub`, `agent-hub-<anything>`), or has the word `agenthub` or the
+- its name is `agent-hub` (also `openprojects`, `agent_hub`, `agent-hub-<anything>`), or has the word `agenthub` or the
   words `agent` `hub` in a row once split at spaces, `-`, `_` and `.` (`agenthub`, `my-agent-hub`, `Agent Hub`; not
   `agent-hubspot` or `reagent-hub`). The name comes first: an entry with one of these names is left out whatever it
   launches, another product registered under it too. Keeping such an entry when its launch does not read as the hub
@@ -888,13 +888,13 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
 - its `env` sets an `AGENT_HUB_*` variable (the installer writes `AGENT_HUB_CLIENT_CLI` into the hub's entry). Only the
   names count, never the values;
 - it launches the hub. A server is a hub only by what it launches, never by the data it is handed, so a folder given
-  to a filesystem or git server (`server-filesystem C:\src\mcp-agent-hub`), `--exclude agent-hub`, a file of a
+  to a filesystem or git server (`server-filesystem C:\src\openprojects`), `--exclude agent-hub`, a file of a
   checkout given to a linter, a `cwd` inside a checkout and an env value (other than `NODE_OPTIONS`, below) are all
-  kept. The hub is matched only by this package's own name, `mcp-agent-hub`, and by its real scripts: `agent-hub`,
+  kept. The hub is matched only by this package's own name, `openprojects`, and by its real scripts: `agent-hub`,
   `@acme/agent-hub` and a folder such as `agent-hub-bridge` with a `package.json` of its own are other products, kept
   when the entry's own name is not one of the names above. Claude Code's `${NAME}` and `${NAME:-default}` in an
   entry's command and args are expanded first (the variable when set, else the default). What counts as launching:
-  - the command itself is the package's bin shim (`mcp-agent-hub`, `mcp-agent-hub.cmd`), a script of a checkout
+  - the command itself is the package's bin shim (`openprojects`, `openprojects.cmd`), a script of a checkout
     (below), or a `.cmd`, `.bat`, `.ps1` or `.sh` wrapper of at most 64 KB one of whose lines launches the hub. A
     wrapper's lines share one cwd (except that in a `.sh` wrapper or an `sh -c` line, a `cd` inside a `( ... )`
     subshell ends at its `)`), so `cd /d C:\tools\hub2`, `pushd`, `Set-Location` or `cd` on one line moves the
@@ -908,39 +908,39 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
     an option or an option's value; nodemon's own options `--watch`/`-w`, `--ext`/`-e`, `--ignore`/`-i`, `--delay`,
     `--signal`, `--config` and their values are skipped, `--exec <cmd>` runs the script with that command, and `--cwd`
     moves), and what `-e`/`-p` (also combined, `-pe`), `--import`, `--require` and `--loader`
-    load: a hub script, the package by its bare name (`--import mcp-agent-hub`, which node finds in `node_modules`), or
+    load: a hub script, the package by its bare name (`--import openprojects`, which node finds in `node_modules`), or
     a `data:` URL whose code imports one. `node --run <script>` and `deno task <task>` are read as `npm run` is (below),
     and `yarn node <script>` as node. Code given
     to `-e` counts only by what it imports or requires (`import('file:///…/dist/index.js')`, `require("…")`), not by a
     path it merely names (`fs.statSync('<checkout>\dist\index.js')`). Node's options that take a value
     (`--disable-warning X`, `--unhandled-rejections strict`) are listed; after an option that is not on the list, a word
     that neither reads as a script (a `\` or `/`, or a script extension) nor names a file is read as its value, so
-    `node --no-warnings build/server.js C:\src\mcp-agent-hub` runs `build/server.js` and is kept. A path after such an
+    `node --no-warnings build/server.js C:\src\openprojects` runs `build/server.js` and is kept. A path after such an
     option that node could not run (a folder with no `main` or index, or a path that is not here and has no script
     extension) is read as the option's value when the next word is the hub (`node --unknown-dir C:\x <hub>`). The
     script is a `.js`/`.mjs`/`.cjs`/`.ts` file under the `dist/` or `src/` folder of the nearest package whose
-    `package.json` is `mcp-agent-hub`, reached as node reaches it: relative to the entry's `cwd`, a `file:` URL, a Git
+    `package.json` is `openprojects`, reached as node reaches it: relative to the entry's `cwd`, a `file:` URL, a Git
     Bash or Cygwin path (`/c/tools/hub2/...`, `/cygdrive/c/...`), through a junction (also a junction to a
     checkout's `dist` in a folder with no `package.json` above it), a folder through its
     `package.json` `main` or `index.js` (`node C:\tools\hub2`, `node C:\tools\hub2\dist`, `node .` with a `cwd`), and a
     path without an extension as `.js`, `.mjs` or `.cjs` when such a file is there (`node C:\tools\hub2\dist\index`).
     On Windows `dist` and `src` match in any case (`Dist\index.js`, `DIST/index.js`), as Windows finds them.
-    A path that names an `agent-hub` or `mcp-agent-hub` folder's `dist` or `src` entry (`…/agent-hub-dev/dist/hub.js`)
+    A path that names an `agent-hub` or `openprojects` folder's `dist` or `src` entry (`…/agent-hub-dev/dist/hub.js`)
     counts by its name only when no `package.json` on this machine holds it (the path is not here); a path that is here
     answers from its `package.json`. A dependency inside the checkout has its own `package.json` and is not counted,
-    nor is any other file of the checkout (`scripts/tool.js`). `deno run npm:mcp-agent-hub` counts by the package;
+    nor is any other file of the checkout (`scripts/tool.js`). `deno run npm:openprojects` counts by the package;
   - the package that `npx`, `bunx`, `pnpx`, `pnpm dlx`, `npm exec` (also with `--package` before `exec`), `yarn dlx` or
-    `bun x` runs (the first word that is not a flag, or `--package`) is the hub: `mcp-agent-hub` with any scope or
-    version, an alias whose target it is (`hub@npm:mcp-agent-hub`), a git ref (`github:<owner>/mcp-agent-hub#<ref>`,
-    `<owner>/mcp-agent-hub`), a git or tarball URL with an `mcp-agent-hub` path part (`git+https://…/mcp-agent-hub.git`,
-    `https://codeload.github.com/<owner>/mcp-agent-hub/tar.gz/<ref>`, `…/mcp-agent-hub-<version>.tgz`), or a local
+    `bun x` runs (the first word that is not a flag, or `--package`) is the hub: `openprojects` with any scope or
+    version, an alias whose target it is (`hub@npm:openprojects`), a git ref (`github:<owner>/openprojects#<ref>`,
+    `<owner>/openprojects`), a git or tarball URL with an `openprojects` path part (`git+https://…/openprojects.git`,
+    `https://codeload.github.com/<owner>/openprojects/tar.gz/<ref>`, `…/openprojects-<version>.tgz`), or a local
     checkout. The command it then runs is read the same way (`npx tsx src/index.ts`);
   - `npm start`, `npm test`, `npm run <script>`, and `pnpm`, `yarn` or `bun` with `<script>` or `run <script>`: the
     script's text in the `package.json` of the folder from `--prefix` (`-C`, `--dir`, `--cwd`) or the entry's `cwd` is
     read as a command line from that package's folder (one level, like a wrapper), so the hub's `dev` (`tsx
     src/index.ts`) and a launcher package whose `start` runs the hub count, while the hub's `build` or `test`, and any
     other program run with a `cwd` in a checkout (`bun other.ts`, `pnpm mcp-server-git --repository .`), do not.
-    `pnpm`, `yarn` or `bun` given the bin name `mcp-agent-hub` count, with or without a `cwd`; `npm start` with no
+    `pnpm`, `yarn` or `bun` given the bin name `openprojects` count, with or without a `cwd`; `npm start` with no
     `start` script runs `node server.js`, read the same way. Workspaces are followed: npm's `-w`/`--workspace` (a path
     or a package name) and `--workspaces`, pnpm's `--filter`/`-F` (a name, a path, a glob, `name...`, and `!name` to
     leave one out; a filter narrows `-r`, and only exclusions select every other workspace) and `-r`, and
@@ -948,7 +948,7 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
     the root package, never in `node_modules`. Before the script name, only the package manager's options that take a
     value (`--registry`, `--loglevel`, `--reporter`, `--cache` and the rest of the list in `PM_VALUE_OPTIONS`) skip the
     next word; any other option is read as a switch (`npm --prefer-online run dev` runs `dev`). A package manager named
-    as the value of another program's option is that program's data (`github-mcp --allow pnpm --repo mcp-agent-hub`);
+    as the value of another program's option is that program's data (`github-mcp --allow pnpm --repo openprojects`);
   - a command line handed to `cmd /c` (with `^` escapes undone, `start ["title"] [/b] [/min] [/d dir]`, `if exist`,
     `if defined`, `if errorlevel`, `if a==b`, parenthesised blocks `if exist x (node …) else (…)`, and `for … do`), `sh -c` / `bash -lc`, `pwsh` or `powershell` with `-Command`, `-File`,
     `-EncodedCommand` (base64 of UTF-16LE, decoded) or `-WorkingDirectory`, or `env` / `cross-env` (with `env -u NAME`,
@@ -967,13 +967,13 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
     node process the server starts. On Windows the name is matched in any case (`node_options`), and every spelling
     the entry sets is read, as Windows has one variable for them. `NODE_REPL_EXTERNAL_MODULE` naming a hub script (what
     a bare `node` runs instead of its REPL) counts too. No other env value is read;
-  - what another program runs after `--`: the hub's bin by its exact name (`mcp-agent-hub`, `.cmd`, `.ps1`, `.exe`, or
+  - what another program runs after `--`: the hub's bin by its exact name (`openprojects`, `.cmd`, `.ps1`, `.exe`, or
     an extensionless shim file that exists) or a file that is a checkout's `dist/` entry. A folder after `--` is data (a
     proxy cannot run a folder), and so are other words (`grep -- agent-hub`, a linter given
     `-- <checkout>\src\index.ts`); a bare program name after `--` (`dotenv -- uvx …`) is found on `PATH`, never in the
     cwd. A search or lint tool's `--` (a program named `grep`, `rg`, `ripgrep`, `ag`, `ack`, `fd`, `find`, `search`,
     `lint` or `eslint`, alone or as a part of its name) ends its options, so what follows is its pattern
-    (`uvx mcp-ripgrep -- mcp-agent-hub` is kept). `uvx`, `uv run`, `uv tool run` and `pipx run` run their first word
+    (`uvx mcp-ripgrep -- openprojects` is kept). `uvx`, `uv run`, `uv tool run` and `pipx run` run their first word
     that is neither an option nor an option's value (`--from`, `--with`, `--python`/`-p`, `--index-url`, `--spec` and
     the like) as the program, read as such (`uvx --from git+https://…/agent-hub-tools agent-tools` runs `agent-tools`);
   - a launcher that runs its remaining words, with or without `--` (`dotenv node <hub>`, `uvx mcp-proxy node <hub>`,
@@ -984,7 +984,7 @@ orchestrator, the `agent-hub` server above. A server counts as an agent-hub when
     `--command`, `--exec`, `--run`, `--server`, `--spawn`, `-c`); the value of any other option is text
     (`--desc "node dist/index.js"`); `--stdio="node <hub>"` with `=` is the same as with a space. The words of a
     container or remote runner (`docker`, `podman`, `nerdctl`, `finch`, `kubectl`, `ssh`) run inside the image or on the
-    other machine and are not read, the words after its `--` included (`kubectl exec -i pod -- mcp-agent-hub` is kept).
+    other machine and are not read, the words after its `--` included (`kubectl exec -i pod -- openprojects` is kept).
     `wsl` runs its command in the WSL distribution, from the entry's cwd: a `/mnt/<drive>/…` path is this machine's file
     and is read (`wsl node /mnt/c/tools/hub2/dist/index.js`), any other Linux path is inside the distribution and is not
     (`wsl node /home/u/agent-hub-bridge/dist/index.js` is kept). A server whose words name no such program
@@ -1005,11 +1005,11 @@ that says nothing (`start-hub` with no path: nothing names the hub); a path asse
 the entry or its command line: the value is not in the profile); a workspace selector that names neither a package, a
 path nor a glob (pnpm's `--filter "[origin/main]"` since a git ref), or a workspace more than three levels below its
 root; a package manager named as the value of another program's option and followed by the hub's bin (`launcher
---via pnpm mcp-agent-hub`: read as that program's data, so `github-mcp --allow pnpm --repo mcp-agent-hub` is kept); a
+--via pnpm openprojects`: read as that program's data, so `github-mcp --allow pnpm --repo openprojects` is kept); a
 relative path when
 the entry has no `cwd` (Codex resolves it against the worker's folder, which is not known when the profile is read); a
 copy of the hub whose `package.json` was renamed, a git URL or registry alias under another name (a fork renamed on
-GitHub, `npm:other-name`), and a tarball whose file name does not say `mcp-agent-hub` (`npx -y C:\x\hub-renamed.tgz`):
+GitHub, `npm:other-name`), and a tarball whose file name does not say `openprojects` (`npx -y C:\x\hub-renamed.tgz`):
 only the archive's contents would say, and it is not unpacked; a container that runs the hub at a path inside the
 image (`docker run … node /app/dist/index.js`: that path is not on this machine and says nothing); a launcher whose
 remaining words start with a program this reader does not follow (`launcher my-runtime <hub>`); after a launcher's
@@ -1836,12 +1836,12 @@ reads the new tool list:
 
 | Layer | Command | Recorded as | Adds |
 |---|---|---|---|
-| core | always on | nothing | The tools above. `node dist/setup.js enable core` only says so; `disable core` is refused |
-| comms | `node dist/setup.js enable comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
-| guardrails | `node dist/setup.js enable guardrails` (turns on extras too) | `"policy": { "enabled": true }` | No tool. Writes `policy.json` when absent, installs the PreToolUse policy hook in every Claude profile, Codex and agy, makes the daemon answer `POST /v1/hooks/decide`, and checks hub-started agents' tool calls against the policy. It is a policy, not a sandbox. See [Tool-call policy](#tool-call-policy-layer-guardrails) |
-| cloud | `node dist/setup.js enable cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Claude cloud lanes: `summon`, the reply poller and the cloud push of follow-up messages. The hub itself has no cloud-only tools |
-| extras | `node dist/setup.js enable extras` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `hub_housekeeping`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
-| labs | `node dist/setup.js enable labs` | `"labs": true` | Features with no support promise, see below |
+| core | always on | nothing | The tools above. `npx openprojects enable core` only says so; `disable core` is refused |
+| comms | `npx openprojects enable comms` | `"comms": true` | `agent_notify`, `session_tree`, `session_list`, `session_inbox`, `child_reply`, `parent_message`; `agent_send` gains `to` and `reply_to`; the daemon runs the delivery ladder (stop a running daemon once so the next hub starts it with comms) |
+| guardrails | `npx openprojects enable guardrails` (turns on extras too) | `"policy": { "enabled": true }` | No tool. Writes `policy.json` when absent, installs the PreToolUse policy hook in every Claude profile, Codex and agy, makes the daemon answer `POST /v1/hooks/decide`, and checks hub-started agents' tool calls against the policy. It is a policy, not a sandbox. See [Tool-call policy](#tool-call-policy-layer-guardrails) |
+| cloud | `npx openprojects enable cloud` | `"remoteMcp": { "enabled": true }`, and `"comms": true` | Claude cloud lanes: `summon`, the reply poller and the cloud push of follow-up messages. The hub itself has no cloud-only tools |
+| extras | `npx openprojects enable extras` | `"advancedTools": true` | `agent_types`, `agent_resume`, `agent_permission`, `agent_release_claim`, `hub_housekeeping`. `permission_mode: "ask"` needs it, since `agent_permission` answers the parked requests; without it a dispatch with `ask` is refused with the command to run |
+| labs | `npx openprojects enable labs` | `"labs": true` | Features with no support promise, see below |
 
 Labs holds: agy cloud lanes (the Antigravity summon and its reply poller), Routines, the remote MCP endpoint with the tunnel and
 the GitHub webhook relay (and the DB proxy and Routines tools it serves), the Azure gate (`node dist/azure/gate-server.js` and
@@ -1980,9 +1980,9 @@ does not know, and a daemon that does not answer in time all go to the CLI's own
 agy; a refusal in Codex, whose hooks cannot ask). Where the CLI has no prompt to fall back on, the call is denied.
 
 ```bash
-node dist/setup.js enable guardrails               # writes policy.json if absent, installs the hook in every CLI profile, records the step
-node dist/setup.js enable guardrails --dry-run     # shows what would change, writes nothing
-node dist/setup.js disable guardrails           # puts every profile file back as it was; policy.json is kept
+npx openprojects enable guardrails               # writes policy.json if absent, installs the hook in every CLI profile, records the step
+npx openprojects enable guardrails --dry-run     # shows what would change, writes nothing
+npx openprojects disable guardrails           # puts every profile file back as it was; policy.json is kept
 ```
 
 Options for a sandbox or a daemon elsewhere: `--home <dir>` (the home whose CLI profiles get the hook; it also moves the
@@ -2208,7 +2208,7 @@ evaluator (`dist/policy/evaluate.js`); if that cannot be loaded and the file has
 denied. The default credential rules (`secrets`, `secrets-token`, `secrets-home-search`, `secrets-home-search-tool`,
 `hub-secrets`) are `fail_closed`, so they hold with the hub down too; the approval rules are not. A `policy.json` written
 before this change keeps its rules as they were, and `setup.js enable guardrails` warns about it: add `"fail_closed": true` to those
-rules (and copy `hub-secrets` from the defaults), or delete the file and run `node dist/setup.js enable guardrails` again.
+rules (and copy `hub-secrets` from the defaults), or delete the file and run `npx openprojects enable guardrails` again.
 
 **Hub-started agents.** With the step set up, an agent in `permission_mode: "auto"` is put in its adapter's asking mode,
 as `ask` does, so its tool calls reach the hub, and each permission request is checked before the mode applies: `allow`
@@ -2274,7 +2274,7 @@ Three scripts in `scripts/`. None run automatically except where stated.
 | Script | What it does |
 |---|---|
 | `node scripts/sync-cli-configs.mjs [--apply]` | Dry run by default. Edits the MCP config of Claude Code, Codex, Antigravity, Cursor and OpenCode (and `~/.agent-hub/config.json`) so each sets `AGENT_HUB_CLIENT_CLI` and points at this checkout's `dist/index.js`. Writes a timestamped `.bak-` copy of every file it changes. A dry run lists each change with its `diff`. `--compact` also sets automatic compaction at 70% in every Claude profile and in Codex (`--codex-context-window <tokens>` when Codex does not name the window). An applying run records its files in `~/.agent-hub/install-backups/`, and `--undo --apply` puts the newest run back. Every change, with its vendor source, is in [install/cli-settings.md](install/cli-settings.md). |
-| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive folder. Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--run-age-days` (7), `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, nor a reaped agent (resumable). It never deletes a worktree: removal is the daemon's cleanup, and `--prune-clean-worktrees` is retired (reported, nothing pruned). A tree holding a symlink or junction is not copied across volumes. Each archived worktree is locked (`git worktree lock`), git's own advice for a tree on a drive that is not always mounted; `--restore <agent_id> --apply` unlocks it, moves it back under the state dir and updates the agent's record. It refuses, moving nothing, while anything may be using the tree: a live adapter record of the agent (or of its still-running hub), the hub's worktree lock held by a running process, a turn recorded as running (an `in_flight` claim), or a session daemon row that is running, waiting for input, or not stopped under a hub that still runs (`--sessions-db` names the database; default `AGENT_HUB_SESSIONS_DB`, else `sessions.db` beside the state dir). These checks are the guard on every OS; on Linux and macOS a rename would otherwise succeed under a running agent. It takes the tree's lock (as a cleanup holder) before its last check and keeps it until the record names the new place, so a hub resuming the agent meanwhile waits instead of starting in a tree that is being moved. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
+| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive folder (`archive` beside the state directory unless `--archive-dir` names another absolute path). Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--clean-worktree-age-days` (30), `--run-age-days` (7), `--prune-clean-worktrees`, `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, and only deletes a worktree with no commits beyond its base and a clean tree. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
 | `node dist/cleanup.js [--dry-run] [--json] [--retention-days N]` | The file cleanup the daemon runs at start and on its timer ([Idle agents and cleanup](#idle-agents-and-cleanup)). `--dry-run` lists each item it would remove and each it keeps, with the reason. `--keep-alive <agent> [--off]` sets or clears keep_alive on an agent. |
 | `pwsh scripts/register-nightly-task.ps1` | Windows only. Registers a daily Task Scheduler job (`AgentHub-Nightly-Archive`, 03:30, parameters `-Time`, `-ArchiveDir`) that runs `migrate-runs.mjs --apply`. |
 
@@ -2362,12 +2362,12 @@ hub was killed outright (see [Limits](#limits-and-known-gaps)):
 ```powershell
 # Windows — list first, then kill
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like '*mcp-agent-hub*index.js*' } |
+  Where-Object { $_.CommandLine -like '*openprojects*index.js*' } |
   Select-Object ProcessId, CommandLine
 ```
 ```bash
 # macOS / Linux
-pkill -f 'mcp-agent-hub.*index.js'
+pkill -f 'openprojects.*index.js'
 ```
 
 Killing them is safe: agents do not survive a server restart anyway, and your editor respawns the

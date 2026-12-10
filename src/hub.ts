@@ -38,7 +38,7 @@ import {
   watchAgent,
 } from "./comms.js";
 import { CLOUD_TOOLS, COMMS_TOOLS, EXTRAS_TOOLS, LABS_TOOLS, SETUP_STEPS, SIMPLE_TOOLS, describeSetup, processSetup, setupCommand, setupWarnings } from "./setup-state.js";
-import { sweepAgyResumeHomes, sweepCodexMirrorAuth } from "./profile-mcp.js";
+import { isCodexProvider, sweepAgyResumeHomes, sweepCodexMirrorAuth } from "./profile-mcp.js";
 import { cloudProviders, startCloudLane } from "./cloud/index.js";
 import { describeProjectContext, loadProjectContext } from "./project-context.js";
 import { SIGNIN_CHECKS, signinOf, type Signin } from "./signin.js";
@@ -83,7 +83,7 @@ const HUB_INSTRUCTIONS = [
   "Parallel builders that edit files: pass isolation: 'worktree' so each gets its own git worktree and branch; an untouched worktree is removed on agent_stop.",
   "A dispatched agent cannot see your conversation. Put what it needs in the prompt, prompt_file or context, and cap reply length.",
   "A busy agent refuses agent_ask and agent_send(mode 'turn'). agent_wait for it, or steer it.",
-  "Advanced options (agent_type presets, output_schema, orchestration, tool allowlists, pinned sends, wake-ups, session_* messaging) are in the README, section 'Tool reference'.",
+  "Advanced options (agent_type presets, output_schema, orchestration, tool allowlists, pinned sends, wake-ups, session_* messaging) are in docs/reference.md, section 'Tool reference'.",
   ...(commsOn ? [COMMS_INSTRUCTIONS] : []),
   ...(SETUP_STEPS.some((step) => !setup[step].on)
     ? [
@@ -92,7 +92,7 @@ const HUB_INSTRUCTIONS = [
     : []),
 ].join(String.fromCharCode(10));
 
-const server = new McpServer({ name: "mcp-agent-hub", version: HUB_VERSION }, { instructions: HUB_INSTRUCTIONS });
+const server = new McpServer({ name: "openprojects", version: HUB_VERSION }, { instructions: HUB_INSTRUCTIONS });
 
 {
   // Every tool belongs to one layer, and a layer that is not enabled is not registered. A tool in no layer is a bug: stop
@@ -528,9 +528,10 @@ const PROJECT_CONTEXT_SCHEMA = z
 
 /** The project instructions and knowledge index for a new agent, noted on the run so agent_status can show what was applied. */
 function applyProjectContext(run: AgentRun, cwd: string | undefined, enabled: boolean | undefined): string {
+  const codex = isCodexProvider(run.provider, config.providers[run.provider] ?? { command: "" });
   if (enabled === false) return "";
   try {
-    const p = loadProjectContext(cwd ?? process.cwd());
+    const p = loadProjectContext(cwd ?? process.cwd(), { codexLoadsAgentsMd: codex });
     if (!p) return "";
     run.projectContext = describeProjectContext(p);
     return p.prefix;

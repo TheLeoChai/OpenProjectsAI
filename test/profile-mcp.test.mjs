@@ -42,15 +42,17 @@ function tmp(t, prefix) {
 test("an agent-hub entry is recognised by its name, by a path to an agent-hub build, or by the package it runs", (t) => {
   assert.ok(isAgentHubServer("agent-hub", { command: "node", args: ["x.js"] }));
   assert.ok(isAgentHubServer("Agent_Hub", {}));
-  assert.ok(isAgentHubServer("mcp-agent-hub", {}));
-  assert.ok(isAgentHubServer("hub2", { command: "node", args: ["C:\\zz-nowhere\\mcp-agent-hub\\dist\\index.js"] }));
+  assert.ok(isAgentHubServer("openprojects", {}));
+  assert.ok(isAgentHubServer("hub2", { command: "node", args: ["C:\\zz-nowhere\\openprojects\\dist\\index.js"] }));
   assert.ok(isAgentHubServer("hub3", { command: "node", args: ["/home/u/agent-hub-dev/dist/hub.js"] }));
-  assert.ok(isAgentHubServer("hub4", { command: "npx", args: ["-y", "mcp-agent-hub"] }));
-  assert.ok(isAgentHubServer("hub5", { command: "C:\\Users\\me\\AppData\\Roaming\\npm\\mcp-agent-hub.cmd" }));
+  assert.ok(isAgentHubServer("hub4", { command: "npx", args: ["-y", "openprojects"] }));
+  assert.ok(isAgentHubServer("hub4c", { command: "openprojects" }) && isAgentHubServer("hub4d", { command: "npx", args: ["openprojects@latest"] }));
+  assert.ok(!isAgentHubServer("other", { command: "npx", args: ["-y", "openprojects-foo"] }));
+  assert.ok(isAgentHubServer("hub5", { command: "C:\\Users\\me\\AppData\\Roaming\\npm\\openprojects.cmd" }));
   // A checkout in a folder with another name: the package.json beside dist/ says what it is.
   const dir = tmp(t, "profile-mcp-pkg-");
   fs.mkdirSync(path.join(dir, "dist"));
-  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "mcp-agent-hub" }));
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "openprojects" }));
   assert.ok(isAgentHubServer("orchestrator", { command: "node", args: [path.join(dir, "dist", "index.js")] }));
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "something-else" }));
   assert.ok(!isAgentHubServer("orchestrator", { command: "node", args: [path.join(dir, "dist", "index.js")] }));
@@ -71,7 +73,7 @@ test("Claude: user and local-scope servers of the profile, the local one winning
           probe: { type: "stdio", command: "node", args: ["probe.js"] },
           shared: { type: "stdio", command: "node", args: ["user.js"] },
           off: { type: "stdio", command: "node", args: ["off.js"] },
-          "agent-hub": { type: "stdio", command: "node", args: ["C:/zz-nowhere/mcp-agent-hub/dist/index.js"] },
+          "agent-hub": { type: "stdio", command: "node", args: ["C:/zz-nowhere/openprojects/dist/index.js"] },
         },
         projects: {
           [cwd.replace(/\\/g, "/")]: {
@@ -103,7 +105,7 @@ test("a hub-started Claude worker gets the profile's servers in _meta beside str
     JSON.stringify({
       mcpServers: {
         probe: { type: "stdio", command: "node", args: ["probe.js"] },
-        "agent-hub": { type: "stdio", command: "node", args: ["C:/zz-nowhere/mcp-agent-hub/dist/index.js"] },
+        "agent-hub": { type: "stdio", command: "node", args: ["C:/zz-nowhere/openprojects/dist/index.js"] },
       },
     }),
   );
@@ -139,7 +141,7 @@ test("Codex: the agent-hub entries of config.toml are found in every form TOML a
     "",
     "[mcp_servers.agent-hub]",
     'command = "node"',
-    'args = ["C:\\\\src\\\\mcp-agent-hub\\\\dist\\\\index.js"]',
+    'args = ["C:\\\\src\\\\openprojects\\\\dist\\\\index.js"]',
     "[mcp_servers.agent-hub.env]",
     'AGENT_HUB_CLIENT_CLI = "codex"',
     '[mcp_servers."second hub"]',
@@ -153,7 +155,7 @@ test("Codex: the agent-hub entries of config.toml are found in every form TOML a
   // The other ways TOML can say the same thing: an inline table, dotted keys, an array over several lines, comments.
   const other = [
     "[mcp_servers]",
-    'inline = { command = "node", args = ["C:/x/mcp-agent-hub/dist/index.js"] }',
+    'inline = { command = "node", args = ["C:/x/openprojects/dist/index.js"] }',
     'plain = { command = "python", args = ["server.py"] }',
     "",
     "[tui]",
@@ -202,7 +204,7 @@ const HUB_TOML = [
   'args = ["probe.js"]',
   "[mcp_servers.agent-hub]",
   'command = "node"',
-  'args = ["C:/zz-nowhere/mcp-agent-hub/dist/index.js"]',
+  'args = ["C:/zz-nowhere/openprojects/dist/index.js"]',
   "[mcp_servers.orch]",
   'command = "node"',
   'args = ["C:/x/orch/dist/hub.js"]',
@@ -213,7 +215,7 @@ test("Codex: a mirror of CODEX_HOME whose config.toml has no agent-hub, sign-in 
   // A checkout in a folder with another name, started by dist/hub.js: the package.json says it is an agent-hub.
   const orch = tmp(t, "profile-mcp-orch-");
   fs.mkdirSync(path.join(orch, "dist"));
-  fs.writeFileSync(path.join(orch, "package.json"), JSON.stringify({ name: "mcp-agent-hub" }));
+  fs.writeFileSync(path.join(orch, "package.json"), JSON.stringify({ name: "openprojects" }));
   fs.writeFileSync(path.join(orch, "dist", "hub.js"), "");
   const toml = HUB_TOML.replace("C:/x/orch/dist/hub.js", path.join(orch, "dist", "hub.js").replace(/\\/g, "/"));
   const real = codexHome(t, toml);
@@ -320,7 +322,7 @@ test("agy: a mirror of ~/.gemini whose mcp_config.json leaves agent-hub out, eve
   // the person's servers
   "mcpServers": {
     "probe": { "command": "node", "args": ["probe.js"], "timeoutSeconds": 60 },
-    "agent-hub": { "command": "node", "args": ["C:/zz-nowhere/mcp-agent-hub/dist/index.js"], },
+    "agent-hub": { "command": "node", "args": ["C:/zz-nowhere/openprojects/dist/index.js"], },
   },
 }`,
   );
@@ -390,7 +392,7 @@ test("audit 15 F3: entries whose name and path do not say agent-hub are still re
   fs.mkdirSync(path.join(hub, "dist"), { recursive: true });
   fs.mkdirSync(path.join(hub, "src"));
   fs.mkdirSync(path.join(hub, "node_modules", "dep"), { recursive: true });
-  fs.writeFileSync(path.join(hub, "package.json"), JSON.stringify({ name: "mcp-agent-hub" }));
+  fs.writeFileSync(path.join(hub, "package.json"), JSON.stringify({ name: "openprojects" }));
   for (const f of ["dist/hub.js", "dist/index.js", "src/index.ts"]) fs.writeFileSync(path.join(hub, f), "");
   fs.writeFileSync(path.join(hub, "node_modules", "dep", "package.json"), JSON.stringify({ name: "dep" }));
   fs.writeFileSync(path.join(hub, "node_modules", "dep", "server.js"), "");
@@ -398,14 +400,14 @@ test("audit 15 F3: entries whose name and path do not say agent-hub are still re
   fs.symlinkSync(hub, link, "junction");
   fs.writeFileSync(path.join(root, "start-hub.cmd"), `@echo off\r\nnode "%~dp0dir with spaces\\tools\\dist\\hub.js" %*\r\n`);
   fs.writeFileSync(path.join(root, "start-hub.ps1"), `& node "$PSScriptRoot/orch/dist/index.js" @args\n`);
-  fs.writeFileSync(path.join(root, "start-npx.cmd"), "npx -y mcp-agent-hub@latest\r\n");
+  fs.writeFileSync(path.join(root, "start-npx.cmd"), "npx -y openprojects@latest\r\n");
   fs.writeFileSync(path.join(root, "start-other.cmd"), `node "%~dp0dir with spaces\\tools\\node_modules\\dep\\server.js"\r\n`);
 
   const caught = {
     "dist/hub.js in a folder with another name": ["orch", { command: "node", args: [path.join(hub, "dist", "hub.js")] }],
     "dist/hub.js through a junction": ["orch", { command: "node", args: [path.join(link, "dist", "hub.js")] }],
-    "one string: cmd /c \"npx -y mcp-agent-hub\"": ["orch", { command: "cmd", args: ["/c", '"npx -y mcp-agent-hub"'] }],
-    "the whole command line as the command": ["orch", { command: 'cmd /c "npx -y mcp-agent-hub"' }],
+    "one string: cmd /c \"npx -y openprojects\"": ["orch", { command: "cmd", args: ["/c", '"npx -y openprojects"'] }],
+    "the whole command line as the command": ["orch", { command: 'cmd /c "npx -y openprojects"' }],
     "relative path with a cwd": ["orch", { command: "node", args: ["dist/index.js"], cwd: hub }],
     "relative .\\dist\\index.js with a cwd": ["orch", { command: "node", args: [".\\dist\\index.js"], cwd: link }],
     "npx tsx src/index.ts": ["orch", { command: "npx", args: ["tsx", path.join(hub, "src", "index.ts")] }],
@@ -485,10 +487,10 @@ test("audit 15 F5: a registry starts Codex on a mirror in its own state dir, nev
 
 test("review: a server that only mentions the hub, or sits next to it, is not dropped", (t) => {
   const root = tmp(t, "profile-mcp-fp-");
-  const hub = path.join(root, "mcp-agent-hub");
+  const hub = path.join(root, "openprojects");
   fs.mkdirSync(path.join(hub, "docs"), { recursive: true });
   fs.mkdirSync(path.join(hub, "tools"));
-  fs.writeFileSync(path.join(hub, "package.json"), JSON.stringify({ name: "mcp-agent-hub" }));
+  fs.writeFileSync(path.join(hub, "package.json"), JSON.stringify({ name: "openprojects" }));
   const kept = {
     "a filesystem server rooted in a hub checkout": ["fs", { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", path.join(hub, "docs")] }],
     "a script elsewhere in the checkout": ["tool", { command: "node", args: [path.join(hub, "tools", "lint.mjs")] }],
@@ -517,7 +519,7 @@ test("review: the TOML filter keeps the next table's comments and handles a top-
   const toml = [
     "[mcp_servers.agent-hub]",
     'command = "node"',
-    'args = ["C:/x/mcp-agent-hub/dist/index.js"]',
+    'args = ["C:/x/openprojects/dist/index.js"]',
     "",
     "# the database server",
     "[mcp_servers.db]",
@@ -526,7 +528,7 @@ test("review: the TOML filter keeps the next table's comments and handles a top-
   assert.equal(codexConfigWithout(toml, ["agent-hub"]), ["# the database server", "[mcp_servers.db]", 'command = "python"'].join("\n"));
   const root = [
     'model = "x"',
-    'mcp_servers = { agent-hub = { command = "node", args = ["C:/x/mcp-agent-hub/dist/index.js"] }, db = { command = "python", args = ["a, b"] } }',
+    'mcp_servers = { agent-hub = { command = "node", args = ["C:/x/openprojects/dist/index.js"] }, db = { command = "python", args = ["a, b"] } }',
     "",
   ].join("\n");
   assert.deepEqual(codexAgentHubNames(root), ["agent-hub"]);
@@ -578,7 +580,7 @@ function hubCheckout(t, prefix = "profile-mcp-r16-") {
   for (const d of ["dist", "src", "scripts"]) fs.mkdirSync(path.join(hub, d), { recursive: true });
   fs.writeFileSync(
     path.join(hub, "package.json"),
-    JSON.stringify({ name: "mcp-agent-hub", main: "dist/index.js", bin: { "mcp-agent-hub": "dist/index.js" }, scripts: { start: "node dist/index.js", dev: "tsx src/index.ts", build: "tsc -p tsconfig.json", test: "node test/run-tests.mjs" } }),
+    JSON.stringify({ name: "openprojects", main: "dist/index.js", bin: { "openprojects": "dist/index.js" }, scripts: { start: "node dist/index.js", dev: "tsx src/index.ts", build: "tsc -p tsconfig.json", test: "node test/run-tests.mjs" } }),
   );
   for (const f of ["dist/index.js", "dist/hub.js", "src/index.ts", "scripts/tool.js"]) fs.writeFileSync(path.join(hub, f), "");
   const other = path.join(root, "eslint-mcp");
@@ -590,32 +592,32 @@ function hubCheckout(t, prefix = "profile-mcp-r16-") {
 
 test("audit 16 R16-1: what other servers are handed (a hub checkout, --exclude agent-hub, a file of a checkout) is their data, and they are kept", (t) => {
   const { root, hub, other } = hubCheckout(t);
-  const named = path.join(root, "mcp-agent-hub");
+  const named = path.join(root, "openprojects");
   fs.mkdirSync(path.join(named, "dist"), { recursive: true });
-  fs.writeFileSync(path.join(named, "package.json"), JSON.stringify({ name: "mcp-agent-hub" }));
-  fs.writeFileSync(path.join(root, "start-fs.cmd"), `@npx -y @modelcontextprotocol/server-filesystem "%~dp0mcp-agent-hub"\r\n`);
+  fs.writeFileSync(path.join(named, "package.json"), JSON.stringify({ name: "openprojects" }));
+  fs.writeFileSync(path.join(root, "start-fs.cmd"), `@npx -y @modelcontextprotocol/server-filesystem "%~dp0openprojects"\r\n`);
   const probe = path.join(root, "probe.mjs");
   fs.writeFileSync(probe, "");
   const fsServer = (dir, extra = {}) => ({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", dir], ...extra });
   const kept = {
-    "a filesystem server on a folder named mcp-agent-hub": fsServer(named),
-    "the same with back slashes": fsServer("C:\\zz-nowhere\\mcp-agent-hub"),
-    "the same with forward slashes": fsServer("C:/zz-nowhere/mcp-agent-hub"),
+    "a filesystem server on a folder named openprojects": fsServer(named),
+    "the same with back slashes": fsServer("C:\\zz-nowhere\\openprojects"),
+    "the same with forward slashes": fsServer("C:/zz-nowhere/openprojects"),
     "a filesystem server on a renamed checkout": fsServer(hub),
     "a filesystem server on the checkout's dist/index.js": fsServer(path.join(named, "dist", "index.js")),
     "a filesystem server on `.` with its cwd in the checkout": fsServer(".", { cwd: hub }),
-    "a git server on a hub checkout": { command: "uvx", args: ["mcp-server-git", "--repository", "C:/zz-nowhere/mcp-agent-hub"] },
+    "a git server on a hub checkout": { command: "uvx", args: ["mcp-server-git", "--repository", "C:/zz-nowhere/openprojects"] },
     "a linter given a file of the checkout's src": { command: "node", args: [path.join(other, "index.js"), path.join(hub, "src", "index.ts")] },
     "a linter given the checkout's dist/index.js": { command: "node", args: [path.join(other, "index.js"), path.join(hub, "dist", "index.js")] },
     "--exclude agent-hub as two arguments": { command: "node", args: [probe, "--exclude", "agent-hub"] },
     "--exclude agent-hub as one": { command: "proxy", args: ["--exclude agent-hub"] },
-    "an npx server whose argument names the package": { command: "npx", args: ["-y", "some-proxy", "--exclude", "mcp-agent-hub"] },
-    "the round 16 fs-on-hub probe": { command: "node", args: [probe, "C:/zz-nowhere/mcp-agent-hub"] },
+    "an npx server whose argument names the package": { command: "npx", args: ["-y", "some-proxy", "--exclude", "openprojects"] },
+    "the round 16 fs-on-hub probe": { command: "node", args: [probe, "C:/zz-nowhere/openprojects"] },
     "a server whose cwd is in the checkout": { command: "node", args: [probe], cwd: hub },
     "a script of the checkout outside dist and src": { command: "node", args: [path.join(hub, "scripts", "tool.js")] },
     "a wrapper that hands the checkout to a filesystem server": { command: path.join(root, "start-fs.cmd") },
     "npm start of another package": { command: "npm", args: ["start"], cwd: other },
-    "node -e code that reads the checkout": { command: "node", args: ["-e", "require('fs').readdirSync('C:/zz-nowhere/mcp-agent-hub')"] },
+    "node -e code that reads the checkout": { command: "node", args: ["-e", "require('fs').readdirSync('C:/zz-nowhere/openprojects')"] },
   };
   for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
   // Claude and Codex read the same entries through their own profiles.
@@ -628,7 +630,7 @@ test("audit 16 R16-1: what other servers are handed (a hub checkout, --exclude a
   const toml = [
     "[mcp_servers.fs-on-hub]",
     'command = "node"',
-    `args = [${JSON.stringify(probe)}, "C:/zz-nowhere/mcp-agent-hub"]`,
+    `args = [${JSON.stringify(probe)}, "C:/zz-nowhere/openprojects"]`,
     "[mcp_servers.excl]",
     'command = "node"',
     `args = [${JSON.stringify(probe)}, "--exclude", "agent-hub"]`,
@@ -655,34 +657,34 @@ test("audit 16 R16-2: a hub started from its folder, without an extension, by np
     "pnpm start with cwd": { command: "pnpm", args: ["start"], cwd: hub },
     "npm.cmd start through cmd /c": { command: "cmd", args: ["/c", "npm.cmd start"], cwd: hub },
     "cd into the checkout then node": { command: "cmd", args: ["/c", `cd /d "${hub}" && node dist\\index.js`] },
-    "npx github:owner/mcp-agent-hub#branch": npx("github:owner/mcp-agent-hub#feat/x"),
-    "npx github:owner/mcp-agent-hub#main": npx("github:owner/mcp-agent-hub#main"),
-    "npx owner/mcp-agent-hub#main": npx("owner/mcp-agent-hub#main"),
-    "npx git+https URL": npx("git+https://github.com/owner/mcp-agent-hub.git"),
-    "npx git+ssh URL with a ref": npx("git+ssh://git@github.com:owner/mcp-agent-hub.git#main"),
-    "npx codeload tarball": npx("https://codeload.github.com/owner/mcp-agent-hub/tar.gz/main"),
-    "npx registry tarball": npx("https://registry.npmjs.org/mcp-agent-hub/-/mcp-agent-hub-0.2.0.tgz"),
+    "npx github:owner/openprojects#branch": npx("github:owner/openprojects#feat/x"),
+    "npx github:owner/openprojects#main": npx("github:owner/openprojects#main"),
+    "npx owner/openprojects#main": npx("owner/openprojects#main"),
+    "npx git+https URL": npx("git+https://github.com/owner/openprojects.git"),
+    "npx git+ssh URL with a ref": npx("git+ssh://git@github.com:owner/openprojects.git#main"),
+    "npx codeload tarball": npx("https://codeload.github.com/owner/openprojects/tar.gz/main"),
+    "npx registry tarball": npx("https://registry.npmjs.org/openprojects/-/openprojects-0.2.0.tgz"),
     "npx a local checkout": npx(hub),
-    "npm exec --package <git url>": { command: "npm", args: ["exec", "--package=github:owner/mcp-agent-hub#main", "--", "mcp-agent-hub"] },
+    "npm exec --package <git url>": { command: "npm", args: ["exec", "--package=github:owner/openprojects#main", "--", "openprojects"] },
     "cross-env then node": { command: "cross-env", args: ["FOO=1", "node", path.join(hub, "dist", "index.js")] },
-    "node npx-cli.js -y mcp-agent-hub": { command: "node", args: ["C:/Program Files/nodejs/node_modules/npm/bin/npx-cli.js", "-y", "mcp-agent-hub"] },
+    "node npx-cli.js -y openprojects": { command: "node", args: ["C:/Program Files/nodejs/node_modules/npm/bin/npx-cli.js", "-y", "openprojects"] },
     "node --import <checkout file>": { command: "node", args: ["--import", pathToFileURL(path.join(hub, "dist", "index.js")).href, "-e", "0"] },
     "bun run <checkout file>": { command: "bun", args: ["run", path.join(hub, "dist", "index.js")] },
-    "bunx mcp-agent-hub": { command: "bunx", args: ["mcp-agent-hub"] },
+    "bunx openprojects": { command: "bunx", args: ["openprojects"] },
   };
   for (const [what, spec] of Object.entries(caught)) assert.ok(isAgentHubServer("server", spec), what);
   // A relative path without a cwd is still not guessed, and a package that is not the hub is not one.
   assert.ok(!isAgentHubServer("server", { command: "node", args: ["."] }));
   assert.ok(!isAgentHubServer("server", npx("github:someone/other-hub#main")));
-  assert.ok(!isAgentHubServer("server", npx("https://codeload.github.com/someone/mcp-agent-hubspot/tar.gz/main")));
+  assert.ok(!isAgentHubServer("server", npx("https://codeload.github.com/someone/openprojectsspot/tar.gz/main")));
 });
 
 test("audit 16: Codex config.toml is read for what each entry launches, whatever the order of its keys and the form of its strings", (t) => {
   const { hub } = hubCheckout(t);
   const forms = {
-    "args before command": `[mcp_servers.orch]\nargs = ["-y", "mcp-agent-hub"]\ncommand = "npx"\n`,
+    "args before command": `[mcp_servers.orch]\nargs = ["-y", "openprojects"]\ncommand = "npx"\n`,
     "a multi-line literal string": `[mcp_servers.orch]\ncommand = "node"\nargs = ['''\n${hub}\\dist\\hub.js''']\n`,
-    "a unicode escape": `[mcp_servers.orch]\ncommand = "npx"\nargs = ["-y", "mcp-agent-\\u0068ub"]\n`,
+    "a unicode escape": `[mcp_servers.orch]\ncommand = "npx"\nargs = ["-y", "openprojec\\u0074s"]\n`,
     "a folder run with cwd": `[mcp_servers.orch]\ncommand = "node"\nargs = ["."]\ncwd = ${JSON.stringify(hub)}\n`,
   };
   for (const [what, toml] of Object.entries(forms)) assert.deepEqual(codexAgentHubNames(toml), ["orch"], what);
@@ -816,19 +818,19 @@ test("PR #8 review 2: node options with values, env options, cmd's if, and a spa
   // The value of an option and the data after the script are still not the script.
   const probe = path.join(root, "probe.js");
   fs.writeFileSync(probe, "");
-  assert.ok(!isAgentHubServer("server", { command: "node", args: ["--disable-warning", "X", probe, "C:/zz-nowhere/mcp-agent-hub"] }));
-  assert.ok(!isAgentHubServer("server", { command: "node", args: ["--title", "C:/zz-nowhere/mcp-agent-hub", probe] }));
+  assert.ok(!isAgentHubServer("server", { command: "node", args: ["--disable-warning", "X", probe, "C:/zz-nowhere/openprojects"] }));
+  assert.ok(!isAgentHubServer("server", { command: "node", args: ["--title", "C:/zz-nowhere/openprojects", probe] }));
 });
 
 test("PR #8 review 6: after a launcher's --, only a program this reader follows is a launch; other words are data", (t) => {
   const { hub } = hubCheckout(t);
   const kept = {
     "grep -- agent-hub": { command: "grep", args: ["--", "agent-hub"] },
-    "proxy -- a folder named mcp-agent-hub that is not here": { command: "proxy", args: ["--", "C:/nowhere/mcp-agent-hub"] },
+    "proxy -- a folder named openprojects that is not here": { command: "proxy", args: ["--", "C:/nowhere/openprojects"] },
   };
   for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
   assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", "node", path.join(hub, "dist", "index.js")] }));
-  assert.ok(isAgentHubServer("server", { command: "dotenv", args: ["-e", ".env", "--", "npx", "-y", "mcp-agent-hub"] }));
+  assert.ok(isAgentHubServer("server", { command: "dotenv", args: ["-e", ".env", "--", "npx", "-y", "openprojects"] }));
 });
 
 test("PR #8 review 3: the start-up sweep never removes a mirror's own auth.json when the mirror does not name its real home", (t) => {
@@ -876,7 +878,7 @@ test("PR #8 review 5: a Codex worker whose spawn throws gives its mirror lease b
 test("PR #8 re-review 1: after an option that takes no value, a word that reads as a script is the script, and the data after it stays data", (t) => {
   const { root, hub } = hubCheckout(t);
   const kept = {
-    "relative script, no cwd": { command: "node", args: ["--no-warnings", "build/server.js", "C:\\zz-nowhere\\mcp-agent-hub"] },
+    "relative script, no cwd": { command: "node", args: ["--no-warnings", "build/server.js", "C:\\zz-nowhere\\openprojects"] },
     "relative script, cwd elsewhere": { command: "node", args: ["--no-warnings", "server.js", hub], cwd: root },
     "absolute script not built yet": { command: "node", args: ["--enable-source-maps", path.join(root, "srv", "build", "server.js"), hub] },
     "an experimental flag before a script with an extension": { command: "node", args: ["--experimental-vm-modules", "server.mjs", hub] },
@@ -891,13 +893,13 @@ test("PR #8 re-review 1: after an option that takes no value, a word that reads 
 
 test("PR #8 re-review 2: after a launcher's --, the hub's bin and its dist entry file are a launch; folders and other checkout files are data", (t) => {
   const { root, hub } = hubCheckout(t);
-  const shim = path.join(root, "bin", "mcp-agent-hub");
+  const shim = path.join(root, "bin", "openprojects");
   fs.mkdirSync(path.dirname(shim));
   fs.writeFileSync(shim, "#!/bin/sh\n");
   const dropped = {
-    "the bin by name": ["--", "mcp-agent-hub"],
-    "the .cmd shim": ["--", "mcp-agent-hub.cmd"],
-    "the .ps1 shim by path": ["--", "C:/Users/x/AppData/Roaming/npm/mcp-agent-hub.ps1"],
+    "the bin by name": ["--", "openprojects"],
+    "the .cmd shim": ["--", "openprojects.cmd"],
+    "the .ps1 shim by path": ["--", "C:/Users/x/AppData/Roaming/npm/openprojects.ps1"],
     "an extensionless shim file": ["--", shim],
     "the dist entry": ["--", path.join(hub, "dist", "index.js")],
     "a relative dist entry with a cwd": ["--", "dist/index.js"],
@@ -906,8 +908,8 @@ test("PR #8 re-review 2: after a launcher's --, the hub's bin and its dist entry
   const kept = {
     "a linter given a src file": ["--", path.join(hub, "src", "index.ts")],
     "a word agent-hub": ["--", "agent-hub"],
-    "a folder named mcp-agent-hub that is not here": ["--", "C:/nowhere/mcp-agent-hub"],
-    "another package's name": ["--", "mcp-agent-hub-extras"],
+    "a folder named openprojects that is not here": ["--", "C:/nowhere/openprojects"],
+    "another package's name": ["--", "openprojects-extras"],
     "a script outside dist": ["--", path.join(hub, "scripts", "tool.js")],
     "the checkout folder (round 3: a proxy cannot run a folder)": ["--", hub],
     "the checkout's dist folder": ["--", path.join(hub, "dist")],
@@ -918,7 +920,7 @@ test("PR #8 re-review 2: after a launcher's --, the hub's bin and its dist entry
 test("PR #8 round 3, 1: a folder after a launcher's -- is data; the bin and a dist entry file are still a launch", (t) => {
   const { hub } = hubCheckout(t);
   for (const dir of [hub, path.join(hub, "dist")]) assert.ok(!isAgentHubServer("server", { command: "mcp-proxy", args: ["--", dir] }), dir);
-  assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", "mcp-agent-hub"] }));
+  assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", "openprojects"] }));
   assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", path.join(hub, "dist", "index.js")] }));
   assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", path.join(hub, "dist", "index")] }), "node's extensions");
 });
@@ -931,7 +933,7 @@ test("PR #8 round 3, 3: a launcher that runs its remaining words, without --, is
     "dotenv -e .env node <hub>": { command: "dotenv", args: ["-e", ".env", "node", entry] },
     "mcp-proxy node <hub>": { command: "mcp-proxy", args: ["node", entry] },
     "uvx mcp-proxy node <hub>": { command: "uvx", args: ["mcp-proxy", "node", entry] },
-    "mcp-proxy npx -y mcp-agent-hub": { command: "mcp-proxy", args: ["npx", "-y", "mcp-agent-hub"] },
+    "mcp-proxy npx -y openprojects": { command: "mcp-proxy", args: ["npx", "-y", "openprojects"] },
     "npx some-proxy node <hub>": { command: "npx", args: ["-y", "some-proxy", "node", entry] },
     "supergateway --stdio \"node <hub>\"": { command: "npx", args: ["-y", "supergateway", "--stdio", `node "${entry}"`] },
     "a wrapper exec'ing cmd /c": { command: "launcher", args: ["cmd", "/c", `node "${entry}"`] },
@@ -969,7 +971,7 @@ test("PR #8 round 3, 4: a path after an unlisted node option that node could not
   fs.mkdirSync(runnable);
   fs.writeFileSync(path.join(runnable, "index.js"), "");
   const kept = {
-    "build/server.js, no cwd": { command: "node", args: ["--no-warnings", "build/server.js", "C:\\zz-nowhere\\mcp-agent-hub"] },
+    "build/server.js, no cwd": { command: "node", args: ["--no-warnings", "build/server.js", "C:\\zz-nowhere\\openprojects"] },
     "an absolute script not built yet": { command: "node", args: ["--no-warnings", path.join(root, "out", "server.mjs"), hub] },
     "a folder with an index.js": { command: "node", args: ["--no-warnings", runnable, hub] },
   };
@@ -1096,16 +1098,16 @@ test("audit 17 R17-2: pwsh short options, multi-line wrappers, -pe, Git Bash pat
     "node -pe import()": { command: "node", args: ["-pe", `import('${url}')`] },
     "bash -c with a Git Bash path": { command: "bash", args: ["-c", `node ${msys(entry)}`] },
     "node with a Git Bash path": { command: "node", args: [msys(entry)] },
-    "deno run -A npm:mcp-agent-hub": { command: "deno", args: ["run", "-A", "npm:mcp-agent-hub"] },
-    "deno run npm:mcp-agent-hub@1": { command: "deno", args: ["run", "npm:mcp-agent-hub@1"] },
-    "npx -y hub@npm:mcp-agent-hub": { command: "npx", args: ["-y", "hub@npm:mcp-agent-hub"] },
+    "deno run -A npm:openprojects": { command: "deno", args: ["run", "-A", "npm:openprojects"] },
+    "deno run npm:openprojects@1": { command: "deno", args: ["run", "npm:openprojects@1"] },
+    "npx -y hub@npm:openprojects": { command: "npx", args: ["-y", "hub@npm:openprojects"] },
     "cmd /c n^ode": { command: "cmd", args: ["/c", `n^ode "${entry}"`] },
     "cmd /c start /b node": { command: "cmd", args: ["/c", `start /b node "${entry}"`] },
     "cmd /c start /d <hub> node dist\\index.js": { command: "cmd", args: ["/c", `start "" /d "${hub}" node dist\\index.js`] },
     "NODE_OPTIONS=--import=<hub>": { command: "node", args: [probe], env: { NODE_OPTIONS: `--import=${url}` } },
     "NODE_OPTIONS -r <hub>, ACP env list": { command: "node", args: [probe], env: [{ name: "NODE_OPTIONS", value: `--no-warnings -r "${entry}"` }] },
     "npm start --prefix <launcher> whose start runs the hub": { command: "npm", args: ["start", "--prefix", launcher] },
-    "npm --package mcp-agent-hub exec mcp-agent-hub": { command: "npm", args: ["--package", "mcp-agent-hub", "exec", "mcp-agent-hub"] },
+    "npm --package openprojects exec openprojects": { command: "npm", args: ["--package", "openprojects", "exec", "openprojects"] },
   };
   for (const [what, spec] of Object.entries(caught)) assert.ok(isAgentHubServer("server", spec), what);
   // Codex's reader sees the same NODE_OPTIONS value.
@@ -1167,8 +1169,8 @@ test("audit 17 R17-4: other scripts run in a checkout, bare programs after --, a
     "pnpm dev (tsx src/index.ts)": { command: "pnpm", args: ["dev"], cwd: hub },
     "npm start (node dist/index.js)": { command: "npm", args: ["start"], cwd: hub },
     "bun run dev": { command: "bun", args: ["run", "dev"], cwd: hub },
-    "yarn mcp-agent-hub (its bin)": { command: "yarn", args: ["mcp-agent-hub"], cwd: root },
-    "npx -y @someone/mcp-agent-hub (a fork)": { command: "npx", args: ["-y", "@someone/mcp-agent-hub"] },
+    "yarn openprojects (its bin)": { command: "yarn", args: ["openprojects"], cwd: root },
+    "npx -y @someone/openprojects (a fork)": { command: "npx", args: ["-y", "@someone/openprojects"] },
     "a hub path that is not on this machine": { command: "node", args: ["C:/zz-nowhere/agent-hub-dev/dist/index.js"] },
   };
   for (const [what, spec] of Object.entries(dropped)) assert.ok(isAgentHubServer("server", spec), what);
@@ -1186,7 +1188,7 @@ test("audit 17 R17-2: cmd's start with a title, for loops and parenthesised bloc
     "node -e import() inside cmd": `node -e "import('${url}')"`,
   };
   for (const [what, line] of Object.entries(caught)) assert.ok(isAgentHubServer("server", { command: "cmd", args: ["/c", line] }), what);
-  assert.ok(!isAgentHubServer("server", { command: "cmd", args: ["/c", "echo (C:/zz-nowhere/mcp-agent-hub)"] }));
+  assert.ok(!isAgentHubServer("server", { command: "cmd", args: ["/c", "echo (C:/zz-nowhere/openprojects)"] }));
 });
 
 test("PR #8 round 5, 1: a stale lock goes to the one hub that renames it aside; a lock taken over while held is never removed by its first owner", { timeout: 120_000 }, async (t) => {
@@ -1433,14 +1435,14 @@ function r18Scratch(t) {
     fs.writeFileSync(f, text);
   };
   const hub = path.join(S, "tools", "hub2");
-  put(path.join(hub, "package.json"), JSON.stringify({ name: "mcp-agent-hub", main: "dist/index.js", scripts: { dev: "tsx src/index.ts", build: "tsc -p tsconfig.json" } }));
+  put(path.join(hub, "package.json"), JSON.stringify({ name: "openprojects", main: "dist/index.js", scripts: { dev: "tsx src/index.ts", build: "tsc -p tsconfig.json" } }));
   for (const f of ["dist/index.js", "src/index.ts"]) put(path.join(hub, f));
   const entry = path.join(hub, "dist", "index.js");
   const url = pathToFileURL(entry).href;
   const msys = (p) => p.replace(/^([A-Za-z]):/, (_, d) => "/" + d.toLowerCase()).replace(/\\/g, "/");
   const mono = path.join(S, "mono");
   put(path.join(mono, "package.json"), JSON.stringify({ name: "mono", private: true, workspaces: ["packages/*"] }));
-  put(path.join(mono, "packages", "hub", "package.json"), JSON.stringify({ name: "mcp-agent-hub", scripts: { dev: "tsx src/index.ts", build: "tsc" } }));
+  put(path.join(mono, "packages", "hub", "package.json"), JSON.stringify({ name: "openprojects", scripts: { dev: "tsx src/index.ts", build: "tsc" } }));
   put(path.join(mono, "packages", "hub", "src", "index.ts"));
   put(path.join(S, "devhub.cmd"), `@echo off\r\ncd /d ${hub}\r\nnpm run dev\r\n`);
   put(path.join(S, "devhub.ps1"), `Set-Location ${hub}\r\nnpm run dev\r\n`);
@@ -1450,10 +1452,10 @@ function r18Scratch(t) {
   const proj = path.join(S, "proj");
   put(path.join(proj, "package.json"), JSON.stringify({ name: "proj" }));
   put(path.join(proj, "probe.js"));
-  put(path.join(proj, "node_modules", "mcp-agent-hub", "package.json"), JSON.stringify({ name: "mcp-agent-hub", main: "dist/index.js" }));
-  put(path.join(proj, "node_modules", "mcp-agent-hub", "dist", "index.js"));
+  put(path.join(proj, "node_modules", "openprojects", "package.json"), JSON.stringify({ name: "openprojects", main: "dist/index.js" }));
+  put(path.join(proj, "node_modules", "openprojects", "dist", "index.js"));
   const spaced = path.join(S, "my tools", "hub3");
-  put(path.join(spaced, "package.json"), JSON.stringify({ name: "mcp-agent-hub" }));
+  put(path.join(spaced, "package.json"), JSON.stringify({ name: "openprojects" }));
   put(path.join(spaced, "dist", "index.js"));
   // A junction to the checkout's dist in a folder that has no package.json above it.
   const lnkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "profile-mcp-r18lnk-")));
@@ -1477,17 +1479,17 @@ test("audit 18 R18-3: newlines, unspaced &, a wrapper's npm script, Join-Path, n
     [".ps1: & node (Join-Path $PSScriptRoot …)", { command: "pwsh", args: ["-NoProfile", "-File", path.join(S, "join.ps1")] }],
     ["cmd /c cd /d X&node", { command: "cmd", args: ["/c", `cd /d ${hub}&node dist\\index.js`] }],
     ["node --run dev", { command: "node", args: ["--run", "dev"], cwd: hub }],
-    ["pnpm mcp-agent-hub, no cwd", { command: "pnpm", args: ["mcp-agent-hub"] }],
-    ["yarn mcp-agent-hub, no cwd", { command: "yarn", args: ["mcp-agent-hub"] }],
-    ["bun mcp-agent-hub, no cwd", { command: "bun", args: ["mcp-agent-hub"] }],
+    ["pnpm openprojects, no cwd", { command: "pnpm", args: ["openprojects"] }],
+    ["yarn openprojects, no cwd", { command: "yarn", args: ["openprojects"] }],
+    ["bun openprojects, no cwd", { command: "bun", args: ["openprojects"] }],
     ["yarn node <hub>", { command: "yarn", args: ["node", entry] }],
     ["npm run dev -w packages/hub", { command: "npm", args: ["run", "dev", "-w", "packages/hub"], cwd: mono }],
-    ["npm run dev --workspace=mcp-agent-hub", { command: "npm", args: ["run", "dev", "--workspace=mcp-agent-hub"], cwd: mono }],
-    ["pnpm --filter=mcp-agent-hub dev", { command: "pnpm", args: ["--filter=mcp-agent-hub", "dev"], cwd: mono }],
-    ["pnpm --filter mcp-agent-hub dev", { command: "pnpm", args: ["--filter", "mcp-agent-hub", "dev"], cwd: mono }],
+    ["npm run dev --workspace=openprojects", { command: "npm", args: ["run", "dev", "--workspace=openprojects"], cwd: mono }],
+    ["pnpm --filter=openprojects dev", { command: "pnpm", args: ["--filter=openprojects", "dev"], cwd: mono }],
+    ["pnpm --filter openprojects dev", { command: "pnpm", args: ["--filter", "openprojects", "dev"], cwd: mono }],
     ["pnpm --filter ./packages/hub dev", { command: "pnpm", args: ["--filter", "./packages/hub", "dev"], cwd: mono }],
     ["pnpm -r dev", { command: "pnpm", args: ["-r", "dev"], cwd: mono }],
-    ["yarn workspace mcp-agent-hub dev", { command: "yarn", args: ["workspace", "mcp-agent-hub", "dev"], cwd: mono }],
+    ["yarn workspace openprojects dev", { command: "yarn", args: ["workspace", "openprojects", "dev"], cwd: mono }],
     ["deno task dev", { command: "deno", args: ["task", "dev"], cwd: hub }],
     ...["nodemon", "ts-node-dev", "node-dev", "babel-node", "vite-node", "jiti", "esno"].map((r) => [`npx -y ${r} <hub>`, { command: "npx", args: ["-y", r, entry] }]),
     ["npx -y pm2-runtime start <hub>", { command: "npx", args: ["-y", "pm2-runtime", "start", entry] }],
@@ -1510,7 +1512,7 @@ test("audit 18 R18-3: newlines, unspaced &, a wrapper's npm script, Join-Path, n
     ["npm run build -w packages/hub", { command: "npm", args: ["run", "build", "-w", "packages/hub"], cwd: mono }],
     ["cmd /c node x 2>&1", { command: "cmd", args: ["/c", `node ${path.join(S, "proj", "probe.js")} 2>&1`] }],
     ["sh -c with a newline, no hub", { command: "bash", args: ["-c", `cd '${msys(hub)}'\nnode other.js`] }],
-    ["pnpm --repo mcp-agent-hub (a value, nothing run)", { command: "npx", args: ["-y", "github-mcp", "--allow", "pnpm", "--repo", "mcp-agent-hub"] }],
+    ["pnpm --repo openprojects (a value, nothing run)", { command: "npx", args: ["-y", "github-mcp", "--allow", "pnpm", "--repo", "openprojects"] }],
   ];
   for (const [n, spec] of keep) assert.equal(isAgentHubServer("srv", spec), false, n);
   void url;
@@ -1525,8 +1527,8 @@ test("audit 18 R18-3: NODE_OPTIONS on the command line, a bare package or data: 
     ["sh -c NODE_OPTIONS=… node", { command: "bash", args: ["-c", `NODE_OPTIONS=--import=${url} node probe.js`] }],
     ["cmd set NODE_OPTIONS=…&& node", { command: "cmd", args: ["/c", `set NODE_OPTIONS=--import=${url}&& node ${probe}`] }],
     ["pwsh $env:NODE_OPTIONS=…; node", { command: "pwsh", args: ["-NoProfile", "-Command", `$env:NODE_OPTIONS='--import=${url}'; node ${probe}`] }],
-    ["node --import mcp-agent-hub", { command: "node", args: ["--import", "mcp-agent-hub", "probe.js"], cwd: proj }],
-    ["NODE_OPTIONS=--import=mcp-agent-hub", { command: "node", args: ["probe.js"], cwd: proj, env: { NODE_OPTIONS: "--import=mcp-agent-hub" } }],
+    ["node --import openprojects", { command: "node", args: ["--import", "openprojects", "probe.js"], cwd: proj }],
+    ["NODE_OPTIONS=--import=openprojects", { command: "node", args: ["probe.js"], cwd: proj, env: { NODE_OPTIONS: "--import=openprojects" } }],
     ["--import data: URL", { command: "node", args: ["--import", `data:text/javascript,import '${url}'`, probe] }],
     ["NODE_REPL_EXTERNAL_MODULE", { command: "node", args: ["-i"], env: { NODE_REPL_EXTERNAL_MODULE: entry } }],
     ["junction to dist, no package.json above", { command: "node", args: [path.join(lnkDir, "lnk", "index.js")] }],
@@ -1544,15 +1546,15 @@ test("audit 18 R18-5: a pwsh shell server rooted in a checkout, words after a se
   const keep = [
     ["mcp-shell-server --shell pwsh --root <checkout>", { command: "npx", args: ["-y", "mcp-shell-server", "--shell", "pwsh", "--root", hub] }],
     ["--shell powershell --allowed-dir <checkout>", { command: "npx", args: ["-y", "some-shell-mcp", "--shell", "powershell", "--allowed-dir", hub] }],
-    ["uvx mcp-ripgrep -- mcp-agent-hub", { command: "uvx", args: ["mcp-ripgrep", "--", "mcp-agent-hub"] }],
-    ["grep -- mcp-agent-hub", { command: "grep", args: ["--", "mcp-agent-hub"] }],
-    ["kubectl exec -i pod -- mcp-agent-hub", { command: "kubectl", args: ["exec", "-i", "pod", "--", "mcp-agent-hub"] }],
-    ["ssh host -- /opt/mcp-agent-hub/dist/index.js", { command: "ssh", args: ["host", "--", "/opt/mcp-agent-hub/dist/index.js"] }],
+    ["uvx mcp-ripgrep -- openprojects", { command: "uvx", args: ["mcp-ripgrep", "--", "openprojects"] }],
+    ["grep -- openprojects", { command: "grep", args: ["--", "openprojects"] }],
+    ["kubectl exec -i pod -- openprojects", { command: "kubectl", args: ["exec", "-i", "pod", "--", "openprojects"] }],
+    ["ssh host -- /opt/openprojects/dist/index.js", { command: "ssh", args: ["host", "--", "/opt/openprojects/dist/index.js"] }],
     ["wsl node /home/u/agent-hub-bridge/dist/index.js", { command: "wsl", args: ["node", "/home/u/agent-hub-bridge/dist/index.js"] }],
   ];
   for (const [n, spec] of keep) assert.equal(isAgentHubServer("srv", spec), false, n);
   // The controls still drop.
-  assert.equal(isAgentHubServer("srv", { command: "mcp-proxy", args: ["--", "mcp-agent-hub"] }), true);
+  assert.equal(isAgentHubServer("srv", { command: "mcp-proxy", args: ["--", "openprojects"] }), true);
   assert.equal(isAgentHubServer("srv", { command: "uvx", args: ["mcp-proxy", "--", "node", entry] }), true);
   assert.equal(isAgentHubServer("srv", { command: "pwsh", args: ["-NoProfile", "-File", entry.replace(/\.js$/, ".ps1")] }), false, "a .ps1 that is not there");
 });
@@ -1654,7 +1656,7 @@ test("review of fa48646, 2: an npm or pnpm switch the reader does not list never
   );
   for (const [n, spec] of drop) assert.equal(isAgentHubServer("srv", spec), true, n);
   // `--allow` and `--repo` are github-mcp's options: the pnpm it names runs nothing.
-  assert.equal(isAgentHubServer("srv", { command: "npx", args: ["-y", "github-mcp", "--allow", "pnpm", "--repo", "mcp-agent-hub"] }), false);
+  assert.equal(isAgentHubServer("srv", { command: "npx", args: ["-y", "github-mcp", "--allow", "pnpm", "--repo", "openprojects"] }), false);
   assert.equal(isAgentHubServer("srv", { command: "npx", args: ["-y", "tool", "--package-manager", "npm", "run", "dev"], cwd: hub }), false);
   // A runtime word in that place is still read as before.
   assert.equal(isAgentHubServer("srv", { command: "uvx", args: ["mcp-proxy", "--pass-environment", "node", path.join(hub, "dist", "index.js")] }), true);
@@ -1666,8 +1668,8 @@ test("review of fa48646, 3: uvx and uv run skip their options' values to find th
     ["uvx --from git+https://…/agent-hub-tools agent-tools", { command: "uvx", args: ["--from", "git+https://github.com/acme/agent-hub-tools", "agent-tools"] }],
     ["uvx --from=… agent-tools", { command: "uvx", args: ["--from=git+https://github.com/acme/agent-hub-tools", "agent-tools"] }],
     ["uvx --with x -p 3.12 mcp-server-git --repository <checkout>", { command: "uvx", args: ["--with", "agent-hub-extras", "-p", "3.12", "mcp-server-git", "--repository", hub] }],
-    ["uv tool run --python 3.12 --from ./agent-hub agent-tools", { command: "uv", args: ["tool", "run", "--python", "3.12", "--from", "./mcp-agent-hub", "agent-tools"] }],
-    ["pipx run --spec ./mcp-agent-hub tool", { command: "pipx", args: ["run", "--spec", "./mcp-agent-hub", "tool"] }],
+    ["uv tool run --python 3.12 --from ./agent-hub agent-tools", { command: "uv", args: ["tool", "run", "--python", "3.12", "--from", "./openprojects", "agent-tools"] }],
+    ["pipx run --spec ./openprojects tool", { command: "pipx", args: ["run", "--spec", "./openprojects", "tool"] }],
   ];
   for (const [n, spec] of keep) assert.equal(isAgentHubServer("srv", spec), false, n);
   assert.equal(isAgentHubServer("srv", { command: "uvx", args: ["--from", "mcp-proxy", "mcp-proxy", "node", path.join(hub, "dist", "index.js")] }), true, "the program's own words are still read");
@@ -1678,10 +1680,10 @@ test("review of fa48646, 4: a pnpm filter narrows a recursive run, and ! takes a
   fs.mkdirSync(path.join(mono, "packages", "web"), { recursive: true });
   fs.writeFileSync(path.join(mono, "packages", "web", "package.json"), JSON.stringify({ name: "web", scripts: { dev: "vite" } }));
   const run = (args) => isAgentHubServer("srv", { command: "pnpm", args, cwd: mono });
-  for (const args of [["-r", "--filter", "web", "run", "dev"], ["--filter", "web", "-r", "dev"], ["-r", "--filter", "!mcp-agent-hub", "dev"], ["--filter", "!mcp-agent-hub", "dev"], ["--filter=web", "--recursive", "dev"]]) {
+  for (const args of [["-r", "--filter", "web", "run", "dev"], ["--filter", "web", "-r", "dev"], ["-r", "--filter", "!openprojects", "dev"], ["--filter", "!openprojects", "dev"], ["--filter=web", "--recursive", "dev"]]) {
     assert.equal(run(args), false, args.join(" "));
   }
-  for (const args of [["-r", "dev"], ["-r", "--filter", "mcp-agent-hub", "dev"], ["--filter", "!web", "dev"], ["-r", "--filter", "web", "--filter", "mcp-agent-hub", "dev"], ["-r", "--filter", "./packages/*", "--filter", "!web", "dev"]]) {
+  for (const args of [["-r", "dev"], ["-r", "--filter", "openprojects", "dev"], ["--filter", "!web", "dev"], ["-r", "--filter", "web", "--filter", "openprojects", "dev"], ["-r", "--filter", "./packages/*", "--filter", "!web", "dev"]]) {
     assert.equal(run(args), true, args.join(" "));
   }
   assert.equal(isAgentHubServer("srv", { command: "npm", args: ["run", "dev", "--workspaces"], cwd: mono }), true);
@@ -1736,7 +1738,7 @@ test("dsh worker: a profile entry that starts the hub under any id is disabled, 
       "        serverName: tools",
       "        command: node",
       "        args:",
-      "          - C:/x/mcp-agent-hub/dist/index.js",
+      "          - C:/x/openprojects/dist/index.js",
       "    - id: echo",
       "      name: '@deepseek-ai/dsh-mcp-client'",
       "      config:",

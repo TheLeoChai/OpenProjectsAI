@@ -553,7 +553,7 @@ export class AgentRun {
       tapAsyncTaskUpdates(Readable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>),
     );
 
-    const app = client({ name: "mcp-agent-hub" })
+    const app = client({ name: "openprojects" })
       .onNotification(CLIENT_METHODS.session_update, (c: { params: SessionNotification }) => {
         this.handleSessionUpdate(c.params);
       })

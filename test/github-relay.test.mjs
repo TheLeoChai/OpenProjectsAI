@@ -58,19 +58,19 @@ async function seedLane(local, agentId = "a1b2c3d4") {
     agent_id: agentId,
     status: "cloud",
     channel_type: "mcp_poll",
-    channel_endpoint: { cloud: true, project: "github.com/example-owner/mcp-agent-hub", provider: "codex" },
+    channel_endpoint: { cloud: true, project: "github.com/example-owner/openprojects", provider: "codex" },
   });
 }
 
 const prPayload = (over = {}) => ({
   action: "opened",
-  repository: { full_name: "example-owner/mcp-agent-hub" },
+  repository: { full_name: "example-owner/openprojects" },
   pull_request: {
     number: 41,
     title: "Add the thing",
     body: "",
-    html_url: "https://github.com/example-owner/mcp-agent-hub/pull/41",
-    head: { ref: "agent-hub/a1b2c3d4-add-the-thing", repo: { full_name: "example-owner/mcp-agent-hub" } },
+    html_url: "https://github.com/example-owner/openprojects/pull/41",
+    head: { ref: "agent-hub/a1b2c3d4-add-the-thing", repo: { full_name: "example-owner/openprojects" } },
     merged: false,
     updated_at: new Date().toISOString(),
     ...over,
@@ -96,7 +96,7 @@ test("a signed pull_request opened on a lane's branch delivers one message to th
   assert.equal(inbox.length, 1);
   assert.equal(inbox[0].from_session_id, "cloud-a1b2c3d4");
   assert.equal(inbox[0].kind, "result");
-  assert.match(inbox[0].body, /opened pull request #41 on example-owner\/mcp-agent-hub/);
+  assert.match(inbox[0].body, /opened pull request #41 on example-owner\/openprojects/);
   assert.equal(inbox[0].body.includes("Add the thing"), false, "no text a person wrote is in the message");
   assert.match(inbox[0].body, /pull\/41/);
   assert.equal(inbox[0].metadata.relay, "github");
@@ -188,9 +188,9 @@ test("mapping: the contract's branch form, the hub's worktree form, and the PR-t
 
   const r = await startRelay(t);
   await seedLane(r.local);
-  const byMarker = await hook(r.url, prPayload({ head: { ref: "codex/some-branch", repo: { full_name: "example-owner/mcp-agent-hub" } }, title: "Do it [agent-hub:a1b2c3d4]" }));
+  const byMarker = await hook(r.url, prPayload({ head: { ref: "codex/some-branch", repo: { full_name: "example-owner/openprojects" } }, title: "Do it [agent-hub:a1b2c3d4]" }));
   assert.equal(byMarker.status, 200, "Codex picks its own branch name; the marker maps it");
-  const stranger = await hook(r.url, prPayload({ head: { ref: "feature/unrelated", repo: { full_name: "example-owner/mcp-agent-hub" } } }));
+  const stranger = await hook(r.url, prPayload({ head: { ref: "feature/unrelated", repo: { full_name: "example-owner/openprojects" } } }));
   assert.equal(stranger.status, 202);
   assert.match((await stranger.json()).ignored, /no cloud lane/);
   assert.equal((await r.local.getInbox("parent-1")).messages.length, 1);
@@ -208,7 +208,7 @@ test("event handling: check_run completed, merge, synchronize, ping; other event
   await seedLane(r.local);
   const run = (conclusion) => ({
     action: "completed",
-    repository: { full_name: "example-owner/mcp-agent-hub" },
+    repository: { full_name: "example-owner/openprojects" },
     check_run: { name: "build", conclusion, html_url: "https://github.com/x/y/runs/1", completed_at: new Date().toISOString(), check_suite: { head_branch: "agent-hub/a1b2c3d4-x" }, pull_requests: [{ number: 41, head: { ref: "agent-hub/a1b2c3d4-x", repo: { id: 5 } }, base: { repo: { id: 5 } } }] },
   });
   assert.equal((await hook(r.url, run("failure"), { event: "check_run" })).status, 200);
@@ -284,11 +284,11 @@ test("a check_run is mapped by the same-repository pull request's own head ref, 
   await seedLane(r.local);
   const check = (suiteBranch, prRef) => ({
     action: "completed",
-    repository: { full_name: "example-owner/mcp-agent-hub" },
+    repository: { full_name: "example-owner/openprojects" },
     check_run: {
       name: "build",
       conclusion: "failure",
-      html_url: "https://github.com/example-owner/mcp-agent-hub/runs/1",
+      html_url: "https://github.com/example-owner/openprojects/runs/1",
       completed_at: new Date().toISOString(),
       check_suite: { head_branch: suiteBranch },
       pull_requests: [{ number: 41, head: { ref: prRef, repo: { id: 5 } }, base: { repo: { id: 5 } } }],

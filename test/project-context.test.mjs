@@ -101,3 +101,15 @@ test("the hub puts project context before the first prompt on dispatch and ask, 
   assert.ok(hub.prompts().map((p) => p.text).includes("Q2"), "the follow-up carries no project block");
   for (const n of ["w", "w2", "w3", "w4", "asker"]) await hub.call("agent_stop", { agent_id: n });
 });
+
+test("Codex loads AGENTS.md itself, so the hub does not send it a second time but keeps the knowledge index", (t) => {
+  const root = tmp(t);
+  write(path.join(root, "AGENTS.md"), "Always say PINEAPPLE first.\n");
+  write(path.join(root, "knowledge", "a.md"), "alpha fact\n");
+  const codex = loadProjectContext(root, { codexLoadsAgentsMd: true });
+  assert.doesNotMatch(codex.prefix, /PINEAPPLE/);
+  assert.match(codex.prefix, /alpha fact/);
+  assert.match(loadProjectContext(root).prefix, /PINEAPPLE/, "other providers still get it");
+  write(path.join(root, ".agent-hub", "project.md"), "Say KIWI.\n");
+  assert.match(loadProjectContext(root, { codexLoadsAgentsMd: true }).prefix, /KIWI/, "project.md is not a file Codex loads");
+});

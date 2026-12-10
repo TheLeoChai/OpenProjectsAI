@@ -274,7 +274,7 @@ export class CodexAppServer {
     const client = new CodexAppServer(ws, timeoutMs);
     try {
       await client.request("initialize", {
-        clientInfo: { name: "mcp-agent-hub", version: "1" },
+        clientInfo: { name: "openprojects", version: "1" },
         capabilities: { experimentalApi: true },
       });
     } catch (e) {

@@ -542,7 +542,7 @@ export class SessionDaemon {
    * the hook treats like an unreachable hub.
    */
   private async handleDecide(method: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    if (!this.policyFile && method !== "POST") return this.sendJson(res, 404, { error: "the guardrails layer is not enabled (node dist/setup.js enable guardrails)" });
+    if (!this.policyFile && method !== "POST") return this.sendJson(res, 404, { error: "the guardrails layer is not enabled (node dist/setup.js enable guardrails, or from npm: npx openprojects enable guardrails)" });
     if (method !== "POST") return this.sendJson(res, 405, { error: "use POST" });
     let body: Record<string, unknown>;
     try {
@@ -557,7 +557,7 @@ export class SessionDaemon {
       // is installed by `setup dsh` alone and asks on every call, so a worker started in mode "auto" (the plugin sends the mode) is answered here: allow, as if it were not there. Any other mode
       // stays a 404, which the plugin turns into a deny: with no policy the plugin is what keeps an "ask" or "deny" worker from running calls.
       if (body.cli === "dsh" && body.mode === "auto") return this.sendJson(res, 200, { decision: "allow", reason: "policy not set up" });
-      return this.sendJson(res, 404, { error: "the guardrails layer is not enabled (node dist/setup.js enable guardrails)" });
+      return this.sendJson(res, 404, { error: "the guardrails layer is not enabled (node dist/setup.js enable guardrails, or from npm: npx openprojects enable guardrails)" });
     }
     const cli = body.cli;
     if (cli !== "claude" && cli !== "codex" && cli !== "agy" && cli !== "dsh") return this.sendJson(res, 400, { error: 'cli must be "claude", "codex", "agy" or "dsh"' });
@@ -611,7 +611,7 @@ export class SessionDaemon {
    * `POST /v1/hooks/owned/forget` removes it when the adapter exits.
    */
   private async handleOwned(method: string, pathname: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    if (!this.policyFile) return this.sendJson(res, 404, { error: "the guardrails layer is not enabled (node dist/setup.js enable guardrails)" });
+    if (!this.policyFile) return this.sendJson(res, 404, { error: "the guardrails layer is not enabled (node dist/setup.js enable guardrails, or from npm: npx openprojects enable guardrails)" });
     if (method !== "POST") return this.sendJson(res, 405, { error: "use POST" });
     if (!this.callers.get(req)?.admin) return this.sendJson(res, 403, { error: "only the daemon token registers a hub-started adapter" });
     let body: Record<string, unknown>;
@@ -842,7 +842,7 @@ export class SessionDaemon {
 
   // ---------------------------------------------------------------- communication contract
 
-  private static readonly COMMS_OFF = "communication contract is off: set up comms (node dist/setup.js enable comms) and restart the daemon, or start it with AGENT_HUB_COMMS=1";
+  private static readonly COMMS_OFF = "communication contract is off: set up comms (node dist/setup.js enable comms, or from npm: npx openprojects enable comms) and restart the daemon, or start it with AGENT_HUB_COMMS=1";
 
   /**
    * Turn an address (comms-contract.md 1.4) into the session id a message is stored under. An id the

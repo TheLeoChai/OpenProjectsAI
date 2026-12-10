@@ -72,17 +72,22 @@ function listFiles(dir: string): { rel: string; bytes: number }[] {
   return out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 }
 
-export function loadProjectContext(cwd: string): ProjectContext | null {
+/** `codexLoadsAgentsMd`: Codex reads AGENTS.md itself, so when that is the instructions file they are not sent a second time. */
+export function loadProjectContext(cwd: string, opts: { codexLoadsAgentsMd?: boolean } = {}): ProjectContext | null {
   const found = findProjectRoot(cwd);
   if (!found) return null;
   const raw = fs.readFileSync(path.join(found.root, found.file));
   const text = clip(raw, PROJECT_CONTEXT_LIMITS.instructions);
   const sent = Buffer.byteLength(text, "utf8");
-  const parts = [
-    "## Project context (applied by agent-hub)",
-    `Project root: ${found.root}\nInstructions file: ${found.file}${sent < raw.length ? ` (truncated: first ${sent} of ${raw.length} bytes)` : ""}`,
-    `### Project instructions\n\n${text}`,
-  ];
+  const parts = ["## Project context (applied by agent-hub)"];
+  if (opts.codexLoadsAgentsMd && found.file === "AGENTS.md") {
+    parts.push(`Project root: ${found.root}\nThe project instructions are in AGENTS.md, which this CLI loads itself.`);
+  } else {
+    parts.push(
+      `Project root: ${found.root}\nInstructions file: ${found.file}${sent < raw.length ? ` (truncated: first ${sent} of ${raw.length} bytes)` : ""}`,
+      `### Project instructions\n\n${text}`,
+    );
+  }
 
   let knowledge: ProjectContext["knowledge"];
   const kdir = KNOWLEDGE_DIRS.find((d) => fs.existsSync(path.join(found.root, d)) && fs.statSync(path.join(found.root, d)).isDirectory());

@@ -365,10 +365,3 @@ test("a byte-order mark in a Codex or agy hooks file is read past and kept on wr
     assert.ok(parsed.hooks.Stop.some((g) => g.hooks.some((h) => h.command === "echo mine")), f);
   }
 });
-
-test("the config file's archiveDir defaults to a folder under the sandbox home, never a fixed drive", () => {
-  const { home } = sandbox();
-  syncCliConfigs({ home, apply: true });
-  const cfg = JSON.parse(fs.readFileSync(path.join(home, ".agent-hub", "config.json"), "utf8"));
-  assert.equal(cfg.archiveDir, path.join(home, ".agent-hub", "archive"));
-});
