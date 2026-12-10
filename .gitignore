@@ -8,3 +8,4 @@ dist/
 plugins/dsh/.live/
 plugins/dsh/*.out
 plugins/dsh/*.err
+bench-out/
