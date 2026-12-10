@@ -144,7 +144,7 @@ Source: https://antigravity.google/docs/hooks: "Global level: `~/.gemini/config/
 
 | File | Keys | Why |
 |---|---|---|
-| `~/.agent-hub/config.json` | `archiveDir` (default `~/.agent-hub/archive`), `archiveOnStop` (`true`), `daemonPort` (`8786`), each only when missing | The hub's own settings; see [Configuration](../reference.md#configuration). A value you already set is kept. |
+| `~/.agent-hub/config.json` | `daemonPort` (`8786`) when missing. `archiveDir` and `archiveOnStop` are not written: archiving stopped runs stays off until you set an absolute `archiveDir` yourself | The hub's own settings; see [Configuration](../reference.md#configuration). A value you already set is kept. |
 
 ## After applying
 

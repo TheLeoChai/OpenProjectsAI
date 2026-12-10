@@ -11,7 +11,7 @@ What is tested live: Claude lanes (start, reply, follow-up) and Antigravity lane
   - Claude: a Claude account that trusts the folder you summon from.
   - Antigravity: `agy` signed in, on Windows. The reply poller reads agy lanes on Windows only.
 
-Two of the reply paths use APIs that the vendors do not document. Claude lanes are read from Anthropic's sessions API, the one `claude --teleport` calls. Antigravity lanes are read and written through agy's remote agent API at `aicode.googleapis.com`, worked out from the agy binary and its traffic. Either may change or be blocked without notice. Codex lanes use the documented `codex cloud` commands.
+Two of the reply paths use APIs that the vendors do not document. Claude lanes are read from Anthropic's sessions API, the one `claude --teleport` calls. Antigravity lanes are read and written through agy's remote agent API at `aicode.googleapis.com`, worked out from the agy binary and its traffic. Either may change or be blocked without notice.
 
 ## Steps
 

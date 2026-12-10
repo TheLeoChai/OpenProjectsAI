@@ -1,6 +1,49 @@
 # Contributing
 
-Build and test with `npm install`, `npm run build` and `npm test`. `npm run typecheck` checks the types without building.
+Thanks for helping. This file covers how to build, test and send a change.
+
+## Before you start
+
+- For a bug, open an issue with the steps, what you expected and what happened. The bug report template asks for the versions that matter.
+- For a new feature, or anything in the "Not finished, and how to help" table in [docs/guide.md](docs/guide.md) marked "needs a decision", open an issue first so we can agree on the shape before you write code.
+- Small fixes (typos, docs, an obvious bug with a test) can go straight to a pull request.
+
+## Build and test
+
+You need Node.js 22 or later and git.
+
+```bash
+git clone https://github.com/TheLeoChai/OpenProjectsAI.git
+cd OpenProjectsAI
+npm ci
+npm run typecheck
+npm run build
+npm test
+```
+
+`npm test` runs the token-free suites (`test/*.test.mjs`) against fake ACP agents. It needs no accounts and costs nothing. CI runs it on Windows, Linux and macOS with Node 22 and 24, and every pull request must pass it.
+
+The other scripts in `test/` (`node test/<name>.mjs`) drive real vendor CLIs, so they need you to be signed in and they spend tokens. Run them only when your change touches a provider, and say in the pull request which ones you ran.
+
+Test harnesses must pass `env: process.env` to `StdioClientTransport`; its default passes only a short allowlist of variables and the adapters then fail with an opaque `Internal error`.
+
+## Code guidelines
+
+- `src/index.ts` only loads the hub or the uplink; the server is `src/hub.ts`. The hub never updates itself: releases come from npm, and `hub_version` only reports whether a newer one exists.
+- Never commit `dist/`.
+- The hub spawns each vendor's own harness over ACP and owns only the orchestration layer. Do not reimplement what a vendor already ships; adding a provider should be a config entry, not code.
+- Comments explain why, not what, and only where the reason is not obvious.
+- Add or update a test for every behaviour change.
+- Keep the docs in step: a user-visible change updates the [README](README.md), [docs/guide.md](docs/guide.md) or [docs/reference.md](docs/reference.md).
+
+[AGENTS.md](AGENTS.md) has the same rules in the form AI coding agents read.
+
+## Pull requests
+
+- One topic per pull request, branched from `main`.
+- Fill in the pull request template: what changed, why, and how you tested it.
+- Keep secrets, personal paths and account names out of code, tests, docs and commit messages. Use placeholders such as `/home/you` or `C:\Users\you`.
+- By sending a pull request you agree that your contribution is licensed under the [MIT License](LICENSE).
 
 ## Keeping the repository general purpose
 
@@ -39,3 +82,7 @@ Prefer building the fake at run time (`"gh" + "p_" + "a1B2".repeat(9)`), which n
 ### Pre-commit hook (optional)
 
 `node scripts/install-hooks.mjs` installs a git `pre-commit` hook that runs the checker on the staged files. It is opt-in and refuses to replace a hook it did not write unless you pass `--force`. `node scripts/install-hooks.mjs --uninstall` removes it. Set `LEAK_TERMS_FILE` in your shell profile, or `git config leakcheck.termsfile <path>`, so the hook sees your private terms. The installer refuses when `core.hooksPath` comes from your global git config, because the hook would then run in every repository; the hook itself does nothing when a checkout has no `scripts/check-leaks.mjs`.
+
+## Conduct
+
+Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).

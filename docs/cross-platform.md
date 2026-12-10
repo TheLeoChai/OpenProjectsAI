@@ -1,4 +1,4 @@
-# Cross-platform audit
+# Cross-platform status
 
 Status of each platform-sensitive area on Windows, Linux and macOS. "Tested" means a test in
 `npm test` covers it; CI (`.github/workflows/ci.yml`) is configured to run that suite on
@@ -161,7 +161,7 @@ process outlived the suite.
 
 ## Follow-up issues
 
-All nine follow-ups the audit raised are now closed, and each is described
+All nine follow-ups the review raised are now closed, and each is described
 in the table above that covers its area. The investigation items were treated as investigations:
 the child-process and cursor-lookup cases were reproduced on Windows before being fixed, and the file-handling
 one, where no real antivirus or indexer lock could be reproduced, was decided by fault injection instead.
