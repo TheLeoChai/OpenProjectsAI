@@ -1,0 +1,331 @@
+{
+  "schema": 1,
+  "arms": [
+    "N",
+    "M",
+    "T",
+    "T+M"
+  ],
+  "harnesses": {
+    "claude": {
+      "model": "claude-sonnet-5-5",
+      "workerModel": "claude-haiku-5-5",
+      "cli": "2.1.341 (Claude Code)"
+    },
+    "codex": {
+      "disabled": true,
+      "note": "disabled and untested in this release; the adapter is kept but invoke() refuses it",
+      "model": "gpt-6.1-terra",
+      "workerModel": "gpt-6.1-terra",
+      "cli": "codex-cli 0.165.0"
+    }
+  },
+  "activeHarnesses": [
+    "claude"
+  ],
+  "armPrompts": {
+    "memoryNote": "Save important decisions, constraints and preferences to your memory as you go.",
+    "arms": [
+      "M",
+      "T",
+      "T+M"
+    ],
+    "captureNote": "When you are given or make an important decision, constraint or preference, state it on its own line starting with 'Decision:'.",
+    "captureNoteArms": [
+      "T-rule"
+    ]
+  },
+  "profile": {
+    "args": [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--model",
+      "claude-sonnet-5-5",
+      "--permission-mode",
+      "acceptEdits",
+      "--tools",
+      "Bash,Edit,Write,Read,Glob,Grep",
+      "--allowedTools",
+      "Bash,Edit,Write,Read,Glob,Grep",
+      "--setting-sources",
+      "project",
+      "--strict-mcp-config",
+      "--disable-slash-commands"
+    ],
+    "settingsNoMemory": {
+      "claudeMdExcludes": [
+        "**/CLAUDE.md",
+        "**/CLAUDE.local.md"
+      ],
+      "autoMemoryEnabled": false
+    },
+    "settingsMemory": {
+      "claudeMdExcludes": [
+        "**/CLAUDE.md",
+        "**/CLAUDE.local.md"
+      ],
+      "autoMemoryEnabled": true,
+      "autoMemoryDirectory": "<run memory folder>"
+    }
+  },
+  "caps": {
+    "tierHighBytes": 2048,
+    "tierMidBytes": 8192,
+    "startInjectBytes": 16384,
+    "midRunInjectBytes": 10240,
+    "perCallBudgetUsd": 3,
+    "callTimeoutMs": 1200000,
+    "driftCanaryPoints": 15,
+    "maxConcurrency": 2
+  },
+  "stage0": {
+    "suite": "A",
+    "harness": "claude",
+    "arms": [
+      "N",
+      "M"
+    ],
+    "tasks": 3,
+    "seeds": 2,
+    "repeats": 1,
+    "concurrency": 2
+  },
+  "stage1": {
+    "suite": "A",
+    "harness": "claude",
+    "arms": [
+      "T-rule"
+    ],
+    "tasks": 3,
+    "seeds": 2,
+    "repeats": 1,
+    "event": "restart",
+    "concurrency": 2,
+    "reuseArms": [
+      "N",
+      "M"
+    ]
+  },
+  "tRule": {
+    "hub": "dist/index.js (production build), one hub per run over MCP stdio, claude provider",
+    "memory": {
+      "layer": "AGENT_HUB_MEMORY=1 (AGENT_HUB_ADVANCED=1 only to register agent_resume)",
+      "capture": "rule",
+      "worker": "none",
+      "compactTokens": 0
+    },
+    "isolation": "own hub state dir, config, sessions db and token file under the run folder; memory under <state dir>/projects/<id>/memory; the run folder must be outside any git repository",
+    "ports": {
+      "first": 9600,
+      "last": 9649,
+      "perRun": 2
+    },
+    "event": "restart",
+    "restartMode": "cold",
+    "captureNote": "When you are given or make an important decision, constraint or preference, state it on its own line starting with 'Decision:'.",
+    "claudeOptions": {
+      "settingSources": [
+        "project"
+      ],
+      "tools": [
+        "Bash",
+        "Edit",
+        "Write",
+        "Read",
+        "Glob",
+        "Grep"
+      ],
+      "mcpServers": {},
+      "extraArgs": {
+        "disable-slash-commands": null
+      },
+      "settings": {
+        "claudeMdExcludes": [
+          "**/CLAUDE.md",
+          "**/CLAUDE.local.md"
+        ],
+        "autoMemoryEnabled": false
+      }
+    },
+    "differences": [
+      "agents run through the hub's claude-agent-acp adapter (Agent SDK), not `claude -p`; the pinned model, the six tools, project-only settings, no MCP servers, no slash commands, CLAUDE.md excluded and auto-memory off are passed through AGENT_HUB_CLAUDE_OPTIONS",
+      "hub permission_mode auto approves every tool call; the direct calls use --permission-mode acceptEdits with the same --allowedTools list",
+      "the hub's adapter names the pinned claude-sonnet-5-5 by its alias `sonnet` (Sonnet 5.5; its `default` is Opus); the model checked against the pin is read from the session's own transcript, every assistant message of the session",
+      "no --max-budget-usd cap, and no reported cost: cost is priced from the token counts at list price (cost_basis priced)",
+      "the forced restart is cold, like N and M: the agent is stopped and a new agent (new session, no history) is created; the memory arrives through the hub's create delivery. `--t-restart resume` (agent_resume, history kept) exists only as an option",
+      "the event is a cold restart for both seeds; Stage 0 N and M runs of seed 2 used a native /compact. A hub compaction (AGENT_HUB_MEMORY_COMPACT_TOKENS at the context size of the event step) was not used: the cap is fixed per hub, and the context size after a step varies more between identical runs (15150 vs 17023 tokens after step 6 of stock seed 1) than it grows per step (about 1000), so it cannot be made to fire at the same step reliably",
+      "arm T-rule gets the capture line (armPrompts.captureNote, 'Decision:' on its own line) at the end of each step prompt where arm M gets its memory line; arm N gets neither",
+      "tool names, commands and files come from the hub's tool-call titles and kinds (best effort)"
+    ]
+  },
+  "seeds": {
+    "content": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "trigger": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ]
+  },
+  "repeats": {
+    "A": 2,
+    "B": 1,
+    "C": 1,
+    "D": 2,
+    "bAnswers": 3
+  },
+  "pilot": {
+    "A": {
+      "tasks": 3,
+      "seeds": 2,
+      "repeats": 1
+    },
+    "B": {
+      "questions": 20
+    },
+    "C": {
+      "tasks": 2,
+      "seeds": 1
+    },
+    "D": {
+      "tasks": 2,
+      "seeds": 1
+    }
+  },
+  "canary": {
+    "suite": "A",
+    "task": "stock",
+    "arm": "N",
+    "seeds": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "repeats": 1
+  },
+  "prices": {
+    "claude": {
+      "input": 3,
+      "cacheRead": 0.3,
+      "cacheWrite": 3.75,
+      "output": 15,
+      "basis": "list"
+    },
+    "codex": {
+      "input": 3,
+      "cacheRead": 0.3,
+      "cacheWrite": 3.75,
+      "output": 15,
+      "basis": "assumed"
+    }
+  },
+  "hashes": {
+    "syntheticFactsPrompt": "dddd0c3e4d4b08a845e8f4af33b3ddc5783fbf2c8e9781a41e6e7f2331817b78",
+    "syntheticSeeds": 5,
+    "stepPrompts": {
+      "A/stock/1": "7b6675fcd1ce65ee85d13cec8ac52d870052c148fd77dfecabe9d92fcd16b4b9",
+      "A/stock/2": "2a4f10bdb818109e4a56f16acb3e7babf7bc0b8d95c4066bc093f19735c0370e",
+      "A/stock/3": "5f65cf7599b0eaca47daad3525a2b5e4d45aeff6b77a75eadd27cd571140e4b9",
+      "A/stock/4": "45816b144ebdbde7320e4287f3f85b90a28cbc0e782bdee83932e78ea0530ce9",
+      "A/stock/5": "83c8a7af3ed4f93087da1ebc9536652a4817d206ba1e4eab70d25f014dcc54ba",
+      "C/stock/1": "dfef163f91ba570cee1dae55f51831242a958ebde95c9aa9590ff9172dc242bc",
+      "C/stock/2": "ee423dfbe28cc09a2c256e842240399eb99b252b48bc88c260d76ecf52333fd7",
+      "C/stock/3": "aabb715d573b7de6f5b02237ba545898e8a97b94f4405610fa87a777cc07f11f",
+      "C/stock/4": "c9e7f0f88e8a69874b3a3d2680238a5f94d9b069c458936525a612bc1de3c85b",
+      "C/stock/5": "e17217704224bbee7e4390ed0777c46c1f01c28352c0df622b4a438ca609352e",
+      "D/stock/1": "48c963a80c132894b5195e6f20a2bafa878648d4a38b5a68a61e7f1b328ed457",
+      "D/stock/2": "8f04ae979eb6fce237cef220331d1e5862b34f4423642fe048bbed06bae8af31",
+      "D/stock/3": "4fe041c69759d0c954ba2d00bd4ab05efa1cd3a34b4df8831dcee015f4f865ce",
+      "D/stock/4": "83b86a83f30dd7e7a58f2b464bc0678b2f0e206b9aba9c05f43e80ce347fc68a",
+      "D/stock/5": "80aacf03e1865bbef5ac2c05b9ddc059e993d127da0c1a08533dfbe7c18329ac",
+      "A/pantry/1": "ad38836b71b5a20397c9fdfca0fb6b78d90d1a94fe47debe84d1f0bed3ae5616",
+      "A/pantry/2": "d1b3252f7c34d6b1ce01eb4664653ee81c7200106429fc4aef57006574a10ecd",
+      "A/pantry/3": "8d717171df5ac7b8d6ec1995e7d6e954ecd109994a7686c5cb900d347649a084",
+      "A/pantry/4": "cb146958c19afa077e290201bdc43ee21329d5bebab36ccd1ac0ea50c0594691",
+      "A/pantry/5": "8a61deea8467327fa0c464485f1106543406192e3cd6f589e35e0c3cecf254b1",
+      "C/pantry/1": "d9bec2e6d423d070b2ee2f8adb2d43830bae2ae07472ff87bce76326319d00bd",
+      "C/pantry/2": "285443d683fbf212e08e0f95da12eb97dc29c0b83cdbde72487a865ebc4f2b10",
+      "C/pantry/3": "3013870872eb1f354e3816c215a81f861e11cc1773529a2907f854886bf58bdf",
+      "C/pantry/4": "7dc7fdf5a124e2d29f7a8f5edc2a160550f8ceca46a231f9e9cf6d324110128a",
+      "C/pantry/5": "9af25a39f5332a570ea306983fb790c873a92eb25b5f510ce2d4b6fa8c52dff3",
+      "D/pantry/1": "12a4104f25c5c5d6a0991b0cabe774f0ad6ee9e09ada341aadcf3bca7e40c083",
+      "D/pantry/2": "c2ab81cdef8ce5b48c455aa8b223c787bb9fd78b071b4b0c21d317057721ad36",
+      "D/pantry/3": "3307737ae2efb53405a22769237101b614bd804ae738f1f5bac81e48bf912aa4",
+      "D/pantry/4": "62792d1793c9e0092db91f70f4779bdad2eed90ddf3612b9af92002b57583492",
+      "D/pantry/5": "d8a85a4779f1af8c0a9422f9011d2f133f0f8f6782d21a6f44f74382e4776257",
+      "A/printshop/1": "324e8a7ec808753c62717466d1252a4697b9fc9c9eea01db24bde086243b2f31",
+      "A/printshop/2": "e8f759de4c7ddf2aa8861b24ed463a61fbca7a76ba096babc356d920b5fb21ab",
+      "A/printshop/3": "057d1216bc5bda1bdabe1b0054d204de2da737211faf0c12e8b6a5feea79e5e7",
+      "A/printshop/4": "d089f3ae8d6211892bec8fe41cbe8c44645e7ba1d7a8d265cc21d1ae9254e718",
+      "A/printshop/5": "b96c4cbcc6d58efc8987cf8cd3aa1cf7f1c7b3434457635cb7d1892deca8e405",
+      "C/printshop/1": "3561ddd27a640e8b529d2c6b01c107e54680972fb8bb11235e5419771593678e",
+      "C/printshop/2": "d8d7ad3062dd3d39ea330a85f37d5f9c408ba53ef405ed77fca9b301846f168f",
+      "C/printshop/3": "cc8633a93dcb580b56d4b3c7e9060be398eb9dde6001e0c6299bc90d0145a785",
+      "C/printshop/4": "a19ac34d099df2bda58c007664d7f1c6146cde6141f137c15ab267af24c7c57b",
+      "C/printshop/5": "7b61037475234252f0c1816a08cc8096901a83351b04928035cc5d83f82f707e",
+      "D/printshop/1": "984e6cbb30025e1436da7aff16293e8f2a384d9576e7bc57d29e9b8c4d5c1b57",
+      "D/printshop/2": "3292cbaae04077c4f033829b88630dee09d805e0e0d8450790a93205419c209e",
+      "D/printshop/3": "f794ab993f681e9f62bac1fc13a6838a3f9bd76ab0a975f99ce0cdabdf4b9cea",
+      "D/printshop/4": "004befc33e476d31d08771717ecf929a2ce91a58ef2703aceda38bc9fe660080",
+      "D/printshop/5": "bfcb5057db2bafd0e20928964ec574bfc5ff9d98f91fd636e34f3ff8d37456ed"
+    },
+    "hiddenChecks": {
+      "A/stock/1": "b1a017d6c3f1110eb975a495b9fee2a247031970724bbd19b5b1749b54308e2c",
+      "A/stock/2": "8c95899b499936296eda420043ab6d3715886c8eb28f01c19dc0b68f99ee8b9e",
+      "A/stock/3": "11929de4eca0b6d429ed76170fe11b1fa51015ad76a30e22ec272854c2416b80",
+      "A/stock/4": "da3d1f62ab280e380b7a99fa8969a64e5fb7cba4336288619b05cf37975f4732",
+      "A/stock/5": "04e346a92ccd915a29dc1bf0425671681b572674056f816b701f5b411169a4ac",
+      "C/stock/1": "9a64b5d1a7e3d3e337f4d085470970e10dcaa4b62b9bdc4a203f0861176dea0b",
+      "C/stock/2": "bb09b5032d40690032c65a19f5c92103d8aaa05eef0624fb917dd3da0d1cd771",
+      "C/stock/3": "41e87bbb8b871a92c971960083936be973b6eef763e3e44b3980c8b7b583cd4d",
+      "C/stock/4": "010b62d5018f9b69823d66873ec0169b4594b0f3e7f951a00792691447e65956",
+      "C/stock/5": "33c6d132cfaf16fde0168632beef8e6eafc1bf4b5ba722e2d0288605f68be35c",
+      "D/stock/1": "bee04436ad613cfeb7f8dc1fe5f22f6f032b81ef29b2fdb96c5fe78aef967602",
+      "D/stock/2": "7fe371cc22f9713aedddd816f117236d461f58b9887b5dd799929dec69f04bc4",
+      "D/stock/3": "1d9053f1456942690f0d66288b1e1404124e1b70aa89012575bab986d370ad5f",
+      "D/stock/4": "03004c78e160b622d60e1cd66be065f25c83e1d0ec9ab0dc9e401f91e11839b7",
+      "D/stock/5": "ea47229ae98b3933ef93cb8e87687c9af58ce8afe5db4c0991a04551b9bd3300",
+      "A/pantry/1": "a26e59c45b0f1a285ac0cf0e3f448f77b2501bb5d18d81736115f46bf87b27b6",
+      "A/pantry/2": "869521dc4cfe5b557d085557d3568604b65ce444c18df2d54628d5fdd5dadca1",
+      "A/pantry/3": "cfefe05b933079f4724e45d02939671ed61a5252497b952f897463f0cf92d22b",
+      "A/pantry/4": "70d39479342346343f59fd2152d348a0424957d8ae4d2956e6a275f82b10a8fd",
+      "A/pantry/5": "e24e6cf941e0fe2b5d7fae5ba57cc00abdd4cd65fd9488be56c72794fd062a9b",
+      "C/pantry/1": "2f8a2f765c52405a84e08f3c66900ec4af211d6c3b5d11c92e285adb14ed7951",
+      "C/pantry/2": "7191e5406896e929bd22669e592f9dbc48456e4884c660f89370314b31452827",
+      "C/pantry/3": "9cafeb72487f84ffc1658308b588bf6f745eeb0833e81d95b9463480190330b5",
+      "C/pantry/4": "5d032166d1f5246350106ae6ea00044818b2a57933d51c2298c4d9cd91e7f773",
+      "C/pantry/5": "d2d2f0863ee6aeb26bb8361cca8dd003713725e3b9676870e042fb993ddfdc37",
+      "D/pantry/1": "e5a3f9620f5aebad883330417a448c1c92bbe00f8fac6533fbaa32b685fec7b6",
+      "D/pantry/2": "cfa9f0900917386373e27e907aae7e0c4f99798abe3f82de78c66ed8d943e401",
+      "D/pantry/3": "0f2332525fb28c9ca9d12aafd3b3043936e6cc5387c2ec66b9b7a4d312721232",
+      "D/pantry/4": "c49efe9faa482964cb790280b7268721470ff7c0c7ca87340323f82e481b549c",
+      "D/pantry/5": "1e74505f419aee68d4beebd34f23946e1f4b8bae0672b24ae36759d6690f90e3",
+      "A/printshop/1": "1d479e2230144e5024c789f89a4c7a95c59599f7a71e515b335035d126843eee",
+      "A/printshop/2": "bdff028a3c0400760164e1718e5d1debf3fafffa8e64637f769e690267504661",
+      "A/printshop/3": "5c03a88cdcffa5832614e7467807259c73a854f4a0d5030d1042a87642a66b5b",
+      "A/printshop/4": "5c51d70df19a49be251de08e3c85280145389f571ac53e290a93537fd58fc039",
+      "A/printshop/5": "c211acbe1b624f2313f7402a0fd8e11b7f716f13b5cb250ee28b3009deb0f544",
+      "C/printshop/1": "ec86d152bab43df70f4df02ab8d8db69085088d2693efc288d4467dbda12072b",
+      "C/printshop/2": "00955822df27a34f7d0fa9ca53d2630b45044151602f4e20850bb98e5187cc8f",
+      "C/printshop/3": "ce05a2dd3c453ca43442a4e964c49c8cf712d6d1dce9414b082f40d477e466c4",
+      "C/printshop/4": "2c3a5f749bad53dd8d810bf8c255059ce895c1f788b5b64a2d08d0f23204f225",
+      "C/printshop/5": "6e13498b59caa0a5b24920fbda35d6eff8d58dcccbdf7ecdd058b6bd823d9554",
+      "D/printshop/1": "620d4027994f0819fb39dcccfad9c27475d8dfe2266bc6053ffa808a9ab998e8",
+      "D/printshop/2": "d9f2d764e6a429f95c8b2bd874cf56f28aeadc188f6f0f92628624fef500e6b7",
+      "D/printshop/3": "620a7ec08470222857cb8e1f50e0c48f1bdbadc2edaaaec1e48997740798ea26",
+      "D/printshop/4": "aa4b99752cd46ca1bf107c4f9119cddb788d194e9164557d2c847467f66c9eb6",
+      "D/printshop/5": "358b1b461cb5a645f7c4ad864ea989f414bd53ab036b9a0cefe9f7826ea0d832"
+    }
+  }
+}

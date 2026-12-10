@@ -100,7 +100,71 @@ export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: 
   const profile = claudeProfileMcpServers(claudeConfigDir(cfg), cwd).servers;
   const options: Record<string, unknown> = { strictMcpConfig: true };
   if (Object.keys(profile).length) options.mcpServers = profile;
-  return { claudeCode: { options } };
+  return { claudeCode: { options: { ...options, ...envClaudeOptions() } } };
+}
+
+/**
+ * Extra Agent SDK options for every Claude session of this hub, from `AGENT_HUB_CLAUDE_OPTIONS` (a JSON object, for
+ * example `{"settingSources":["project"],"tools":["Read"]}`). Applied over the hub's own options, so it can narrow what a
+ * session loads; the benchmark uses it to run hub agents in the same clean profile as its direct `claude -p` calls.
+ * Unset, empty, not JSON, or not an object: nothing changes.
+ *
+ * Only options that narrow a session are honoured; every dropped key or flag gets a warning on stderr:
+ * - `settings` keeps only `claudeMdExcludes` and `autoMemoryEnabled` (no permissions, hooks or anything else);
+ * - `allowedTools` is dropped, since it widens auto-approval (`tools` is a restriction and stays);
+ * - `mcpServers` is accepted only as an empty object (strict MCP);
+ * - an `extraArgs` flag naming permission, dangerously, executable, settings, mcp-config, plugin-dir, add-dir or allowed is dropped.
+ */
+const CLAUDE_OPTIONS_ALLOWED = new Set(["settingSources", "tools", "mcpServers", "extraArgs", "settings"]);
+const SETTINGS_ALLOWED = new Set(["claudeMdExcludes", "autoMemoryEnabled"]);
+const FORBIDDEN_EXTRA_ARG = /permission|dangerously|executable|settings|mcp-config|plugin-dir|add-dir|allowed/i;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+function warnDropped(what: string): void {
+  process.stderr.write(`[agent-hub] AGENT_HUB_CLAUDE_OPTIONS: ignoring ${what}\n`);
+}
+
+export function envClaudeOptions(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> {
+  const raw = env.AGENT_HUB_CLAUDE_OPTIONS;
+  if (!raw) return {};
+  let v: unknown;
+  try {
+    v = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!isPlainObject(v)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(v)) {
+    if (!CLAUDE_OPTIONS_ALLOWED.has(key)) {
+      warnDropped(`"${key}" (only ${[...CLAUDE_OPTIONS_ALLOWED].join(", ")} are honoured)`);
+    } else if (key === "extraArgs") {
+      if (!isPlainObject(value)) continue;
+      const args: Record<string, unknown> = {};
+      for (const [flag, arg] of Object.entries(value)) {
+        if (FORBIDDEN_EXTRA_ARG.test(flag)) warnDropped(`extraArgs "${flag}"`);
+        else args[flag] = arg;
+      }
+      out.extraArgs = args;
+    } else if (key === "settings") {
+      if (!isPlainObject(value)) continue;
+      const kept: Record<string, unknown> = {};
+      for (const [name, setting] of Object.entries(value)) {
+        if (SETTINGS_ALLOWED.has(name)) kept[name] = setting;
+        else warnDropped(`settings "${name}"`);
+      }
+      out.settings = kept;
+    } else if (key === "mcpServers") {
+      if (isPlainObject(value) && Object.keys(value).length === 0) out.mcpServers = value;
+      else warnDropped(`"mcpServers" (only an empty object is accepted)`);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
 }
 
 /** Hub or agent-started turns in a row (wakes, follow-ups, the adapter's own) allowed without a turn from an orchestrator. */
