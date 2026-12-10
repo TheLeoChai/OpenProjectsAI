@@ -1,6 +1,6 @@
 # Reference
 
-Technical reference for mcp-agent-hub: install and update details, provider setup, every tool and parameter, configuration, scripts, tests, troubleshooting and known limits. For an overview and a quick start, read the [README](../README.md) first.
+Technical reference for mcp-agent-hub: install and update details, provider setup, every tool and parameter, configuration, scripts, tests, troubleshooting and known limits. For an overview and a quick start, read the [README](../README.md) and the [guide](guide.md) first.
 
 Contents: [Why this exists](#why-this-exists), [How it works](#how-it-works), [Requirements](#requirements), [Install](#install), [Connecting it to a CLI](#connecting-it-to-claude-code), [Providers and authentication](#providers-and-authentication), [Features](#features), [Models and reasoning level](#models-and-reasoning-level), [Tool reference](#tool-reference), [Cross-CLI sessions](#cross-cli-sessions-and-subagent-messaging), [Debating a decision](#using-it-debating-a-decision), [Long jobs and wake-ups](#using-it-long-jobs-and-being-woken), [The debate method](#the-debate-method), [Configuration](#configuration), [Maintenance scripts](#maintenance-scripts), [Tests](#tests), [Troubleshooting](#troubleshooting), [Limits and known gaps](#limits-and-known-gaps).
 
@@ -106,8 +106,8 @@ separately distributed native binaries that speak ACP directly.
 ## Install
 
 ```bash
-git clone https://github.com/TheLeoChai/OpenProjectsAI.git mcp-agent-hub
-cd mcp-agent-hub
+git clone https://github.com/TheLeoChai/OpenProjectsAI.git
+cd OpenProjectsAI
 npm install
 npm run build
 ```
@@ -2274,7 +2274,7 @@ Three scripts in `scripts/`. None run automatically except where stated.
 | Script | What it does |
 |---|---|
 | `node scripts/sync-cli-configs.mjs [--apply]` | Dry run by default. Edits the MCP config of Claude Code, Codex, Antigravity, Cursor and OpenCode (and `~/.agent-hub/config.json`) so each sets `AGENT_HUB_CLIENT_CLI` and points at this checkout's `dist/index.js`. Writes a timestamped `.bak-` copy of every file it changes. A dry run lists each change with its `diff`. `--compact` also sets automatic compaction at 70% in every Claude profile and in Codex (`--codex-context-window <tokens>` when Codex does not name the window). An applying run records its files in `~/.agent-hub/install-backups/`, and `--undo --apply` puts the newest run back. Every change, with its vendor source, is in [install/cli-settings.md](install/cli-settings.md). |
-| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive folder. Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--run-age-days` (7), `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, nor a reaped agent (resumable). It never deletes a worktree: removal is the daemon's cleanup, and `--prune-clean-worktrees` is retired (reported, nothing pruned). A tree holding a symlink or junction is not copied across volumes. Each archived worktree is locked (`git worktree lock`), git's own advice for a tree on a drive that is not always mounted; `--restore <agent_id> --apply` unlocks it, moves it back under the state dir and updates the agent's record. It refuses, moving nothing, while anything may be using the tree: a live adapter record of the agent (or of its still-running hub), the hub's worktree lock held by a running process, a turn recorded as running (an `in_flight` claim), or a session daemon row that is running, waiting for input, or not stopped under a hub that still runs (`--sessions-db` names the database; default `AGENT_HUB_SESSIONS_DB`, else `sessions.db` beside the state dir). These checks are the guard on every OS; on Linux and macOS a rename would otherwise succeed under a running agent. It takes the tree's lock (as a cleanup holder) before its last check and keeps it until the record names the new place, so a hub resuming the agent meanwhile waits instead of starting in a tree that is being moved. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
+| `node scripts/migrate-runs.mjs [--apply]` | Moves finished runs and worktrees from the state directory to an archive folder (`archive` beside the state directory unless `--archive-dir` names another absolute path). Dry run by default. Options: `--archive-dir`, `--state-dir`, `--worktree-age-hours` (24), `--clean-worktree-age-days` (30), `--run-age-days` (7), `--prune-clean-worktrees`, `--only-agent <id>`. Never touches an agent whose hub or adapter pid is alive, and only deletes a worktree with no commits beyond its base and a clean tree. The hub also runs it per agent on `agent_stop` when `AGENT_HUB_ARCHIVE_ON_STOP=1`. |
 | `node dist/cleanup.js [--dry-run] [--json] [--retention-days N]` | The file cleanup the daemon runs at start and on its timer ([Idle agents and cleanup](#idle-agents-and-cleanup)). `--dry-run` lists each item it would remove and each it keeps, with the reason. `--keep-alive <agent> [--off]` sets or clears keep_alive on an agent. |
 | `pwsh scripts/register-nightly-task.ps1` | Windows only. Registers a daily Task Scheduler job (`AgentHub-Nightly-Archive`, 03:30, parameters `-Time`, `-ArchiveDir`) that runs `migrate-runs.mjs --apply`. |
 

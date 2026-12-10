@@ -12,7 +12,7 @@ This guide uses simple mode: the hub as installed, with nothing set up. It gives
 
 ## Steps
 
-1. Install the hub. Open your CLI and paste the prompt from [docs/install/INSTALL-PROMPT.md](../install/INSTALL-PROMPT.md). Agree to the changes when it asks. To do it by hand instead, see [Install](../../README.md#install) in the README.
+1. Install the hub. Open your CLI and paste the prompt from [install/INSTALL-PROMPT.md](../install/INSTALL-PROMPT.md). Agree to the changes when it asks. To do it by hand instead, see [Install](../guide.md#install) in the guide.
 
 2. Restart your CLI. CLIs read their MCP servers only when a session starts.
 

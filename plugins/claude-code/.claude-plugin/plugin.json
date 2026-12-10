@@ -1,0 +1,11 @@
+{
+  "name": "agent-hub",
+  "displayName": "Agent Hub (OpenProjects)",
+  "version": "0.2.0",
+  "description": "Ask or delegate to Codex, agy, Claude or any ACP agent from Claude Code. Bundles the agent-hub MCP server, a debate skill and the /ask-agent and /delegate commands.",
+  "author": { "name": "OpenProjects contributors" },
+  "homepage": "https://github.com/TheLeoChai/OpenProjectsAI#readme",
+  "repository": "https://github.com/TheLeoChai/OpenProjectsAI",
+  "license": "MIT",
+  "keywords": ["mcp", "acp", "codex", "agy", "multi-agent"]
+}

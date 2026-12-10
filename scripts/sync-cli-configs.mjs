@@ -596,7 +596,8 @@ function newestCleanBackup(file) {
 export function syncCliConfigs({
   home = os.homedir(),
   apply = false,
-  archiveDir = path.join(home, ".agent-hub", "archive"),
+  /** Archive folder for stopped runs. None by default: archiving stays off unless the caller names a folder. */
+  archiveDir = null,
   daemonPort = 8786,
   // The communication contract's hooks (WP4) are off unless asked for: `--hooks` on the command line.
   hooks = false,
@@ -675,8 +676,10 @@ export function syncCliConfigs({
     const existing = fs.existsSync(file) ? readJson(file) : {};
     const next = {
       ...existing,
-      archiveDir: existing.archiveDir ?? archiveDir,
-      archiveOnStop: existing.archiveOnStop ?? true,
+      // Archiving is opt in. Without a folder from the caller or the existing file, neither key is written, and the
+      // hub's config loader then leaves archiveOnStop off (it follows archiveDir).
+      archiveDir: existing.archiveDir ?? archiveDir ?? undefined,
+      archiveOnStop: existing.archiveOnStop ?? (archiveDir ? true : undefined),
       daemonPort: existing.daemonPort ?? daemonPort,
     };
     const changed = JSON.stringify(existing) !== JSON.stringify(next);

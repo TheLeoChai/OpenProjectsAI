@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Safe, idempotent migration & archival of completed mcp-agent-hub runs and worktrees
- * from ~/.agent-hub/runs to an archive folder (default ~/.agent-hub/archive; pass --archive-dir for another drive).
+ * from <home>/.agent-hub/runs to an archive folder (default <home>/.agent-hub/archive, beside the state dir;
+ * pass --archive-dir to use another drive).
  *
  * Safety invariants:
  *   1. Never touches any agent_id currently listed in <stateDir>/adapters/*.json whose
@@ -152,9 +153,19 @@ function readGitdirRepo(wtPath) {
   }
 }
 
+/** The archive folder used when none is given: `archive` beside the state dir, so it is always on this machine. */
+export function defaultArchiveDir(stateDir = path.join(os.homedir(), ".agent-hub", "runs")) {
+  return path.join(path.dirname(path.resolve(stateDir)), "archive");
+}
+
 export function migrateRuns(opts = {}) {
   const stateDir = opts.stateDir ?? path.join(os.homedir(), ".agent-hub", "runs");
-  const archiveDir = opts.archiveDir ?? path.join(os.homedir(), ".agent-hub", "archive");
+  const archiveDir = opts.archiveDir ?? defaultArchiveDir(stateDir);
+  // A relative path would be resolved against whatever directory the hub runs in. On Linux and macOS that is
+  // also what a Windows path such as `example\archive` is, and it would create a folder with that literal name.
+  if (!path.isAbsolute(archiveDir)) {
+    throw new Error(`archive dir must be an absolute path on this system, got ${JSON.stringify(archiveDir)}`);
+  }
   const apply = Boolean(opts.apply);
   const worktreeAgeHours = opts.worktreeAgeHours ?? 24;
   const runAgeDays = opts.runAgeDays ?? 7;

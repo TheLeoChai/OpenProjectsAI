@@ -140,7 +140,7 @@ Create the file `~/.agent-hub/remote.off`. While it exists, the daemon refuses e
 
 The watcher arms itself again if the hub directory is renamed, replaced or created later. A switch file that cannot be checked, because of a permissions or input and output error rather than "no such file", counts as on, so the switch fails closed. Deleting the file restores service.
 
-**What it cannot do** is reach a cloud session that is already running. None of the three providers offers a command to cancel one from the hub. The `claude` CLI has no cancel for `--cloud` sessions, `codex cloud` offers only `exec`, `status`, `list`, `apply` and `diff`, and `agy --remote-agent` documents none. Such a session keeps running on the provider until it ends or you stop it there: at claude.ai/code (archive or stop the session), at chatgpt.com/codex (cancel the task), or in the Antigravity remote agent interface. What the switch does guarantee is that a running session can no longer reach the hub, and the hub no longer pushes to it. For a permanent cut, also revoke the caller with `node scripts/remote-caller.mjs revoke <id>` and rotate the Access service token (step 4), which ends access at Cloudflare's edge.
+**What it cannot do** is reach a cloud session that is already running. Neither provider offers a command to cancel one from the hub. The `claude` CLI has no cancel for `--cloud` sessions, and `agy --remote-agent` documents none. Such a session keeps running on the provider until it ends or you stop it there: at claude.ai/code (archive or stop the session) or in the Antigravity remote agent interface. What the switch does guarantee is that a running session can no longer reach the hub, and the hub no longer pushes to it. For a permanent cut, also revoke the caller with `node scripts/remote-caller.mjs revoke <id>` and rotate the Access service token (step 4), which ends access at Cloudflare's edge.
 
 ### Check it locally without Cloudflare
 
@@ -363,9 +363,9 @@ The `--dry-run` option is kept for machines with no pseudo terminal helper. It p
 
 ### Branch and marker
 
-A lane is told to work on a branch named `agent-hub/<agent id>-<words>` and to put `[agent-hub:<agent id>]` in the title of its pull request. The relay maps a pull request by either, because Codex and Claude cloud sessions choose their own branch names.
+A lane is told to work on a branch named `agent-hub/<agent id>-<words>` and to put `[agent-hub:<agent id>]` in the title of its pull request. The relay maps a pull request by either, because cloud sessions can choose their own branch names.
 
-## 8. The GitHub webhook relay (Codex, Antigravity, and Claude when MCP is down)
+## 8. The GitHub webhook relay (Antigravity, and Claude when MCP is down)
 
 The webhook has its own path, `POST /v1/webhooks/github`, separate from the bearer token API. The daemon accepts a request only when the `X-Hub-Signature-256` HMAC (SHA-256, over the exact body) matches the shared secret, compared in constant time, when neither the `X-GitHub-Delivery` id nor the body has been accepted before, and when the event is not older than seven days. Nothing else on the daemon opens by signature, and `/v1/notify` stays bearer only.
 
@@ -403,11 +403,11 @@ Run these in order. Each says what it proves. Steps marked **(local)** are cover
 
 ## 10. What was tried for real
 
-Each provider's summon was tried with a trivial prompt, on Windows 11 with Node 24.11.1. An independent audit then ran every provider's summon from a fresh checkout, found all four failing, and the causes and fixes are recorded here too.
+Each provider's summon was tried with a trivial prompt, on Windows 11 with Node 24.11.1. A second run from a fresh checkout found all four failing, and the causes and fixes are recorded here too.
 
-* **Claude, default account.** The audit's summon waited 120 seconds and returned only the "Welcome to Claude Code" banner. The cause was the trust dialog: the folder it ran in was not trusted by that account, and the text handling of the time cut the dialog up so that it was never recognised. Now the adapter reads the trust state first and fails in under a second with the exact command to run once (checked live against the same folder: 0.7 seconds, nothing started), and a dialog it did not foresee is stopped as idle after 25 seconds and quoted from the real screen. A first theory, that setting `CLAUDE_CONFIG_DIR` explicitly for the default account made Claude start as a fresh install, was tested and is false: both settings behaved the same. No session was created on this account by this method.
+* **Claude, default account.** The first summon waited 120 seconds and returned only the "Welcome to Claude Code" banner. The cause was the trust dialog: the folder it ran in was not trusted by that account, and the text handling of the time cut the dialog up so that it was never recognised. Now the adapter reads the trust state first and fails in under a second with the exact command to run once (checked live against the same folder: 0.7 seconds, nothing started), and a dialog it did not foresee is stopped as idle after 25 seconds and quoted from the real screen. A first theory, that setting `CLAUDE_CONFIG_DIR` explicitly for the default account made Claude start as a fresh install, was tested and is false: both settings behaved the same. No session was created on this account by this method.
 * **Claude, a second account, from a trusted folder.** Created `session_01EXAMPLEA`, headless, with exit code 0, through `node dist/cloud/cli.js summon`. Earlier runs created `session_01EXAMPLEB` and `session_01EXAMPLED`, and a `claude -p ... --cloud` call on the first returned `{"ok":true,...}`. CONFIRMED on Windows for that account. The same account in an untrusted folder fails in 0.7 seconds with its own command, which includes the `CLAUDE_CONFIG_DIR` line. Not run: the default account by this method, Linux and macOS (script(1)), and the callback into the hub, which needs the tunnel. The test sessions are trivial and read only, and you can archive them at claude.ai/code.
-* **Antigravity.** The audit found `--remote-agent does not support --print yet`, because the adapter always passed `-p`. The adapter now uses `-i` under a pseudo terminal, and the tests assert the built command line. agy is signed in now and the `agy usage` precondition passes live, but a real remote start has not been run, so nothing about what the remote run prints is verified.
+* **Antigravity.** The second run found `--remote-agent does not support --print yet`, because the adapter always passed `-p`. The adapter now uses `-i` under a pseudo terminal, and the tests assert the built command line. agy is signed in now and the `agy usage` precondition passes live, but a real remote start has not been run, so nothing about what the remote run prints is verified.
 
 ## 11. Teardown
 

@@ -1,3 +1,5 @@
+> Design document, not a user guide. It records how a part of the hub was designed and may describe things that are not built or that changed. The cloud lanes it describes for Codex were removed in release 1.0. For using the hub, see the [guide](../guide.md).
+
 # Communication contract and capability matrix
 
 Status: design, 2 December 2026. Nothing in sections 1 to 4 is built yet unless section 5 says so. The directive behind it:

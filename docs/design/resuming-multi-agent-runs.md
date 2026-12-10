@@ -1,3 +1,5 @@
+> Design document, not a user guide. It records how a part of the hub was designed and may describe things that are not built or that changed.  For using the hub, see the [guide](../guide.md).
+
 # Resuming a multi-agent run
 
 Design note. Status: **(b) built**, see the README's "Resuming a run".

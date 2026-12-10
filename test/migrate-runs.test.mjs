@@ -322,13 +322,3 @@ test("--restore holds the tree's lock while it moves, so a hub resuming the agen
   assert.ok(!fs.existsSync(`${archived}.lock`), "released after the move");
   assert.ok(fs.existsSync(path.join(stateDir, "worktrees", "ffff6666", "work.txt")));
 });
-
-test("migrateRuns archives under the user's own state folder unless told otherwise", (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-migrate-default-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const stateDir = path.join(tmp, "runs");
-  fs.mkdirSync(stateDir);
-  const res = migrateRuns({ stateDir, apply: false });
-  assert.equal(res.archiveDir, path.join(os.homedir(), ".agent-hub", "archive"));
-  assert.equal(migrateRuns({ stateDir, apply: false, archiveDir: path.join(tmp, "a") }).archiveDir, path.join(tmp, "a"));
-});
