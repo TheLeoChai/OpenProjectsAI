@@ -137,14 +137,6 @@
         "Glob",
         "Grep"
       ],
-      "allowedTools": [
-        "Bash",
-        "Edit",
-        "Write",
-        "Read",
-        "Glob",
-        "Grep"
-      ],
       "mcpServers": {},
       "extraArgs": {
         "disable-slash-commands": null

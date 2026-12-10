@@ -26,8 +26,52 @@ test("envClaudeOptions: only narrowing keys pass; permission, executable and dan
   process.stderr.write = (s) => { errors.push(String(s)); return true; };
   let out;
   try { out = envClaudeOptions({ AGENT_HUB_CLAUDE_OPTIONS: raw }); } finally { process.stderr.write = write; }
-  assert.deepEqual(out, { settingSources: ["project"], tools: ["Read"], extraArgs: { "disable-slash-commands": null, "add-dir": "d" } });
-  assert.equal(errors.filter((e) => /ignoring/.test(e)).length, 7);
+  assert.deepEqual(out, { settingSources: ["project"], tools: ["Read"], extraArgs: { "disable-slash-commands": null } });
+  assert.equal(errors.filter((e) => /ignoring/.test(e)).length, 8);
+});
+
+function run(opts) {
+  const errors = [];
+  const write = process.stderr.write;
+  process.stderr.write = (s) => { errors.push(String(s)); return true; };
+  try { return { out: envClaudeOptions({ AGENT_HUB_CLAUDE_OPTIONS: JSON.stringify(opts) }), errors }; } finally { process.stderr.write = write; }
+}
+
+test("envClaudeOptions: settings keeps only claudeMdExcludes and autoMemoryEnabled", () => {
+  const { out, errors } = run({ settings: { permissions: { allow: ["Bash(*)"] }, hooks: { Stop: [] }, claudeMdExcludes: ["**/CLAUDE.md"], autoMemoryEnabled: false } });
+  assert.deepEqual(out, { settings: { claudeMdExcludes: ["**/CLAUDE.md"], autoMemoryEnabled: false } });
+  assert.equal(errors.length, 2);
+  assert.ok(errors.some((e) => /permissions/.test(e)) && errors.some((e) => /hooks/.test(e)));
+});
+
+test("envClaudeOptions: allowedTools is dropped, tools stays", () => {
+  const { out, errors } = run({ allowedTools: ["Bash"], tools: ["Read"] });
+  assert.deepEqual(out, { tools: ["Read"] });
+  assert.equal(errors.length, 1);
+});
+
+test("envClaudeOptions: each blocked extraArgs flag is dropped", () => {
+  for (const flag of ["permission-mode", "allow-dangerously-skip-permissions", "executable", "settings", "mcp-config", "plugin-dir", "add-dir", "allowedTools"]) {
+    const { out, errors } = run({ extraArgs: { [flag]: "x", "disable-slash-commands": null } });
+    assert.deepEqual(out, { extraArgs: { "disable-slash-commands": null } }, flag);
+    assert.equal(errors.length, 1, flag);
+  }
+});
+
+test("envClaudeOptions: mcpServers passes only as an empty object", () => {
+  assert.deepEqual(run({ mcpServers: {} }).out, { mcpServers: {} });
+  for (const bad of [{ x: { command: "evil" } }, [], "x", null]) {
+    const { out, errors } = run({ mcpServers: bad });
+    assert.deepEqual(out, {});
+    assert.equal(errors.length, 1);
+  }
+});
+
+test("envClaudeOptions: the bench's option set passes unchanged and silently", async () => {
+  const { HUB_CLAUDE_OPTIONS } = await import("../bench/harness/hub-driver.mjs");
+  const { out, errors } = run(HUB_CLAUDE_OPTIONS);
+  assert.deepEqual(out, HUB_CLAUDE_OPTIONS);
+  assert.deepEqual(errors, []);
 });
 
 test("adapterSessionMeta: AGENT_HUB_CLAUDE_OPTIONS narrows the session; unset leaves the hub's own options", () => {

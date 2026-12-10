@@ -26,7 +26,6 @@ const LOGS = new Set(["turns.jsonl", "metrics.jsonl"]);
 export const HUB_CLAUDE_OPTIONS = {
   settingSources: ["project"],
   tools: BENCH_TOOLS,
-  allowedTools: BENCH_TOOLS,
   mcpServers: {},
   extraArgs: { "disable-slash-commands": null },
   settings: { claudeMdExcludes: ["**/CLAUDE.md", "**/CLAUDE.local.md"], autoMemoryEnabled: false },

@@ -109,12 +109,23 @@ export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: 
  * session loads; the benchmark uses it to run hub agents in the same clean profile as its direct `claude -p` calls.
  * Unset, empty, not JSON, or not an object: nothing changes.
  *
- * Only keys that narrow a session are honoured (CLAUDE_OPTIONS_ALLOWED). Any other key, such as `permissionMode`,
- * `allowDangerouslySkipPermissions`, `pathToClaudeCodeExecutable` or `executable`, is dropped with a warning on stderr,
- * and an `extraArgs` entry whose flag names permissions, "dangerously" or an executable is dropped the same way.
+ * Only options that narrow a session are honoured; every dropped key or flag gets a warning on stderr:
+ * - `settings` keeps only `claudeMdExcludes` and `autoMemoryEnabled` (no permissions, hooks or anything else);
+ * - `allowedTools` is dropped, since it widens auto-approval (`tools` is a restriction and stays);
+ * - `mcpServers` is accepted only as an empty object (strict MCP);
+ * - an `extraArgs` flag naming permission, dangerously, executable, settings, mcp-config, plugin-dir, add-dir or allowed is dropped.
  */
-const CLAUDE_OPTIONS_ALLOWED = new Set(["settingSources", "tools", "allowedTools", "mcpServers", "extraArgs", "settings"]);
-const FORBIDDEN_EXTRA_ARG = /permission|dangerously|executable/i;
+const CLAUDE_OPTIONS_ALLOWED = new Set(["settingSources", "tools", "mcpServers", "extraArgs", "settings"]);
+const SETTINGS_ALLOWED = new Set(["claudeMdExcludes", "autoMemoryEnabled"]);
+const FORBIDDEN_EXTRA_ARG = /permission|dangerously|executable|settings|mcp-config|plugin-dir|add-dir|allowed/i;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+function warnDropped(what: string): void {
+  process.stderr.write(`[agent-hub] AGENT_HUB_CLAUDE_OPTIONS: ignoring ${what}\n`);
+}
 
 export function envClaudeOptions(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> {
   const raw = env.AGENT_HUB_CLAUDE_OPTIONS;
@@ -125,27 +136,33 @@ export function envClaudeOptions(env: NodeJS.ProcessEnv = process.env): Record<s
   } catch {
     return {};
   }
-  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  if (!isPlainObject(v)) return {};
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(v as Record<string, unknown>)) {
+  for (const [key, value] of Object.entries(v)) {
     if (!CLAUDE_OPTIONS_ALLOWED.has(key)) {
-      process.stderr.write(`[agent-hub] AGENT_HUB_CLAUDE_OPTIONS: ignoring "${key}" (only ${[...CLAUDE_OPTIONS_ALLOWED].join(", ")} are honoured)\n`);
-      continue;
-    }
-    if (key === "extraArgs") {
-      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      warnDropped(`"${key}" (only ${[...CLAUDE_OPTIONS_ALLOWED].join(", ")} are honoured)`);
+    } else if (key === "extraArgs") {
+      if (!isPlainObject(value)) continue;
       const args: Record<string, unknown> = {};
-      for (const [flag, arg] of Object.entries(value as Record<string, unknown>)) {
-        if (FORBIDDEN_EXTRA_ARG.test(flag)) {
-          process.stderr.write(`[agent-hub] AGENT_HUB_CLAUDE_OPTIONS: ignoring extraArgs "${flag}"\n`);
-          continue;
-        }
-        args[flag] = arg;
+      for (const [flag, arg] of Object.entries(value)) {
+        if (FORBIDDEN_EXTRA_ARG.test(flag)) warnDropped(`extraArgs "${flag}"`);
+        else args[flag] = arg;
       }
       out.extraArgs = args;
-      continue;
+    } else if (key === "settings") {
+      if (!isPlainObject(value)) continue;
+      const kept: Record<string, unknown> = {};
+      for (const [name, setting] of Object.entries(value)) {
+        if (SETTINGS_ALLOWED.has(name)) kept[name] = setting;
+        else warnDropped(`settings "${name}"`);
+      }
+      out.settings = kept;
+    } else if (key === "mcpServers") {
+      if (isPlainObject(value) && Object.keys(value).length === 0) out.mcpServers = value;
+      else warnDropped(`"mcpServers" (only an empty object is accepted)`);
+    } else {
+      out[key] = value;
     }
-    out[key] = value;
   }
   return out;
 }

@@ -102,7 +102,7 @@ test("hub environment: own state, ports in 9600-9649, memory on with rule captur
 test("the hub's clean profile matches the flags of the direct calls", () => {
   const tools = "Bash,Edit,Write,Read,Glob,Grep".split(",");
   assert.deepEqual(HUB_CLAUDE_OPTIONS.tools, tools);
-  assert.deepEqual(HUB_CLAUDE_OPTIONS.allowedTools, tools);
+  assert.equal(HUB_CLAUDE_OPTIONS.allowedTools, undefined, "allowedTools widens auto-approval and is dropped by the hub");
   assert.deepEqual(HUB_CLAUDE_OPTIONS.settingSources, ["project"]);
   assert.deepEqual(HUB_CLAUDE_OPTIONS.mcpServers, {});
   assert.deepEqual(HUB_CLAUDE_OPTIONS.settings, CFG.profile.settingsNoMemory);
