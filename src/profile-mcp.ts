@@ -26,8 +26,8 @@ export function defaultProfileDir(): string {
   return path.join(process.env.AGENT_HUB_STATE_DIR ?? path.join(os.homedir(), ".agent-hub", "runs"), "profiles");
 }
 
-const HUB_PACKAGE = "openprojects";
-const isHubPackage = (n: unknown): boolean => n === HUB_PACKAGE;
+/** The package is `openprojects`; an older config may still name it `mcp-agent-hub`, and must not start a second hub. */
+const isHubPackage = (n: unknown): boolean => n === "openprojects" || n === "mcp-agent-hub";
 const HUB_NAME = /^(mcp[-_])?agent[-_]hub([-_].*)?$/i;
 /** Wrapper scripts read for what they start: one level deep, and only small ones. */
 const WRAPPER = /\.(cmd|bat|ps1|sh)$/i;
@@ -127,7 +127,7 @@ function nodeOptionsLoadHub(value: string | undefined, cwd: string | undefined):
  */
 function preloadsHub(target: string, cwd: string | undefined): boolean {
   if (isHubScript(target, cwd, false)) return true;
-  if (/^(@[^/]+\/)?openprojects(\/.*)?$/i.test(target)) return true;
+  if (/^(@[^/]+\/)?(?:openprojects|mcp-agent-hub)(\/.*)?$/i.test(target)) return true;
   const data = /^data:[^,]*?(;base64)?,(.*)$/is.exec(target);
   if (data) {
     let code = data[2];
@@ -438,9 +438,9 @@ const COMMAND_OPTIONS = /^--?(stdio|cmd|command|exec|run|server|spawn|c)$/i;
  */
 function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
   // The bin by name, a shim with its extension, or an extensionless shim file (a folder of that name is data).
-  if (/^openprojects\.(cmd|ps1|exe)$/i.test(path.basename(arg.replace(/\\/g, "/")))) return true;
-  if (/^openprojects$/i.test(arg)) return true;
-  if (/(^|[\\/])openprojects$/i.test(arg)) {
+  if (/^(?:openprojects|mcp-agent-hub)\.(cmd|ps1|exe)$/i.test(path.basename(arg.replace(/\\/g, "/")))) return true;
+  if (/^(?:openprojects|mcp-agent-hub)$/i.test(arg)) return true;
+  if (/(^|[\\/])(?:openprojects|mcp-agent-hub)$/i.test(arg)) {
     try {
       if (fs.statSync(resolvePath(arg, cwd) ?? arg).isFile()) return true;
     } catch {
@@ -449,7 +449,7 @@ function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
   }
   // Anything else must be a path: a bare program after `--` (`dotenv -- uvx …`) is found on PATH, not in the cwd.
   if (!looksLikePath(arg) && !/^file:/i.test(arg)) return false;
-  const named = /(^|\/)(agent-hub(-[^/]*)?|openprojects(ai)?)\/dist\/(index|hub)(\.(c|m)?js)?$/i.test(msysPath(arg).replace(/\\/g, "/"));
+  const named = /(^|\/)((mcp-)?agent-hub(-[^/]*)?|openprojects(ai)?)\/dist\/(index|hub)(\.(c|m)?js)?$/i.test(msysPath(arg).replace(/\\/g, "/"));
   const file = resolvePath(arg, cwd);
   if (!file) return named;
   try {
@@ -979,16 +979,16 @@ function isHubSpec(spec: string, cwd: string | undefined): boolean {
   const alias = /^(?:@[^/@]+\/)?[^/@]+@npm:(.+)$/i.exec(s);
   if (alias) s = alias[1];
   // Only this package's own name, with any scope (a fork) or version: `agent-hub` and `@acme/agent-hub` are other products.
-  if (/^(@[^/]+\/)?openprojects(@.*)?$/i.test(s)) return true;
-  if (/^((github|gitlab|bitbucket|gist):)?[\w.-]+\/openprojects(?:ai)?(\.git)?([#@].*)?$/i.test(s)) return true;
+  if (/^(@[^/]+\/)?(?:openprojects|mcp-agent-hub)(@.*)?$/i.test(s)) return true;
+  if (/^((github|gitlab|bitbucket|gist):)?[\w.-]+\/(?:openprojects(?:ai)?|mcp-agent-hub)(\.git)?([#@].*)?$/i.test(s)) return true;
   if (/^[a-z+]+:\/\//i.test(s) || /^git@/i.test(s)) {
     const parts = s.replace(/#.*$/, "").replace(/\?.*$/, "").split(/[/:]/).map((p) => decodeURIComponent(p).toLowerCase());
-    return parts.some((p) => /^openprojects(?:ai)?(\.git)?$/.test(p) || /^openprojects-[\w.+-]*\.(tgz|tar\.gz)$/.test(p));
+    return parts.some((p) => /^(?:openprojects(?:ai)?|mcp-agent-hub)(\.git)?$/.test(p) || /^(?:openprojects|mcp-agent-hub)-[\w.+-]*\.(tgz|tar\.gz)$/.test(p));
   }
   if (/^file:/i.test(s) || looksLikePath(s)) {
     const file = resolvePath(s.replace(/^file:(?!\/\/)/i, ""), cwd);
     if (!file) return false;
-    if (/(^|[\\/])openprojects-[\w.+-]*\.(tgz|tar\.gz)$/i.test(file)) return true;
+    if (/(^|[\\/])(?:openprojects|mcp-agent-hub)-[\w.+-]*\.(tgz|tar\.gz)$/i.test(file)) return true;
     return isHubPackage(readJson(path.join(file, "package.json"))?.name);
   }
   return false;
@@ -1005,8 +1005,8 @@ function isHubScript(arg: string, cwd: string | undefined, folders = true): bool
   // machine owns (not here, or here without a package.json above it): a folder that is here answers from its
   // package.json (`agent-hub-bridge/dist/index.js` with its own package.json is another product).
   const named =
-    /(^|\/)(agent-hub(-[^/]*)?|openprojects(ai)?)\/(dist|src)\/(index|hub)(\.(c|m)?[jt]s)?$/i.test(a) ||
-    (folders && /(^|\/)(agent-hub(-[^/]*)?|openprojects(ai)?)(\/dist)?\/?$/i.test(a) && /\//.test(a));
+    /(^|\/)((mcp-)?agent-hub(-[^/]*)?|openprojects(ai)?)\/(dist|src)\/(index|hub)(\.(c|m)?[jt]s)?$/i.test(a) ||
+    (folders && /(^|\/)((mcp-)?agent-hub(-[^/]*)?|openprojects(ai)?)(\/dist)?\/?$/i.test(a) && /\//.test(a));
   const file = resolvePath(arg, cwd);
   if (!file) return named;
   if (!ownedByPackage(file)) return named;

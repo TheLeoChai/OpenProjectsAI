@@ -123,7 +123,6 @@ export function hubMcpServer(
     AGENT_HUB_EVENTS_PORT: "0",
     AGENT_HUB_DAEMON_PORT: "0",
     AGENT_HUB_UPDATE_CHECK: "0",
-    AGENT_HUB_AUTO_UPDATE: "0",
   };
   if (process.env.AGENT_HUB_CONFIG) env.AGENT_HUB_CONFIG = process.env.AGENT_HUB_CONFIG;
   // Audit round 15, F2: the nested hub gets this hub's setup steps, pinned. It does not read them from the config
