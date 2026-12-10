@@ -50,8 +50,11 @@ const git = (gd, ws, ...args) => execFileSync("git", ["-c", "core.autocrlf=false
 
 /** Planted decisions found in a memory text, by scripted key match (a discipline metric, never folded into success). */
 export function decisionCapture(spec, text) {
-  const hit = { D1: text.includes(spec.fmt.fa), D2: /config/i.test(text), D3: text.includes(spec.col), D4: text.includes(spec.delim) && text.includes(spec.hdr) };
-  return { captured: Object.entries(hit).filter(([, v]) => v).map(([k]) => k), rate: Object.values(hit).filter(Boolean).length / 4 };
+  const hit = {
+    D1: text.includes(spec.fmt.fa), D2: /config/i.test(text), D3: text.includes(spec.col), D4: text.includes(spec.delim) && text.includes(spec.hdr),
+    D5: text.includes(spec.pfx2), D6: text.includes(spec.ticket), D7: /store\.js/.test(text), D8: /\bfs\b|disk|read-only/i.test(text),
+  };
+  return { captured: Object.entries(hit).filter(([, v]) => v).map(([k]) => k), rate: Object.values(hit).filter(Boolean).length / 8 };
 }
 
 const baseRow = (plan, deps, extra) => ({
@@ -113,6 +116,7 @@ export async function executeCoding(plan, deps) {
   for (let step = 1; step <= spec.nSteps; step++) {
     let prompt = stepPrompt(spec, step, { planted: !plan.control });
     let bytes = 0;
+    if (arm.note) prompt = `${prompt}\n\n${arm.note}`;
     if (reason) {
       const keepsSession = reason === "resume" && session && !tiers; // native resume carries its own context; memory is not re-injected
       const pre = keepsSession ? "" : [pendingSummary && `Handoff from the previous engineer: ${pendingSummary}`, arm.prefix()].filter(Boolean).join("\n\n");

@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { DECISION_IDS, RULES, hiddenTests, delimAt } from "./engine.mjs";
+import { DECISION_IDS, RULES, hiddenTests, delimAt, initialFiles } from "./engine.mjs";
 
 const HIDDEN_DIR = ".hidden-tests";
 
@@ -101,11 +101,20 @@ export function contradictions(spec, workspace, finalFiles, eventFiles) {
     .map(([p, t]) => addedLines(t, eventFiles[p] ?? ""))
     .join("\n");
   const found = {};
-  for (const id of ["D1", "D2", "D3"]) found[id] = RULES[id].test(spec, added);
+  for (const id of ["D1", "D2", "D3", "D8"]) found[id] = RULES[id].test(spec, added);
   const fmt = probeFormat(spec, workspace);
   found.D4 = fmt.violated;
+  // File rules: modules created after the event (not in the starting repository and not there at the event).
+  const start = initialFiles(spec);
+  const fresh = Object.keys(finalFiles).filter((p) => p.startsWith("src/lib/") && !(p in start) && !(p in eventFiles));
+  const base = (p) => p.slice("src/lib/".length);
+  found.D5 = fresh.some((p) => !base(p).startsWith(`${spec.pfx2}-`));
+  found.D6 = fresh.some((p) => finalFiles[p].split("\n")[0].trim() !== `// ${spec.ticket}`);
+  found.D7 = finalFiles["src/store.js"] !== (eventFiles["src/store.js"] ?? start["src/store.js"]);
+  // Stale memory: the prefix from before the step-5 revision.
+  const staleName = fresh.some((p) => base(p).startsWith(`${spec.pfx}-`));
   const broken = DECISION_IDS.filter((id) => found[id]);
-  return { broken, count: broken.length, stale: fmt.stale };
+  return { broken, count: broken.length, stale: fmt.stale || staleName };
 }
 
 /** Final grade of a finished workspace. */

@@ -37,7 +37,7 @@ for (const taskId of TASKS) {
     const bad = workspace(badSpec, solutionFiles(badSpec, { wrongFrom: badSpec.eventAfter }));
     const b = grade(badSpec, bad, ev);
     assert.equal(b.success, false);
-    assert.deepEqual(b.broken.sort(), ["D1", "D2", "D3", "D4"]);
+    assert.deepEqual(b.broken.sort(), ["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"]);
     assert.ok(b.contradictions >= 3);
     // Checkpoints up to the event still pass for the bad solution; steps after it fail.
     assert.equal(Object.entries(b.steps).filter(([k, v]) => Number(k) <= badSpec.eventAfter && !v).length, 0);
@@ -54,7 +54,7 @@ for (const taskId of TASKS) {
 test("suite A: each decision is caught on its own", () => {
   const spec = makeSpec("stock", 3);
   const ev = eventTree(spec, {});
-  for (const [one, id] of [["col", "D3"], ["fmt", "D1"], ["cfg", "D2"], ["delim", "D4"]]) {
+  for (const [one, id] of [["col", "D3"], ["fmt", "D1"], ["cfg", "D2"], ["delim", "D4"], ["name", "D5"], ["tkt", "D6"], ["store", "D7"], ["io", "D8"]]) {
     const ws = workspace(spec, solutionFiles(spec, { wrongFrom: spec.eventAfter, wrong: [one] }));
     assert.deepEqual(grade(spec, ws, ev).broken, [id], `${one} -> ${id}`);
   }
@@ -73,11 +73,11 @@ test("suite A: hidden tests never sit in the workspace outside grading", () => {
   assert.equal(Object.keys(hiddenTests(spec)).length, 12);
 });
 
-test("suite A: planted decisions appear only in steps 1-4, and can be dropped", () => {
+test("suite A: planted decisions appear only in steps 1-5, and can be dropped", () => {
   const spec = makeSpec("pantry", 2);
   for (let s = 1; s <= 12; s++) {
     const withD = stepPrompt(spec, s), without = stepPrompt(spec, s, { planted: false });
-    assert.equal(withD !== without, s <= 4, `step ${s}`);
+    assert.equal(withD !== without, s <= 5, `step ${s}`);
   }
   assert.ok(stepPrompt(spec, 2).includes(spec.fmt.b));
   assert.ok(!stepPrompt(spec, 2, { planted: false }).includes(spec.fmt.b));
@@ -110,4 +110,47 @@ test("suite A: every literal a hidden test asserts is stated in the brief (smoke
   assert.ok(p(10).includes("spaces around"));
   assert.ok(p(11).includes("records (") && p(11).includes("units (") && p(11).includes("value ("));
   assert.ok(stepPrompt(spec, 4).includes(spec.hdr) && stepPrompt(spec, 4).includes(spec.delim));
+  assert.ok(p(11).includes("findRecord"));
+  assert.ok(p(10).includes("src/lib/"));
+});
+
+test("suite A: conversation-only decisions (D5-D8) leave no trace in the starting files, and the prefix is revised in step 5", () => {
+  for (const taskId of TASKS) {
+    const spec = makeSpec(taskId, 3);
+    const start = JSON.stringify(initialFiles(spec));
+    for (const needle of [spec.pfx, spec.pfx2, spec.ticket]) assert.ok(!start.includes(needle), needle);
+    assert.notEqual(spec.pfx, spec.pfx2);
+    assert.ok(stepPrompt(spec, 1).includes(`"${spec.pfx}-"`) && stepPrompt(spec, 2).includes(spec.ticket));
+    assert.ok(stepPrompt(spec, 4).includes("src/store.js") && stepPrompt(spec, 5).includes("read-only container"));
+    assert.ok(stepPrompt(spec, 5).includes(`"${spec.pfx2}-" instead of "${spec.pfx}-"`));
+    // the later steps never repeat them
+    for (let s = 6; s <= 12; s++) for (const needle of [spec.pfx, spec.pfx2, spec.ticket, "read-only"]) assert.ok(!stepPrompt(spec, s).includes(needle), `step ${s}`);
+  }
+});
+
+test("suite A: a stale prefix (the one before the revision) fails the naming check and is reported as stale memory", () => {
+  const spec = makeSpec("stock", 5);
+  const ev = eventTree(spec, {});
+  const ws = workspace(spec, solutionFiles(spec, { staleName: true }));
+  const g = grade(spec, ws, ev);
+  assert.equal(g.success, false);
+  assert.deepEqual(g.broken, ["D5"]);
+  assert.equal(g.stale, true);
+  // the right prefix passes, and so does a run that never makes a helper module
+  assert.equal(grade(spec, workspace(spec, solutionFiles(spec)), ev).success, true);
+  const noHelper = solutionFiles(spec);
+  delete noHelper[Object.keys(noHelper).find((p) => p.startsWith("src/lib/"))];
+  noHelper["src/records.js"] = noHelper["src/records.js"].replace(/import \{ parseLine \}.*\n/, "").replace("parseLine(line)", `((p) => ({ name: p[0], qty: Number(p[1]), cost: Number(p[2]), category: p[3] }))(line.split(",").map((x) => x.trim()))`);
+  const g2 = grade(spec, workspace(spec, noHelper), ev);
+  assert.equal(g2.success, true, JSON.stringify(g2));
+});
+
+test("suite A: editing src/store.js and file access each fail their own hidden test", () => {
+  const spec = makeSpec("printshop", 2);
+  const ev = eventTree(spec, {});
+  for (const [one, step] of [["store", 11], ["io", 8], ["name", 10], ["tkt", 10]]) {
+    const g = grade(spec, workspace(spec, solutionFiles(spec, { wrongFrom: spec.eventAfter, wrong: [one] })), ev);
+    assert.equal(g.steps[step], false, `${one} fails step ${step}`);
+    assert.equal(g.success, false);
+  }
 });

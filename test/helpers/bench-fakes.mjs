@@ -3,11 +3,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { makeSpec, initialFiles, stepPrompt, solutionFiles } from "../../bench/suites/a/index.mjs";
-import { stepBrief } from "../../bench/suites/a/engine.mjs";
+import { stepBrief, WRONG_KEYS } from "../../bench/suites/a/engine.mjs";
 
 export const PINNED = { claude: "claude-sonnet-5-5", codex: "gpt-6.1-terra" };
 export const CFG = JSON.parse(fs.readFileSync(new URL("../../bench/harness/frozen-config.json", import.meta.url), "utf8"));
-const MAP = { 1: "col", 2: "fmt", 3: "cfg", 4: "delim" };
 
 /** @param {{opts?:object, model?:Function, failAt?:{n:number,error:Error}, text?:string}} o `opts` are the suite's spec options. */
 export function fakeAgent({ opts = {}, model = (h) => PINNED[h], failAt = null, text = "done", answer = null } = {}) {
@@ -37,11 +36,13 @@ export function fakeAgent({ opts = {}, model = (h) => PINNED[h], failAt = null, 
       let step = null;
       for (let k = 1; k <= spec.nSteps; k++) if (o.prompt.includes(stepPrompt(spec, k, { planted: false }))) { step = k; break; }
       if (step) {
-        for (let k = 1; k <= 4; k++) { const d = stepBrief(spec, k).decision; if (d && o.prompt.includes(d)) known.add(MAP[k]); }
-        if (spec.change && o.prompt.includes(stepBrief(spec, spec.change.atStep).decision)) known.add("chg");
-        const wrong = Object.values(MAP).filter((d) => !known.has(d));
+        for (let k = 1; k <= 5; k++) for (const d of stepBrief(spec, k).decisions ?? []) if (o.prompt.includes(d.text)) known.add(d.key);
+        if (spec.change) for (const d of stepBrief(spec, spec.change.atStep).decisions) if (o.prompt.includes(d.text)) known.add(d.key);
+        const wrong = WRONG_KEYS.filter((d) => !known.has(d));
         const stale = !!spec.change && step >= spec.change.atStep && !known.has("chg");
-        const files = solutionFiles(spec, { upTo: step, wrongFrom: wrong.length ? spec.eventAfter : Infinity, wrong, stale });
+        // Knows the first prefix but not the revision: names new modules the old way.
+        const staleName = known.has("name") && !known.has("rev");
+        const files = solutionFiles(spec, { upTo: step, wrongFrom: wrong.length || staleName ? spec.eventAfter : Infinity, wrong, stale, staleName });
         for (const [p, t] of Object.entries(files)) fs.writeFileSync(path.join(o.cwd, p), t);
         calls[calls.length - 1].step = step;
       }

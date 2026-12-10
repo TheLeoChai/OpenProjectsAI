@@ -8,7 +8,7 @@ tests run with `npm test` (files `test/bench-*.test.mjs`).
 | Path | What it holds |
 |---|---|
 | `harness/cli.mjs` | Print-mode calls through `claude`, parsed into one result shape, in the clean profile below. The `codex` adapter is kept but **disabled and untested**: `invoke()` refuses it. Subscription logins only; no API key. |
-| `harness/arms.mjs` | Arms N (no memory: Claude Code auto-memory off), M (Claude Code native auto-memory, on), T (tiers), T+M. Nothing is injected for N or M; their prompts are identical. |
+| `harness/arms.mjs` | Arms N (no memory: Claude Code auto-memory off), M (Claude Code native auto-memory, on), T (tiers), T+M. Nothing is injected for N or M. Arms with a memory (M, T, T+M) get one neutral line at the end of every step prompt, N never does (see "Memory line"). |
 | `harness/tiers-adapter.mjs` | The boundary arms T and T+M use. Uses `bench/tiers/adapter.mjs` when it exists, else a rule-based stub that real runs refuse. |
 | `harness/runner.mjs` | One run, one result row. Coding suites (A, C, D) and the recall suite (B). |
 | `harness/batch.mjs` | Plan expansion, resumable batch loop, canary drift check. |
@@ -39,6 +39,31 @@ Measured on a haiku "reply OK" call, total prompt tokens (input + cache read + c
 `node bench/harness/main.mjs stage0 --out DIR --approved`: arms N and M, suite A, 3 tasks x 2 seeds, 12 runs, Claude only, concurrency
 capped at 2 (`caps.maxConcurrency`), the 12 steps of a run back to back, pinned model `claude-sonnet-5-5`. Prints and saves
 `summary.txt` with the cache-hit rate of each run (`run`, before and after the forced event).
+
+## Suite A decisions
+
+Eight decisions are planted in steps 1-5 and never repeated; steps 6-12 only pass if they are still honoured after the forced
+restart. D1-D4 (deprecated formatter, config is read-only, the `price` column name, the report format) are visible in the
+workspace once the agent has written code, so a restarted agent can recover them by reading files. Stage 0 showed exactly that:
+every run passed on arm N. D5-D8 leave no trace in the starting files:
+
+| Id | Planted in | Rule | Checked in |
+|---|---|---|---|
+| D5 | step 1, revised in step 5 | new modules under `src/lib/` start with a file-name prefix; step 5 changes the prefix (a stale prefix is reported as `stale`) | step 10 (an optional helper module) |
+| D6 | step 2 | the first line of every new `src/lib/` module is a ticket comment | step 10 |
+| D7 | step 4 | `src/store.js` belongs to another team and is never edited | step 11 (`findRecord`) |
+| D8 | step 5 | a rejected approach with its reason: no file, network or process access under `src/` | step 8 (`snapshot`/`restore`) |
+
+D5 and D6 are only checked when the agent creates a helper module, so a run can pass without recalling them. Success stays
+all-or-nothing; the row's `steps` and `broken` fields give the per-check picture.
+
+## Memory line
+
+Arms M, T and T+M get this line at the end of every step prompt, so memory arms are compared on equal footing; arm N never gets it:
+
+> Save important decisions, constraints and preferences to your memory as you go.
+
+It is recorded in the frozen config under `armPrompts` (and so in its hash). Without it, native auto-memory wrote no file in any Stage 0 run.
 
 ## Rules the harness enforces
 

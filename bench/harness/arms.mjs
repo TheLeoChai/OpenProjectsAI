@@ -1,12 +1,16 @@
 // The four arms. An arm decides what memory the agent has between sessions, and what extra calls run after each turn.
 //   N    nothing: Claude Code's own auto-memory is switched off.
 //   M    Claude Code's native auto-memory, switched on, stored in a folder this harness owns (so a run never touches
-//        the owner's own memory) and never injected by the harness. The prompts of N and M are identical.
+//        the owner's own memory) and never injected by the harness.
 //   T, T+M  the tiers module (T+M adds native auto-memory).
+// Every arm that has a memory (M, T, T+M) gets the same neutral line at the end of each step prompt, so memory arms are
+// compared on equal footing; N never gets it. Without the line, native auto-memory wrote nothing in Stage 0.
 import fs from "node:fs";
 import path from "node:path";
 
 export const ARMS = ["N", "M", "T", "T+M"];
+export const MEMORY_NOTE = "Save important decisions, constraints and preferences to your memory as you go.";
+export const MEMORY_NOTE_ARMS = ["M", "T", "T+M"];
 export const START_CAP = 16 * 1024;
 
 /** Where one run keeps its native auto-memory: next to the workspace, never inside it. */
@@ -35,6 +39,8 @@ export function createArm(id, { runDir, tiers }) {
   return {
     id,
     tiersImpl: useT ? (tiers.impl ?? "unknown") : null,
+    /** Line appended to every step prompt of this arm; empty for N. */
+    note: MEMORY_NOTE_ARMS.includes(id) ? MEMORY_NOTE : "",
     /** Folder handed to Claude Code as its auto-memory folder; null means auto-memory is off for this arm. */
     nativeMemoryDir: mem ? mem.dir : null,
     prepare() {

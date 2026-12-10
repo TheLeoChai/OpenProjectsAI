@@ -3,7 +3,7 @@
 // and the file disagree, so a changed prompt or check cannot slip into a run unnoticed.
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { ARMS, START_CAP } from "./arms.mjs";
+import { ARMS, START_CAP, MEMORY_NOTE, MEMORY_NOTE_ARMS } from "./arms.mjs";
 import { buildArgs, profileSettings } from "./cli.mjs";
 import { sha256 } from "./util.mjs";
 import { makeSpec, stepPrompt, hiddenTests } from "../suites/a/index.mjs";
@@ -38,6 +38,8 @@ export function buildFrozen() {
       codex: { disabled: true, note: "disabled and untested in this release; the adapter is kept but invoke() refuses it", model: "gpt-6.1-terra", workerModel: "gpt-6.1-terra", cli: "codex-cli 0.165.0" },
     },
     activeHarnesses: ["claude"],
+    // Appended to every step prompt of the listed arms (never N), so memory arms are compared on equal footing.
+    armPrompts: { memoryNote: MEMORY_NOTE, arms: MEMORY_NOTE_ARMS },
     // The clean profile every Claude call runs in (see profileSettings in cli.mjs).
     profile: { args: buildArgs({ harness: "claude", model: "claude-sonnet-5-5" }), settingsNoMemory: profileSettings(null), settingsMemory: profileSettings("<run memory folder>") },
     caps: { tierHighBytes: 2048, tierMidBytes: 8192, startInjectBytes: START_CAP, midRunInjectBytes: 10240, perCallBudgetUsd: 3, callTimeoutMs: 1_200_000, driftCanaryPoints: 15, maxConcurrency: 2 },

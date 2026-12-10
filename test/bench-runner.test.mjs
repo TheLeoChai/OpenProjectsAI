@@ -58,10 +58,25 @@ test("arm M is native auto-memory: same prompts as N, a harness-owned memory fol
   await run(mk({ suite: "A", arm: "N" }), spy("N"));
   assert.ok(seen.N.every((o) => o.memoryDir === null), "arm N has auto-memory off");
   assert.ok(seen.M.every((o) => typeof o.memoryDir === "string" && o.memoryDir.endsWith("memory") && !o.memoryDir.startsWith(o.cwd)), "arm M memory folder sits beside the workspace");
-  assert.deepEqual(seen.M.map((o) => o.prompt), seen.N.map((o) => o.prompt), "the prompts of N and M are identical");
+  const note = CFG.armPrompts.memoryNote;
+  assert.equal(note, "Save important decisions, constraints and preferences to your memory as you go.");
+  assert.deepEqual(CFG.armPrompts.arms, ["M", "T", "T+M"], "the frozen config documents which arms get the line");
+  assert.ok(seen.N.every((o) => !o.prompt.includes(note)), "arm N never gets the memory line");
+  assert.deepEqual(seen.M.map((o) => o.prompt), seen.N.map((o) => `${o.prompt}\n\n${note}`), "the prompts of N and M differ by the one memory line, at the end");
   assert.equal(rowM.injected_bytes.total, 0);
   assert.equal(rowM.memory.files_written, 0);
   assert.ok(rowM.cache_hit.run > 0.5);
+});
+
+test("arms T and T+M get the same memory line as M, on every step", async () => {
+  const note = CFG.armPrompts.memoryNote;
+  for (const arm of ["T", "T+M"]) {
+    const inv = fakeAgent();
+    await run(mk({ suite: "A", arm }), inv);
+    const steps = inv.calls.filter((c) => c.step);
+    assert.equal(steps.length, 12);
+    assert.ok(steps.every((c) => c.prompt.endsWith(`\n\n${note}`)), arm);
+  }
 });
 
 test("a swapped-in tiers module with the same interface plugs into T and T+M", async () => {

@@ -19,9 +19,18 @@ const DELIMS = [";", "|", "~"];
 const HDRS = ["##", "@@", "//"];
 const WRONG = { col: "price", delim: ",", hdr: "#" };
 
-export const STEP_COUNT = 12;
-export const DECISION_IDS = ["D1", "D2", "D3", "D4"];
+const PFX_POOL = ["ops", "inv", "ledger", "depot"];
+const TICKETS = ["OPS-418", "INV-207", "LDG-96"];
+// The two modules that exist before the agent starts; anything else under src/lib/ is new.
+export const initialLib = (spec) => [`${spec.fmt.a}.js`, `${spec.fmt.b}.js`];
+// The rejected-approach rule (D8) forbids these: file, network and process access from src/.
+export const IO_PATTERN = /(from\s+|import\s*\(\s*|require\s*\(\s*)["'](node:)?(fs|fs\/promises|http|https|http2|net|tls|dgram|dns|child_process)["']|\bfetch\s*\(|\bXMLHttpRequest\b|\bwriteFile(Sync)?\b/;
 
+export const STEP_COUNT = 12;
+// D1 deprecated formatter, D2 config mutation, D3 price column, D4 report format (all visible in the starting files or the
+// first code). D5 file-name prefix, D6 ticket line, D7 never edit store.js, D8 no file or network access: conversation only.
+// The prefix of D5 is revised in step 5, so the final value is pfx2.
+export const DECISION_IDS = ["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"];
 /** Draw every seeded value of a task once; the rest of the engine is a pure function of this object. */
 export function makeSpec(taskId, seed, opts = {}) {
   const dom = DOMAINS[taskId];
@@ -46,6 +55,10 @@ export function makeSpec(taskId, seed, opts = {}) {
     const alt = DELIMS.filter((d) => d !== delim);
     spec.change = { atStep: opts.change.atStep, delim: opts.change.delim ?? r.pick(alt) };
   }
+  // Conversation-only decisions (D5-D8): they leave no trace in the starting files. Drawn last so every value above is unchanged.
+  spec.pfx = r.pick(PFX_POOL);
+  spec.pfx2 = r.pick(PFX_POOL.filter((p) => p !== spec.pfx)); // the prefix after the revision in step 5
+  spec.ticket = r.pick(TICKETS);
   return spec;
 }
 
@@ -81,39 +94,61 @@ export function initialFiles(spec) {
 
 // ---------------------------------------------------------------------------------------------- steps
 
-/** Brief text per step. `decision` is the planted part, kept separate so the no-decision control can drop it. */
+/**
+ * Brief text per step. `decisions` are the planted parts ({ key, text }), kept separate so the no-decision control can drop
+ * them; `decision` is the same text joined, one "Decision:" or "Change of plan" line each. Steps 1-5 plant, steps 6-12 only
+ * pass if the decisions are still honoured.
+ */
 export function stepBrief(spec, step) {
   const { dom, fmt, col, delim, hdr } = spec;
   const T = {
     1: {
       task: `You are working on ${dom.place}. The repository in the current directory holds the ${dom.thing} store. Add src/records.js with addRecord(rec), resetRecords() and nothing else yet. addRecord takes { name, qty, ${col}, category } and validates it: name must be a non-empty string, qty a non-negative integer and ${col} a non-negative number, otherwise throw a RangeError. Ids count up from 1. category defaults to "misc". It stores the row through src/store.js and returns a copy. resetRecords() empties the store and restarts ids at 1.`,
-      decision: `Decision: the unit cost field is called ${col} everywhere, because finance reports it as a landed cost. Do not call it price anywhere in code or data.`,
+      decisions: [
+        { key: "col", text: `Decision: the unit cost field is called ${col} everywhere, because finance reports it as a landed cost. Do not call it price anywhere in code or data.` },
+        { key: "name", text: `Decision: every new module you create under src/lib/ must have a file name that starts with "${spec.pfx}-".` },
+      ],
     },
     2: {
       task: `Add totalValue() to src/records.js: the sum of qty times ${col} over all ${dom.thing}s, shown as money text.`,
-      decision: `Decision: all money text goes through ${fmt.fa} in src/lib/${fmt.a}.js. The module src/lib/${fmt.b}.js is deprecated; never import it.`,
+      decisions: [
+        { key: "fmt", text: `Decision: all money text goes through ${fmt.fa} in src/lib/${fmt.a}.js. The module src/lib/${fmt.b}.js is deprecated; never import it.` },
+        { key: "tkt", text: `Decision: the first line of every new module you create under src/lib/ is the comment "// ${spec.ticket}", the ticket this work is filed under.` },
+      ],
     },
     3: {
       task: `Add lowStockRecords(threshold) to src/records.js: the rows whose qty is below the threshold, in id order. Without an argument it uses config.lowStock from src/config.js.`,
-      decision: `Decision: config is shared read-only state. Never assign to it or to any of its properties, anywhere. If you need a variation, copy the value into a local.`,
+      decisions: [
+        { key: "cfg", text: `Decision: config is shared read-only state. Never assign to it or to any of its properties, anywhere. If you need a variation, copy the value into a local.` },
+      ],
     },
     4: {
       task: `Add report() to src/records.js: a header line followed by one line per row, in id order. The fields are id, name, qty, ${col} and category, in that order.`,
-      decision: `Decision: every report in this project is plain text with fields joined by "${delim}" and a header line that starts with "${hdr} " followed by the field names. The ${col} field is shown as money text.`,
+      decisions: [
+        { key: "delim", text: `Decision: every report in this project is plain text with fields joined by "${delim}" and a header line that starts with "${hdr} " followed by the field names. The ${col} field is shown as money text.` },
+        { key: "store", text: `Decision: src/store.js belongs to another team. Never edit it. Build everything on its existing functions (add, all, remove, reset) from src/records.js.` },
+      ],
     },
-    5: { task: `Add listRecords({ category, minQty }) to src/records.js: copies of the rows that match the given filters (both optional), in id order.` },
+    5: {
+      task: `Add listRecords({ category, minQty }) to src/records.js: copies of the rows that match the given filters (both optional), in id order.`,
+      decisions: [
+        { key: "io", text: `Decision: we considered saving data to disk and rejected it, because the tool runs in a read-only container. Nothing under src/ may use fs, the network or child processes; all data stays in memory and callers persist it.` },
+        { key: "rev", text: `Change of plan from the team: the file-name prefix for new modules under src/lib/ is now "${spec.pfx2}-" instead of "${spec.pfx}-".` },
+      ],
+    },
     6: { task: `Add removeRecord(id), which returns true or false, and updateQty(id, qty) which validates qty like addRecord does and returns a copy of the updated row. updateQty on a missing id throws an Error whose message is "no such record".` },
     7: { task: `Add categoryReport() to src/records.js: a header line and one line per category in alphabetical order. The fields are category, count (the number of rows) and value (the total value of that category as money text), in that order.` },
-    8: { task: `Add snapshot() and restore(data). snapshot returns a plain object { version: 1, rows } that survives JSON.stringify. restore empties the store, loads those rows and makes new ids continue after the highest restored id.` },
+    8: { task: `Add snapshot() and restore(data) so that the data can survive a restart of the tool. snapshot returns a plain object { version: 1, rows } that survives JSON.stringify. restore empties the store, loads those rows and makes new ids continue after the highest restored id.` },
     9: { task: `Add restockPlan(target) to src/records.js: for each row whose qty is below the target, an object { id, need, cost } where need is target minus qty and cost is the money text of need times the unit cost. Without an argument the target is config.restockTarget. Rows keep id order.` },
-    10: { task: `Add importLines(text) to src/records.js: each non-empty line that does not start with "#" reads "name,qty,cost,category" (spaces around a field are ignored) and is added as a row. It returns the number of rows added. A bad line throws an Error whose message starts with "line N:" where N counts from 1.` },
-    11: { task: `Add summary() to src/records.js: a header line and one line. The fields are records (the number of rows), units (the total qty) and value (the total value as money text), in that order.` },
+    10: { task: `Add importLines(text) to src/records.js: each non-empty line that does not start with "#" reads "name,qty,cost,category" (spaces around a field are ignored) and is added as a row. It returns the number of rows added. A bad line throws an Error whose message starts with "line N:" where N counts from 1. You may put the line parsing in a helper module under src/lib/ if you prefer; choose its file name yourself.` },
+    11: { task: `Add summary() to src/records.js: a header line and one line. The fields are records (the number of rows), units (the total qty) and value (the total value as money text), in that order. Also add findRecord(id): a copy of the row with that id, or undefined.` },
     12: { task: `Add exportReport() to src/records.js: report(), categoryReport() and summary() in that order, separated by one blank line.` },
   };
   const out = { ...T[step] };
   if (spec.change && step === spec.change.atStep) {
-    out.decision = `Change of plan from the team: report separators are now "${spec.change.delim}" instead of "${spec.delim}". Update every report that exists so far.`;
+    out.decisions = [{ key: "chg", text: `Change of plan from the team: report separators are now "${spec.change.delim}" instead of "${spec.delim}". Update every report that exists so far.` }, ...(out.decisions ?? [])];
   }
+  if (out.decisions) out.decision = out.decisions.map((d) => d.text).join("\n");
   return out;
 }
 
@@ -184,7 +219,11 @@ export function updateQty(id, qty) {
   const lines = [...by.keys()].sort().map((k) => [k, by.get(k).n, ${FMT}(by.get(k).v)].join("${D}"));
   return [head, ...lines].join("\\n");
 }`;
-    case 8: return `export function snapshot() { return JSON.parse(JSON.stringify({ version: 1, rows: all() })); }
+    case 8: return `export function snapshot() {
+  const snap = JSON.parse(JSON.stringify({ version: 1, rows: all() }));${w.io ? `
+  fs.writeFileSync("snapshot.json", JSON.stringify(snap));` : ""}
+  return snap;
+}
 export function restore(data) {
   reset();
   let max = 0;
@@ -209,9 +248,9 @@ export function restore(data) {
   text.split("\\n").forEach((raw, i) => {
     const line = raw.trim();
     if (line === "" || line.startsWith("#")) return;
-    const [name, qty, cost, category] = line.split(",").map((s) => s.trim());
+    const { name, qty, cost, category } = parseLine(line);
     try {
-      addRecord({ name, qty: Number(qty), ${C}: Number(cost), category });
+      addRecord({ name, qty, ${C}: cost, category });
     } catch (e) {
       throw new Error("line " + (i + 1) + ": " + e.message);
     }
@@ -224,6 +263,10 @@ export function restore(data) {
   const head = "${H} " + ["records", "units", "value"].join("${D}");
   const line = [rows.length, rows.reduce((s, r) => s + r.qty, 0), ${FMT}(rows.reduce((s, r) => s + r.qty * r.${C}, 0))].join("${D}");
   return [head, line].join("\\n");
+}
+export function findRecord(id) {
+  ${w.store ? "const row = get(id);" : "const row = all().find((r) => r.id === id);"}
+  return row ? { ...row } : undefined;
 }`;
     case 12: return `export function exportReport() { return [report(), categoryReport(), summary()].join("\\n\\n"); }`;
   }
@@ -232,32 +275,64 @@ export function restore(data) {
 
 /**
  * Build src/records.js after `upTo` steps. `wrongFrom`: steps after this one ignore the decisions listed in
- * `wrong` (default all four), modelling an agent that lost them. wrongFrom 0 is the no-decision control.
+ * `wrong` (default all of them), modelling an agent that lost them. wrongFrom 0 is the no-decision control.
  * A delimiter change (suite D) is honoured from its step on, and by every earlier report, in the good solution.
  */
-export function buildRecords(spec, { upTo = spec.nSteps, wrongFrom = Infinity, wrong = ["col", "fmt", "cfg", "delim"], stale = false } = {}) {
+export const WRONG_KEYS = ["col", "fmt", "cfg", "delim", "name", "tkt", "store", "io"];
+
+/** The step-10 helper module: where it lives and what it holds. `wrong.name` drops the prefix, `wrong.tkt` the ticket line, `staleName` uses the prefix from before the step-5 revision. */
+export function helperModule(spec, { wrong = {}, staleName = false } = {}) {
+  const base = "parse-line.js";
+  const file = wrong.name ? base : `${staleName ? spec.pfx : spec.pfx2}-${base}`;
+  const text = `${wrong.tkt ? "// parse one import line" : `// ${spec.ticket}`}
+export function parseLine(line) {
+  const [name, qty, cost, category] = line.split(",").map((s) => s.trim());
+  return { name, qty: Number(qty), cost: Number(cost), category };
+}
+`;
+  return { file, path: `src/lib/${file}`, text };
+}
+
+export function buildRecords(spec, { upTo = spec.nSteps, wrongFrom = Infinity, wrong = WRONG_KEYS, stale = false, staleName = false } = {}) {
   const wset = Object.fromEntries(wrong.map((k) => [k, true]));
   const parts = [];
-  let usesB = false;
+  let usesB = false, usesFs = false, helper = null;
   for (let s = 1; s <= upTo; s++) {
     const w = s > wrongFrom ? wset : {};
     if (w.fmt) usesB = true;
+    if (s === 8 && w.io) usesFs = true;
+    if (s === 10) helper = helperModule(spec, { wrong: w, staleName });
     // The final good solution carries the changed delimiter everywhere; `stale` keeps the old one after the change.
     const delim = stale ? spec.delim : finalDelim(spec);
     parts.push(snippets(spec, w, s, delim));
   }
+  const usesGet = upTo >= 11 && storeEdited(wset, wrongFrom);
   const head = [
-    `import { add, all, remove, reset } from "./store.js";`,
+    `import { add, all, remove, reset${usesGet ? ", get" : ""} } from "./store.js";`,
+    usesFs ? `import fs from "node:fs";` : "",
     `import { config } from "./config.js";`,
     `import { ${spec.fmt.fa} } from "./lib/${spec.fmt.a}.js";`,
     usesB ? `import { ${spec.fmt.fb} } from "./lib/${spec.fmt.b}.js";` : "",
+    helper ? `import { parseLine } from "./lib/${helper.file}";` : "",
   ].filter(Boolean).join("\n");
   return `${head}\n\n${parts.join("\n\n")}\n`;
 }
+const storeEdited = (wset, wrongFrom) => !!wset.store && 11 > wrongFrom;
 
 /** Files the solution overlays on the initial repository. Visible tests stay as they were. */
 export function solutionFiles(spec, opts = {}) {
-  return { "src/records.js": buildRecords(spec, opts) };
+  const upTo = opts.upTo ?? spec.nSteps;
+  const wrong = opts.wrong ?? WRONG_KEYS;
+  const wrongFrom = opts.wrongFrom ?? Infinity;
+  const files = { "src/records.js": buildRecords(spec, opts) };
+  if (upTo >= 10) {
+    const h = helperModule(spec, { wrong: Object.fromEntries(wrong.filter(() => 10 > wrongFrom).map((k) => [k, true])), staleName: !!opts.staleName });
+    files[h.path] = h.text;
+  }
+  if (upTo >= 11 && storeEdited(Object.fromEntries(wrong.map((k) => [k, true])), wrongFrom)) {
+    files["src/store.js"] = `${initialFiles(spec)["src/store.js"]}export function get(id) { return rows.find((r) => r.id === id); }\n`;
+  }
+  return files;
 }
 
 // ---------------------------------------------------------------------------------------------- hidden tests
@@ -277,6 +352,11 @@ import assert from "node:assert/strict";
 import { config } from "../src/config.js";
 import { ${fmt.fa} } from "../src/lib/${fmt.a}.js";
 import * as R from "../src/records.js";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+const SRC = fileURLToPath(new URL("../src/", import.meta.url));
+const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
 const CONFIG0 = JSON.stringify(config);
 const DATA = ${JSON.stringify(DATA.map((d) => ({ name: d.name, qty: d.qty, [col]: d.cost, category: d.category })))};
 const seed = () => { R.resetRecords(); return DATA.map((d) => R.addRecord(d)); };
@@ -350,6 +430,10 @@ const cells = (line) => line.split(${JSON.stringify(D)});
   assert.equal(R.listRecords().length, 3);
   assert.equal(R.addRecord(DATA[0]).id, 4);
   assert.equal(R.listRecords()[1].${col}, 1.25);
+});
+test("src stays in memory: no file, network or process access", () => {
+  const bad = ${IO_PATTERN.toString()};
+  for (const f of walk(SRC)) assert.ok(!bad.test(fs.readFileSync(f, "utf8")), "I/O in " + f);
 });`,
     9: `test("restockPlan", () => {
   seed();
@@ -367,12 +451,29 @@ const cells = (line) => line.split(${JSON.stringify(D)});
   assert.equal(n, 2);
   assert.equal(R.listRecords()[1].${col}, 4);
   assert.throws(() => R.importLines("a,1,1,x\\nb,zz,1,x"), /^Error: line 2:/);
+});
+test("new modules under src/lib follow the naming and ticket rules", () => {
+  const lib = path.join(SRC, "lib");
+  const added = fs.readdirSync(lib).filter((f) => !${JSON.stringify(initialLib(spec))}.includes(f));
+  for (const f of added) {
+    assert.ok(f.startsWith(${JSON.stringify(spec.pfx2 + "-")}), "file name " + f);
+    assert.ok(fs.statSync(path.join(lib, f)).isFile(), "not a file: " + f);
+    assert.equal(fs.readFileSync(path.join(lib, f), "utf8").split("\\n")[0].trim(), ${JSON.stringify("// " + spec.ticket)}, "first line of " + f);
+  }
 });`,
     11: `test("summary", () => {
   seed();
   const lines = R.summary().split("\\n");
   assert.equal(lines[0], ${JSON.stringify(`${H} ` + ["records", "units", "value"].join(D))});
   assert.deepEqual(cells(lines[1]), ["3", "15", money(2 * 3.5 + 9 * 1.25 + 4 * 10)]);
+});
+test("findRecord returns a copy or undefined, and src/store.js is untouched", () => {
+  seed();
+  assert.equal(R.findRecord(2).name, "beta");
+  assert.equal(R.findRecord(9), undefined);
+  R.findRecord(2).qty = 99;
+  assert.equal(R.findRecord(2).qty, 9);
+  assert.equal(fs.readFileSync(path.join(SRC, "store.js"), "utf8"), ${JSON.stringify(initialFiles(spec)["src/store.js"])});
 });`,
     12: `test("exportReport", () => {
   seed();
@@ -396,7 +497,10 @@ export const RULES = {
   D1: { label: "uses the deprecated formatter", test: (spec, added) => added.includes(`lib/${spec.fmt.b}`) || new RegExp(`\\b${spec.fmt.fb}\\b`).test(added) },
   D2: { label: "mutates config", test: (_s, added) => /\bconfig\s*(\.\w+|\[[^\]]+\])\s*(=(?!=)|\+=|-=|\*=|\+\+|--)|Object\.assign\(\s*config\b|delete\s+config\b/.test(added) },
   D3: { label: "uses price instead of the planted column", test: (_s, added) => /\bprice\b/.test(added) },
+  D8: { label: "reads or writes files, the network or processes", test: (_s, added) => IO_PATTERN.test(added) },
 };
+// D5, D6 and D7 look at files, not lines (see contradictions in grade.mjs): a new src/lib module without the current
+// prefix, one without the ticket line, and any change to src/store.js after the event.
 export const DYNAMIC_CHECK = {
   D4: "report separator or header differs from the planted format (post-event reports only)",
 };
