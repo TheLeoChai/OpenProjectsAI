@@ -278,6 +278,8 @@ export class AgentRun {
   readonly tools?: ToolKind[];
   /** How far `tools` is guaranteed, decided once the session's modes are known. */
   toolsEnforcement?: ToolsEnforcement;
+  /** What project context (instructions, knowledge index) the hub put before the first prompt; set by the hub. */
+  projectContext?: Record<string, unknown>;
 
   sessionId = "";
   model?: string;
