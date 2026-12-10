@@ -1,6 +1,6 @@
 # Reference
 
-Technical reference for mcp-agent-hub: install and update details, provider setup, every tool and parameter, configuration, scripts, tests, troubleshooting and known limits. For an overview and a quick start, read the [README](../README.md) first.
+Technical reference for mcp-agent-hub: install and update details, provider setup, every tool and parameter, configuration, scripts, tests, troubleshooting and known limits. For an overview and a quick start, read the [README](../README.md) and the [guide](guide.md) first.
 
 Contents: [Why this exists](#why-this-exists), [How it works](#how-it-works), [Requirements](#requirements), [Install](#install), [Connecting it to a CLI](#connecting-it-to-claude-code), [Providers and authentication](#providers-and-authentication), [Features](#features), [Models and reasoning level](#models-and-reasoning-level), [Tool reference](#tool-reference), [Cross-CLI sessions](#cross-cli-sessions-and-subagent-messaging), [Debating a decision](#using-it-debating-a-decision), [Long jobs and wake-ups](#using-it-long-jobs-and-being-woken), [The debate method](#the-debate-method), [Configuration](#configuration), [Maintenance scripts](#maintenance-scripts), [Tests](#tests), [Troubleshooting](#troubleshooting), [Limits and known gaps](#limits-and-known-gaps).
 

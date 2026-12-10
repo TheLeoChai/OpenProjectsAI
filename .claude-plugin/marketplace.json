@@ -1,7 +1,7 @@
 {
   "name": "openprojects",
   "description": "OpenProjects: an open, cross-vendor alternative to Claude Projects for coding agents",
-  "owner": { "name": "Leo Chai" },
+  "owner": { "name": "OpenProjects contributors" },
   "plugins": [
     {
       "name": "agent-hub",

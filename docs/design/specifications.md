@@ -176,7 +176,7 @@ Status: built, not checked independently. With nothing set up the hub registers 
 
 Help people learn it.
 
-Status: built, not tested with a new user. The README is in layers and `docs/learn` has four step by step guides and a diagram.
+Status: built, not tested with a new user. The guide is in layers and `docs/learn` has four step by step guides and a diagram.
 
 ## Known limitations
 
