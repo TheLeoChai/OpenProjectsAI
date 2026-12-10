@@ -21,7 +21,7 @@ if (!isUplink && marker) {
   }
   console.error(`[agent-hub] AGENT_HUB_NO_PROFILE_HUB is set but this process's parent (pid ${process.ppid}) is not the resumed agy it names; starting as usual`);
 }
-// `npx mcp-agent-hub enable|disable <layer>` and `status` run the layer setup (src/setup.ts reads process.argv) and exit.
+// `npx openprojects enable|disable <layer>` and `status` run the layer setup (src/setup.ts reads process.argv) and exit.
 if (!isUplink && ["enable", "disable", "status"].includes(process.argv[2] ?? "")) {
   await import("./setup.js");
 } else if (isUplink) {

@@ -6,7 +6,7 @@ Goal: a GIF of about 25 seconds, 100 columns by 28 rows, that shows one CLI aski
 
 1. A scratch repository with a small branch that has a real bug in the diff (for example an off-by-one in a loop).
 2. Claude Code signed in, and `codex login` done.
-3. The hub registered: `claude mcp add agent-hub --scope user -- npx -y mcp-agent-hub`. Restart Claude Code so the tools are loaded.
+3. The hub registered: `claude mcp add agent-hub --scope user -- npx -y openprojects`. Restart Claude Code so the tools are loaded.
 4. A clean terminal with a large font and no personal paths, prompts or account names on screen. Use a throwaway folder such as `~/demo`.
 
 ## Recording

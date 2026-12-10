@@ -14,7 +14,7 @@ Not affiliated with or endorsed by Anthropic, OpenAI or Google. The badge is a j
 
 You already live in one coding CLI. OpenProjects lets that CLI **ask or delegate to Claude, Codex, agy (Antigravity) or any ACP agent**, each on its own login, and lets every agent start from the same **project context**: one `AGENTS.md` and a `knowledge/` folder, no per-vendor copies. No daemon, no config edits, nothing stored but transcripts.
 
-Release 1.0 is two things: the **hub** (`mcp-agent-hub`, an MCP server) and **portable project context**. Memory, templates and routing are release 2: see the [roadmap](docs/roadmap/release-2.md).
+Release 1.0 is two things: the **hub** (`openprojects` on npm, an MCP server) and **portable project context**. Memory, templates and routing are release 2: see the [roadmap](docs/roadmap/release-2.md).
 
 ## Quickstart (under five minutes)
 
@@ -26,19 +26,19 @@ Requirements:
 Claude Code:
 
 ```bash
-claude mcp add agent-hub --scope user -- npx -y mcp-agent-hub
+claude mcp add agent-hub --scope user -- npx -y openprojects
 ```
 
 Codex:
 
 ```bash
-codex mcp add agent-hub -- npx -y mcp-agent-hub
+codex mcp add agent-hub -- npx -y openprojects
 ```
 
 agy (Antigravity): add the same command to its MCP config, see the [reference](docs/reference.md#connecting-it-to-antigravity).
 
 ```json
-{ "mcpServers": { "agent-hub": { "command": "npx", "args": ["-y", "mcp-agent-hub"] } } }
+{ "mcpServers": { "agent-hub": { "command": "npx", "args": ["-y", "openprojects"] } } }
 ```
 
 Restart the CLI, then say: **"Ask Codex to review my diff."** The hub starts Codex on its own login, returns the answer and keeps no credentials. If a CLI is missing or signed out, `agent_status` says which command to run.
@@ -60,7 +60,7 @@ Core is always on. Everything else is opt in, one command each. Status is stated
 | extras | Presets, resume, permissions, housekeeping tools | Built |
 | labs | agy cloud, remote MCP and tunnel, Azure gate, DB proxy, dsh | No support promise |
 
-Enable a layer with `npx mcp-agent-hub enable <layer>` (`disable` takes it back out, `status` lists them). From a source checkout the same commands run as `node dist/index.js enable <layer>`. The [guide](docs/guide.md) has the details.
+Enable a layer with `npx openprojects enable <layer>` (`disable` takes it back out, `status` lists them). From a source checkout the same commands run as `node dist/index.js enable <layer>`. The [guide](docs/guide.md) has the details.
 
 ## Docs
 

@@ -12,7 +12,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 1. Set up comms. In a terminal, in the hub's checkout, run:
 
    ```
-   npx mcp-agent-hub enable comms
+   npx openprojects enable comms
    ```
 
    It writes `"comms": true` into `~/.agent-hub/config.json` and keeps everything else in that file. The hub and the daemon both read it. `node dist/setup.js` alone shows what is set up, and `node dist/setup.js off comms` takes it back out. (`AGENT_HUB_COMMS=1` in the environment of the agent-hub MCP entry still works too, as an override of the file.)
@@ -76,9 +76,9 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 
 ## If it does not work
 
-- `agent-to-agent messaging needs comms set up: run `npx mcp-agent-hub enable comms`, then stop the session daemon so the next hub starts it with comms ...` Comms is not set up, or the daemon started before it was. Steps 1 and 2.
+- `agent-to-agent messaging needs comms set up: run `npx openprojects enable comms`, then stop the session daemon so the next hub starts it with comms ...` Comms is not set up, or the daemon started before it was. Steps 1 and 2.
 - The hub's log says `comms is set up here but the running daemon started without it`. Same fix, step 2.
-- `agent_notify` is not a known tool. Comms is not set up for this hub. Check step 1 (`npx mcp-agent-hub status` shows it) and restart your CLI.
+- `agent_notify` is not a known tool. Comms is not set up for this hub. Check step 1 (`npx openprojects status` shows it) and restart your CLI.
 - The writer has no `peer_send` tool. Same cause as above.
 - `no registered agent is called "reviwer". Nearest names: reviewer. Nothing was sent.` Use the name as listed.
 - `no session daemon: agent messaging needs it (is AGENT_HUB_DAEMON_PORT 0?)`. The daemon is turned off. Remove `AGENT_HUB_DAEMON_PORT=0` from the hub's environment.
@@ -87,7 +87,7 @@ Goal: turn on agent messaging, start two agents on different providers, and have
 
 - Your own Claude Code, Codex or `agy` session can be woken by a message too, once its hooks are installed: `node scripts/sync-cli-configs.mjs --claude-hooks --hooks --apply`. A plain `codex` TUI and an `agy` terminal get the message at their next turn end. [Codex and Antigravity channels and hooks](../reference.md#codex-and-antigravity-channels-and-hooks) has the details.
 - A subagent can ask its parent and wait: `parent_message(kind: "question", message: "...", wait_for_reply: true)`. The parent answers with `child_reply`.
-- Dispatch with `permission_mode: "ask"` to hold an agent's tool requests for you. `agent_status` shows them, `agent_permission` answers them, and a watcher gets a `waiting_for_input` notice. This needs the advanced step as well as comms: run `npx mcp-agent-hub enable extras` and restart your CLI first. Without it the hub refuses the dispatch, because `agent_permission` is an advanced tool.
+- Dispatch with `permission_mode: "ask"` to hold an agent's tool requests for you. `agent_status` shows them, `agent_permission` answers them, and a watcher gets a `waiting_for_input` notice. This needs the advanced step as well as comms: run `npx openprojects enable extras` and restart your CLI first. Without it the hub refuses the dispatch, because `agent_permission` is an advanced tool.
 - Loops are limited: after 8 hops or 24 messages on one chain, sends are refused. The limits are in [Agents talking to each other](../reference.md#agents-talking-to-each-other).
 
 Next: [A cloud session](03-cloud-session.md).

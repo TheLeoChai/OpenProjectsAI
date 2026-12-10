@@ -37,7 +37,7 @@ test("describeBuild says a newer release exists, or that it is current, or that 
   let r = await describeBuild();
   assert.equal(server.lastUrl, `/${PACKAGE_NAME}/latest`);
   assert.deepEqual([r.checked, r.newer_available, r.latest], [true, true, "99.0.0"]);
-  assert.match(r.action, /npx -y mcp-agent-hub@latest/);
+  assert.match(r.action, /npx -y openprojects@latest/);
   server.closeAllConnections();
   await new Promise((r) => server.close(r));
 

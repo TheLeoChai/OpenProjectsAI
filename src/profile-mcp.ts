@@ -26,7 +26,9 @@ export function defaultProfileDir(): string {
   return path.join(process.env.AGENT_HUB_STATE_DIR ?? path.join(os.homedir(), ".agent-hub", "runs"), "profiles");
 }
 
-const HUB_PACKAGE = "mcp-agent-hub";
+/** The package's names: `openprojects` on npm, `mcp-agent-hub` before the rename (its bin keeps both names). */
+const HUB_PACKAGES = ["openprojects", "mcp-agent-hub"];
+const isHubPackage = (n: unknown): boolean => typeof n === "string" && HUB_PACKAGES.includes(n);
 const HUB_NAME = /^(mcp[-_])?agent[-_]hub([-_].*)?$/i;
 /** Wrapper scripts read for what they start: one level deep, and only small ones. */
 const WRAPPER = /\.(cmd|bat|ps1|sh)$/i;
@@ -85,7 +87,7 @@ function expandDefaults(word: string): string {
 /** `agenthub`, `my-agent-hub`, `Agent Hub`: "agent" then "hub" as whole words, or the word "agenthub". Not `agent-hubspot`. */
 function hubWords(name: string): boolean {
   const w = name.toLowerCase().split(/[\s_.-]+/);
-  return w.includes("agenthub") || w.some((x, i) => x === "agent" && w[i + 1] === "hub");
+  return w.includes("agenthub") || w.includes("openprojects") || w.some((x, i) => x === "agent" && w[i + 1] === "hub");
 }
 
 function envNames(env: unknown): string[] {
@@ -126,7 +128,7 @@ function nodeOptionsLoadHub(value: string | undefined, cwd: string | undefined):
  */
 function preloadsHub(target: string, cwd: string | undefined): boolean {
   if (isHubScript(target, cwd, false)) return true;
-  if (/^(@[^/]+\/)?mcp-agent-hub(\/.*)?$/i.test(target)) return true;
+  if (/^(@[^/]+\/)?(?:mcp-agent-hub|openprojects)(\/.*)?$/i.test(target)) return true;
   const data = /^data:[^,]*?(;base64)?,(.*)$/is.exec(target);
   if (data) {
     let code = data[2];
@@ -256,7 +258,7 @@ const RUNNER_VALUE_FLAGS = new Set(["-p", "--package", "-c", "--call", "--cache"
 function launchesHub(argv: string[], cwd: string | undefined, depth: number): boolean {
   if (argv.length === 0) return false;
   let [cmd, ...rest] = argv;
-  // A whole command line given as one string (`cmd /c "npx -y mcp-agent-hub"` as the command, or one quoted argument).
+  // A whole command line given as one string (`cmd /c "npx -y openprojects"` as the command, or one quoted argument).
   // A path with spaces is not one: a program that exists (Windows adds .exe and the like), or an absolute path whose
   // arguments come separately (`C:\Program Files\nodejs\node`).
   const spacedPath = ["", ".exe", ".cmd", ".bat", ".com"].some((e) => fs.existsSync(cmd + e)) || (rest.length > 0 && path.isAbsolute(cmd.trim()));
@@ -268,7 +270,7 @@ function launchesHub(argv: string[], cwd: string | undefined, depth: number): bo
   const prog = program(cmd);
 
   // The package's bin shim, by path or on PATH. Only its own name: an `agent-hub` command is some other product.
-  if (prog === HUB_PACKAGE) return true;
+  if (isHubPackage(prog)) return true;
   if (prog === "cmd") {
     const i = rest.findIndex((a) => /^\/[ck]$/i.test(a));
     return i >= 0 && commandLine(rest.slice(i + 1), cwd, depth, { caret: true });
@@ -437,9 +439,9 @@ const COMMAND_OPTIONS = /^--?(stdio|cmd|command|exec|run|server|spawn|c)$/i;
  */
 function isHubBinOrEntry(arg: string, cwd: string | undefined): boolean {
   // The bin by name, a shim with its extension, or an extensionless shim file (a folder of that name is data).
-  if (/^mcp-agent-hub\.(cmd|ps1|exe)$/i.test(path.basename(arg.replace(/\\/g, "/")))) return true;
-  if (/^mcp-agent-hub$/i.test(arg)) return true;
-  if (/(^|[\\/])mcp-agent-hub$/i.test(arg)) {
+  if (/^(?:mcp-agent-hub|openprojects)\.(cmd|ps1|exe)$/i.test(path.basename(arg.replace(/\\/g, "/")))) return true;
+  if (/^(?:mcp-agent-hub|openprojects)$/i.test(arg)) return true;
+  if (/(^|[\\/])(?:mcp-agent-hub|openprojects)$/i.test(arg)) {
     try {
       if (fs.statSync(resolvePath(arg, cwd) ?? arg).isFile()) return true;
     } catch {
@@ -835,7 +837,7 @@ function packageManagerLaunchesHub(prog: string, args: string[], cwd: string | u
   if (!name) return false;
   // pnpm, yarn and bun run a bin of the project by name when no script has it: the hub's own bin. That holds with or
   // without a cwd (the bin is found from wherever the CLI starts the server).
-  if (prog !== "npm" && name === HUB_PACKAGE) return true;
+  if (prog !== "npm" && isHubPackage(name)) return true;
   if (dir === undefined) return false;
   if (selectors.length > 0 || everyWorkspace) {
     return workspaceDirs(dir, selectors, everyWorkspace).some((w) => packageScriptLaunchesHub(w, name!, depth, prog));
@@ -978,17 +980,17 @@ function isHubSpec(spec: string, cwd: string | undefined): boolean {
   const alias = /^(?:@[^/@]+\/)?[^/@]+@npm:(.+)$/i.exec(s);
   if (alias) s = alias[1];
   // Only this package's own name, with any scope (a fork) or version: `agent-hub` and `@acme/agent-hub` are other products.
-  if (/^(@[^/]+\/)?mcp-agent-hub(@.*)?$/i.test(s)) return true;
-  if (/^((github|gitlab|bitbucket|gist):)?[\w.-]+\/mcp-agent-hub(\.git)?([#@].*)?$/i.test(s)) return true;
+  if (/^(@[^/]+\/)?(?:mcp-agent-hub|openprojects)(@.*)?$/i.test(s)) return true;
+  if (/^((github|gitlab|bitbucket|gist):)?[\w.-]+\/(?:mcp-agent-hub|openprojects(?:ai)?)(\.git)?([#@].*)?$/i.test(s)) return true;
   if (/^[a-z+]+:\/\//i.test(s) || /^git@/i.test(s)) {
     const parts = s.replace(/#.*$/, "").replace(/\?.*$/, "").split(/[/:]/).map((p) => decodeURIComponent(p).toLowerCase());
-    return parts.some((p) => /^mcp-agent-hub(\.git)?$/.test(p) || /^mcp-agent-hub-[\w.+-]*\.(tgz|tar\.gz)$/.test(p));
+    return parts.some((p) => /^(?:mcp-agent-hub|openprojects(?:ai)?)(\.git)?$/.test(p) || /^(?:mcp-agent-hub|openprojects)-[\w.+-]*\.(tgz|tar\.gz)$/.test(p));
   }
   if (/^file:/i.test(s) || looksLikePath(s)) {
     const file = resolvePath(s.replace(/^file:(?!\/\/)/i, ""), cwd);
     if (!file) return false;
-    if (/(^|[\\/])mcp-agent-hub-[\w.+-]*\.(tgz|tar\.gz)$/i.test(file)) return true;
-    return readJson(path.join(file, "package.json"))?.name === HUB_PACKAGE;
+    if (/(^|[\\/])(?:mcp-agent-hub|openprojects)-[\w.+-]*\.(tgz|tar\.gz)$/i.test(file)) return true;
+    return isHubPackage(readJson(path.join(file, "package.json"))?.name);
   }
   return false;
 }
@@ -1013,7 +1015,7 @@ function isHubScript(arg: string, cwd: string | undefined, folders = true): bool
   if (!folders) return inHubPackage(file);
   for (const c of nodeCandidates(file)) if (inHubPackage(c)) return true;
   try {
-    if (fs.statSync(file).isDirectory() && readJson(path.join(file, "package.json"))?.name === HUB_PACKAGE) return true;
+    if (fs.statSync(file).isDirectory() && isHubPackage(readJson(path.join(file, "package.json"))?.name)) return true;
   } catch {
     // Not there.
   }
@@ -1113,7 +1115,7 @@ function inHubPackage(file: string, under: RegExp = /^(dist|src)\//): boolean {
       if (pkg) {
         const rel = path.relative(dir, start === path.dirname(file) ? file : real).replace(/\\/g, "/");
         // Windows finds `Dist\index.js` and `DIST/index.js` as `dist/index.js` (R18-3).
-        if (pkg.name === HUB_PACKAGE && under.test(process.platform === "win32" ? rel.toLowerCase() : rel)) return true;
+        if (isHubPackage(pkg.name) && under.test(process.platform === "win32" ? rel.toLowerCase() : rel)) return true;
         break;
       }
       const up = path.dirname(dir);

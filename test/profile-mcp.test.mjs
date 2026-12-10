@@ -45,7 +45,10 @@ test("an agent-hub entry is recognised by its name, by a path to an agent-hub bu
   assert.ok(isAgentHubServer("mcp-agent-hub", {}));
   assert.ok(isAgentHubServer("hub2", { command: "node", args: ["C:\\zz-nowhere\\mcp-agent-hub\\dist\\index.js"] }));
   assert.ok(isAgentHubServer("hub3", { command: "node", args: ["/home/u/agent-hub-dev/dist/hub.js"] }));
-  assert.ok(isAgentHubServer("hub4", { command: "npx", args: ["-y", "mcp-agent-hub"] }));
+  assert.ok(isAgentHubServer("hub4", { command: "npx", args: ["-y", "openprojects"] }));
+  assert.ok(isAgentHubServer("hub4b", { command: "npx", args: ["-y", "mcp-agent-hub@1"] }), "the name before the rename still counts");
+  assert.ok(isAgentHubServer("hub4c", { command: "openprojects" }) && isAgentHubServer("hub4d", { command: "npx", args: ["openprojects@latest"] }));
+  assert.ok(!isAgentHubServer("other", { command: "npx", args: ["-y", "openprojects-foo"] }));
   assert.ok(isAgentHubServer("hub5", { command: "C:\\Users\\me\\AppData\\Roaming\\npm\\mcp-agent-hub.cmd" }));
   // A checkout in a folder with another name: the package.json beside dist/ says what it is.
   const dir = tmp(t, "profile-mcp-pkg-");
@@ -398,14 +401,14 @@ test("audit 15 F3: entries whose name and path do not say agent-hub are still re
   fs.symlinkSync(hub, link, "junction");
   fs.writeFileSync(path.join(root, "start-hub.cmd"), `@echo off\r\nnode "%~dp0dir with spaces\\tools\\dist\\hub.js" %*\r\n`);
   fs.writeFileSync(path.join(root, "start-hub.ps1"), `& node "$PSScriptRoot/orch/dist/index.js" @args\n`);
-  fs.writeFileSync(path.join(root, "start-npx.cmd"), "npx -y mcp-agent-hub@latest\r\n");
+  fs.writeFileSync(path.join(root, "start-npx.cmd"), "npx -y openprojects@latest\r\n");
   fs.writeFileSync(path.join(root, "start-other.cmd"), `node "%~dp0dir with spaces\\tools\\node_modules\\dep\\server.js"\r\n`);
 
   const caught = {
     "dist/hub.js in a folder with another name": ["orch", { command: "node", args: [path.join(hub, "dist", "hub.js")] }],
     "dist/hub.js through a junction": ["orch", { command: "node", args: [path.join(link, "dist", "hub.js")] }],
-    "one string: cmd /c \"npx -y mcp-agent-hub\"": ["orch", { command: "cmd", args: ["/c", '"npx -y mcp-agent-hub"'] }],
-    "the whole command line as the command": ["orch", { command: 'cmd /c "npx -y mcp-agent-hub"' }],
+    "one string: cmd /c \"npx -y openprojects\"": ["orch", { command: "cmd", args: ["/c", '"npx -y openprojects"'] }],
+    "the whole command line as the command": ["orch", { command: 'cmd /c "npx -y openprojects"' }],
     "relative path with a cwd": ["orch", { command: "node", args: ["dist/index.js"], cwd: hub }],
     "relative .\\dist\\index.js with a cwd": ["orch", { command: "node", args: [".\\dist\\index.js"], cwd: link }],
     "npx tsx src/index.ts": ["orch", { command: "npx", args: ["tsx", path.join(hub, "src", "index.ts")] }],
@@ -665,7 +668,7 @@ test("audit 16 R16-2: a hub started from its folder, without an extension, by np
     "npx a local checkout": npx(hub),
     "npm exec --package <git url>": { command: "npm", args: ["exec", "--package=github:owner/mcp-agent-hub#main", "--", "mcp-agent-hub"] },
     "cross-env then node": { command: "cross-env", args: ["FOO=1", "node", path.join(hub, "dist", "index.js")] },
-    "node npx-cli.js -y mcp-agent-hub": { command: "node", args: ["C:/Program Files/nodejs/node_modules/npm/bin/npx-cli.js", "-y", "mcp-agent-hub"] },
+    "node npx-cli.js -y mcp-agent-hub": { command: "node", args: ["C:/Program Files/nodejs/node_modules/npm/bin/npx-cli.js", "-y", "openprojects"] },
     "node --import <checkout file>": { command: "node", args: ["--import", pathToFileURL(path.join(hub, "dist", "index.js")).href, "-e", "0"] },
     "bun run <checkout file>": { command: "bun", args: ["run", path.join(hub, "dist", "index.js")] },
     "bunx mcp-agent-hub": { command: "bunx", args: ["mcp-agent-hub"] },
@@ -680,7 +683,7 @@ test("audit 16 R16-2: a hub started from its folder, without an extension, by np
 test("audit 16: Codex config.toml is read for what each entry launches, whatever the order of its keys and the form of its strings", (t) => {
   const { hub } = hubCheckout(t);
   const forms = {
-    "args before command": `[mcp_servers.orch]\nargs = ["-y", "mcp-agent-hub"]\ncommand = "npx"\n`,
+    "args before command": `[mcp_servers.orch]\nargs = ["-y", "openprojects"]\ncommand = "npx"\n`,
     "a multi-line literal string": `[mcp_servers.orch]\ncommand = "node"\nargs = ['''\n${hub}\\dist\\hub.js''']\n`,
     "a unicode escape": `[mcp_servers.orch]\ncommand = "npx"\nargs = ["-y", "mcp-agent-\\u0068ub"]\n`,
     "a folder run with cwd": `[mcp_servers.orch]\ncommand = "node"\nargs = ["."]\ncwd = ${JSON.stringify(hub)}\n`,
@@ -828,7 +831,7 @@ test("PR #8 review 6: after a launcher's --, only a program this reader follows 
   };
   for (const [what, spec] of Object.entries(kept)) assert.ok(!isAgentHubServer("server", spec), what);
   assert.ok(isAgentHubServer("server", { command: "mcp-proxy", args: ["--", "node", path.join(hub, "dist", "index.js")] }));
-  assert.ok(isAgentHubServer("server", { command: "dotenv", args: ["-e", ".env", "--", "npx", "-y", "mcp-agent-hub"] }));
+  assert.ok(isAgentHubServer("server", { command: "dotenv", args: ["-e", ".env", "--", "npx", "-y", "openprojects"] }));
 });
 
 test("PR #8 review 3: the start-up sweep never removes a mirror's own auth.json when the mirror does not name its real home", (t) => {
@@ -931,7 +934,7 @@ test("PR #8 round 3, 3: a launcher that runs its remaining words, without --, is
     "dotenv -e .env node <hub>": { command: "dotenv", args: ["-e", ".env", "node", entry] },
     "mcp-proxy node <hub>": { command: "mcp-proxy", args: ["node", entry] },
     "uvx mcp-proxy node <hub>": { command: "uvx", args: ["mcp-proxy", "node", entry] },
-    "mcp-proxy npx -y mcp-agent-hub": { command: "mcp-proxy", args: ["npx", "-y", "mcp-agent-hub"] },
+    "mcp-proxy npx -y openprojects": { command: "mcp-proxy", args: ["npx", "-y", "openprojects"] },
     "npx some-proxy node <hub>": { command: "npx", args: ["-y", "some-proxy", "node", entry] },
     "supergateway --stdio \"node <hub>\"": { command: "npx", args: ["-y", "supergateway", "--stdio", `node "${entry}"`] },
     "a wrapper exec'ing cmd /c": { command: "launcher", args: ["cmd", "/c", `node "${entry}"`] },

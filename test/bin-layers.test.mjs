@@ -1,4 +1,4 @@
-// `npx mcp-agent-hub enable|disable <layer>` and `status` go through the package bin (dist/index.js) to the layer setup.
+// `npx openprojects enable|disable <layer>` and `status` go through the package bin (dist/index.js) to the layer setup.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";

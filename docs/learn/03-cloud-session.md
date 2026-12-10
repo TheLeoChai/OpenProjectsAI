@@ -15,7 +15,7 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
 
 ## Steps
 
-1. Enable cloud. In the hub's checkout run `npx mcp-agent-hub enable cloud`. It writes `"remoteMcp": { "enabled": true }` and `"comms": true` into `~/.agent-hub/config.json`. Then stop the running daemon and restart your CLI, as in guide 2, steps 2 and 3. Check:
+1. Enable cloud. In the hub's checkout run `npx openprojects enable cloud`. It writes `"remoteMcp": { "enabled": true }` and `"comms": true` into `~/.agent-hub/config.json`. Then stop the running daemon and restart your CLI, as in guide 2, steps 2 and 3. Check:
 
    ```
    curl http://127.0.0.1:8786/v1/health
@@ -58,7 +58,7 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
    cloud_summon(provider: "claude", task: "Reply with the word PONG and nothing else.", callback: "none")
    ```
 
-   Call it from your CLI through the hub. Use `provider: "antigravity"` for agy (needs `npx mcp-agent-hub enable labs`). For a second Claude account add `account: "second"`. `callback: "none"` tells the lane not to call the hub back, which needs a tunnel.
+   Call it from your CLI through the hub. Use `provider: "antigravity"` for agy (needs `npx openprojects enable labs`). For a second Claude account add `account: "second"`. `callback: "none"` tells the lane not to call the hub back, which needs a tunnel.
 
 6. Watch the lane from your CLI. The summon prints JSON with a `session_id` like `cloud-1a2b3c4d`. Ask your CLI:
 
@@ -90,7 +90,7 @@ The live tests of the reply poller subscribed the parent through the daemon dire
 
 ## If it does not work
 
-- `cloud is not set up. Set it up with `npx mcp-agent-hub enable cloud` ...` Step 1. `AGENT_HUB_REMOTE=0` in the terminal also turns it off; remove it.
+- `cloud is not set up. Set it up with `npx openprojects enable cloud` ...` Step 1. `AGENT_HUB_REMOTE=0` in the terminal also turns it off; remove it.
 - `remote access is switched off (remote.off exists): nothing is summoned while it does`. The kill switch file is there. The doctor's `kill switch` line names it. Remove it only if you put it there on purpose and now want remote access back.
 - `agy is not signed in (...): a person must run `agy acp --login` (Google sign-in in the terminal, then it exits), then summon again`. Run `agy acp --login`.
 - `Claude account "main" does not trust <folder>. ...` Run the command it prints once, choose "Yes, I trust this folder", then `/exit`.

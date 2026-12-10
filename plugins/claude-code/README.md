@@ -4,7 +4,7 @@ Part of [OpenProjects](../../README.md), an open, cross-vendor alternative to Cl
 
 It bundles:
 
-- the `agent-hub` MCP server, started with `npx -y mcp-agent-hub` (Node.js 22+ required);
+- the `agent-hub` MCP server, started with `npx -y openprojects` (Node.js 22+ required);
 - `/agent-hub:ask-agent <provider> <question>`: one question, one answer from another vendor's agent;
 - `/agent-hub:delegate <provider> <task>`: hand a task to another agent in its own git worktree, then review its branch;
 - the `debate` skill: think a decision through with another model in short exchanges.
