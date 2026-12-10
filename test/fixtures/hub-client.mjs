@@ -15,7 +15,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 function unpinnedEnv() {
   const env = { ...process.env };
   if (env.AGENT_HUB_TIERS_PINNED === "1") {
-    for (const k of ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_POLICY", "AGENT_HUB_LABS", "AGENT_HUB_TIERS_PINNED"]) delete env[k];
+    for (const k of ["AGENT_HUB_COMMS", "AGENT_HUB_REMOTE", "AGENT_HUB_ADVANCED", "AGENT_HUB_POLICY", "AGENT_HUB_LABS", "AGENT_HUB_MEMORY", "AGENT_HUB_TIERS_PINNED"]) delete env[k];
   }
   return env;
 }

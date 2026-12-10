@@ -10,6 +10,7 @@ export interface FileLayers {
   cloud: boolean;
   extras: boolean;
   labs: boolean;
+  memory: boolean;
 }
 
 /** The config file as an object; a missing, unreadable or non-object file is empty. */
@@ -24,7 +25,7 @@ export function readConfigFile(configPath: string): Record<string, unknown> {
 
 /** What the file turns on. Every layer is off in a nested hub, whose parent pinned its layers in the env. */
 export function fileLayers(raw: Record<string, unknown>, env: NodeJS.ProcessEnv = process.env): FileLayers {
-  if (env[PINNED_ENV] === "1") return { comms: false, guardrails: false, cloud: false, extras: false, labs: false };
+  if (env[PINNED_ENV] === "1") return { comms: false, guardrails: false, cloud: false, extras: false, labs: false, memory: false };
   const on = (v: unknown) => (v as { enabled?: unknown } | undefined)?.enabled === true;
-  return { comms: raw.comms === true, guardrails: on(raw.policy), cloud: on(raw.remoteMcp), extras: raw.advancedTools === true, labs: raw.labs === true };
+  return { comms: raw.comms === true, guardrails: on(raw.policy), cloud: on(raw.remoteMcp), extras: raw.advancedTools === true, labs: raw.labs === true, memory: raw.memory === true };
 }

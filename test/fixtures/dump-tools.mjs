@@ -30,6 +30,7 @@ export async function dumpTools(root, setup = {}, extraEnv = {}) {
   delete base.AGENT_HUB_ADVANCED;
   delete base.AGENT_HUB_POLICY;
   delete base.AGENT_HUB_LABS;
+  delete base.AGENT_HUB_MEMORY;
   delete base.AGENT_HUB_TIERS_PINNED;
   Object.assign(base, extraEnv);
   const list = async (env) => {
