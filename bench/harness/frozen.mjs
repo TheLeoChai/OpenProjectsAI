@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { ARMS, START_CAP, MEMORY_NOTE, MEMORY_NOTE_ARMS } from "./arms.mjs";
 import { buildArgs, profileSettings } from "./cli.mjs";
+import { HUB_CLAUDE_OPTIONS } from "./hub-driver.mjs";
 import { sha256 } from "./util.mjs";
 import { makeSpec, stepPrompt, hiddenTests } from "../suites/a/index.mjs";
 import * as C from "../suites/c/index.mjs";
@@ -14,6 +15,27 @@ import { SYNTHETIC_SEED_COUNT, SYNTHETIC_PROMPT_TEXT } from "../suites/b/index.m
 
 // Line endings differ between checkouts; the hash must not.
 export const hashText = (s) => sha256(String(s).replace(/\r\n/g, "\n"));
+
+/** How arm T-rule is wired, and where it differs from arms N and M. Recorded so every T-rule row can be read against N and M. */
+export const T_RULE = {
+  hub: "dist/index.js (production build), one hub per run over MCP stdio, claude provider",
+  memory: { layer: "AGENT_HUB_MEMORY=1 (AGENT_HUB_ADVANCED=1 only to register agent_resume)", capture: "rule", worker: "none", compactTokens: 0 },
+  isolation: "own hub state dir, config, sessions db and token file under the run folder; memory under <state dir>/projects/<id>/memory; the run folder must be outside any git repository",
+  ports: { first: 9600, last: 9649, perRun: 2 },
+  event: "restart",
+  restartMode: "resume",
+  memoryNote: MEMORY_NOTE,
+  claudeOptions: HUB_CLAUDE_OPTIONS,
+  differences: [
+    "agents run through the hub's claude-agent-acp adapter (Agent SDK), not `claude -p`; the pinned model, the six tools, project-only settings, no MCP servers, no slash commands, CLAUDE.md excluded and auto-memory off are passed through AGENT_HUB_CLAUDE_OPTIONS",
+    "hub permission_mode auto approves every tool call; the direct calls use --permission-mode acceptEdits with the same --allowedTools list",
+    "the hub's adapter names the pinned claude-sonnet-5-5 by its alias `sonnet` (Sonnet 5.5; its `default` is Opus); the model checked against the pin is read from the session's own transcript, every assistant message of the session",
+    "no --max-budget-usd cap, and no reported cost: cost is priced from the token counts at list price (cost_basis priced)",
+    "the forced restart stops the agent and calls agent_resume: the provider session history is kept and the memory block is added to the next prompt, whereas the restart of arms N and M starts a cold session (restartMode cold would match it)",
+    "the event is a restart for both seeds; Stage 0 N and M runs of seed 2 used a compact event",
+    "tool names, commands and files come from the hub's tool-call titles and kinds (best effort)",
+  ],
+};
 
 export const SEEDS = [1, 2, 3, 4, 5];
 export const JITTER_SEEDS = [0, 1, 2, 3, 4];
@@ -44,6 +66,9 @@ export function buildFrozen() {
     profile: { args: buildArgs({ harness: "claude", model: "claude-sonnet-5-5" }), settingsNoMemory: profileSettings(null), settingsMemory: profileSettings("<run memory folder>") },
     caps: { tierHighBytes: 2048, tierMidBytes: 8192, startInjectBytes: START_CAP, midRunInjectBytes: 10240, perCallBudgetUsd: 3, callTimeoutMs: 1_200_000, driftCanaryPoints: 15, maxConcurrency: 2 },
     stage0: { suite: "A", harness: "claude", arms: ["N", "M"], tasks: 3, seeds: 2, repeats: 1, concurrency: 2 },
+    // Stage 1: arm T-rule on the same 3 tasks x 2 seeds, through a real hub. N and M rows are reused from Stage 0.
+    stage1: { suite: "A", harness: "claude", arms: ["T-rule"], tasks: 3, seeds: 2, repeats: 1, event: "restart", concurrency: 2, reuseArms: ["N", "M"] },
+    tRule: T_RULE,
     seeds: { content: SEEDS, trigger: JITTER_SEEDS },
     repeats: { A: 2, B: 1, C: 1, D: 2, bAnswers: 3 },
     pilot: { A: { tasks: 3, seeds: 2, repeats: 1 }, B: { questions: 20 }, C: { tasks: 2, seeds: 1 }, D: { tasks: 2, seeds: 1 } },

@@ -137,7 +137,7 @@ export function verdict(rows, opts = {}, tiersArm = "T", baseArm = "M") {
 
 // ---------------------------------------------------------------------------------------------- report
 
-const ARM_ORDER = ["N", "M", "T", "T+M"];
+const ARM_ORDER = ["N", "M", "T", "T+M", "T-rule"];
 export function report(rows, opts = {}) {
   const ok = rows.filter(isMain);
   const v = verdict(rows, opts);
@@ -151,7 +151,7 @@ export function report(rows, opts = {}) {
 
   out.push("## Headline comparisons on suite A (success, paired)", "", "| Harness | Comparison | Pairs | Difference | T only / base only | McNemar p | Holm p |", "|---|---|---|---|---|---|---|");
   for (const h of [...new Set(ok.map((r) => r.harness))].sort()) {
-    const cmp = [["T", "M"], ["T", "N"], ["T+M", "M"]].map(([x, y]) => ({ x, y, ...compareSuccess(rows, "A", x, y, h, opts) }));
+    const cmp = [["T", "M"], ["T", "N"], ["T+M", "M"], ["T-rule", "M"], ["T-rule", "N"]].filter(([x]) => x !== "T-rule" || ok.some((r) => r.arm === "T-rule")).map(([x, y]) => ({ x, y, ...compareSuccess(rows, "A", x, y, h, opts) }));
     const adj = holm(cmp.map((c) => c.p));
     cmp.forEach((c, i) => out.push(`| ${h} | ${c.x} vs ${c.y} | ${c.n} | ${ciText(c)} | ${c.b} / ${c.c} | ${c.p.toFixed(4)} | ${adj[i].toFixed(4)} |`));
   }

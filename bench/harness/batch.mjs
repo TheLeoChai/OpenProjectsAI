@@ -53,6 +53,19 @@ export function stage0Plans(cfg) {
   return expandPlans(sized, { suites: [s.suite], arms: s.arms, harnesses: [s.harness], pilot: true, control: false });
 }
 
+/** Stage 1: arm T-rule on suite A, Claude only, no control runs (3 tasks x 2 seeds = 6 runs). Every run's event is the configured restart. */
+export function stage1Plans(cfg) {
+  const s = cfg.stage1;
+  const sized = { ...cfg, pilot: { ...cfg.pilot, [s.suite]: { tasks: s.tasks, seeds: s.seeds, repeats: s.repeats } } };
+  return expandPlans(sized, { suites: [s.suite], arms: s.arms, harnesses: [s.harness], pilot: true, control: false }).map((p) => withId({ ...p, event: s.event }));
+}
+
+/** Stage 0 rows of the reused arms, read from another run's results file (read only), skipping runs already in `have`. */
+export function reusedRows(cfg, rows, have = []) {
+  const s = cfg.stage1, seen = new Set(have.map((r) => r.run_id));
+  return rows.filter((r) => r.status === "ok" && s.reuseArms.includes(r.arm) && r.suite === s.suite && r.harness === s.harness && !r.control && !seen.has(r.run_id));
+}
+
 /** One line per run: outcome, cost and the cache-hit rate of the run's agent calls (the 5-minute cache must stay warm). */
 export function runTable(rows) {
   const pct = (x) => (typeof x === "number" ? `${Math.round(x * 100)}%` : "n/a");

@@ -60,7 +60,7 @@ test("arm M is native auto-memory: same prompts as N, a harness-owned memory fol
   assert.ok(seen.M.every((o) => typeof o.memoryDir === "string" && o.memoryDir.endsWith("memory") && !o.memoryDir.startsWith(o.cwd)), "arm M memory folder sits beside the workspace");
   const note = CFG.armPrompts.memoryNote;
   assert.equal(note, "Save important decisions, constraints and preferences to your memory as you go.");
-  assert.deepEqual(CFG.armPrompts.arms, ["M", "T", "T+M"], "the frozen config documents which arms get the line");
+  assert.deepEqual(CFG.armPrompts.arms, ["M", "T", "T+M", "T-rule"],"the frozen config documents which arms get the line");
   assert.ok(seen.N.every((o) => !o.prompt.includes(note)), "arm N never gets the memory line");
   assert.deepEqual(seen.M.map((o) => o.prompt), seen.N.map((o) => `${o.prompt}\n\n${note}`), "the prompts of N and M differ by the one memory line, at the end");
   assert.equal(rowM.injected_bytes.total, 0);

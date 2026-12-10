@@ -28,7 +28,8 @@
     "arms": [
       "M",
       "T",
-      "T+M"
+      "T+M",
+      "T-rule"
     ]
   },
   "profile": {
@@ -87,6 +88,81 @@
     "seeds": 2,
     "repeats": 1,
     "concurrency": 2
+  },
+  "stage1": {
+    "suite": "A",
+    "harness": "claude",
+    "arms": [
+      "T-rule"
+    ],
+    "tasks": 3,
+    "seeds": 2,
+    "repeats": 1,
+    "event": "restart",
+    "concurrency": 2,
+    "reuseArms": [
+      "N",
+      "M"
+    ]
+  },
+  "tRule": {
+    "hub": "dist/index.js (production build), one hub per run over MCP stdio, claude provider",
+    "memory": {
+      "layer": "AGENT_HUB_MEMORY=1 (AGENT_HUB_ADVANCED=1 only to register agent_resume)",
+      "capture": "rule",
+      "worker": "none",
+      "compactTokens": 0
+    },
+    "isolation": "own hub state dir, config, sessions db and token file under the run folder; memory under <state dir>/projects/<id>/memory; the run folder must be outside any git repository",
+    "ports": {
+      "first": 9600,
+      "last": 9649,
+      "perRun": 2
+    },
+    "event": "restart",
+    "restartMode": "resume",
+    "memoryNote": "Save important decisions, constraints and preferences to your memory as you go.",
+    "claudeOptions": {
+      "settingSources": [
+        "project"
+      ],
+      "tools": [
+        "Bash",
+        "Edit",
+        "Write",
+        "Read",
+        "Glob",
+        "Grep"
+      ],
+      "allowedTools": [
+        "Bash",
+        "Edit",
+        "Write",
+        "Read",
+        "Glob",
+        "Grep"
+      ],
+      "mcpServers": {},
+      "extraArgs": {
+        "disable-slash-commands": null
+      },
+      "settings": {
+        "claudeMdExcludes": [
+          "**/CLAUDE.md",
+          "**/CLAUDE.local.md"
+        ],
+        "autoMemoryEnabled": false
+      }
+    },
+    "differences": [
+      "agents run through the hub's claude-agent-acp adapter (Agent SDK), not `claude -p`; the pinned model, the six tools, project-only settings, no MCP servers, no slash commands, CLAUDE.md excluded and auto-memory off are passed through AGENT_HUB_CLAUDE_OPTIONS",
+      "hub permission_mode auto approves every tool call; the direct calls use --permission-mode acceptEdits with the same --allowedTools list",
+      "the hub's adapter names the pinned claude-sonnet-5-5 by its alias `sonnet` (Sonnet 5.5; its `default` is Opus); the model checked against the pin is read from the session's own transcript, every assistant message of the session",
+      "no --max-budget-usd cap, and no reported cost: cost is priced from the token counts at list price (cost_basis priced)",
+      "the forced restart stops the agent and calls agent_resume: the provider session history is kept and the memory block is added to the next prompt, whereas the restart of arms N and M starts a cold session (restartMode cold would match it)",
+      "the event is a restart for both seeds; Stage 0 N and M runs of seed 2 used a compact event",
+      "tool names, commands and files come from the hub's tool-call titles and kinds (best effort)"
+    ]
   },
   "seeds": {
     "content": [

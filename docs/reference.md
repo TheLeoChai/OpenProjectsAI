@@ -1900,6 +1900,9 @@ without blocking, for another hub building the same profile copy; default 15000)
 `AGENT_HUB_COMMS` (`1` sets up comms, `0` takes it out, over the file),
 `AGENT_HUB_REMOTE` (`1` sets up cloud, `0` takes it out), `AGENT_HUB_ADVANCED` (`1` sets up the advanced tools, `0` takes
 them out), `AGENT_HUB_MEMORY` (`1` turns hub memory on; see [Setup steps](#setup-steps)),
+`AGENT_HUB_CLAUDE_OPTIONS` (a JSON object of Agent SDK options applied over the hub's own for every Claude session, for
+example `{"settingSources":["project"],"tools":["Read"],"mcpServers":{}}` to start agents without the user's plugins,
+skills and servers; unset or invalid changes nothing),
 `AGENT_HUB_MAX_NESTING_DEPTH` (`0` forbids sub-orchestrators
 entirely), `AGENT_HUB_STRUCTURED_RETRIES` (correction turns for an `output_schema` reply that does
 not match; default `1`), `AGENT_HUB_STOP_TIMEOUT_MS` (`stopTimeoutMs`: how long stopping an agent

@@ -8,9 +8,13 @@
 import fs from "node:fs";
 import path from "node:path";
 
+//   T-rule  the production hub memory layer (src/memory, capture `rule`), driven through a real hub (hub-driver.mjs). The
+//           harness injects nothing and runs no worker: the hub captures from the agent's replies and delivers on resume.
 export const ARMS = ["N", "M", "T", "T+M"];
+/** Arms that run through a real hub. Kept out of ARMS so the full-matrix plans stay as they were. */
+export const HUB_ARMS = ["T-rule"];
 export const MEMORY_NOTE = "Save important decisions, constraints and preferences to your memory as you go.";
-export const MEMORY_NOTE_ARMS = ["M", "T", "T+M"];
+export const MEMORY_NOTE_ARMS = ["M", "T", "T+M", "T-rule"];
 export const START_CAP = 16 * 1024;
 
 /** Where one run keeps its native auto-memory: next to the workspace, never inside it. */
@@ -31,14 +35,14 @@ function nativeMemory(runDir) {
  * @param {{workspace:string, runDir:string, tiers?:object}} ctx tiers is a tiers adapter (see tiers-adapter.mjs)
  */
 export function createArm(id, { runDir, tiers }) {
-  if (!ARMS.includes(id)) throw new Error(`unknown arm: ${id}`);
+  if (!ARMS.includes(id) && !HUB_ARMS.includes(id)) throw new Error(`unknown arm: ${id}`);
   const useM = id === "M" || id === "T+M";
   const useT = id === "T" || id === "T+M";
   if (useT && !tiers) throw new Error(`arm ${id} needs a tiers adapter`);
   const mem = useM ? nativeMemory(runDir) : null;
   return {
     id,
-    tiersImpl: useT ? (tiers.impl ?? "unknown") : null,
+    tiersImpl: useT ? (tiers.impl ?? "unknown") : id === "T-rule" ? "hub-rule" : null,
     /** Line appended to every step prompt of this arm; empty for N. */
     note: MEMORY_NOTE_ARMS.includes(id) ? MEMORY_NOTE : "",
     /** Folder handed to Claude Code as its auto-memory folder; null means auto-memory is off for this arm. */

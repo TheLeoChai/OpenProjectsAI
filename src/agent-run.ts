@@ -100,7 +100,24 @@ export function adapterSessionMeta(provider: string, cfg: ProviderConfig, cwd?: 
   const profile = claudeProfileMcpServers(claudeConfigDir(cfg), cwd).servers;
   const options: Record<string, unknown> = { strictMcpConfig: true };
   if (Object.keys(profile).length) options.mcpServers = profile;
-  return { claudeCode: { options } };
+  return { claudeCode: { options: { ...options, ...envClaudeOptions() } } };
+}
+
+/**
+ * Extra Agent SDK options for every Claude session of this hub, from `AGENT_HUB_CLAUDE_OPTIONS` (a JSON object, for
+ * example `{"settingSources":["project"],"tools":["Read"]}`). Applied over the hub's own options, so it can narrow what a
+ * session loads; the benchmark uses it to run hub agents in the same clean profile as its direct `claude -p` calls.
+ * Unset, empty, not JSON, or not an object: nothing changes.
+ */
+export function envClaudeOptions(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> {
+  const raw = env.AGENT_HUB_CLAUDE_OPTIONS;
+  if (!raw) return {};
+  try {
+    const v: unknown = JSON.parse(raw);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 /** Hub or agent-started turns in a row (wakes, follow-ups, the adapter's own) allowed without a turn from an orchestrator. */

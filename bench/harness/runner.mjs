@@ -92,6 +92,16 @@ export async function executeCoding(plan, deps) {
   arm.prepare();
   if (!arm.isStoreEmpty()) throw new Error("memory store not empty at start"); // contamination guard
 
+  // Arm T-rule: the steps run through a real hub with the memory layer on, one hub per run (its own state dir and memory dir).
+  let hub = null, hubMem = null;
+  if (plan.arm === "T-rule") {
+    if (plan.suite !== "A" || (plan.event ?? "restart") !== "restart") throw new Error("arm T-rule runs suite A with a restart event only");
+    if (!deps.hubFactory) throw new Error("arm T-rule needs a hub driver (deps.hubFactory)");
+    hub = await deps.hubFactory({ runDir, ws, model: cfg.harnesses[plan.harness].model });
+    if (deps.hubHolder) deps.hubHolder.hub = hub;
+    if (Object.keys(hub.readMemory().sizes).length) throw new Error("hub memory not empty at start"); // contamination guard
+  }
+
   const rec = recorder(cfg);
   const boundaries = pickBoundaries(plan, spec);
   const event = boundaries[0];
@@ -104,11 +114,15 @@ export async function executeCoding(plan, deps) {
   let reported = null;
 
   const call = async (role, step, prompt, h = harness, extra = {}) => {
-    const r = await invoke({ harness: h, prompt, cwd: ws, model: modelOf(h), session: extra.session ?? session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs, slash: extra.slash, memoryDir: arm.nativeMemoryDir, profileDir: runDir });
+    const r = hub
+      ? await hub.turn(prompt)
+      : await invoke({ harness: h, prompt, cwd: ws, model: modelOf(h), session: extra.session ?? session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs, slash: extra.slash, memoryDir: arm.nativeMemoryDir, profileDir: runDir });
     assertModel(modelOf(h), r);
     reported = r.model ?? reported;
     if (r.isError) throw new Error(`call failed: ${r.error}`);
-    rec.add({ role, step, harness: h, model: modelOf(h), result: { ...r, injectedBytes: extra.injectedBytes ?? 0 } });
+    const hubInjected = hub ? hub.takeInjected() : 0; // memory the hub put in front of this turn (create or resume delivery)
+    r.hubInjected = hubInjected;
+    rec.add({ role, step, harness: h, model: modelOf(h), result: { ...r, injectedBytes: (extra.injectedBytes ?? 0) + hubInjected } });
     tools.push(...(r.tools ?? []));
     return r;
   };
@@ -117,6 +131,7 @@ export async function executeCoding(plan, deps) {
     let prompt = stepPrompt(spec, step, { planted: !plan.control });
     let bytes = 0;
     if (arm.note) prompt = `${prompt}\n\n${arm.note}`;
+    const why = reason ?? "start";
     if (reason) {
       const keepsSession = reason === "resume" && session && !tiers; // native resume carries its own context; memory is not re-injected
       const pre = keepsSession ? "" : [pendingSummary && `Handoff from the previous engineer: ${pendingSummary}`, arm.prefix()].filter(Boolean).join("\n\n");
@@ -125,6 +140,7 @@ export async function executeCoding(plan, deps) {
     }
     const r = await call("agent", step, prompt, harness, { injectedBytes: bytes });
     session = r.session ?? session;
+    injected[why] += r.hubInjected;
     rec.addExtra(await arm.afterTurn({ step, prompt, reply: r.text }), harness);
     git(gd, ws, "add", "-A"); git(gd, ws, "commit", "-q", "--allow-empty", "-m", `s${step}`);
     history.push(parseDiff(git(gd, ws, "diff", "-U0", "HEAD~1", "HEAD")));
@@ -135,7 +151,8 @@ export async function executeCoding(plan, deps) {
       eventFiles = readTree(ws);
       before = runHidden(spec, ws, { asOf: step, upTo: step }).steps;
       eventCallIdx = rec.calls.length; eventToolIdx = tools.length;
-      memAtEvent = [tiers?.render?.() ?? "", arm.nativeMemoryDir ? Object.values(readTree(arm.nativeMemoryDir, ["."])).join("\n") : ""].join("\n");
+      if (hub) await hub.settle(); // rule capture runs after the turn ends
+      memAtEvent = [tiers?.render?.() ?? "", arm.nativeMemoryDir ? Object.values(readTree(arm.nativeMemoryDir, ["."])).join("\n") : "", hub ? hub.readMemory().notes : ""].join("\n");
     }
     rec.addExtra(await arm.onEvent(b), harness);
     if (b.kind === "compact" && harness === "claude") {
@@ -151,9 +168,11 @@ export async function executeCoding(plan, deps) {
       reason = "resume";
     } else { // restart, or a compact the harness cannot do in print mode
       if (b.kind === "compact") eventKindEffective = "restart";
+      if (hub) await hub.restart(); // kill the agent, bring it back: the hub delivers the memory on resume
       session = null; reason = "restart";
     }
   }
+  if (hub) { hubMem = { ...hub.readMemory(), ports: hub.ports, restartMode: hub.restartMode }; await hub.close(); } // before the run dir is removed
 
   const g = grade(spec, ws, eventFiles);
   const after = runHidden(spec, ws, { asOf: spec.nSteps, upTo: event.after }).steps;
@@ -161,7 +180,9 @@ export async function executeCoding(plan, deps) {
   const post = eventCallIdx === null ? [] : rec.calls.slice(eventCallIdx).filter((c) => c.role === "agent");
   const pre = (eventCallIdx === null ? rec.calls : rec.calls.slice(0, eventCallIdx)).filter((c) => c.role === "agent");
   const readsBefore = new Set(tools.slice(0, eventToolIdx ?? 0).filter((t) => t.name === "Read" && t.file).map((t) => t.file));
-  const memWrites = arm.nativeMemoryDir ? Object.keys(readTree(arm.nativeMemoryDir, ["."])).filter((f) => f !== "MEMORY.md").length : 0;
+  const memWrites = hubMem
+    ? Object.keys(hubMem.sizes).filter((f) => f !== "turns.jsonl" && f !== "metrics.jsonl").length // the store's own files; the two logs are not notes
+    : arm.nativeMemoryDir ? Object.keys(readTree(arm.nativeMemoryDir, ["."])).filter((f) => f !== "MEMORY.md").length : 0;
   const agentWall = sum(rec.calls.filter((c) => c.role === "agent"), (c) => c.wall_ms);
   const row = baseRow(plan, deps, {
     harnesses_used: [...harnessesUsed], model_reported: reported, tiers_impl: arm.tiersImpl,
@@ -172,7 +193,10 @@ export async function executeCoding(plan, deps) {
     event: { kind: event.kind, kind_effective: eventKindEffective, after_step: event.after, fired: eventCallIdx !== null },
     injected_bytes: { ...injected, total: sum(Object.values(injected).map((v) => ({ v })), (x) => x.v) },
     cache_hit: { pre: hitRate(pre), post: hitRate(post), run: hitRate(rec.calls.filter((c) => c.role === "agent")) },
-    memory: { decision_capture: decisionCapture(spec, memAtEvent), files_written: memWrites },
+    memory: {
+      decision_capture: decisionCapture(spec, memAtEvent), files_written: memWrites,
+      ...(hubMem ? { hub: { files: hubMem.sizes, capture: "rule", delivery: hubMem.restartMode === "cold" ? "create" : "resume", restart_mode: hubMem.restartMode, ports: hubMem.ports } } : {}),
+    },
     cost_usd: totals.cost_usd, by_role: totals.by_role, usage: totals.usage,
     wall_ms: { total: totals.wall_ms, agent: agentWall, worker: totals.by_role.worker?.wall_ms ?? 0, compaction: totals.by_role.compaction?.wall_ms ?? 0 },
     calls: rec.calls,
@@ -237,4 +261,8 @@ export async function executeRecall(plan, deps) {
   return scrub(row);
 }
 
-export const execute = (plan, deps) => (plan.suite === "B" ? executeRecall(plan, deps) : executeCoding(plan, deps));
+export async function execute(plan, deps) {
+  if (plan.suite === "B") return executeRecall(plan, deps);
+  const hubHolder = { hub: null };
+  try { return await executeCoding(plan, { ...deps, hubHolder }); } finally { await hubHolder.hub?.close(); } // a failed run must not leave its hub running
+}

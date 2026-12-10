@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 // Command line entry. Claude Code is the only active harness; the Codex adapter is disabled and untested.
-//   node bench/harness/main.mjs smoke   --out DIR [--arm N|M] [--event restart|compact] [--task stock] [--seed 1]
+//   node bench/harness/main.mjs smoke   --out DIR [--arm N|M|T-rule] [--event restart|compact] [--task stock] [--seed 1]
 //   node bench/harness/main.mjs stage0  --out DIR --approved [--keep-runs]
+//   node bench/harness/main.mjs stage1  --out DIR --reuse STAGE0_RESULTS.jsonl --approved [--keep-runs] [--t-restart resume|cold]
+//        6 T-rule runs through a real hub; the Stage 0 N and M rows are copied from --reuse (read only) into DIR/results.jsonl.
+//        Needs `npm run build` first (the hub is dist/index.js), an --out folder outside any git repository, and
+//        CLAUDE_CONFIG_DIR unset to run on the main account.
 //   node bench/harness/main.mjs run     --out DIR --approved [--pilot] [--suites A,C,D] [--arms N,M] [--concurrency 2]
 //   node bench/harness/main.mjs analyze --rows results.jsonl [--out verdict.md]
 // `stage0` and `run` refuse to start without --approved: a batch costs real usage and needs the owner's go-ahead.
@@ -10,11 +14,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { invoke, cliVersion, DISABLED_HARNESSES } from "./cli.mjs";
 import { loadFrozen, configHash } from "./frozen.mjs";
-import { expandPlans, canaryPlans, runBatch, stage0Plans, runTable } from "./batch.mjs";
+import { expandPlans, canaryPlans, runBatch, stage0Plans, stage1Plans, reusedRows, runTable } from "./batch.mjs";
 import { loadTiers } from "./tiers-adapter.mjs";
 import { runId } from "./runner.mjs";
 import { analyzeFile } from "./analyze.mjs";
-import { readJsonl } from "./util.mjs";
+import { startHub } from "./hub-driver.mjs";
+import { appendJsonl, readJsonl } from "./util.mjs";
 
 const args = process.argv.slice(2);
 const cmd = args.shift();
@@ -35,7 +40,9 @@ async function deps(cfg, harnesses) {
   for (const h of harnesses) {
     if (cliVersions[h] !== cfg.harnesses[h].cli && !opt("allow-version-drift", false)) throw new Error(`${h} CLI is "${cliVersions[h]}", the frozen config pins "${cfg.harnesses[h].cli}"`);
   }
-  return { cfg, invoke, tiersFactory: make, cliVersions, configHash: configHash(cfg), refuseStubTiers: true, keepRuns: !!opt("keep-runs", false) };
+  const restartMode = String(opt("t-restart", cfg.tRule.restartMode));
+  if (!["resume", "cold"].includes(restartMode)) throw new Error("--t-restart resume|cold");
+  return { cfg, invoke, tiersFactory: make, hubFactory: (o) => startHub({ ...o, restartMode }), cliVersions, configHash: configHash(cfg), refuseStubTiers: true, keepRuns: !!opt("keep-runs", false) };
 }
 
 const report = (out, r) => {
@@ -50,7 +57,7 @@ if (cmd === "smoke") {
   const cfg = loadFrozen();
   const harness = String(opt("harness", "claude"));
   const arm = String(opt("arm", "N"));
-  if (!["N", "M"].includes(arm)) throw new Error("--arm N|M");
+  if (!["N", "M", "T-rule"].includes(arm)) throw new Error("--arm N|M|T-rule");
   const plan = { suite: "A", task: opt("task", "stock"), seed: Number(opt("seed", 1)), repeat: 0, arm, harness, event: opt("event", "restart") };
   plan.id = runId(plan);
   const out = path.resolve(String(opt("out")));
@@ -60,6 +67,18 @@ if (cmd === "smoke") {
   const cfg = loadFrozen();
   const out = path.resolve(String(opt("out")));
   report(out, await runBatch({ plans: stage0Plans(cfg), outDir: out, deps: await deps(cfg, [cfg.stage0.harness]), concurrency: cfg.stage0.concurrency }));
+} else if (cmd === "stage1") {
+  if (!opt("approved", false)) throw new Error("refusing to run: pass --approved once the owner has approved this batch");
+  const cfg = loadFrozen();
+  const out = path.resolve(String(opt("out")));
+  const reuse = opt("reuse", false);
+  if (typeof reuse !== "string") throw new Error("--reuse STAGE0_RESULTS.jsonl is required: Stage 1 reads the Stage 0 N and M rows from there");
+  const results = path.join(out, "results.jsonl");
+  fs.mkdirSync(out, { recursive: true });
+  const fresh = reusedRows(cfg, readJsonl(path.resolve(reuse)), readJsonl(results));
+  for (const r of fresh) appendJsonl(results, r);
+  console.log(`reused ${fresh.length} Stage 0 rows (${cfg.stage1.reuseArms.join(", ")}) from ${path.basename(path.resolve(reuse))}`);
+  report(out, await runBatch({ plans: stage1Plans(cfg), outDir: out, deps: await deps(cfg, [cfg.stage1.harness]), concurrency: cfg.stage1.concurrency }));
 } else if (cmd === "run") {
   if (!opt("approved", false)) throw new Error("refusing to run: pass --approved once the owner has approved this batch");
   const cfg = loadFrozen();
