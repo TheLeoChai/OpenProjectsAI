@@ -1,0 +1,70 @@
+// The frozen config: arms, caps, pinned model ids, seed lists, repeats, canary and the hashes of every prompt and
+// every hidden check. Committed as frozen-config.json; `node bench/harness/frozen.mjs --check` fails if the code
+// and the file disagree, so a changed prompt or check cannot slip into a run unnoticed.
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import { ARMS, M_INSTRUCTION, START_CAP } from "./arms.mjs";
+import { sha256 } from "./util.mjs";
+import { makeSpec, stepPrompt, hiddenTests } from "../suites/a/index.mjs";
+import * as C from "../suites/c/index.mjs";
+import * as D from "../suites/d/index.mjs";
+import { TASKS } from "../suites/a/index.mjs";
+import { SYNTHETIC_SEED_COUNT, SYNTHETIC_PROMPT_TEXT } from "../suites/b/index.mjs";
+
+// Line endings differ between checkouts; the hash must not.
+export const hashText = (s) => sha256(String(s).replace(/\r\n/g, "\n"));
+
+export const SEEDS = [1, 2, 3, 4, 5];
+export const JITTER_SEEDS = [0, 1, 2, 3, 4];
+
+export function buildFrozen() {
+  const prompts = {}, checks = {};
+  for (const task of TASKS) {
+    for (const [suite, opts] of [["A", {}], ["C", C.specOpts()], ["D", D.specOpts()]]) {
+      for (const seed of SEEDS) {
+        const spec = makeSpec(task, seed, opts);
+        const key = `${suite}/${task}/${seed}`;
+        prompts[key] = hashText(Array.from({ length: spec.nSteps }, (_, i) => stepPrompt(spec, i + 1)).join("\n---\n"));
+        checks[key] = hashText(JSON.stringify(hiddenTests(spec)));
+      }
+    }
+  }
+  return {
+    schema: 1,
+    arms: ARMS,
+    harnesses: {
+      claude: { model: "claude-sonnet-5-5", workerModel: "claude-haiku-5-5", cli: "2.1.341 (Claude Code)" },
+      codex: { model: "gpt-6.1-terra", workerModel: "gpt-6.1-terra", cli: "codex-cli 0.165.0", note: "no cheaper pinned worker model yet; set before the pilot" },
+    },
+    caps: { tierHighBytes: 2048, tierMidBytes: 8192, startInjectBytes: START_CAP, midRunInjectBytes: 10240, perCallBudgetUsd: 3, callTimeoutMs: 1_200_000, driftCanaryPoints: 15 },
+    seeds: { content: SEEDS, trigger: JITTER_SEEDS },
+    repeats: { A: 2, B: 1, C: 1, D: 2, bAnswers: 3 },
+    pilot: { A: { tasks: 3, seeds: 2, repeats: 1 }, B: { questions: 20 }, C: { tasks: 2, seeds: 1 }, D: { tasks: 2, seeds: 1 } },
+    canary: { suite: "A", task: TASKS[0], arm: "N", seeds: SEEDS, repeats: 1 },
+    prices: { // USD per million tokens; used only where a CLI reports no cost. Codex figures are an assumption until measured.
+      claude: { input: 3, cacheRead: 0.3, cacheWrite: 3.75, output: 15, basis: "list" },
+      codex: { input: 3, cacheRead: 0.3, cacheWrite: 3.75, output: 15, basis: "assumed" },
+    },
+    hashes: {
+      memoryInstruction: hashText(M_INSTRUCTION),
+      syntheticFactsPrompt: hashText(SYNTHETIC_PROMPT_TEXT),
+      syntheticSeeds: SYNTHETIC_SEED_COUNT,
+      stepPrompts: prompts,
+      hiddenChecks: checks,
+    },
+  };
+}
+
+export const FROZEN_FILE = fileURLToPath(new URL("./frozen-config.json", import.meta.url));
+export const loadFrozen = () => JSON.parse(fs.readFileSync(FROZEN_FILE, "utf8"));
+export const configHash = (cfg) => hashText(JSON.stringify(cfg)).slice(0, 16);
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const text = JSON.stringify(buildFrozen(), null, 2) + "\n";
+  if (process.argv.includes("--write")) { fs.writeFileSync(FROZEN_FILE, text); console.log("wrote frozen-config.json"); }
+  else if (process.argv.includes("--check")) {
+    const same = fs.existsSync(FROZEN_FILE) && hashText(fs.readFileSync(FROZEN_FILE, "utf8")) === hashText(text);
+    console.log(same ? "frozen config matches" : "frozen config DIFFERS from the code");
+    process.exit(same ? 0 : 1);
+  } else console.log(text);
+}

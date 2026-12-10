@@ -1,0 +1,90 @@
+// Plan expansion and the resumable batch loop. Results are appended one row at a time, so a killed or
+// rate-limited batch loses at most the run in flight; running it again skips every run already marked ok.
+import path from "node:path";
+import { appendJsonl, readJsonl, rng } from "./util.mjs";
+import { ModelMismatchError, UsageLimitError } from "./cli.mjs";
+import { execute, runId } from "./runner.mjs";
+import { TASKS } from "../suites/a/index.mjs";
+import * as C from "../suites/c/index.mjs";
+import * as D from "../suites/d/index.mjs";
+import { scrubString } from "./util.mjs";
+
+const withId = (p) => ({ ...p, id: runId(p) });
+
+/**
+ * Expand the frozen config into run plans. `pilot` uses the pilot sizes. `bItems` are suite B questions as
+ * { source: "lme"|"facts", item } (built by the caller, because suite B data may need a download).
+ */
+export function expandPlans(cfg, { suites = ["A", "C", "D"], arms = cfg.arms, harnesses = ["claude", "codex"], pilot = false, bItems = [], control = true } = {}) {
+  const plans = [];
+  const sz = (suite) => (pilot ? cfg.pilot[suite] : {});
+  for (const harness of harnesses) {
+    if (suites.includes("A")) {
+      const tasks = TASKS.slice(0, sz("A").tasks ?? TASKS.length);
+      const seeds = cfg.seeds.content.slice(0, sz("A").seeds ?? cfg.seeds.content.length);
+      for (const task of tasks) for (const seed of seeds) for (let repeat = 0; repeat < (sz("A").repeats ?? cfg.repeats.A); repeat++) {
+        // Half of the seeds force a native compaction, half a kill and restart (Codex has no print-mode compaction and restarts).
+        const event = seed % 2 ? "restart" : "compact";
+        for (const arm of arms) plans.push(withId({ suite: "A", task, seed, repeat, arm, harness, event }));
+        if (control && arms.includes("N")) plans.push(withId({ suite: "A", task, seed, repeat, arm: "N", harness, event, control: true }));
+      }
+    }
+    if (suites.includes("B")) for (const b of bItems) for (const arm of arms) plans.push(withId({ suite: "B", set: b.source, source: b.source, item: b.item, arm, harness, answers: cfg.repeats.bAnswers }));
+    if (suites.includes("C")) {
+      const tasks = C.TASKS.slice(0, sz("C").tasks ?? C.TASKS.length);
+      const seeds = cfg.seeds.content.slice(0, sz("C").seeds ?? cfg.seeds.content.length);
+      for (const task of tasks) for (const seed of seeds) for (const direction of C.DIRECTIONS) for (const arm of arms) {
+        if (direction.startsWith(harness)) plans.push(withId({ suite: "C", task, seed, repeat: 0, arm, harness, direction })); // the run starts on `harness`
+      }
+    }
+    if (suites.includes("D")) {
+      const tasks = D.TASKS.slice(0, sz("D").tasks ?? D.TASKS.length);
+      const seeds = cfg.seeds.content.slice(0, sz("D").seeds ?? cfg.seeds.content.length);
+      for (const task of tasks) for (const seed of seeds) for (let repeat = 0; repeat < (sz("D").repeats ?? cfg.repeats.D); repeat++) for (const arm of arms) plans.push(withId({ suite: "D", task, seed, repeat, arm, harness }));
+    }
+  }
+  return plans;
+}
+
+export const canaryPlans = (cfg, harness, tag) => cfg.canary.seeds.map((seed) => withId({ suite: cfg.canary.suite, task: cfg.canary.task, seed, repeat: 0, arm: cfg.canary.arm, harness, event: "restart", tag }));
+
+/** Canary success rate moved by more than the drift threshold between the start and the end of a batch. */
+export function canaryDrift(rows, threshold) {
+  const rate = (tag) => { const r = rows.filter((x) => x.tag === tag && x.status === "ok"); return r.length ? r.filter((x) => x.success).length / r.length : null; };
+  const a = rate("canary-start"), b = rate("canary-end");
+  if (a === null || b === null) return { drifted: false, start: a, end: b };
+  return { drifted: Math.abs(a - b) * 100 > threshold, start: a, end: b };
+}
+
+export async function runBatch({ plans, outDir, deps, concurrency = 1, shuffleSeed = "batch", canary = null }) {
+  const results = path.join(outDir, "results.jsonl");
+  const events = path.join(outDir, "events.jsonl");
+  const done = new Set(readJsonl(results).filter((r) => r.status === "ok").map((r) => r.run_id));
+  const runsDir = path.join(outDir, "runs");
+  const todo = (list) => list.filter((p) => !done.has(p.id));
+  let aborted = null, ran = 0, remaining = 0;
+  const phase = async (list, width) => {
+    const queue = todo(list);
+    const worker = async () => {
+      while (!aborted && queue.length) {
+        const plan = queue.shift();
+        try {
+          appendJsonl(results, await execute(plan, { ...deps, runsDir }));
+          ran++;
+        } catch (e) {
+          if (e instanceof ModelMismatchError) { appendJsonl(events, { run_id: plan.id, status: "discarded", reason: scrubString(e.message) }); aborted = { kind: "model-mismatch", message: scrubString(e.message) }; }
+          else if (e instanceof UsageLimitError) { appendJsonl(events, { run_id: plan.id, status: "deferred", reason: "usage-limit" }); aborted = { kind: "usage-limit", message: "usage limit reached; run again later to resume" }; }
+          else appendJsonl(results, { schema: 1, run_id: plan.id, suite: plan.suite, task: plan.task ?? null, seed: plan.seed ?? null, arm: plan.arm, harness: plan.harness, tag: plan.tag ?? null, status: "error", error: scrubString(e.message).slice(0, 300) });
+        }
+      }
+      remaining += queue.length;
+    };
+    await Promise.all(Array.from({ length: Math.max(1, width) }, worker));
+  };
+  // Canary runs go first and last, one at a time; the shuffled middle runs in a pool.
+  await phase(canary?.start ?? [], 1);
+  await phase(rng(shuffleSeed).shuffle(plans), concurrency);
+  if (!aborted) await phase(canary?.end ?? [], 1);
+  const rows = readJsonl(results);
+  return { ran, skipped: plans.filter((p) => done.has(p.id)).length, aborted, remaining, canary: canary ? canaryDrift(rows, deps.cfg.caps.driftCanaryPoints) : null };
+}

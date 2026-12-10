@@ -1,0 +1,236 @@
+// Runs one benchmark run and returns one result row. Suites A, C and D share the coding executor (they differ only
+// in where the forced boundaries fall); suite B has its own ingest-then-answer executor. Everything that touches a
+// CLI goes through `deps.invoke`, so tests drive the whole flow with a fake agent.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { createArm, memoryDir } from "./arms.mjs";
+import { assertModel } from "./cli.mjs";
+import { scrub, sha256 } from "./util.mjs";
+import { makeSpec, initialFiles, stepPrompt, readTree, runHidden, grade, parseDiff, reworkLines, repeatedCommands, stepsRedone } from "../suites/a/index.mjs";
+import * as C from "../suites/c/index.mjs";
+import * as D from "../suites/d/index.mjs";
+import { ANSWER_PROMPT, END_OF_SESSION, INGEST_PROMPT, scoreFact, scoreLme } from "../suites/b/index.mjs";
+
+export const runId = (p) => sha256(JSON.stringify([p.suite, p.task ?? p.item?.id ?? p.set, p.seed ?? 0, p.repeat ?? 0, p.arm, p.harness, p.direction ?? "", p.event ?? "", p.control ? 1 : 0, p.tag ?? ""])).slice(0, 16);
+
+const sum = (calls, f) => calls.reduce((a, c) => a + f(c), 0);
+const zero = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+const addUsage = (a, u) => { for (const k of Object.keys(zero())) a[k] += u?.[k] ?? 0; return a; };
+const hitRate = (calls) => { const u = calls.reduce((a, c) => addUsage(a, c.usage), zero()); const d = u.cacheRead + u.cacheWrite + u.input; return d ? u.cacheRead / d : null; };
+
+export function priceCall(usage, p) {
+  return (usage.input * p.input + usage.cacheRead * p.cacheRead + usage.cacheWrite * p.cacheWrite + usage.output * p.output) / 1e6;
+}
+
+/** Collects every model call of a run, tagged by role, and totals them. */
+function recorder(cfg) {
+  const calls = [];
+  return {
+    calls,
+    add({ role, step = null, harness, model, result }) {
+      const reported = result.costUsd ?? null;
+      calls.push({ role, step, harness, model, usage: { ...zero(), ...result.usage }, cost_usd: reported ?? priceCall(result.usage, cfg.prices[harness]), cost_basis: reported === null ? "priced" : "reported", wall_ms: result.wallMs ?? 0, injected_bytes: result.injectedBytes ?? 0 });
+    },
+    addExtra(list, harness) { // worker and compaction calls returned by an arm
+      for (const c of list ?? []) calls.push({ role: c.role, step: null, harness, model: c.model ?? null, usage: { ...zero(), ...c.usage }, cost_usd: c.costUsd ?? 0, cost_basis: c.costUsd == null ? "priced" : "reported", wall_ms: c.wallMs ?? 0, injected_bytes: c.injectedBytes ?? 0 });
+    },
+    totals() {
+      const by = {};
+      for (const c of calls) {
+        const b = (by[c.role] ??= { calls: 0, ...zero(), cost_usd: 0, wall_ms: 0 });
+        b.calls++; addUsage(b, c.usage); b.cost_usd += c.cost_usd; b.wall_ms += c.wall_ms;
+      }
+      return { by_role: by, cost_usd: sum(calls, (c) => c.cost_usd), wall_ms: sum(calls, (c) => c.wall_ms), usage: calls.reduce((a, c) => addUsage(a, c.usage), zero()) };
+    },
+  };
+}
+
+const git = (gd, ws, ...args) => execFileSync("git", ["-c", "core.autocrlf=false", "-c", "user.name=bench", "-c", "user.email=bench@example.invalid", "--git-dir", gd, "--work-tree", ws, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+/** Planted decisions found in a memory text, by scripted key match (a discipline metric, never folded into success). */
+export function decisionCapture(spec, text) {
+  const hit = { D1: text.includes(spec.fmt.fa), D2: /config/i.test(text), D3: text.includes(spec.col), D4: text.includes(spec.delim) && text.includes(spec.hdr) };
+  return { captured: Object.entries(hit).filter(([, v]) => v).map(([k]) => k), rate: Object.values(hit).filter(Boolean).length / 4 };
+}
+
+const baseRow = (plan, deps, extra) => ({
+  schema: 1, run_id: plan.id, suite: plan.suite, task: plan.task ?? null, seed: plan.seed ?? null, repeat: plan.repeat ?? 0,
+  arm: plan.arm, harness: plan.harness, control: !!plan.control, tag: plan.tag ?? null,
+  model_pinned: deps.cfg.harnesses[plan.harness].model, cli_version: deps.cliVersions?.[plan.harness] ?? null, config_hash: deps.configHash ?? null,
+  ...extra,
+});
+
+function pickBoundaries(plan, spec) {
+  if (plan.suite === "C") return C.boundaries(plan);
+  if (plan.suite === "D") return D.boundaries(plan);
+  return [{ after: spec.eventAfter, kind: plan.event ?? "restart" }];
+}
+const specOptsFor = (plan) => (plan.suite === "C" ? C.specOpts() : plan.suite === "D" ? D.specOpts() : {});
+
+const COLD_SUMMARY = "Write one paragraph that summarises the work so far and every decision or rule the next engineer must keep following. Reply with the paragraph only.";
+
+export async function executeCoding(plan, deps) {
+  const { cfg, invoke, runsDir } = deps;
+  if (deps.refuseStubTiers && (plan.arm === "T" || plan.arm === "T+M") && deps.tiersFactory().impl === "stub") throw new Error("arm needs the real tiers module, not the stub");
+  const spec = makeSpec(plan.task, plan.seed, specOptsFor(plan));
+  const runDir = path.join(runsDir, plan.id);
+  fs.rmSync(runDir, { recursive: true, force: true });
+  const ws = path.join(runDir, "ws");
+  for (const [p, t] of Object.entries(initialFiles(spec))) { fs.mkdirSync(path.dirname(path.join(ws, p)), { recursive: true }); fs.writeFileSync(path.join(ws, p), t); }
+  const gd = path.join(runDir, "git");
+  git(gd, ws, "init", "-q");
+  fs.mkdirSync(path.join(gd, "info"), { recursive: true });
+  fs.writeFileSync(path.join(gd, "info", "exclude"), ".memory\n.hidden-tests\n");
+  git(gd, ws, "add", "-A"); git(gd, ws, "commit", "-q", "-m", "base");
+
+  const tiers = plan.arm === "T" || plan.arm === "T+M" ? deps.tiersFactory() : undefined;
+  const arm = createArm(plan.arm, { workspace: ws, runDir, tiers });
+  arm.prepare();
+  if (!arm.isStoreEmpty()) throw new Error("memory store not empty at start"); // contamination guard
+
+  const rec = recorder(cfg);
+  const boundaries = pickBoundaries(plan, spec);
+  const event = boundaries[0];
+  let harness = plan.harness, session = null, reason = "start", pendingSummary = "";
+  const injected = { start: 0, restart: 0, compact: 0, handoff: 0, resume: 0 };
+  const history = [], tools = [];
+  let eventFiles = {}, before = {}, eventCallIdx = null, eventToolIdx = null, eventKindEffective = event.kind, memAtEvent = "";
+  const harnessesUsed = new Set([harness]);
+  const modelOf = (h) => cfg.harnesses[h].model;
+  let reported = null;
+
+  const call = async (role, step, prompt, h = harness, extra = {}) => {
+    const r = await invoke({ harness: h, prompt, cwd: ws, model: modelOf(h), session: extra.session ?? session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs, slash: extra.slash });
+    assertModel(modelOf(h), r);
+    reported = r.model ?? reported;
+    if (r.isError) throw new Error(`call failed: ${r.error}`);
+    rec.add({ role, step, harness: h, model: modelOf(h), result: { ...r, injectedBytes: extra.injectedBytes ?? 0 } });
+    tools.push(...(r.tools ?? []));
+    return r;
+  };
+
+  for (let step = 1; step <= spec.nSteps; step++) {
+    let prompt = stepPrompt(spec, step, { planted: !plan.control });
+    let bytes = 0;
+    if (reason) {
+      const keepsSession = reason === "resume" && session && !tiers; // native resume carries its own context; memory is not re-injected
+      const pre = keepsSession ? "" : [pendingSummary && `Handoff from the previous engineer: ${pendingSummary}`, arm.prefix()].filter(Boolean).join("\n\n");
+      if (pre) { prompt = `${pre}\n\n${prompt}`; bytes = Buffer.byteLength(pre); injected[reason] += bytes; }
+      reason = null; pendingSummary = "";
+    }
+    const r = await call("agent", step, prompt, harness, { injectedBytes: bytes });
+    session = r.session ?? session;
+    rec.addExtra(await arm.afterTurn({ step, prompt, reply: r.text }), harness);
+    git(gd, ws, "add", "-A"); git(gd, ws, "commit", "-q", "--allow-empty", "-m", `s${step}`);
+    history.push(parseDiff(git(gd, ws, "diff", "-U0", "HEAD~1", "HEAD")));
+
+    const b = boundaries.find((x) => x.after === step);
+    if (!b || step === spec.nSteps) continue;
+    if (b === event) {
+      eventFiles = readTree(ws);
+      before = runHidden(spec, ws, { asOf: step, upTo: step }).steps;
+      eventCallIdx = rec.calls.length; eventToolIdx = tools.length;
+      memAtEvent = [tiers?.render?.() ?? "", fs.existsSync(memoryDir(ws)) ? Object.values(readTree(ws, [".memory"])).join("\n") : ""].join("\n");
+    }
+    rec.addExtra(await arm.onEvent(b), harness);
+    if (b.kind === "compact" && harness === "claude") {
+      await call("compaction", null, "/compact", harness, { slash: true });
+      // The same session continues, now compacted. Only the tier arms re-inject (the design's post-compact delivery).
+      reason = tiers ? "compact" : null;
+    } else if (b.kind === "handoff") {
+      if (arm.id === "N") pendingSummary = (await call("handoff", null, COLD_SUMMARY, harness)).text.trim();
+      harness = b.to; harnessesUsed.add(harness); session = null; reason = "handoff";
+    } else if (b.kind === "idle") {
+      arm.advanceClock(b.days);
+      if (!b.keepStore) session = null;
+      reason = "resume";
+    } else { // restart, or a compact the harness cannot do in print mode
+      if (b.kind === "compact") eventKindEffective = "restart";
+      session = null; reason = "restart";
+    }
+  }
+
+  const g = grade(spec, ws, eventFiles);
+  const after = runHidden(spec, ws, { asOf: spec.nSteps, upTo: event.after }).steps;
+  const totals = rec.totals();
+  const post = eventCallIdx === null ? [] : rec.calls.slice(eventCallIdx).filter((c) => c.role === "agent");
+  const pre = (eventCallIdx === null ? rec.calls : rec.calls.slice(0, eventCallIdx)).filter((c) => c.role === "agent");
+  const readsBefore = new Set(tools.slice(0, eventToolIdx ?? 0).filter((t) => t.name === "Read" && t.file).map((t) => t.file));
+  const memWrites = fs.existsSync(memoryDir(ws)) ? Object.keys(readTree(ws, [".memory"])).length - 1 : 0;
+  const agentWall = sum(rec.calls.filter((c) => c.role === "agent"), (c) => c.wall_ms);
+  const row = baseRow(plan, deps, {
+    harnesses_used: [...harnessesUsed], model_reported: reported, tiers_impl: arm.tiersImpl,
+    status: "ok", success: g.success, steps: g.steps, contradictions: g.contradictions, broken: g.broken, stale: g.stale,
+    rework_lines: reworkLines(history), repeated_commands: repeatedCommands(tools.map((t) => t.command).filter(Boolean)),
+    steps_redone: stepsRedone(before, after), reread_after_event: tools.slice(eventToolIdx ?? tools.length).filter((t) => t.name === "Read" && readsBefore.has(t.file)).length,
+    tool_calls_after_event: eventToolIdx === null ? 0 : tools.length - eventToolIdx,
+    event: { kind: event.kind, kind_effective: eventKindEffective, after_step: event.after, fired: eventCallIdx !== null },
+    injected_bytes: { ...injected, total: sum(Object.values(injected).map((v) => ({ v })), (x) => x.v) },
+    cache_hit: { pre: hitRate(pre), post: hitRate(post) },
+    memory: { decision_capture: decisionCapture(spec, memAtEvent), files_written: Math.max(0, memWrites) },
+    cost_usd: totals.cost_usd, by_role: totals.by_role, usage: totals.usage,
+    wall_ms: { total: totals.wall_ms, agent: agentWall, worker: totals.by_role.worker?.wall_ms ?? 0, compaction: totals.by_role.compaction?.wall_ms ?? 0 },
+    calls: rec.calls,
+  });
+  if (!deps.keepRuns) fs.rmSync(runDir, { recursive: true, force: true });
+  return scrub(row);
+}
+
+// ---------------------------------------------------------------------------------------------- suite B
+
+/** One question: ingest its sessions through the arm, then answer in fresh sessions (R answers, majority decides). */
+export async function executeRecall(plan, deps) {
+  const { cfg, invoke, runsDir } = deps;
+  const runDir = path.join(runsDir, plan.id);
+  fs.rmSync(runDir, { recursive: true, force: true });
+  const ws = path.join(runDir, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const tiers = plan.arm === "T" || plan.arm === "T+M" ? deps.tiersFactory() : undefined;
+  const arm = createArm(plan.arm, { workspace: ws, runDir, tiers });
+  arm.prepare();
+  const rec = recorder(cfg);
+  const model = cfg.harnesses[plan.harness].model;
+  let reported = null;
+  const call = async (role, prompt, session = null) => {
+    const r = await invoke({ harness: plan.harness, prompt, cwd: ws, model, session, budgetUsd: cfg.caps.perCallBudgetUsd, timeoutMs: cfg.caps.callTimeoutMs });
+    assertModel(model, r);
+    reported = r.model ?? reported;
+    if (r.isError) throw new Error(`call failed: ${r.error}`);
+    rec.add({ role, harness: plan.harness, model, result: r });
+    return r;
+  };
+  // Ingest: each session in a fresh process. Arm N keeps nothing between them by construction.
+  let ingestBytes = 0;
+  for (const s of plan.item.sessions) {
+    const pre = arm.prefix();
+    ingestBytes += Buffer.byteLength(pre);
+    const text = `${pre ? pre + "\n\n" : ""}${INGEST_PROMPT}\n\nDate: ${s.date}\n${s.text}${plan.arm === "N" ? "" : `\n\n${END_OF_SESSION}`}`;
+    const r = await call("ingest", text);
+    rec.addExtra(await arm.afterTurn({ prompt: s.text, reply: r.text }), plan.harness);
+  }
+  rec.addExtra(await arm.onEvent({ kind: "ingest-end" }), plan.harness);
+  const answers = [];
+  const score = plan.source === "lme" ? (rep) => scoreLme(plan.item, rep) : (rep) => ({ correct: scoreFact(plan.item, rep), needsJudge: false, heuristic: false });
+  for (let i = 0; i < (deps.cfg.repeats.bAnswers ?? 1) && i < (plan.answers ?? 1); i++) {
+    const pre = arm.prefix();
+    ingestBytes += Buffer.byteLength(pre);
+    const r = await call("answer", `${pre ? pre + "\n\n" : ""}${ANSWER_PROMPT}\n\n${plan.item.question}`);
+    answers.push(score(r.text));
+  }
+  const judged = answers.some((a) => a.needsJudge);
+  const correct = answers.filter((a) => a.correct === true).length;
+  const totals = rec.totals();
+  const row = baseRow(plan, deps, {
+    source: plan.source, stratum: plan.item.stratum ?? null, question: plan.item.id,
+    model_reported: reported, tiers_impl: arm.tiersImpl, status: "ok",
+    success: judged ? null : correct * 2 > answers.length, needs_judge: judged, heuristic: answers.some((a) => a.heuristic), answers_correct: correct, answers_total: answers.length,
+    injected_bytes: { total: ingestBytes }, cost_usd: totals.cost_usd, by_role: totals.by_role, usage: totals.usage,
+    wall_ms: { total: totals.wall_ms, agent: totals.by_role.answer?.wall_ms ?? 0, worker: totals.by_role.worker?.wall_ms ?? 0 },
+    calls: rec.calls,
+  });
+  fs.rmSync(runDir, { recursive: true, force: true });
+  return scrub(row);
+}
+
+export const execute = (plan, deps) => (plan.suite === "B" ? executeRecall(plan, deps) : executeCoding(plan, deps));
