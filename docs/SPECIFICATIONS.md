@@ -61,7 +61,7 @@ Actively summon cloud sessions for each of the three CLIs.
 
 Status: built and audited for Claude and agy. Codex: built, not tested live.
 
-- `src/cloud/claude-cloud.ts` and `src/cloud/antigravity-remote.ts`, started by `node dist/cloud/cli.js summon`.
+- `src/cloud/claude-cloud.ts` and `src/cloud/antigravity-remote.ts`, started by the `cloud_summon` tool.
 - Replies without a tunnel: `src/cloud/poller.ts`, with `src/cloud/claude-sessions-api.ts` and `src/cloud/agy-remote-api.ts`. Follow-ups: `claude -p --cloud` and `src/cloud/agy-remote-send.ts`.
 
 ### A4

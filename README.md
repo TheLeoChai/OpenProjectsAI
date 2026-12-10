@@ -87,7 +87,13 @@ node scripts/sync-cli-configs.mjs --undo --apply                              # 
 
 To register one CLI by hand, point it at the absolute path of `dist/index.js`. For Claude Code: `claude mcp add agent-hub --scope user -- node /absolute/path/to/mcp-agent-hub/dist/index.js`. Antigravity and OpenCode are in the [reference](docs/reference.md#connecting-it-to-antigravity).
 
-Log in to the provider you want the agents to use, the same way you use its own CLI. The default provider is Codex, so `codex login`. Then restart your CLI and call `agent_status()`. It lists the providers the hub knows.
+Log in to the provider you want the agents to use, the same way you use its own CLI. The default provider is Codex, so `codex login`. Then restart your CLI and call `agent_status()`. It lists the providers the hub knows and whether each CLI is signed in.
+
+### Project context
+
+Put an `AGENTS.md` (or `.agent-hub/project.md`) in your project folder, and optionally a `knowledge/` folder (or `.agent-hub/knowledge/`) next to it. Any agent the hub starts with a `cwd` inside the project, on any provider, begins with those instructions and the knowledge index; small knowledge folders are included whole. `agent_dispatch`, `agent_ask` and `agent_status` show what was applied under `project_context`. No setup. Details: [docs/project-context.md](docs/project-context.md).
+
+`agent_status()` also tells you, per provider, whether its CLI is installed and signed in, with the command to run if not (for example `run: claude auth login`).
 
 ### The four tools you need
 
@@ -157,16 +163,15 @@ The full tool list, the delivery ladder and the limits are in [Agents talking to
 
 ## Part 3. Cloud sessions
 
-This part needs the cloud layer: `node dist/setup.js enable cloud` records `remoteMcp.enabled` and comms in the config file, and the daemon and `summon` read it. It covers Claude cloud lanes. Antigravity lanes, the remote MCP endpoint and the webhook relay are labs (`node dist/setup.js enable labs`). Stop a running daemon once, as for Part 2. (`AGENT_HUB_REMOTE=1` still works, as an override.)
+This part needs the cloud layer: `node dist/setup.js enable cloud` records `remoteMcp.enabled` and comms in the config file, and the daemon and `cloud_summon` read it. It covers Claude cloud lanes. Antigravity lanes, the remote MCP endpoint and the webhook relay are labs (`node dist/setup.js enable labs`). Stop a running daemon once, as for Part 2. (`AGENT_HUB_REMOTE=1` still works, as an override.)
 
-Start a cloud session with:
+Start a cloud session with the `cloud_summon` tool (provider `claude`, or `antigravity` with labs; arguments `task`, `cwd`, `account`, `environment`, `branch`, `callback`, `project`, `dry_run`), for example `cloud_summon(task: "...", callback: "none")`. To see what a provider still needs, run:
 
 ```
-node dist/cloud/cli.js summon --provider claude|antigravity --task "..." --callback none
 node dist/cloud/cli.js doctor
 ```
 
-`--callback none` tells the lane not to call the hub back, which is what you want without a tunnel. The summon registers the lane with the daemon only when `AGENT_HUB_DAEMON_URL` and `AGENT_HUB_DAEMON_TOKEN` are set in its environment, and the reply poller reads only registered lanes. [Guide 3](docs/learn/03-cloud-session.md) has the steps. `doctor` lists what is still missing. Each provider has one precondition, checked before anything starts:
+`callback: "none"` tells the lane not to call the hub back, which is what you want without a tunnel. The tool registers the lane with the hub's daemon (cloud turns comms on), and the reply poller reads only registered lanes. [Guide 3](docs/learn/03-cloud-session.md) has the steps. `doctor` lists what is still missing. Each provider has one precondition, checked before anything starts:
 
 - Claude: the account must trust the folder. If it does not, the summon prints the one command to run.
 - Antigravity Remote Agents (labs): `agy` must be signed in. The summon checks with `agy usage`.

@@ -54,11 +54,11 @@ Two of the reply paths use APIs that the vendors do not document. Claude lanes a
 
 5. Summon a lane. From a checkout of the repository the lane should work on:
 
-   ```bash
-   node dist/cloud/cli.js summon --provider claude --task "Reply with the word PONG and nothing else." --callback none
+   ```
+   cloud_summon(provider: "claude", task: "Reply with the word PONG and nothing else.", callback: "none")
    ```
 
-   Use `--provider antigravity` for agy (needs `node dist/setup.js enable labs`). For a second Claude account add `--account second`. `--callback none` tells the lane not to call the hub back, which needs a tunnel.
+   Call it from your CLI through the hub. Use `provider: "antigravity"` for agy (needs `node dist/setup.js enable labs`). For a second Claude account add `account: "second"`. `callback: "none"` tells the lane not to call the hub back, which needs a tunnel.
 
 6. Watch the lane from your CLI. The summon prints JSON with a `session_id` like `cloud-1a2b3c4d`. Ask your CLI:
 

@@ -11,7 +11,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { COMMS_TOOLS, EXTRAS_TOOLS, LABS_TOOLS, SIMPLE_TOOLS, describeSetup, setupState, setupWarnings, writeSetup } from "../dist/setup-state.js";
+import { CLOUD_TOOLS, COMMS_TOOLS, EXTRAS_TOOLS, LABS_TOOLS, SIMPLE_TOOLS, describeSetup, setupState, setupWarnings, writeSetup } from "../dist/setup-state.js";
 import { remoteEnabled } from "../dist/remote/callers.js";
 import { cloudDoctor } from "../dist/cloud/doctor.js";
 import { cloudProviders } from "../dist/cloud/index.js";
@@ -58,13 +58,13 @@ test("tool surface: core is the nine tools, each layer adds its own, deleted too
   for (const labs of LABS_TOOLS) assert.ok(!names(extras).includes(labs), `${labs} needs labs`);
 
   const cloud = await dumpTools(repoRoot, { comms: true, remoteMcp: { enabled: true } });
-  assert.deepEqual(names(cloud), sorted(SIMPLE_TOOLS, COMMS_TOOLS), "cloud and guardrails add no hub tool");
+  assert.deepEqual(names(cloud), sorted(SIMPLE_TOOLS, COMMS_TOOLS, CLOUD_TOOLS), "cloud adds cloud_summon, guardrails add no hub tool");
 
   const labs = await dumpTools(repoRoot, { labs: true });
   assert.deepEqual(names(labs), sorted(SIMPLE_TOOLS, LABS_TOOLS));
 
   const all = await dumpTools(repoRoot, { comms: true, remoteMcp: { enabled: true }, advancedTools: true, policy: { enabled: true }, labs: true });
-  assert.deepEqual(names(all), sorted(SIMPLE_TOOLS, COMMS_TOOLS, EXTRAS_TOOLS, LABS_TOOLS));
+  assert.deepEqual(names(all), sorted(SIMPLE_TOOLS, COMMS_TOOLS, CLOUD_TOOLS, EXTRAS_TOOLS, LABS_TOOLS));
   assert.doesNotMatch(all.hub.instructions, /Not enabled yet/);
 
   // The env vars override the file, both ways.
@@ -347,7 +347,7 @@ test("a nested hub takes its layers from its parent, labs included, and ignores 
   assert.deepEqual(await toolsOf(nested, base), sorted(SIMPLE_TOOLS), "the nested hub keeps the parent's tools");
   // Control: without the pin the same nested hub reads the widened file.
   const unpinned = { ...nested, env: nested.env.filter((e) => !LAYER_ENV.includes(e.name)) };
-  assert.deepEqual(await toolsOf(unpinned, base), sorted(SIMPLE_TOOLS, COMMS_TOOLS, EXTRAS_TOOLS, LABS_TOOLS));
+  assert.deepEqual(await toolsOf(unpinned, base), sorted(SIMPLE_TOOLS, COMMS_TOOLS, CLOUD_TOOLS, EXTRAS_TOOLS, LABS_TOOLS));
   await top.call("agent_stop", { agent_id: "lead" });
 
   // A parent with layers enabled pins them on.

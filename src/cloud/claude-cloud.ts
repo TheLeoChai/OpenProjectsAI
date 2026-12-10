@@ -315,7 +315,7 @@ export function claudeCloud(run: CliRunner = runCli, configPath?: string, pty: C
         // No pseudo-terminal helper on this machine: try the plain run, which says exactly why it cannot work.
         const r = await run("claude", args, { env: opts.env, unsetEnv: opts.unsetEnv, cwd: spec.cwd, timeoutMs: 90_000 });
         const needsTty = /requires an interactive terminal/i.test(r.stderr + r.stdout);
-        const way = ' (no pseudo-terminal helper here; run `claude --cloud "<prompt>"` in a terminal: `node dist/cloud/cli.js summon --dry-run` prints it)';
+        const way = ' (no pseudo-terminal helper here; run `claude --cloud "<prompt>"` in a terminal: the cloud_summon tool with dry_run prints it)';
         const out: CloudStarted = {
           ok: false,
           cloudSessionId: null,
